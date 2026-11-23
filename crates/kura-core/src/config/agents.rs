@@ -17,6 +17,7 @@ pub enum HarnessPurpose {
     Review,
     Conflict,
     PrDraft,
+    Heartbeat,
 }
 
 /// Optional per-purpose harness overrides under `[harnesses]`.
@@ -35,6 +36,8 @@ pub struct HarnessesConfig {
     pub conflict: Option<AgentBackend>,
     #[serde(default)]
     pub pr_draft: Option<AgentBackend>,
+    #[serde(default)]
+    pub heartbeat: Option<AgentBackend>,
 }
 
 impl HarnessesConfig {
@@ -46,6 +49,7 @@ impl HarnessesConfig {
             HarnessPurpose::Review => self.review,
             HarnessPurpose::Conflict => self.conflict,
             HarnessPurpose::PrDraft => self.pr_draft,
+            HarnessPurpose::Heartbeat => self.heartbeat,
         }
     }
 }
