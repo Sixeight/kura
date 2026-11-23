@@ -1745,6 +1745,7 @@ mod tests {
                 linear_team: "CORE".into(),
                 linear_label: Some("repo:api".into()),
                 review_mode: None,
+                ..Default::default()
             },
             RepoConfig {
                 id: "web".into(),
@@ -1755,6 +1756,7 @@ mod tests {
                 linear_team: "CORE".into(),
                 linear_label: Some("repo:web".into()),
                 review_mode: None,
+                ..Default::default()
             },
         ];
 
@@ -1837,6 +1839,7 @@ mod tests {
             linear_team: "CORE".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }];
         let issues = convert_nodes_to_issues(nodes, &repos);
         assert_eq!(issues[0].status, IssueStatus::InProgress);
@@ -1922,6 +1925,7 @@ mod tests {
             linear_team: "CORE".into(),
             linear_label: Some("repo:api".into()),
             review_mode: None,
+            ..Default::default()
         }];
         let created_json: Value = serde_json::from_str(
             r#"{
@@ -1986,6 +1990,7 @@ mod tests {
             linear_team: "CORE".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }];
         let raw = r#"{
           "data": {
@@ -2206,6 +2211,7 @@ mod tests {
             linear_team: "SIX".into(),
             linear_label: Some("repo:kura".into()),
             review_mode: None,
+            ..Default::default()
         }];
         let created_json: Value = serde_json::from_str(
             r#"{

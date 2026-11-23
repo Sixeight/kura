@@ -367,6 +367,7 @@ fn open_external_viewer_sends_open_pr_to_running_rui_and_sets_toast() {
             linear_team: "SIX".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };

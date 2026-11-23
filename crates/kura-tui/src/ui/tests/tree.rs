@@ -76,6 +76,7 @@ fn tree_rows_show_linear_state_name_for_parents_and_sub_issues() {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {
@@ -283,6 +284,7 @@ fn archived_issues_are_hidden_from_tree_board_and_inbox() {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {
@@ -481,6 +483,7 @@ fn overview_latest_message_and_parent_memo_render_markdown_with_line_breaks() {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {
@@ -750,6 +753,7 @@ fn build_tree_test_app(snapshot: kura_core::StateSnapshot) -> App {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {

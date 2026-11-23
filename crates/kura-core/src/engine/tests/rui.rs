@@ -52,6 +52,7 @@ fn rui_test_engine(rui_enabled: bool, sock_path: &Path, pr_url: Option<&str>) ->
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
