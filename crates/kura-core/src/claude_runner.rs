@@ -25,6 +25,22 @@ pub const PARENT_DECISION_SCHEMA: &str = r#"{
     "plan": { "type": "array", "items": { "type": "string" } },
     "decisions_to_record": { "type": "array", "items": { "type": "string" } },
     "dispatch_sub_keys": { "type": "array", "items": { "type": "string" } },
+    "sub_issues_to_create": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "description", "dispatch_now"],
+        "properties": {
+          "title": { "type": "string" },
+          "description": { "type": "string" },
+          "repo_id": { "type": ["string", "null"] },
+          "priority": { "type": ["integer", "null"] },
+          "labels": { "type": "array", "items": { "type": "string" } },
+          "dispatch_now": { "type": "boolean" }
+        }
+      }
+    },
     "all_done": { "type": "boolean" },
     "reply": { "type": ["string", "null"] },
     "attention_request": {
@@ -42,12 +58,29 @@ pub const PARENT_DECISION_SCHEMA: &str = r#"{
   }
 }"#;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubIssueDraft {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub dispatch_now: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParentDecisionOutput {
     pub summary: String,
     pub plan: Vec<String>,
     pub decisions_to_record: Vec<String>,
     pub dispatch_sub_keys: Vec<String>,
+    #[serde(default)]
+    pub sub_issues_to_create: Vec<SubIssueDraft>,
     pub all_done: bool,
     #[serde(default)]
     pub reply: Option<String>,

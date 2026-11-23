@@ -824,6 +824,7 @@ mod tests {
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             storage: Default::default(),
             repos,

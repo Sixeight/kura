@@ -1105,6 +1105,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.start_selected_parent();
             }
         }
+        KeyCode::Char('S') if app.view != app::ViewMode::Usage => {
+            app.decompose_selected_parent();
+        }
         KeyCode::Char('w') => app.wake_selected_parent(),
         KeyCode::Char('c') => app.open_parent_message_modal(),
         KeyCode::Char('p') => app.toggle_pause_selected_session(),
@@ -1687,5 +1690,19 @@ mod tests {
             h2.join().unwrap();
         }
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn shift_s_decomposes_selected_parent_issue() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let parent_id = app
+            .selected_parent_id()
+            .expect("demo selects a parent or sub under a parent");
+        let subs_before = app.state().sub_issues(&parent_id, None).len();
+
+        handle_key(&mut app, press(KeyCode::Char('S'), KeyModifiers::SHIFT));
+
+        let subs_after = app.state().sub_issues(&parent_id, None).len();
+        assert_eq!(subs_after, subs_before + 2);
     }
 }

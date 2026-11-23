@@ -10,7 +10,7 @@
 
 - **Linear as the Single Entry Point**
   Agent sessions are only spawned from Linear Parent Issues and their Sub Issues—no untracked ad-hoc sessions.
-  A Parent Issue without Sub Issues is implemented directly: the parent dispatches its own key and a single worker runs on it.
+  When a Parent Issue without Sub Issues is started, the parent orchestrator wakes with the stronger `planner_model` (defaulting to `worker_model`), inspects the codebase, and either implements it directly or decomposes it into Linear Sub Issues and executes them right away. You can also explicitly trigger decomposition anytime with `S`.
 - **Rate-Limit-Safe Parent Orchestrator (Stateless & One-Shot)**
   A parent agent never sits idle burning tokens. `kura-core` watches events in Rust (0 tokens/sec) and wakes the parent agent on demand (`claude -p --restricted --json-schema`) with only a structured handoff memo (`ParentContext`). The parent decides which Sub Issues to dispatch, updates its memo, and immediately sleeps.
 - **Isolated Sub-Issue Workers**
@@ -166,10 +166,12 @@ linear_label = "repo:web"
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"claude"` | Path or command name for the Claude Code CLI. |
-| `parent_model` | `"sonnet"` | Model passed to `--model` for short-lived parent orchestrator wakes. |
+| `parent_model` | `"sonnet"` | Model passed to `--model` for routine parent orchestrator wakes. |
+| `planner_model` | *(`worker_model`)* | Optional stronger model for task decomposition / Sub Issue planning wakes. Falls back to `worker_model` when unset. |
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
-| `parent_effort` | `"low"` | Effort level passed to `--effort` for Parent Orchestrator & PR draft runs (`low`, `medium`, `high`). Set `""` to use CLI default. |
+| `parent_effort` | `"low"` | Effort level passed to `--effort` for routine Parent Orchestrator & PR draft runs (`low`, `medium`, `high`). Set `""` to use CLI default. |
+| `planner_effort` | *(`worker_effort`)* | Optional effort level passed to `--effort` for task decomposition / planning wakes. Falls back to `worker_effort` when unset. |
 | `worker_effort` | *(unset)* | Optional effort level passed to `--effort` for Sub Workers. |
 | `worker_max_budget_usd` | *(unset)* | Optional per-run USD budget cap passed to `--max-budget-usd` for Sub Workers. |
 | `parent_max_decisions` | `20` | Maximum number of recent `Recorded Decisions` injected into parent/worker prompts (`0` = unlimited). |
@@ -189,7 +191,8 @@ Write top-level keys before the first `[section]`; TOML assigns any key written 
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"antigravity"` | Path or command name for the Antigravity CLI. |
-| `parent_model` | `"gemini-4-neon-medium"` | Model passed to `--model` for parent wakes. Set to `""` to use the CLI default (see `antigravity models`). |
+| `parent_model` | `"gemini-4-neon-medium"` | Model passed to `--model` for routine parent wakes. Set to `""` to use the CLI default (see `antigravity models`). |
+| `planner_model` | *(`worker_model`)* | Optional stronger model for task decomposition / Sub Issue planning wakes. Falls back to `worker_model` when unset. |
 | `worker_model` | `"gemini-4-neon-high"` | Model passed to `--model` for Sub Workers. Set to `""` to use the CLI default. |
 | `mode` | `""` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty uses the CLI default. Headless `accept-edits` auto-denies shell commands, so workers cannot run tests under it. |
 | `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Use it only when the CLI default mode still denies commands your workers need; allowing them in Antigravity's `settings.json` is narrower. |
@@ -202,7 +205,8 @@ Parent wakes run with `--settings` deny rules for file writes and shell commands
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"codex"` | Path or command name for the Codex CLI. |
-| `parent_model` | `"gpt-6.2-sol"` | Model passed to `-m` for parent wakes. Set to `""` to use the model in `~/.codex/config.toml`. |
+| `parent_model` | `"gpt-6.2-sol"` | Model passed to `-m` for routine parent wakes. Set to `""` to use the model in `~/.codex/config.toml`. |
+| `planner_model` | *(`worker_model`)* | Optional stronger model for task decomposition / Sub Issue planning wakes. Falls back to `worker_model` when unset. |
 | `worker_model` | `"gpt-6.2-astra"` | Model passed to `-m` for Sub Workers. Set to `""` to use the model in `~/.codex/config.toml`. |
 | `sandbox` | `"workspace-write"` | Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`). `workspace-write` has no network and keeps `.git` read-only, so workers cannot fetch dependencies or commit inside a kura worktree; use `danger-full-access` to allow both. |
 | `sandbox_profile` | *(unset)* | nono profile used when `harness = "codex"`. Overrides `[sandbox] profile`. The parent's `--output-schema` file is written to the system temp directory, so the profile must allow reading it. |
@@ -216,7 +220,8 @@ Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-me
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"grok"` | Path or command name for the Grok Build CLI. |
-| `parent_model` | `"grok-4.7-build-fast"` | Model for parent orchestrator wakes. Parents run with `--permission-mode plan` and `--json-schema`, without the `mcp__kura__*` tools or `--add-dir` that Claude Code parents get. |
+| `parent_model` | `"grok-4.7-build-fast"` | Model for routine parent orchestrator wakes. Parents run with `--permission-mode plan` and `--json-schema`, without the `mcp__kura__*` tools or `--add-dir` that Claude Code parents get. |
+| `planner_model` | *(`worker_model`)* | Optional stronger model for task decomposition / Sub Issue planning wakes. Falls back to `worker_model` when unset. |
 | `worker_model` | `"grok-4.7"` | Model for Sub Issue workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers. Headless Grok refuses a tool call that needs approval under your Grok permission rules and still exits 0. If workers must run shell commands (tests, git) that your rules do not allow, use `bypassPermissions`. |
 | `sandbox_profile` | *(unset)* | nono profile used when `harness = "grok-build"`. Overrides `[sandbox] profile`. |
@@ -317,7 +322,8 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `b` | Show / hide `Backlog` issues in Tree / Board (a `Backlog` parent stays while it has a non-`Backlog` Sub Issue) |
 | `T` | Move the selected `Backlog` issue to `Ready` and its Linear state to Todo |
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
-| `s` | Start the selected issue (Parent Issue or Sub Issue: moves to In Progress and wakes the parent) |
+| `s` | Start the selected issue (Parent Issue or Sub Issue: moves to In Progress and wakes the parent; childless parents wake in planning mode with `planner_model`) |
+| `S` | Explicitly decompose the selected Parent Issue into Sub Issues with `planner_model` and execute runnable ones |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
