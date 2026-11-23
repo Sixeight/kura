@@ -32,8 +32,8 @@ use kura_core::{
     AgentBackend, AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES,
     HarnessWorkerDefaults, IssueDiff, IssueId, IssueStatus, KuraConfig, Language, ParentState,
     RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
-    TokenUsage, UiConfig, WorkerSettingsState, binary_in_path, collect_issue_diff,
-    detect_github_remote, detect_merge_conflicts,
+    TokenUsage, UiConfig, WorkerSettingsState, collect_issue_diff, detect_github_remote,
+    detect_merge_conflicts,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};

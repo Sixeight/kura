@@ -1,5 +1,6 @@
 mod attach;
 mod browser;
+mod pr_viewer;
 mod ui_config;
 
 use super::*;
