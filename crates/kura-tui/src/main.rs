@@ -898,7 +898,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     if key.code == KeyCode::Char('Q')
-        && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         && !app.is_text_input_active()
     {
         app.should_quit = true;

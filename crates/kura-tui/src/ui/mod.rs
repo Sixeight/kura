@@ -1159,7 +1159,14 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
-        let last_tail_marker: String = last_msg_tail.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+        let last_tail_marker: String = last_msg_tail
+            .chars()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
 
         let backend = TestBackend::new(96, 26);
         let mut terminal = Terminal::new(backend).unwrap();
