@@ -1,0 +1,437 @@
+#![allow(unused_imports)]
+use super::{centered_rect, render_single_line_input};
+use crate::app::{
+    App, AttentionModal, NotificationsModal, ParentMessageModal, ReviewModal, TextInput,
+    WorkerConfigField, WorkerConfigModal,
+};
+use crate::notification::NotificationLevel;
+use crate::ui::markdown::render_markdown_indented;
+use crate::ui::{parent_state_color, spinner_char};
+use kura_core::{AgentBackend, ParentMessageSender, ParentState};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
+
+pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
+    let area = centered_rect(64, 52, frame.area());
+    frame.render_widget(Clear, area);
+
+    let state = app.state();
+    let t = app.t();
+    match modal {
+        ReviewModal::CreatePr {
+            issue_id,
+            selected_option,
+        } => {
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let repo = state.repo_by_id(&issue.repo_id);
+            let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
+            let base = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
+            let branch = issue
+                .branch_name
+                .as_deref()
+                .unwrap_or_else(|| t.worktree_branch_placeholder());
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{repo_name}  ·  {branch} → {base}"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    issue.title.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+
+            if let Some(s) = &issue.review_summary {
+                lines.push(Line::from(vec![
+                    Span::raw(t.commits_and_files(s.commits_ahead, s.files_changed)),
+                    Span::styled(
+                        format!("+{}", s.insertions),
+                        Style::default().fg(Color::Green),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(format!("-{}", s.deletions), Style::default().fg(Color::Red)),
+                ]));
+                lines.push(Line::from(""));
+            }
+
+            lines.push(Line::from(t.modal_create_pr_prompt()));
+            lines.push(Line::from(""));
+
+            let options = t.modal_create_pr_options();
+            for (idx, opt) in options.iter().enumerate() {
+                if *selected_option == idx {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("❯ {}. ", idx + 1),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            *opt,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {}. ", idx + 1),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::raw(*opt),
+                    ]));
+                }
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
+                Span::styled("1-2 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_confirm(), Style::default().fg(Color::DarkGray)),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
+            ]));
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(t.modal_create_pr_title())
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .padding(Padding::new(3, 3, 1, 1)),
+            );
+            frame.render_widget(p, area);
+        }
+        ReviewModal::Approve {
+            issue_id,
+            selected_option,
+            warn_no_pr_on_github,
+        } => {
+            let area = centered_rect(
+                66,
+                if *warn_no_pr_on_github { 60 } else { 52 },
+                frame.area(),
+            );
+            frame.render_widget(Clear, area);
+
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let repo = state.repo_by_id(&issue.repo_id);
+            let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
+            let base = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
+            let branch = issue
+                .branch_name
+                .as_deref()
+                .unwrap_or_else(|| t.branch_placeholder());
+
+            let action_desc = if let Some(pr) = &issue.pr_url {
+                t.modal_approve_pr_desc(pr, &issue.key)
+            } else {
+                t.modal_approve_local_desc(
+                    branch,
+                    base,
+                    app.review_config.local_merge_strategy.label(),
+                    &issue.key,
+                )
+            };
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(repo_name, Style::default().fg(Color::DarkGray)),
+                ]),
+                Line::from(Span::styled(
+                    issue.title.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+
+            if *warn_no_pr_on_github {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        t.modal_approve_no_pr_warn_title(),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        t.modal_approve_no_pr_warn_body(base),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+            }
+
+            lines.push(Line::from(action_desc));
+            lines.push(Line::from(""));
+
+            let options = t.modal_approve_options(*warn_no_pr_on_github, base);
+
+            for (idx, opt) in options.iter().enumerate() {
+                if *selected_option == idx {
+                    let color = match (*warn_no_pr_on_github, idx) {
+                        (true, 0) => Color::Yellow,
+                        (true, 1) => Color::Cyan,
+                        (false, 0) => Color::Green,
+                        _ => Color::Cyan,
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("❯ {}. ", idx + 1),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            opt.clone(),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {}. ", idx + 1),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::raw(opt.clone()),
+                    ]));
+                }
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
+                Span::styled("1-3 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_confirm(), Style::default().fg(Color::DarkGray)),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
+            ]));
+
+            let (title, border_color) = if *warn_no_pr_on_github {
+                (t.modal_approve_without_pr_title(), Color::Yellow)
+            } else {
+                (t.modal_approve_title(), Color::Green)
+            };
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(border_color))
+                    .padding(Padding::new(3, 3, 1, 1)),
+            );
+            frame.render_widget(p, area);
+        }
+        ReviewModal::RequestChanges { issue_id, feedback } => {
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(issue.title.clone(), Style::default().fg(Color::DarkGray)),
+                ]),
+                Line::from(""),
+                Line::from(t.modal_request_changes_prompt()),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("❯ ", Style::default().fg(Color::Yellow)),
+                    Span::raw(feedback.clone()),
+                    Span::styled("▍", Style::default().fg(Color::Yellow)),
+                ]),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        t.hint_send_resume_worker(),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
+                ]),
+            ];
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(t.modal_request_changes_title())
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .padding(Padding::new(3, 3, 1, 1)),
+            );
+            frame.render_widget(p, area);
+        }
+        ReviewModal::ResolveConflicts {
+            issue_id,
+            base_branch,
+            conflict_files,
+            trigger_error,
+            selected_option,
+        } => {
+            let has_conflicts = !conflict_files.is_empty() || trigger_error.is_some();
+            let area = centered_rect(68, if has_conflicts { 62 } else { 52 }, frame.area());
+            frame.render_widget(Clear, area);
+
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let repo = state.repo_by_id(&issue.repo_id);
+            let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
+            let branch = issue
+                .branch_name
+                .as_deref()
+                .unwrap_or_else(|| t.worktree_branch_placeholder());
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{repo_name}  ·  {branch} ← {base_branch}"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    issue.title.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+
+            if !conflict_files.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Red)),
+                    Span::styled(
+                        t.modal_conflict_files_header(base_branch, conflict_files.len()),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                for file in conflict_files.iter().take(6) {
+                    lines.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(Color::Red)),
+                        Span::styled(format!("  · {file}"), Style::default().fg(Color::Yellow)),
+                    ]));
+                }
+                if conflict_files.len() > 6 {
+                    lines.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(Color::Red)),
+                        Span::styled(
+                            format!("  … {}", t.more_items(conflict_files.len() - 6)),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]));
+                }
+                lines.push(Line::from(""));
+            } else if let Some(err) = trigger_error {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Red)),
+                    Span::styled(
+                        err.clone(),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    t.modal_no_local_conflict(base_branch),
+                    Style::default().fg(Color::DarkGray),
+                )));
+                lines.push(Line::from(""));
+            }
+
+            let target_ref = if issue.pr_url.is_some() {
+                format!("origin/{base_branch}")
+            } else {
+                base_branch.clone()
+            };
+            lines.push(Line::from(
+                t.modal_resolve_conflicts_prompt(&target_ref, branch),
+            ));
+            lines.push(Line::from(""));
+
+            let options = t.modal_resolve_conflicts_options(&target_ref);
+            for (idx, opt) in options.iter().enumerate() {
+                if *selected_option == idx {
+                    let color = if idx == 0 { Color::Yellow } else { Color::Cyan };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("❯ {}. ", idx + 1),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            opt.clone(),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {}. ", idx + 1),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::raw(opt.clone()),
+                    ]));
+                }
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
+                Span::styled("1-2 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_confirm(), Style::default().fg(Color::DarkGray)),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
+            ]));
+
+            let border_color = if has_conflicts {
+                Color::Red
+            } else {
+                Color::Yellow
+            };
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(t.modal_conflict_title(has_conflicts))
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(border_color))
+                    .padding(Padding::new(3, 3, 1, 1)),
+            );
+            frame.render_widget(p, area);
+        }
+    }
+}

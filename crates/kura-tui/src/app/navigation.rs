@@ -1,0 +1,496 @@
+use super::*;
+
+impl App {
+    pub fn cycle_repo_filter(&mut self) {
+        let repos = &self.state().repos;
+        if repos.is_empty() {
+            return;
+        }
+        self.repo_filter = match &self.repo_filter {
+            None => Some(repos[0].id.clone()),
+            Some(current) => {
+                let pos = repos.iter().position(|r| &r.id == current);
+                match pos {
+                    Some(i) if i + 1 < repos.len() => Some(repos[i + 1].id.clone()),
+                    _ => None,
+                }
+            }
+        };
+        let label = self.active_repo_filter_label();
+        let msg = self.t().toast_repo_filter(&label);
+        self.set_toast(msg);
+        self.clamp_selections();
+    }
+
+    pub fn active_repo_filter_label(&self) -> String {
+        match &self.repo_filter {
+            None => self.t().all_repos().into(),
+            Some(id) => self
+                .state()
+                .repo_by_id(id)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| id.0.clone()),
+        }
+    }
+
+    pub fn toggle_fold_selected_parent(&mut self) {
+        if self.view != ViewMode::Tree {
+            return;
+        }
+        let Some(parent_id) = self.selected_parent_id() else {
+            return;
+        };
+        if !self.collapsed_parents.remove(&parent_id) {
+            self.collapsed_parents.insert(parent_id.clone());
+            // Keep selection on the collapsed parent row itself
+            if let Some(pos) = self
+                .tree_rows()
+                .iter()
+                .position(|r| matches!(r, TreeRow::Parent(id) if id == &parent_id))
+            {
+                self.tree_idx = pos;
+            }
+        }
+        self.clamp_selections();
+    }
+
+    pub fn toggle_backlog_visible(&mut self) {
+        self.backlog_visible = !self.backlog_visible;
+        let t = self.t();
+        self.set_toast(if self.backlog_visible {
+            t.toast_backlog_shown()
+        } else {
+            t.toast_backlog_hidden()
+        });
+        self.clamp_selections();
+    }
+
+    pub fn is_hidden_backlog(&self, issue: &kura_core::Issue) -> bool {
+        !self.backlog_visible && issue.status == IssueStatus::Backlog
+    }
+
+    pub fn is_searching(&self) -> bool {
+        !self.search.value.trim().is_empty()
+    }
+
+    pub fn start_search(&mut self) {
+        self.search_editing = true;
+        self.search.move_end();
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search.clear();
+        self.search_editing = false;
+        self.clamp_selections();
+    }
+
+    pub fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.clear_search(),
+            KeyCode::Enter => self.search_editing = false,
+            KeyCode::Down => self.move_down(),
+            KeyCode::Up => self.move_up(),
+            _ => {
+                if self.search.handle_edit_key(key) {
+                    self.on_search_changed();
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_search_changed(&mut self) {
+        self.diff_scroll = 0;
+        self.tree_idx = 0;
+        self.board_row = 0;
+        self.clamp_selections();
+    }
+
+    /// True when every whitespace-separated word of the query appears in the issue's key or
+    /// title, ignoring case.
+    pub(super) fn issue_matches_search(&self, issue: &kura_core::Issue) -> bool {
+        let key = issue.key.to_lowercase();
+        let title = issue.title.to_lowercase();
+        self.search
+            .value
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| key.contains(word) || title.contains(word))
+    }
+
+    /// Matches the issue itself or its parent, so searching a parent lists all of its tasks.
+    pub(super) fn issue_or_parent_matches_search(&self, issue: &kura_core::Issue) -> bool {
+        self.issue_matches_search(issue)
+            || issue
+                .parent_id()
+                .and_then(|pid| self.state().issue_by_id(pid))
+                .is_some_and(|parent| self.issue_matches_search(parent))
+    }
+
+    pub fn tree_rows(&self) -> Vec<TreeRow> {
+        let state = self.state();
+        let rf = self.repo_filter.as_ref();
+        let searching = self.is_searching();
+        let mut rows = Vec::new();
+        for parent in state.visible_parent_issues(rf) {
+            let parent_hit = !searching || self.issue_matches_search(parent);
+            let subs: Vec<_> = state
+                .visible_sub_issues(&parent.id, rf)
+                .into_iter()
+                .filter(|sub| !self.is_hidden_backlog(sub))
+                .filter(|sub| parent_hit || self.issue_matches_search(sub))
+                .collect();
+            if (!parent_hit || self.is_hidden_backlog(parent)) && subs.is_empty() {
+                continue;
+            }
+            rows.push(TreeRow::Parent(parent.id.clone()));
+            // Folding would hide the hits, so search results are always expanded.
+            if searching || !self.collapsed_parents.contains(&parent.id) {
+                rows.extend(subs.into_iter().map(|sub| TreeRow::Sub(sub.id.clone())));
+            }
+        }
+        rows
+    }
+
+    pub fn board_columns(&self) -> [Vec<IssueId>; 4] {
+        let state = self.state();
+        let rf = self.repo_filter.as_ref();
+        let mut cols: [Vec<IssueId>; 4] = Default::default();
+        for issue in &state.issues {
+            if state.is_issue_archived(issue) {
+                continue;
+            }
+            if state.has_sub_issues(&issue.id) {
+                continue;
+            }
+            if let Some(f) = rf
+                && &issue.repo_id != f
+            {
+                continue;
+            }
+            if self.is_searching() && !self.issue_or_parent_matches_search(issue) {
+                continue;
+            }
+            if self.is_hidden_backlog(issue) {
+                continue;
+            }
+            let col_idx = match issue.status {
+                IssueStatus::WaitingHuman | IssueStatus::Failed => 0,
+                IssueStatus::Ready | IssueStatus::Backlog => 1,
+                IssueStatus::InProgress => 2,
+                IssueStatus::Done | IssueStatus::InReview => 3,
+                IssueStatus::Archived => continue,
+            };
+            cols[col_idx].push(issue.id.clone());
+        }
+        cols
+    }
+
+    pub fn inbox_items(&self) -> Vec<InboxItem> {
+        let state = self.state();
+        let rf = self.repo_filter.as_ref();
+        let mut items: Vec<InboxItem> = state
+            .pending_attentions(rf)
+            .into_iter()
+            .map(|a| InboxItem::Attention(a.id.clone()))
+            .collect();
+        items.extend(
+            state
+                .pending_reviews(rf)
+                .into_iter()
+                .map(|i| InboxItem::Review(i.id.clone())),
+        );
+        items
+    }
+
+    pub fn selected_inbox_item(&self) -> Option<InboxItem> {
+        self.inbox_items().get(self.inbox_idx).cloned()
+    }
+
+    pub fn selected_issue_id(&self) -> Option<IssueId> {
+        match self.view {
+            ViewMode::Tree => self
+                .tree_rows()
+                .get(self.tree_idx)
+                .map(|r| r.issue_id().clone()),
+            ViewMode::Inbox => self.selected_inbox_item().and_then(|item| match item {
+                InboxItem::Attention(att_id) => self
+                    .state()
+                    .attentions
+                    .iter()
+                    .find(|a| a.id == att_id)
+                    .map(|a| a.issue_id.clone()),
+                InboxItem::Review(issue_id) => Some(issue_id),
+            }),
+            ViewMode::Board => {
+                let cols = self.board_columns();
+                cols.get(self.board_col)
+                    .and_then(|c| c.get(self.board_row))
+                    .cloned()
+            }
+            ViewMode::Usage => self
+                .usage_rows()
+                .get(self.usage_idx)
+                .map(|r| r.issue_id.clone()),
+            ViewMode::Settings => None,
+        }
+    }
+
+    pub fn selected_parent_id(&self) -> Option<IssueId> {
+        let id = self.selected_issue_id()?;
+        let issue = self.state().issue_by_id(&id)?;
+        if issue.is_parent() {
+            Some(id)
+        } else {
+            issue.parent_id().cloned()
+        }
+    }
+
+    pub(crate) fn clamp_selections(&mut self) {
+        if let Some(rf) = &self.repo_filter
+            && self.state().repo_by_id(rf).is_none()
+        {
+            self.repo_filter = None;
+        }
+
+        let tree_len = self.tree_rows().len();
+        if tree_len == 0 {
+            self.tree_idx = 0;
+        } else if self.tree_idx >= tree_len {
+            self.tree_idx = tree_len - 1;
+        }
+
+        let inbox_len = self.inbox_items().len();
+        if inbox_len == 0 {
+            self.inbox_idx = 0;
+        } else if self.inbox_idx >= inbox_len {
+            self.inbox_idx = inbox_len - 1;
+        }
+
+        let cols = self.board_columns();
+        self.board_col = self.board_col.min(3);
+        let col_len = cols[self.board_col].len();
+        if col_len == 0 {
+            self.board_row = 0;
+        } else if self.board_row >= col_len {
+            self.board_row = col_len - 1;
+        }
+
+        let usage_len = self.usage_rows().len();
+        if usage_len == 0 {
+            self.usage_idx = 0;
+        } else if self.usage_idx >= usage_len {
+            self.usage_idx = usage_len - 1;
+        }
+        self.settings.clamp();
+    }
+
+    pub fn move_down(&mut self) {
+        self.diff_scroll = 0;
+        match self.view {
+            ViewMode::Tree => {
+                let len = self.tree_rows().len();
+                if len > 0 {
+                    self.tree_idx = (self.tree_idx + 1).min(len - 1);
+                }
+            }
+            ViewMode::Inbox => {
+                let len = self.inbox_items().len();
+                if len > 0 {
+                    self.inbox_idx = (self.inbox_idx + 1).min(len - 1);
+                }
+            }
+            ViewMode::Board => {
+                let len = self.board_columns()[self.board_col].len();
+                if len > 0 {
+                    self.board_row = (self.board_row + 1).min(len - 1);
+                }
+            }
+            ViewMode::Usage => {
+                let len = self.usage_rows().len();
+                if len > 0 {
+                    self.usage_idx = (self.usage_idx + 1).min(len - 1);
+                }
+            }
+            ViewMode::Settings => self.settings.move_down(),
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.diff_scroll = 0;
+        match self.view {
+            ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(1),
+            ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(1),
+            ViewMode::Board => self.board_row = self.board_row.saturating_sub(1),
+            ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(1),
+            ViewMode::Settings => self.settings.move_up(),
+        }
+    }
+
+    pub fn move_top(&mut self) {
+        self.diff_scroll = 0;
+        match self.view {
+            ViewMode::Tree => self.tree_idx = 0,
+            ViewMode::Inbox => self.inbox_idx = 0,
+            ViewMode::Board => self.board_row = 0,
+            ViewMode::Usage => self.usage_idx = 0,
+            ViewMode::Settings => self.settings.move_top(),
+        }
+    }
+
+    pub fn move_bottom(&mut self) {
+        self.diff_scroll = 0;
+        match self.view {
+            ViewMode::Tree => {
+                let len = self.tree_rows().len();
+                if len > 0 {
+                    self.tree_idx = len - 1;
+                }
+            }
+            ViewMode::Inbox => {
+                let len = self.inbox_items().len();
+                if len > 0 {
+                    self.inbox_idx = len - 1;
+                }
+            }
+            ViewMode::Board => {
+                let len = self.board_columns()[self.board_col].len();
+                if len > 0 {
+                    self.board_row = len - 1;
+                }
+            }
+            ViewMode::Usage => {
+                let len = self.usage_rows().len();
+                if len > 0 {
+                    self.usage_idx = len - 1;
+                }
+            }
+            ViewMode::Settings => self.settings.move_bottom(),
+        }
+    }
+
+    pub fn move_half_page_down(&mut self) {
+        self.diff_scroll = 0;
+        const STEP: usize = 5;
+        match self.view {
+            ViewMode::Tree => {
+                let len = self.tree_rows().len();
+                if len > 0 {
+                    self.tree_idx = (self.tree_idx + STEP).min(len - 1);
+                }
+            }
+            ViewMode::Inbox => {
+                let len = self.inbox_items().len();
+                if len > 0 {
+                    self.inbox_idx = (self.inbox_idx + STEP).min(len - 1);
+                }
+            }
+            ViewMode::Board => {
+                let len = self.board_columns()[self.board_col].len();
+                if len > 0 {
+                    self.board_row = (self.board_row + STEP).min(len - 1);
+                }
+            }
+            ViewMode::Usage => {
+                let len = self.usage_rows().len();
+                if len > 0 {
+                    self.usage_idx = (self.usage_idx + STEP).min(len - 1);
+                }
+            }
+            ViewMode::Settings => {
+                for _ in 0..STEP {
+                    self.settings.move_down();
+                }
+            }
+        }
+    }
+
+    pub fn move_half_page_up(&mut self) {
+        self.diff_scroll = 0;
+        const STEP: usize = 5;
+        match self.view {
+            ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(STEP),
+            ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(STEP),
+            ViewMode::Board => self.board_row = self.board_row.saturating_sub(STEP),
+            ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(STEP),
+            ViewMode::Settings => {
+                for _ in 0..STEP {
+                    self.settings.move_up();
+                }
+            }
+        }
+    }
+
+    pub fn move_next_parent(&mut self) {
+        if self.view != ViewMode::Tree {
+            return;
+        }
+        let rows = self.tree_rows();
+        if let Some(next_idx) = rows
+            .iter()
+            .enumerate()
+            .skip(self.tree_idx + 1)
+            .find_map(|(i, r)| matches!(r, TreeRow::Parent(_)).then_some(i))
+        {
+            self.tree_idx = next_idx;
+        }
+    }
+
+    pub fn move_prev_parent(&mut self) {
+        if self.view != ViewMode::Tree || self.tree_idx == 0 {
+            return;
+        }
+        let rows = self.tree_rows();
+        if let Some(prev_idx) = rows[..self.tree_idx]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, r)| matches!(r, TreeRow::Parent(_)).then_some(i))
+        {
+            self.tree_idx = prev_idx;
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        match self.view {
+            ViewMode::Board => {
+                self.board_col = self.board_col.saturating_sub(1);
+                self.clamp_selections();
+            }
+            ViewMode::Tree => {
+                self.diff_scroll = 0;
+                self.detail_tab = match self.detail_tab {
+                    DetailTab::Overview => DetailTab::Diff,
+                    DetailTab::Logs => DetailTab::Overview,
+                    DetailTab::ParentMemo => DetailTab::Logs,
+                    DetailTab::Diff => DetailTab::ParentMemo,
+                };
+            }
+            ViewMode::Settings => self.settings.focus_sections(),
+            ViewMode::Inbox | ViewMode::Usage => {}
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        match self.view {
+            ViewMode::Board => {
+                self.board_col = (self.board_col + 1).min(3);
+                self.clamp_selections();
+            }
+            ViewMode::Tree => {
+                self.diff_scroll = 0;
+                self.detail_tab = match self.detail_tab {
+                    DetailTab::Overview => DetailTab::Logs,
+                    DetailTab::Logs => DetailTab::ParentMemo,
+                    DetailTab::ParentMemo => DetailTab::Diff,
+                    DetailTab::Diff => DetailTab::Overview,
+                };
+            }
+            ViewMode::Settings => {
+                if self.settings.focus == SettingsPaneFocus::Sections {
+                    self.settings.focus_fields();
+                }
+            }
+            ViewMode::Inbox | ViewMode::Usage => {}
+        }
+    }
+}

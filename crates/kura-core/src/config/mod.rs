@@ -1,0 +1,924 @@
+mod agents;
+mod linear;
+mod review;
+mod sandbox;
+mod ui;
+
+#[cfg(test)]
+mod tests;
+
+pub use agents::{AgentSettings, AntigravityConfig, ClaudeConfig, CodexConfig, GrokConfig};
+pub use linear::{LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace};
+pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
+pub use sandbox::{SandboxBackendKind, SandboxConfig};
+pub use ui::{Language, UiConfig, format_language_for_prompt};
+
+use crate::model::{AgentBackend, HarnessWorkerDefaults, RepoId, Repository};
+use agents::normalize_effort;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KuraConfig {
+    /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
+    #[serde(default)]
+    pub harness: AgentBackend,
+    /// Maximum number of Sub Workers running concurrently across all repositories (default: 3).
+    /// Takes precedence over the legacy `[claude].max_concurrent_workers` if both are set.
+    #[serde(default)]
+    pub max_concurrent_workers: Option<usize>,
+    /// Language for agent messages, reports, and attention requests (e.g. `"ja"`, `"en"`, `"Japanese"`).
+    /// Defaults to `[ui] language` when unset or blank.
+    #[serde(default)]
+    pub agent_language: Option<String>,
+    #[serde(default)]
+    pub linear: LinearConfig,
+    #[serde(default)]
+    pub claude: ClaudeConfig,
+    #[serde(default)]
+    pub antigravity: AntigravityConfig,
+    #[serde(default)]
+    pub codex: CodexConfig,
+    #[serde(default)]
+    pub grok: GrokConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
+    #[serde(default)]
+    pub review: ReviewConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+    #[serde(default)]
+    pub repos: Vec<RepoConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageConfig {
+    #[serde(default = "default_db_path")]
+    pub db_path: String,
+    #[serde(default = "default_worktree_root")]
+    pub worktree_root: String,
+    #[serde(default = "default_socket_path")]
+    pub socket_path: String,
+    #[serde(default = "default_daemon_log_path")]
+    pub daemon_log_path: String,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            db_path: default_db_path(),
+            worktree_root: default_worktree_root(),
+            socket_path: default_socket_path(),
+            daemon_log_path: default_daemon_log_path(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoConfig {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default = "default_branch")]
+    pub default_branch: String,
+    /// Optional Linear workspace name defined under `[linear.workspaces.<name>]`.
+    /// When unset, uses the default `[linear]` configuration.
+    #[serde(default)]
+    pub linear_workspace: Option<String>,
+    pub linear_team: String,
+    /// Optional Linear label (e.g. "repo:api") to route sub-issues to this repository
+    pub linear_label: Option<String>,
+    /// Optional per-repository review mode override ("auto" | "github_pr" | "local")
+    #[serde(default)]
+    pub review_mode: Option<ReviewMode>,
+}
+
+impl RepoConfig {
+    pub fn effective_review_mode(&self, global: ReviewMode) -> ReviewMode {
+        self.review_mode.unwrap_or(global)
+    }
+
+    pub fn normalized_linear_workspace(&self) -> Option<&str> {
+        self.linear_workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn to_repository(&self) -> Repository {
+        Repository {
+            id: RepoId(self.id.clone()),
+            name: self.name.clone(),
+            local_path: expand_tilde(&self.path).to_string_lossy().to_string(),
+            default_branch: self.default_branch.clone(),
+            linear_team: self.linear_team.clone(),
+        }
+    }
+}
+
+impl KuraConfig {
+    pub fn default_config_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("kura")
+            .join("config.toml")
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+        let cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse TOML config: {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// Maximum number of Sub Workers allowed to run concurrently across all repositories.
+    /// Prefers top-level `max_concurrent_workers`, falling back to legacy `[claude].max_concurrent_workers`, then `3`.
+    pub fn max_concurrent_workers(&self) -> usize {
+        self.max_concurrent_workers
+            .or(self.claude.max_concurrent_workers)
+            .unwrap_or_else(default_max_workers)
+    }
+
+    /// Configured UI language, falling back to `"en"` when blank.
+    pub fn effective_ui_language(&self) -> &str {
+        let trimmed = self.ui.language.trim();
+        if trimmed.is_empty() { "en" } else { trimmed }
+    }
+
+    /// Effective language for agent prompts: `agent_language` when set and non-blank, otherwise `[ui] language`.
+    pub fn effective_agent_language(&self) -> &str {
+        self.agent_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.effective_ui_language())
+    }
+
+    pub fn agent_settings(&self) -> AgentSettings {
+        self.agent_settings_for(self.harness)
+    }
+
+    pub fn agent_settings_for(&self, harness: AgentBackend) -> AgentSettings {
+        fn resolve_review_model(override_model: &Option<String>, fallback: &str) -> String {
+            override_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback.to_string())
+        }
+        match harness {
+            AgentBackend::Antigravity => {
+                let worker_effort = normalize_effort(&self.antigravity.worker_effort);
+                AgentSettings {
+                    backend: AgentBackend::Antigravity,
+                    parent_model: self.antigravity.parent_model.clone(),
+                    planner_model: self
+                        .antigravity
+                        .planner_model
+                        .clone()
+                        .unwrap_or_else(|| self.antigravity.worker_model.clone()),
+                    worker_model: self.antigravity.worker_model.clone(),
+                    review_model: resolve_review_model(
+                        &self.antigravity.review_model,
+                        &self.antigravity.worker_model,
+                    ),
+                    parent_effort: None,
+                    planner_effort: None,
+                    worker_effort,
+                    review_effort: None,
+                    permission_mode: self.antigravity.mode.clone(),
+                }
+            }
+            AgentBackend::Codex => {
+                let worker_effort = normalize_effort(&self.codex.worker_effort);
+                AgentSettings {
+                    backend: AgentBackend::Codex,
+                    parent_model: self.codex.parent_model.clone(),
+                    planner_model: self
+                        .codex
+                        .planner_model
+                        .clone()
+                        .unwrap_or_else(|| self.codex.worker_model.clone()),
+                    worker_model: self.codex.worker_model.clone(),
+                    review_model: resolve_review_model(
+                        &self.codex.review_model,
+                        &self.codex.worker_model,
+                    ),
+                    parent_effort: None,
+                    planner_effort: None,
+                    worker_effort,
+                    review_effort: None,
+                    permission_mode: self.codex.sandbox.clone(),
+                }
+            }
+            AgentBackend::GrokBuild => {
+                let worker_effort = normalize_effort(&self.grok.worker_effort);
+                AgentSettings {
+                    backend: AgentBackend::GrokBuild,
+                    parent_model: self.grok.parent_model.clone(),
+                    planner_model: self
+                        .grok
+                        .planner_model
+                        .clone()
+                        .unwrap_or_else(|| self.grok.worker_model.clone()),
+                    worker_model: self.grok.worker_model.clone(),
+                    review_model: resolve_review_model(
+                        &self.grok.review_model,
+                        &self.grok.worker_model,
+                    ),
+                    parent_effort: None,
+                    planner_effort: None,
+                    worker_effort,
+                    review_effort: None,
+                    permission_mode: self.grok.permission_mode.clone(),
+                }
+            }
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => {
+                let worker_effort = normalize_effort(&self.claude.worker_effort);
+                let planner_effort =
+                    normalize_effort(&self.claude.planner_effort).or_else(|| worker_effort.clone());
+                let review_effort =
+                    normalize_effort(&self.claude.review_effort).or_else(|| worker_effort.clone());
+                AgentSettings {
+                    backend: AgentBackend::ClaudeCode,
+                    parent_model: self.claude.parent_model.clone(),
+                    planner_model: self
+                        .claude
+                        .planner_model
+                        .clone()
+                        .unwrap_or_else(|| self.claude.worker_model.clone()),
+                    worker_model: self.claude.worker_model.clone(),
+                    review_model: resolve_review_model(
+                        &self.claude.review_model,
+                        &self.claude.worker_model,
+                    ),
+                    parent_effort: normalize_effort(&self.claude.parent_effort),
+                    planner_effort,
+                    worker_effort,
+                    review_effort,
+                    permission_mode: self.claude.permission_mode.clone(),
+                }
+            }
+        }
+    }
+
+    pub fn worker_defaults(&self) -> Vec<HarnessWorkerDefaults> {
+        AgentBackend::LIVE_HARNESSES
+            .into_iter()
+            .map(|harness| {
+                let s = self.agent_settings_for(harness);
+                HarnessWorkerDefaults {
+                    harness,
+                    model: s.worker_model,
+                    effort: s.worker_effort,
+                }
+            })
+            .collect()
+    }
+
+    /// `[sandbox]` with the current harness's `sandbox_profile`, if set, as the profile.
+    pub fn harness_sandbox(&self) -> SandboxConfig {
+        self.harness_sandbox_for(self.harness)
+    }
+
+    /// `[sandbox]` with `harness`'s `sandbox_profile`, if set, as the profile.
+    pub fn harness_sandbox_for(&self, harness: AgentBackend) -> SandboxConfig {
+        let harness_profile = match harness {
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.sandbox_profile,
+            AgentBackend::Antigravity => &self.antigravity.sandbox_profile,
+            AgentBackend::Codex => &self.codex.sandbox_profile,
+            AgentBackend::GrokBuild => &self.grok.sandbox_profile,
+        };
+        let mut sandbox = self.sandbox.clone();
+        if let Some(profile) = harness_profile {
+            sandbox.profile = Some(profile.clone());
+        }
+        sandbox
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        expand_tilde(&self.storage.db_path)
+    }
+
+    pub fn worktree_root(&self) -> PathBuf {
+        expand_tilde(&self.storage.worktree_root)
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        expand_tilde(&self.storage.socket_path)
+    }
+
+    pub fn default_socket_path() -> PathBuf {
+        expand_tilde(&default_socket_path())
+    }
+
+    pub fn daemon_log_path(&self) -> PathBuf {
+        expand_tilde(&self.storage.daemon_log_path)
+    }
+
+    pub fn repositories(&self) -> Vec<Repository> {
+        self.repos.iter().map(RepoConfig::to_repository).collect()
+    }
+
+    /// Return config field names whose changes require restarting the running daemon to take effect.
+    pub fn restart_required_changes(&self, new_config: &KuraConfig) -> Vec<&'static str> {
+        let mut restart_notes = Vec::new();
+        if self.storage.db_path != new_config.storage.db_path {
+            restart_notes.push("storage.db_path");
+        }
+        if self.storage.socket_path != new_config.storage.socket_path {
+            restart_notes.push("storage.socket_path");
+        }
+        if self.claude.binary != new_config.claude.binary {
+            restart_notes.push("claude.binary");
+        }
+        if self.antigravity.binary != new_config.antigravity.binary
+            || self.antigravity.dangerously_skip_permissions
+                != new_config.antigravity.dangerously_skip_permissions
+        {
+            restart_notes.push("antigravity");
+        }
+        if self.codex.binary != new_config.codex.binary {
+            restart_notes.push("codex.binary");
+        }
+        if self.grok.binary != new_config.grok.binary {
+            restart_notes.push("grok.binary");
+        }
+        restart_notes
+    }
+
+    /// Save this config to `path`, preserving existing comments and formatting where possible.
+    /// Validates that the rendered TOML round-trips cleanly before atomically replacing `path`.
+    pub fn save_preserving_comments(&self, path: &Path) -> Result<()> {
+        let existing_raw = if path.exists() {
+            fs::read_to_string(path)
+                .with_context(|| format!("Failed to read config file: {}", path.display()))?
+        } else {
+            String::new()
+        };
+
+        let existing_cfg = toml::from_str::<KuraConfig>(&existing_raw).ok();
+        let mut doc = existing_raw
+            .parse::<toml_edit::DocumentMut>()
+            .with_context(|| format!("Failed to parse TOML config: {}", path.display()))?;
+
+        self.apply_to_toml_doc(&mut doc, existing_cfg.as_ref());
+
+        let rendered = doc.to_string();
+        toml::from_str::<KuraConfig>(&rendered)
+            .context("Internal error: generated config TOML failed validation")?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.toml"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        fs::write(&tmp_path, rendered.as_bytes())
+            .with_context(|| format!("Failed to write temporary config: {}", tmp_path.display()))?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e)
+                .with_context(|| format!("Failed to replace config file: {}", path.display()));
+        }
+        Ok(())
+    }
+
+    fn apply_to_toml_doc(
+        &self,
+        doc: &mut toml_edit::DocumentMut,
+        existing_cfg: Option<&KuraConfig>,
+    ) {
+        use toml_edit::{Array, ArrayOfTables, Item, Table, value};
+
+        fn ensure_table<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> &'a mut Table {
+            if !doc.contains_key(name) || !doc[name].is_table() {
+                doc[name] = Item::Table(Table::new());
+            }
+            doc[name].as_table_mut().expect("table inserted")
+        }
+
+        fn set_opt_string(table: &mut Table, key: &str, val: &Option<String>) {
+            match val.as_deref() {
+                Some(s) => {
+                    table[key] = value(s);
+                }
+                None => {
+                    table.remove(key);
+                }
+            }
+        }
+
+        fn set_string_vec(table: &mut Table, key: &str, vals: &[String], remove_if_empty: bool) {
+            if vals.is_empty() && remove_if_empty {
+                table.remove(key);
+                return;
+            }
+            let mut arr = Array::new();
+            for item in vals {
+                arr.push(item.as_str());
+            }
+            table[key] = value(arr);
+        }
+
+        // Top-level keys
+        let harness_changed = existing_cfg.is_none_or(|c| c.harness != self.harness);
+        if doc.contains_key("harness") || harness_changed || self.harness != AgentBackend::default()
+        {
+            doc["harness"] = value(self.harness.label());
+        }
+
+        let max_workers_changed =
+            existing_cfg.is_none_or(|c| c.max_concurrent_workers != self.max_concurrent_workers);
+        if let Some(n) = self.max_concurrent_workers {
+            doc["max_concurrent_workers"] = value(n as i64);
+            if let Some(claude) = doc.get_mut("claude").and_then(Item::as_table_mut) {
+                claude.remove("max_concurrent_workers");
+            }
+        } else if max_workers_changed {
+            doc.remove("max_concurrent_workers");
+        }
+
+        let agent_lang_changed =
+            existing_cfg.is_none_or(|c| c.agent_language != self.agent_language);
+        if let Some(lang) = self.agent_language.as_deref() {
+            doc["agent_language"] = value(lang);
+        } else if agent_lang_changed {
+            doc.remove("agent_language");
+        }
+
+        // [linear]
+        if doc.contains_key("linear") || self.linear != LinearConfig::default() {
+            let t = ensure_table(doc, "linear");
+            set_opt_string(t, "api_key", &self.linear.api_key);
+            t["api_key_env"] = value(self.linear.api_key_env.as_str());
+            set_opt_string(t, "label", &self.linear.label);
+            let assignees = self.linear.normalized_assignees();
+            if assignees.is_empty() {
+                t.remove("assignee");
+            } else if assignees.len() == 1 && t.get("assignee").is_some_and(|i| i.is_str()) {
+                t["assignee"] = value(assignees[0]);
+            } else {
+                let owned: Vec<String> = assignees.into_iter().map(str::to_string).collect();
+                set_string_vec(t, "assignee", &owned, true);
+            }
+            t["sync_interval_secs"] = value(self.linear.sync_interval_secs as i64);
+        }
+
+        // [claude]
+        if doc.contains_key("claude") || self.claude != ClaudeConfig::default() {
+            let t = ensure_table(doc, "claude");
+            t["binary"] = value(self.claude.binary.as_str());
+            t["parent_model"] = value(self.claude.parent_model.as_str());
+            t["worker_model"] = value(self.claude.worker_model.as_str());
+            t["permission_mode"] = value(self.claude.permission_mode.as_str());
+            if self.max_concurrent_workers.is_some() {
+                t.remove("max_concurrent_workers");
+            } else if let Some(n) = self.claude.max_concurrent_workers {
+                t["max_concurrent_workers"] = value(n as i64);
+            }
+            set_opt_string(t, "parent_effort", &self.claude.parent_effort);
+            set_opt_string(t, "worker_effort", &self.claude.worker_effort);
+            match self.claude.worker_max_budget_usd {
+                Some(b) => {
+                    t["worker_max_budget_usd"] = value(b);
+                }
+                None => {
+                    t.remove("worker_max_budget_usd");
+                }
+            }
+            t["parent_max_decisions"] = value(self.claude.parent_max_decisions as i64);
+            set_opt_string(t, "sandbox_profile", &self.claude.sandbox_profile);
+        }
+
+        // [antigravity]
+        if doc.contains_key("antigravity") || self.antigravity != AntigravityConfig::default() {
+            let t = ensure_table(doc, "antigravity");
+            t["binary"] = value(self.antigravity.binary.as_str());
+            t["parent_model"] = value(self.antigravity.parent_model.as_str());
+            t["worker_model"] = value(self.antigravity.worker_model.as_str());
+            t["mode"] = value(self.antigravity.mode.as_str());
+            t["dangerously_skip_permissions"] =
+                value(self.antigravity.dangerously_skip_permissions);
+            set_opt_string(t, "sandbox_profile", &self.antigravity.sandbox_profile);
+        }
+
+        // [codex]
+        if doc.contains_key("codex") || self.codex != CodexConfig::default() {
+            let t = ensure_table(doc, "codex");
+            t["binary"] = value(self.codex.binary.as_str());
+            t["parent_model"] = value(self.codex.parent_model.as_str());
+            t["worker_model"] = value(self.codex.worker_model.as_str());
+            t["sandbox"] = value(self.codex.sandbox.as_str());
+            set_opt_string(t, "sandbox_profile", &self.codex.sandbox_profile);
+        }
+
+        // [grok]
+        if doc.contains_key("grok") || self.grok != GrokConfig::default() {
+            let t = ensure_table(doc, "grok");
+            t["binary"] = value(self.grok.binary.as_str());
+            t["parent_model"] = value(self.grok.parent_model.as_str());
+            t["worker_model"] = value(self.grok.worker_model.as_str());
+            t["permission_mode"] = value(self.grok.permission_mode.as_str());
+            set_opt_string(t, "sandbox_profile", &self.grok.sandbox_profile);
+        }
+
+        // [storage]
+        if doc.contains_key("storage") || self.storage != StorageConfig::default() {
+            let t = ensure_table(doc, "storage");
+            t["db_path"] = value(self.storage.db_path.as_str());
+            t["worktree_root"] = value(self.storage.worktree_root.as_str());
+            if t.contains_key("socket_path") || self.storage.socket_path != default_socket_path() {
+                t["socket_path"] = value(self.storage.socket_path.as_str());
+            }
+            if t.contains_key("daemon_log_path")
+                || self.storage.daemon_log_path != default_daemon_log_path()
+            {
+                t["daemon_log_path"] = value(self.storage.daemon_log_path.as_str());
+            }
+        }
+
+        // [review]
+        if doc.contains_key("review") || self.review != ReviewConfig::default() {
+            let t = ensure_table(doc, "review");
+            t["mode"] = value(self.review.mode.label());
+            t["pr_creation"] = value(self.review.pr_creation.label());
+            t["local_merge_strategy"] = value(self.review.local_merge_strategy.label());
+            t["cleanup_worktree_on_approve"] = value(self.review.cleanup_worktree_on_approve);
+            set_opt_string(t, "viewer_command", &self.review.viewer_command);
+            set_opt_string(t, "pr_viewer_command", &self.review.pr_viewer_command);
+        }
+
+        // [ui]
+        if doc.contains_key("ui") || self.ui != UiConfig::default() {
+            let t = ensure_table(doc, "ui");
+            t["show_backlog"] = value(self.ui.show_backlog);
+            if t.contains_key("language") || self.ui.language != default_ui_language() {
+                t["language"] = value(self.ui.language.as_str());
+            }
+        }
+
+        // [sandbox]
+        if doc.contains_key("sandbox") || self.sandbox != SandboxConfig::default() {
+            let t = ensure_table(doc, "sandbox");
+            t["backend"] = value(self.sandbox.backend.label());
+            set_opt_string(t, "binary", &self.sandbox.binary);
+            set_opt_string(t, "profile", &self.sandbox.profile);
+            set_string_vec(t, "allow_dirs", &self.sandbox.allow_dirs, true);
+            set_string_vec(t, "extra_args", &self.sandbox.extra_args, true);
+        }
+
+        // [[repos]]
+        let repos_changed = existing_cfg.is_none_or(|c| c.repos != self.repos);
+        if repos_changed {
+            if self.repos.is_empty() {
+                doc.remove("repos");
+            } else {
+                let mut arr = ArrayOfTables::new();
+                for repo in &self.repos {
+                    let mut t = Table::new();
+                    t["id"] = value(repo.id.as_str());
+                    t["name"] = value(repo.name.as_str());
+                    t["path"] = value(repo.path.as_str());
+                    t["default_branch"] = value(repo.default_branch.as_str());
+                    set_opt_string(&mut t, "linear_workspace", &repo.linear_workspace);
+                    t["linear_team"] = value(repo.linear_team.as_str());
+                    set_opt_string(&mut t, "linear_label", &repo.linear_label);
+                    match repo.review_mode {
+                        Some(mode) => {
+                            t["review_mode"] = value(mode.label());
+                        }
+                        None => {
+                            t.remove("review_mode");
+                        }
+                    }
+                    arr.push(t);
+                }
+                doc["repos"] = Item::ArrayOfTables(arr);
+            }
+        }
+    }
+
+    /// Groups configured repositories by their target Linear workspace (`None` = default `[linear]`,
+    /// `Some(name)` = `[linear.workspaces.<name>]`), ordered deterministically (`default` first,
+    /// then named workspaces alphabetically).
+    pub fn linear_workspace_groups(&self) -> Vec<(ResolvedLinearWorkspace, Vec<RepoConfig>)> {
+        let mut grouped: BTreeMap<Option<String>, Vec<RepoConfig>> = BTreeMap::new();
+        for repo in &self.repos {
+            let key = repo.normalized_linear_workspace().map(str::to_string);
+            grouped.entry(key).or_default().push(repo.clone());
+        }
+        grouped
+            .into_iter()
+            .map(|(ws_name, repos)| (self.linear.resolve_workspace(ws_name.as_deref()), repos))
+            .collect()
+    }
+
+    /// Resolves all Linear workspaces referenced by `repos` (or the default `[linear]` workspace
+    /// when `repos` is empty).
+    pub fn resolve_linear_workspaces(&self) -> Vec<ResolvedLinearWorkspace> {
+        if self.repos.is_empty() {
+            return vec![self.linear.resolve_workspace(None)];
+        }
+        self.linear_workspace_groups()
+            .into_iter()
+            .map(|(ws, _)| ws)
+            .collect()
+    }
+
+    /// Resolves the Linear workspace configuration for a specific repository.
+    pub fn linear_workspace_for_repo(&self, repo_id: &RepoId) -> ResolvedLinearWorkspace {
+        let ws_name = self
+            .repos
+            .iter()
+            .find(|r| r.id == repo_id.0)
+            .and_then(RepoConfig::normalized_linear_workspace);
+        self.linear.resolve_workspace(ws_name)
+    }
+
+    /// Returns all repositories belonging to the specified Linear workspace (`None` = default).
+    pub fn repos_in_linear_workspace(&self, workspace: Option<&str>) -> Vec<RepoConfig> {
+        let target = workspace.map(str::trim).filter(|s| !s.is_empty());
+        self.repos
+            .iter()
+            .filter(|r| r.normalized_linear_workspace() == target)
+            .cloned()
+            .collect()
+    }
+
+    /// Generate a starter `config.toml`, auto-detecting the current working directory if it is a git repo.
+    pub fn write_starter_config(path: &Path, cwd: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let detected_name = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("my-repo")
+            .to_string();
+        let detected_id = detected_name
+            .to_lowercase()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let detected_path = cwd.to_string_lossy();
+
+        let template = format!(
+            r#"# kura control center configuration
+
+# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
+# harness = "codex"
+# Maximum number of Sub Workers running concurrently across all repositories
+max_concurrent_workers = 3
+# Language for agent messages, reports, and attention requests (defaults to `[ui] language`)
+# agent_language = "ja"
+
+[linear]
+# Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
+api_key_env = "LINEAR_API_KEY"
+# Optional: restrict synced parent issues to those having this label
+# label = "kura"
+# Optional: restrict synced parent issues to specific assignee(s): "me", email, display name, or name
+# assignee = "me"
+sync_interval_secs = 60
+
+# Optional: define additional Linear workspaces (referenced by `[[repos]] linear_workspace`)
+# [linear.workspaces.work]
+# api_key_env = "LINEAR_WORK_API_KEY"
+# label = "kura"       # optional override (inherits [linear].label if unset; "" disables)
+# assignee = "me"      # optional override (inherits [linear].assignee if unset; [] disables)
+
+[claude]
+binary = "claude"
+# Parent orchestrator runs one-shot with --restricted to conserve rate limits
+parent_model = "sonnet"
+# Optional stronger model for task decomposition into Sub Issues (defaults to worker_model)
+# planner_model = "opus"
+worker_model = "opus"
+# review_model = "opus"       # optional model override for Review Agent (defaults to worker_model)
+permission_mode = "acceptEdits"
+parent_effort = "low"
+# planner_effort = "high"
+# worker_effort = "high"
+# review_effort = "medium"
+# worker_max_budget_usd = 5.0
+parent_max_decisions = 20
+
+# Used when harness = "antigravity". Set a model to "" to use the CLI default.
+# [antigravity]
+# binary = "antigravity"
+# parent_model = "gemini-4-neon-medium"
+# planner_model = "gemini-4-neon-high"
+# worker_model = "gemini-4-neon-high"
+# mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
+# dangerously_skip_permissions = false
+
+# Used when harness = "codex". Set a model to "" to use ~/.codex/config.toml.
+# `workspace-write` cannot commit inside a git worktree; use "danger-full-access" to allow it.
+# [codex]
+# binary = "codex"
+# parent_model = "gpt-6.2-sol"
+# planner_model = "gpt-6.2-astra"
+# worker_model = "gpt-6.2-astra"
+# sandbox = "workspace-write"
+
+# Used when harness = "grok-build". Headless Grok refuses tool calls that need approval,
+# so workers whose shell commands your Grok rules do not allow need "bypassPermissions".
+# [grok]
+# binary = "grok"
+# parent_model = "grok-4.7-build-fast"
+# planner_model = "grok-4.7"
+# worker_model = "grok-4.7"
+# permission_mode = "acceptEdits"
+
+[storage]
+db_path = "~/.local/share/kura/kura.db"
+worktree_root = "~/.local/share/kura/worktrees"
+
+[review]
+# "auto" (GitHub PR if origin is GitHub & gh is authenticated, else local) | "github_pr" | "local"
+mode = "auto"
+# "manual" (default, press P in TUI) | "auto_draft" | "auto"
+pr_creation = "manual"
+# Local approve strategy: "merge" | "squash" | "ff_only"
+local_merge_strategy = "merge"
+cleanup_worktree_on_approve = true
+# Automatically run a Review Agent when a task moves to In Review
+auto_review = true
+# Max automatic worker fix rounds on Review Agent feedback (0 = report only)
+max_auto_fix_rounds = 2
+# Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
+# viewer_command = "rui --local"       # or "lazygit", "git diff {{base}}...HEAD | delta"
+# pr_viewer_command = "rui {{pr_url}}"
+
+[ui]
+# Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
+show_backlog = true
+# UI display language: "en" (default) | "ja" (also used as the default for `agent_language`)
+language = "en"
+
+[sandbox]
+# Wrap the agent CLI in a sandbox tool: "none" | "nono" | "safehouse" (macOS only)
+backend = "none"
+# profile = "claude"          # nono only: --profile; `sandbox_profile` in a harness section overrides it
+# allow_dirs = ["~/.cache"]   # extra read-write directories
+# extra_args = []             # inserted before `--`
+
+# Add one [[repos]] block per local repository managed by kura.
+# Sub-issues are routed by `linear_label` first, then `linear_team`.
+[[repos]]
+id = "{detected_id}"
+name = "{detected_name}"
+path = "{detected_path}"
+default_branch = "main"
+# linear_workspace = "work"  # optional; defaults to [linear]
+linear_team = "ENG"
+# linear_label = "repo:{detected_id}"
+# review_mode = "auto"
+"#
+        );
+
+        fs::write(path, template)
+            .with_context(|| format!("Failed to write starter config to {}", path.display()))?;
+        Ok(())
+    }
+}
+
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+pub(super) fn default_linear_env() -> String {
+    "LINEAR_API_KEY".into()
+}
+
+pub(super) fn default_sync_interval() -> u64 {
+    60
+}
+
+pub(super) fn default_claude_bin() -> String {
+    "claude".into()
+}
+
+pub(super) fn default_parent_model() -> String {
+    "sonnet".into()
+}
+
+pub(super) fn default_worker_model() -> String {
+    "opus".into()
+}
+
+pub(super) fn default_permission_mode() -> String {
+    "acceptEdits".into()
+}
+
+pub(super) fn default_max_workers() -> usize {
+    3
+}
+
+pub(super) fn default_parent_effort() -> Option<String> {
+    Some("low".into())
+}
+
+pub(super) fn default_parent_max_decisions() -> usize {
+    20
+}
+
+pub(super) fn default_antigravity_bin() -> String {
+    "antigravity".into()
+}
+
+pub(super) fn default_antigravity_parent_model() -> String {
+    "gemini-4-neon-medium".into()
+}
+
+pub(super) fn default_antigravity_worker_model() -> String {
+    "gemini-4-neon-high".into()
+}
+
+pub(super) fn default_codex_bin() -> String {
+    "codex".into()
+}
+
+pub(super) fn default_codex_parent_model() -> String {
+    "gpt-6.2-sol".into()
+}
+
+pub(super) fn default_codex_worker_model() -> String {
+    "gpt-6.2-astra".into()
+}
+
+pub(super) fn default_codex_sandbox() -> String {
+    "workspace-write".into()
+}
+
+pub(super) fn default_grok_bin() -> String {
+    "grok".into()
+}
+
+pub(super) fn default_grok_parent_model() -> String {
+    "grok-4.7-build-fast".into()
+}
+
+pub(super) fn default_grok_worker_model() -> String {
+    "grok-4.7".into()
+}
+
+pub(super) fn default_db_path() -> String {
+    "~/.local/share/kura/kura.db".into()
+}
+
+pub(super) fn default_worktree_root() -> String {
+    "~/.local/share/kura/worktrees".into()
+}
+
+pub(super) fn default_socket_path() -> String {
+    "~/.local/share/kura/kura.sock".into()
+}
+
+pub(super) fn default_daemon_log_path() -> String {
+    "~/.local/share/kura/daemon.log".into()
+}
+
+pub(super) fn default_branch() -> String {
+    "main".into()
+}
+
+pub(super) fn default_cleanup_worktree() -> bool {
+    true
+}
+
+pub(super) fn default_auto_review() -> bool {
+    true
+}
+
+pub(super) fn default_max_auto_fix_rounds() -> u32 {
+    2
+}
+
+pub(super) fn default_show_backlog() -> bool {
+    true
+}
+
+pub(super) fn default_ui_language() -> String {
+    "en".into()
+}
