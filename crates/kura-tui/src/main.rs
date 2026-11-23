@@ -124,11 +124,12 @@ fn main() -> Result<()> {
         }
     }
 
-    let (backend, review_config, repo_review_modes) = if cli.demo {
+    let (backend, review_config, repo_review_modes, claude_binary) = if cli.demo {
         (
             KuraBackend::local(KuraEngine::with_demo_data()),
             ReviewConfig::default(),
             HashMap::new(),
+            "claude".to_string(),
         )
     } else if config_path.exists() {
         let cfg = KuraConfig::load(&config_path)?;
@@ -142,6 +143,7 @@ fn main() -> Result<()> {
             connect_or_spawn_daemon(&config_path, &cfg)?,
             review_cfg,
             repo_modes,
+            cfg.claude.binary.clone(),
         )
     } else {
         eprintln!(
@@ -167,6 +169,7 @@ fn main() -> Result<()> {
     let mut terminal = Terminal::new(term_backend)?;
 
     let mut app = App::with_backend_and_config(backend, review_config, repo_review_modes);
+    app.claude_binary = claude_binary;
     if app.backend.is_outdated_daemon() {
         app.set_toast(
             "Outdated daemon with active workers — run `kura daemon restart --force` to upgrade & auto-resume",
@@ -812,7 +815,10 @@ fn run_external_viewer(
 
     match status {
         Ok(s) if s.success() => {
-            app.set_toast(format!("Closed {}", launch.label));
+            let msg = launch
+                .closed_toast
+                .unwrap_or_else(|| format!("Closed {}", launch.label));
+            app.set_toast(msg);
         }
         Ok(s) => {
             app.set_toast(format!(
@@ -928,6 +934,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('w') => app.wake_selected_parent(),
         KeyCode::Char('c') => app.open_parent_message_modal(),
         KeyCode::Char('p') => app.toggle_pause_selected_session(),
+        KeyCode::Char('t') => app.attach_selected_worker(),
         KeyCode::Char('a') | KeyCode::Enter => app.open_attention_for_selection(),
         _ => {}
     }

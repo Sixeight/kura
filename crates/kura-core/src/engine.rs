@@ -5873,7 +5873,12 @@ mod tests {
             .unwrap();
         engine.dispatch(Command::Tick).unwrap();
 
-        let sess = engine.state().sessions.iter().find(|s| s.id == sid).unwrap();
+        let sess = engine
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .unwrap();
         assert_eq!(sess.status, SessionStatus::Paused);
         assert!(engine.state().pending_attentions(None).is_empty());
         assert_eq!(

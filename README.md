@@ -227,6 +227,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
+| `t` | Attach to the selected worker's Claude Code session (`claude --resume` in its worktree). A running worker is paused first; press `p` after exiting to hand it back |
 | `?` | Toggle help overlay |
 | `q` / `Ctrl+c` | Quit |
 

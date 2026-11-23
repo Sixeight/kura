@@ -773,6 +773,7 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("w", "Wake parent orchestrator (one-shot)"),
         ("c", "Message parent orchestrator agent"),
         ("p", "Pause / resume selected worker"),
+        ("t", "Attach to worker's Claude Code session"),
         ("q / Ctrl+C", "Quit"),
     ];
 

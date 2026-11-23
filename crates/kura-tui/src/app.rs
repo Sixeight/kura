@@ -1,8 +1,8 @@
 use crate::backend::KuraBackend;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
-    AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus, ParentState,
-    RepoId, ReviewConfig, ReviewMode, SessionStatus, StateSnapshot, binary_in_path,
+    AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
+    ParentState, RepoId, ReviewConfig, ReviewMode, SessionStatus, StateSnapshot, binary_in_path,
     collect_issue_diff, detect_github_remote, detect_merge_conflicts,
 };
 use std::collections::{HashMap, HashSet};
@@ -279,6 +279,8 @@ pub struct ExternalViewerLaunch {
     /// false for background openers (e.g. browser `xdg-open` / `gh pr view --web`) that must not
     /// tear down the TUI alternate screen.
     pub interactive: bool,
+    /// Toast shown after an interactive launch exits successfully (default: "Closed {label}").
+    pub closed_toast: Option<String>,
 }
 
 pub struct App {
@@ -302,6 +304,8 @@ pub struct App {
     pub diff_daemon_fallback: bool,
     diff_cache_tick: u64,
     pub pending_viewer: Option<ExternalViewerLaunch>,
+    /// `claude.binary` from config, used to attach to worker sessions interactively.
+    pub claude_binary: String,
     pub toast: Option<(String, u8)>,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
@@ -343,6 +347,7 @@ impl App {
             diff_daemon_fallback: false,
             diff_cache_tick: 0,
             pending_viewer: None,
+            claude_binary: "claude".into(),
             toast: None,
             pending_g_ttl: 0,
             should_quit: false,
@@ -917,6 +922,48 @@ impl App {
         }
     }
 
+    /// Opens the selected worker's Claude Code session interactively (`claude --resume`),
+    /// pausing the headless worker first if it is running.
+    pub fn attach_selected_worker(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue_key) = self.state().issue_by_id(&issue_id).map(|i| i.key.clone()) else {
+            return;
+        };
+        let Some(session) = self
+            .state()
+            .latest_worker_session_for_issue(&issue_id)
+            .cloned()
+        else {
+            self.set_toast(format!("{issue_key}: no worker session to attach to"));
+            return;
+        };
+        if self.backend.is_demo() {
+            self.set_toast(format!(
+                "Demo mode: would attach via `{} --resume` in the worktree",
+                self.claude_binary
+            ));
+            return;
+        }
+        let plan = match plan_attach(&session, &issue_key, &self.claude_binary) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                self.set_toast(msg);
+                return;
+            }
+        };
+        if plan.pause_first
+            && let Err(e) = self.backend.dispatch(Command::TogglePauseSession {
+                session_id: session.id.clone(),
+            })
+        {
+            self.set_toast(format!("Error: {e}"));
+            return;
+        }
+        self.pending_viewer = Some(plan.launch);
+    }
+
     pub fn open_attention_for_selection(&mut self) {
         let pending_id = match self.view {
             ViewMode::Inbox => self
@@ -1385,6 +1432,7 @@ impl App {
                     args: vec!["-c".into(), cmd_str],
                     label: format!("PR viewer ({})", issue.key),
                     interactive: true,
+                    closed_toast: None,
                 });
                 return;
             }
@@ -1395,6 +1443,7 @@ impl App {
                     args,
                     label: format!("PR in browser ({})", issue.key),
                     interactive: false,
+                    closed_toast: None,
                 });
                 return;
             }
@@ -1405,6 +1454,7 @@ impl App {
                     args: vec!["pr".into(), "view".into(), "--web".into(), pr_url.clone()],
                     label: format!("PR in browser ({})", issue.key),
                     interactive: false,
+                    closed_toast: None,
                 });
                 return;
             }
@@ -1439,6 +1489,7 @@ impl App {
                 args: vec!["-c".into(), cmd_str],
                 label: format!("viewer ({})", issue.key),
                 interactive: true,
+                closed_toast: None,
             });
             return;
         }
@@ -1452,6 +1503,7 @@ impl App {
             args: vec!["-c".into(), fallback_cmd],
             label: format!("git diff ({})", issue.key),
             interactive: true,
+            closed_toast: None,
         });
     }
 
@@ -1704,4 +1756,123 @@ fn browser_open_command(url: &str) -> Option<(String, Vec<String>)> {
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Interactive `claude --resume` launch for a worker session, plus whether the
+/// headless worker must be paused first so two processes never drive one session.
+#[derive(Debug)]
+pub struct AttachPlan {
+    pub pause_first: bool,
+    pub launch: ExternalViewerLaunch,
+}
+
+pub fn plan_attach(
+    session: &AgentSession,
+    issue_key: &str,
+    claude_binary: &str,
+) -> Result<AttachPlan, String> {
+    let Some(external_id) = session.external_session_id.clone() else {
+        return Err(format!(
+            "{issue_key}: worker has no Claude Code session to attach to yet"
+        ));
+    };
+    let Some(working_dir) = session
+        .worktree_path
+        .clone()
+        .filter(|p| Path::new(p).exists())
+    else {
+        return Err(format!("{issue_key}: worker worktree is not on disk"));
+    };
+    let pause_first = session.status == SessionStatus::Running;
+    let closed_toast = if matches!(
+        session.status,
+        SessionStatus::Running | SessionStatus::Paused
+    ) {
+        format!("Detached from {issue_key} — worker stays Paused, press p to resume it")
+    } else {
+        format!("Detached from {issue_key}")
+    };
+    Ok(AttachPlan {
+        pause_first,
+        launch: ExternalViewerLaunch {
+            working_dir,
+            program: claude_binary.to_string(),
+            args: vec!["--resume".into(), external_id],
+            label: format!("Claude Code session ({issue_key})"),
+            interactive: true,
+            closed_toast: Some(closed_toast),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use kura_core::{AgentBackend, SessionId, SessionRole};
+
+    fn worker(status: SessionStatus, ext: Option<&str>, wt: Option<String>) -> AgentSession {
+        let now = Utc::now();
+        AgentSession {
+            id: SessionId("worker-1".into()),
+            issue_id: IssueId("sub-1".into()),
+            repo_id: RepoId("repo-1".into()),
+            role: SessionRole::SubWorker,
+            status,
+            backend: AgentBackend::ClaudeCode,
+            model: "opus".into(),
+            external_session_id: ext.map(String::from),
+            worktree_path: wt,
+            progress_pct: 40,
+            tokens_used: 0,
+            started_at: now,
+            updated_at: now,
+            logs: vec![],
+        }
+    }
+
+    fn existing_dir() -> Option<String> {
+        Some(std::env::temp_dir().to_string_lossy().to_string())
+    }
+
+    #[test]
+    fn attach_to_running_worker_pauses_then_resumes_session_in_worktree() {
+        let sess = worker(SessionStatus::Running, Some("ext-123"), existing_dir());
+        let plan = plan_attach(&sess, "ENG-2", "/opt/bin/claude").unwrap();
+        assert!(plan.pause_first);
+        assert_eq!(plan.launch.program, "/opt/bin/claude");
+        assert_eq!(plan.launch.args, vec!["--resume", "ext-123"]);
+        assert_eq!(Some(plan.launch.working_dir), existing_dir());
+        assert!(plan.launch.interactive);
+    }
+
+    #[test]
+    fn attach_to_stopped_worker_does_not_pause() {
+        for status in [
+            SessionStatus::Paused,
+            SessionStatus::WaitingHuman,
+            SessionStatus::Completed,
+            SessionStatus::Failed,
+        ] {
+            let sess = worker(status, Some("ext-123"), existing_dir());
+            let plan = plan_attach(&sess, "ENG-2", "claude").unwrap();
+            assert!(!plan.pause_first, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn attach_refuses_without_session_id_or_worktree() {
+        let no_ext = worker(SessionStatus::Running, None, existing_dir());
+        assert!(plan_attach(&no_ext, "ENG-2", "claude").is_err());
+
+        let no_wt = worker(SessionStatus::Running, Some("ext-123"), None);
+        assert!(plan_attach(&no_wt, "ENG-2", "claude").is_err());
+
+        let missing_wt = worker(
+            SessionStatus::Running,
+            Some("ext-123"),
+            Some("/nonexistent/kura/worktree".into()),
+        );
+        assert!(plan_attach(&missing_wt, "ENG-2", "claude").is_err());
+    }
 }
