@@ -8,6 +8,48 @@ use super::{
 use crate::model::AgentBackend;
 use serde::{Deserialize, Serialize};
 
+/// Purpose for which kura launches an agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HarnessPurpose {
+    Parent,
+    Planner,
+    Worker,
+    Review,
+    Conflict,
+    PrDraft,
+}
+
+/// Optional per-purpose harness overrides under `[harnesses]`.
+/// Any unset purpose falls back to top-level `harness`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessesConfig {
+    #[serde(default)]
+    pub parent: Option<AgentBackend>,
+    #[serde(default)]
+    pub planner: Option<AgentBackend>,
+    #[serde(default)]
+    pub worker: Option<AgentBackend>,
+    #[serde(default)]
+    pub review: Option<AgentBackend>,
+    #[serde(default)]
+    pub conflict: Option<AgentBackend>,
+    #[serde(default)]
+    pub pr_draft: Option<AgentBackend>,
+}
+
+impl HarnessesConfig {
+    pub fn get(&self, purpose: HarnessPurpose) -> Option<AgentBackend> {
+        match purpose {
+            HarnessPurpose::Parent => self.parent,
+            HarnessPurpose::Planner => self.planner,
+            HarnessPurpose::Worker => self.worker,
+            HarnessPurpose::Review => self.review,
+            HarnessPurpose::Conflict => self.conflict,
+            HarnessPurpose::PrDraft => self.pr_draft,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClaudeConfig {
     #[serde(default = "default_claude_bin")]

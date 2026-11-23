@@ -20,7 +20,7 @@ use crate::claude_runner::{
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
 use crate::config::{
-    KuraConfig, PrCreationMode, RepoConfig, ReviewMode, format_language_for_prompt,
+    HarnessPurpose, KuraConfig, PrCreationMode, RepoConfig, ReviewMode, format_language_for_prompt,
 };
 use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
@@ -68,6 +68,11 @@ enum WorkerResumePrompt {
     ResolveConflicts {
         session_id: SessionId,
         external_session_id: String,
+        base_branch: String,
+        conflict_files: Vec<String>,
+        has_pr: bool,
+    },
+    ResolveConflictsFresh {
         base_branch: String,
         conflict_files: Vec<String>,
         has_pr: bool,
@@ -147,6 +152,14 @@ enum ParentWakeMode {
 impl ParentWakeMode {
     fn uses_planner_model(self) -> bool {
         matches!(self, Self::AutoPlan | Self::ForcePlan | Self::RefineSpec)
+    }
+
+    fn harness_purpose(self) -> HarnessPurpose {
+        if self.uses_planner_model() {
+            HarnessPurpose::Planner
+        } else {
+            HarnessPurpose::Parent
+        }
     }
 }
 
@@ -816,7 +829,7 @@ impl KuraEngine {
                         budget,
                     )
                 } else {
-                    let base = config.agent_settings();
+                    let base = config.agent_settings_for_purpose(HarnessPurpose::Worker);
                     let budget = (base.backend == AgentBackend::ClaudeCode)
                         .then_some(config.claude.worker_max_budget_usd)
                         .flatten();
@@ -851,10 +864,31 @@ impl KuraEngine {
         }
     }
 
+    fn effective_conflict_settings(
+        &self,
+    ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
+        if let EngineMode::Live { config, .. } = &self.mode
+            && let Some(conflict_harness) = config.harnesses.conflict
+        {
+            let base = config.agent_settings_for(conflict_harness);
+            let budget = (conflict_harness == AgentBackend::ClaudeCode)
+                .then_some(config.claude.worker_max_budget_usd)
+                .flatten();
+            return (
+                conflict_harness,
+                base.worker_model,
+                base.worker_effort,
+                base.permission_mode,
+                budget,
+            );
+        }
+        self.effective_worker_settings()
+    }
+
     fn sync_worker_settings_snapshot(&mut self) {
         let (default_harness, default_model, default_effort, harness_defaults) = match &self.mode {
             EngineMode::Live { config, .. } => {
-                let s = config.agent_settings();
+                let s = config.agent_settings_for_purpose(HarnessPurpose::Worker);
                 (
                     s.backend,
                     s.worker_model,
@@ -910,7 +944,7 @@ impl KuraEngine {
 
         let (default_harness, default_model, default_effort) = match &self.mode {
             EngineMode::Live { config, .. } => {
-                let s = config.agent_settings();
+                let s = config.agent_settings_for_purpose(HarnessPurpose::Worker);
                 (s.backend, s.worker_model, s.worker_effort)
             }
             EngineMode::Demo => (AgentBackend::ClaudeCode, "opus".into(), None),

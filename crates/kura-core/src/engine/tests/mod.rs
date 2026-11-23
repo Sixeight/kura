@@ -1,3 +1,4 @@
+mod harnesses;
 mod heartbeat;
 mod linear;
 mod mcp;

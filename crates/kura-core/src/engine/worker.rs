@@ -145,13 +145,24 @@ impl KuraEngine {
             ),
             EngineMode::Demo => return Ok(()),
         };
+        let is_conflict_resolution = matches!(
+            resume,
+            Some(
+                WorkerResumePrompt::ResolveConflicts { .. }
+                    | WorkerResumePrompt::ResolveConflictsFresh { .. }
+            )
+        );
         let (
             mut backend,
             mut model,
             mut worker_effort,
             mut permission_mode,
             mut worker_max_budget_usd,
-        ) = self.effective_worker_settings();
+        ) = if is_conflict_resolution {
+            self.effective_conflict_settings()
+        } else {
+            self.effective_worker_settings()
+        };
 
         // Resuming an existing external session ID must stay on the backend that created it
         // so `--resume` / `--conversation` / `exec resume` finds the session.
@@ -161,7 +172,8 @@ impl KuraEngine {
             | WorkerResumePrompt::ReviewFeedback { session_id, .. }
             | WorkerResumePrompt::ResolveConflicts { session_id, .. }
             | WorkerResumePrompt::ParentMessage { session_id, .. } => Some(session_id),
-            WorkerResumePrompt::RestartInWorktree { .. } => None,
+            WorkerResumePrompt::ResolveConflictsFresh { .. }
+            | WorkerResumePrompt::RestartInWorktree { .. } => None,
         }) && let Some(orig) = self.state.sessions.iter().find(|s| &s.id == resume_sid)
             && orig.backend != backend
             && let EngineMode::Live { config, .. } = &self.mode
@@ -220,8 +232,6 @@ impl KuraEngine {
             )
         };
 
-        let is_conflict_resolution =
-            matches!(resume, Some(WorkerResumePrompt::ResolveConflicts { .. }));
         let (session_id, prompt, resume_id, new_session) = match resume {
             Some(WorkerResumePrompt::AttentionAnswer {
                 session_id,
@@ -272,6 +282,47 @@ impl KuraEngine {
                     has_pr,
                 );
                 (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ResolveConflictsFresh {
+                base_branch,
+                conflict_files,
+                has_pr,
+            }) => {
+                let sid = SessionId(self.next_id("worker"));
+                let p = build_conflict_resolution_prompt(
+                    &sub.key,
+                    &base_branch,
+                    &conflict_files,
+                    has_pr,
+                );
+                let sess = AgentSession {
+                    id: sid.clone(),
+                    issue_id: sub_id.clone(),
+                    repo_id: sub.repo_id.clone(),
+                    role: SessionRole::SubWorker,
+                    status: SessionStatus::Running,
+                    backend,
+                    model: model.clone(),
+                    effort: worker_effort.clone(),
+                    external_session_id: None,
+                    worktree_path: Some(wt_str.clone()),
+                    progress_pct: 5,
+                    tokens_used: 0,
+                    token_usage: TokenUsage::default(),
+                    started_at: now,
+                    updated_at: now,
+                    logs: vec![LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Info,
+                        message: format!(
+                            "Spawned {} conflict resolver in worktree {wt_str}",
+                            backend.label()
+                        ),
+                    }],
+                    final_report: None,
+                    progress: SessionProgress::default(),
+                };
+                (sid, p, None, Some(sess))
             }
             Some(WorkerResumePrompt::ParentMessage {
                 session_id,
