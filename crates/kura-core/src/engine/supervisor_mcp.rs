@@ -1,0 +1,502 @@
+use super::*;
+
+impl KuraEngine {
+    /// Execute a global MCP tool call issued by the top-level Supervisor heartbeat agent.
+    pub fn handle_supervisor_mcp_call(
+        &mut self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let mut mutated = false;
+        let result = match tool {
+            "kura_supervisor_overview" => self.supervisor_mcp_overview(),
+            "kura_supervisor_get_worker_logs" => self.supervisor_mcp_get_worker_logs(&arguments),
+            "kura_supervisor_get_issue_diff" => self.supervisor_mcp_get_issue_diff(&arguments),
+            "kura_supervisor_wake_parent" => {
+                mutated = true;
+                self.supervisor_mcp_wake_parent(&arguments)
+            }
+            "kura_supervisor_message_parent" => {
+                mutated = true;
+                self.supervisor_mcp_message_parent(&arguments)
+            }
+            "kura_supervisor_pause_worker" => {
+                mutated = true;
+                self.supervisor_mcp_pause_worker(&arguments)
+            }
+            "kura_supervisor_resume_worker" => {
+                mutated = true;
+                self.supervisor_mcp_resume_worker(&arguments)
+            }
+            "kura_supervisor_reorder_queue" => {
+                mutated = true;
+                self.supervisor_mcp_reorder_queue(&arguments)
+            }
+            "kura_supervisor_dismiss_attention" => {
+                mutated = true;
+                self.supervisor_mcp_dismiss_attention(&arguments)
+            }
+            other => bail!("Unknown supervisor MCP tool: {other}"),
+        }?;
+
+        if mutated {
+            self.push_status_changes_to_linear();
+            self.store.save(&self.state)?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn resolve_global_issue(&self, key_or_id: Option<&str>) -> Result<Issue> {
+        let key = key_or_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `issue_key`"))?;
+
+        self.state
+            .issues
+            .iter()
+            .find(|i| i.key.eq_ignore_ascii_case(key) || i.id.0 == key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Issue `{key}` not found"))
+    }
+
+    pub(super) fn resolve_global_parent(&self, key_or_id: Option<&str>) -> Result<Issue> {
+        let issue = self.resolve_global_issue(key_or_id)?;
+        if !issue.is_parent() {
+            bail!("Issue `{}` is not a parent issue", issue.key);
+        }
+        Ok(issue)
+    }
+
+    fn supervisor_mcp_overview(&self) -> Result<serde_json::Value> {
+        let now = Utc::now();
+
+        let repos: Vec<serde_json::Value> = self
+            .state
+            .repos
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id.0,
+                    "name": r.name,
+                    "default_branch": r.default_branch,
+                    "linear_team": r.linear_team,
+                })
+            })
+            .collect();
+
+        let parents: Vec<serde_json::Value> = self
+            .state
+            .parent_issues(None)
+            .into_iter()
+            .filter(|p| !p.is_archived())
+            .map(|p| {
+                let ctx = self.state.parent_context(&p.id);
+                let (done, total) = self.state.parent_progress(&p.id);
+                let repo_name = self
+                    .state
+                    .repo_by_id(&p.repo_id)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("?");
+                serde_json::json!({
+                    "id": p.id.0,
+                    "key": p.key,
+                    "title": p.title,
+                    "status": p.status.label(),
+                    "repo_id": p.repo_id.0,
+                    "repo_name": repo_name,
+                    "progress": { "done": done, "total": total },
+                    "parent_context": ctx.map(|c| serde_json::json!({
+                        "state": c.state.label(),
+                        "summary": c.summary,
+                        "wake_count": c.wake_count,
+                        "total_tokens": c.total_tokens,
+                        "last_woke_at": c.last_woke_at,
+                        "last_woke_reason": c.last_woke_reason,
+                        "decisions_count": c.decisions.len(),
+                    })),
+                })
+            })
+            .collect();
+
+        let mut seen_issues = HashSet::new();
+        let mut workers: Vec<serde_json::Value> = Vec::new();
+        for sess in self.state.sessions.iter().rev() {
+            if sess.role != SessionRole::SubWorker {
+                continue;
+            }
+            if !seen_issues.insert(sess.issue_id.clone()) {
+                continue;
+            }
+            let issue = self.state.issue_by_id(&sess.issue_id);
+            let repo_name = self
+                .state
+                .repo_by_id(&sess.repo_id)
+                .map(|r| r.name.as_str())
+                .unwrap_or("?");
+            let elapsed_secs = (now - sess.started_at).num_seconds().max(0);
+            let idle_secs = (now - sess.updated_at).num_seconds().max(0);
+            let queue_position = (sess.status == SessionStatus::Queued)
+                .then(|| self.worker_queue_position(&sess.issue_id))
+                .flatten();
+            workers.push(serde_json::json!({
+                "session_id": sess.id.0,
+                "issue_id": sess.issue_id.0,
+                "issue_key": issue.map(|i| i.key.as_str()).unwrap_or(sess.issue_id.0.as_str()),
+                "issue_status": issue.map(|i| i.status.label()),
+                "repo_id": sess.repo_id.0,
+                "repo_name": repo_name,
+                "status": sess.status.label(),
+                "model": sess.model,
+                "elapsed_secs": elapsed_secs,
+                "idle_secs": idle_secs,
+                "tokens_used": sess.tokens_used,
+                "progress_pct": sess.progress_pct,
+                "queue_position": queue_position,
+                "current_summary": sess.progress.current_summary,
+                "blocker_note": sess.progress.blocker_note,
+                "updated_at": sess.updated_at,
+            }));
+        }
+
+        let queued_workers: Vec<serde_json::Value> = self
+            .queued_worker_sessions()
+            .enumerate()
+            .map(|(idx, s)| {
+                let issue_key = self
+                    .state
+                    .issue_by_id(&s.issue_id)
+                    .map(|i| i.key.as_str())
+                    .unwrap_or(s.issue_id.0.as_str());
+                serde_json::json!({
+                    "position": idx + 1,
+                    "session_id": s.id.0,
+                    "issue_id": s.issue_id.0,
+                    "issue_key": issue_key,
+                })
+            })
+            .collect();
+
+        let pending_attentions: Vec<serde_json::Value> = self
+            .state
+            .pending_attentions(None)
+            .into_iter()
+            .map(|a| {
+                let issue_key = self
+                    .state
+                    .issue_by_id(&a.issue_id)
+                    .map(|i| i.key.as_str())
+                    .unwrap_or(a.issue_id.0.as_str());
+                let age_secs = (now - a.created_at).num_seconds().max(0);
+                serde_json::json!({
+                    "id": a.id.0,
+                    "issue_id": a.issue_id.0,
+                    "issue_key": issue_key,
+                    "repo_id": a.repo_id.0,
+                    "role": a.role.label(),
+                    "severity": a.severity.label(),
+                    "title": a.title,
+                    "question": a.question,
+                    "context": a.context,
+                    "options": a.options,
+                    "created_at": a.created_at,
+                    "age_secs": age_secs,
+                })
+            })
+            .collect();
+
+        let pending_reviews: Vec<serde_json::Value> = self
+            .state
+            .pending_reviews(None)
+            .into_iter()
+            .map(|issue| {
+                let repo_name = self
+                    .state
+                    .repo_by_id(&issue.repo_id)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("?");
+                let conflict_files = issue
+                    .review_summary
+                    .as_ref()
+                    .map(|r| r.conflict_files.clone())
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "issue_id": issue.id.0,
+                    "issue_key": issue.key,
+                    "title": issue.title,
+                    "repo_id": issue.repo_id.0,
+                    "repo_name": repo_name,
+                    "branch_name": issue.branch_name,
+                    "pr_url": issue.pr_url,
+                    "has_conflicts": !conflict_files.is_empty(),
+                    "conflict_files": conflict_files,
+                    "commits_ahead": issue.review_summary.as_ref().map(|r| r.commits_ahead),
+                    "files_changed": issue.review_summary.as_ref().map(|r| r.files_changed),
+                    "agent_review_verdict": issue.agent_review.as_ref().map(|r| r.verdict.label()),
+                })
+            })
+            .collect();
+
+        let event_start = self.state.events.len().saturating_sub(20);
+        let recent_events: Vec<serde_json::Value> = self.state.events[event_start..]
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "timestamp": e.timestamp,
+                    "repo_id": e.repo_id.as_ref().map(|r| r.0.as_str()),
+                    "issue_key": e.issue_key,
+                    "message": e.message,
+                })
+            })
+            .collect();
+
+        let hb = &self.state.heartbeat;
+        Ok(serde_json::json!({
+            "repos": repos,
+            "parents": parents,
+            "workers": workers,
+            "capacity": {
+                "running_workers": self.running_worker_count(),
+                "max_concurrent_workers": self.max_concurrent_workers(),
+                "queued_workers": queued_workers,
+            },
+            "pending_attentions": pending_attentions,
+            "pending_reviews": pending_reviews,
+            "recent_events": recent_events,
+            "heartbeat": {
+                "beat_count": hb.beat_count,
+                "total_tokens": hb.total_tokens,
+                "last_beat_at": hb.last_beat_at,
+                "last_summary": hb.last_summary,
+                "decisions": hb.decisions,
+                "recent_reports_count": hb.recent_reports.len(),
+            },
+        }))
+    }
+
+    fn supervisor_mcp_get_worker_logs(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_global_issue(key)?;
+        let limit = args
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+
+        let Some(worker) = self.state.latest_worker_session_for_issue(&target.id) else {
+            return Ok(serde_json::json!({
+                "issue_key": target.key,
+                "has_worker": false,
+                "logs": [],
+            }));
+        };
+
+        let start = worker.logs.len().saturating_sub(limit);
+        let logs: Vec<serde_json::Value> = worker.logs[start..]
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "timestamp": l.timestamp,
+                    "level": format!("{:?}", l.level),
+                    "message": l.message,
+                })
+            })
+            .collect();
+
+        Ok(serde_json::json!({
+            "issue_key": target.key,
+            "has_worker": true,
+            "session_id": worker.id.0,
+            "status": worker.status.label(),
+            "model": worker.model,
+            "branch_name": target.branch_name,
+            "worktree_path": worker.worktree_path,
+            "tokens_used": worker.tokens_used,
+            "total_log_count": worker.logs.len(),
+            "logs": logs,
+        }))
+    }
+
+    fn supervisor_mcp_get_issue_diff(&self, args: &serde_json::Value) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_global_issue(key)?;
+        let diff = self.get_issue_diff(&target.id)?;
+        Ok(serde_json::to_value(diff)?)
+    }
+
+    fn supervisor_mcp_wake_parent(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let parent = self.resolve_global_parent(key)?;
+        let reason = args
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `reason`"))?
+            .to_string();
+
+        self.wake_parent(&parent.id, format!("[Supervisor] {reason}"))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": parent.key,
+            "issue_id": parent.id.0,
+        }))
+    }
+
+    fn supervisor_mcp_message_parent(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let parent = self.resolve_global_parent(key)?;
+        let message = args
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `message`"))?
+            .to_string();
+
+        self.send_parent_message(&parent.id, format!("[Supervisor] {message}"))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": parent.key,
+            "issue_id": parent.id.0,
+        }))
+    }
+
+    fn supervisor_mcp_pause_worker(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_global_issue(key)?;
+        let Some(worker) = self
+            .state
+            .latest_worker_session_for_issue(&target.id)
+            .cloned()
+        else {
+            bail!("No worker session exists for {}", target.key);
+        };
+        if worker.status != SessionStatus::Running {
+            bail!(
+                "Worker for {} is {} (not Running)",
+                target.key,
+                worker.status.label()
+            );
+        }
+        self.toggle_pause_session(&worker.id)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.id.0,
+            "status": "Paused",
+        }))
+    }
+
+    fn supervisor_mcp_resume_worker(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_global_issue(key)?;
+        let message = args
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(msg) = message {
+            self.send_worker_message(&target.id, msg.to_string())?;
+        } else {
+            let Some(worker) = self
+                .state
+                .latest_worker_session_for_issue(&target.id)
+                .cloned()
+            else {
+                bail!("No worker session exists for {}", target.key);
+            };
+            if worker.status != SessionStatus::Paused {
+                bail!(
+                    "Worker for {} is {} (not Paused)",
+                    target.key,
+                    worker.status.label()
+                );
+            }
+            self.toggle_pause_session(&worker.id)?;
+        }
+
+        let worker = self.state.latest_worker_session_for_issue(&target.id);
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.map(|w| w.id.0.as_str()),
+            "status": worker.map(|w| w.status.label()),
+        }))
+    }
+
+    fn supervisor_mcp_reorder_queue(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let raw_keys = args
+            .get("issue_keys")
+            .or_else(|| args.get("issue_ids"))
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `issue_keys`"))?;
+
+        let issue_ids: Vec<IssueId> = raw_keys
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|key_or_id| {
+                self.resolve_global_issue(Some(key_or_id))
+                    .map(|i| i.id)
+                    .unwrap_or_else(|_| IssueId(key_or_id.to_string()))
+            })
+            .collect();
+
+        self.reorder_worker_queue(&issue_ids);
+
+        let queued_order: Vec<String> = self
+            .queued_worker_sessions()
+            .map(|s| {
+                self.state
+                    .issue_by_id(&s.issue_id)
+                    .map(|i| i.key.clone())
+                    .unwrap_or_else(|| s.issue_id.0.clone())
+            })
+            .collect();
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "queued_order": queued_order,
+        }))
+    }
+
+    fn supervisor_mcp_dismiss_attention(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let attention_id = args
+            .get("attention_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `attention_id`"))?
+            .to_string();
+
+        self.dismiss_attention(&AttentionId(attention_id.clone()))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "attention_id": attention_id,
+        }))
+    }
+}

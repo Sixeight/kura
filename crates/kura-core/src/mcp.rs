@@ -303,6 +303,158 @@ pub fn mcp_tool_definitions() -> Value {
     ])
 }
 
+/// Tool catalog exposed to the top-level Supervisor heartbeat agent via `kura mcp --supervisor`.
+pub fn supervisor_mcp_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "kura_supervisor_overview",
+            "description": "Get a global overview of the entire kura system across all repositories: all parent issues with state/summary/progress, all workers with status/elapsed time/tokens/queue order, pending attention requests, issues pending review with merge conflict status, worker capacity, recent system events, and previous heartbeat notes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "kura_supervisor_get_worker_logs",
+            "description": "Read recent log entries, session status, token usage, branch, and worktree path for any issue's worker across all repositories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue_key": {
+                        "type": "string",
+                        "description": "Issue key (e.g. CORE-101) or issue ID across any configured repository."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of most recent log lines to return (default 50, max 200)."
+                    }
+                },
+                "required": ["issue_key"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "kura_supervisor_get_issue_diff",
+            "description": "Inspect the git commits, changed file statistics, uncommitted status, merge conflicts, and unified diff for any issue's worktree across all repositories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue_key": {
+                        "type": "string",
+                        "description": "Issue key (e.g. CORE-101) or issue ID across any configured repository."
+                    }
+                },
+                "required": ["issue_key"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "kura_supervisor_wake_parent",
+            "description": "Wake a Parent Orchestrator (one-shot) for any parent issue with a concrete reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue_key": {
+                        "type": "string",
+                        "description": "Parent issue key (e.g. CORE-100) or issue ID."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Concrete reason for waking the parent orchestrator."
+                    }
+                },
+                "required": ["issue_key", "reason"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "kura_supervisor_message_parent",
+            "description": "Send a message or instruction to a Parent Orchestrator and wake it (or queue if currently awake).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue_key": {
+                        "type": "string",
+                        "description": "Parent issue key (e.g. CORE-100) or issue ID."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message or instruction to deliver to the parent orchestrator."
+                    }
+                },
+                "required": ["issue_key", "message"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "kura_supervisor_pause_worker",
+            "description": "Pause a currently running worker session for any issue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue_key": {
+                        "type": "string",
+                        "description": "Issue key (e.g. CORE-101) or issue ID whose running worker should be paused."
+                    }
+                },
+                "required": ["issue_key"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "kura_supervisor_resume_worker",
+            "description": "Resume a paused worker session for any issue, optionally with an extra message.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue_key": {
+                        "type": "string",
+                        "description": "Issue key (e.g. CORE-101) or issue ID whose paused worker should be resumed."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Optional message/instructions to pass when resuming."
+                    }
+                },
+                "required": ["issue_key"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "kura_supervisor_reorder_queue",
+            "description": "Reorder queued worker sessions by priority. Unlisted queued workers keep their relative order after the listed ones.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue_keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Ordered list of issue keys (or IDs) to place at the front of the worker queue."
+                    }
+                },
+                "required": ["issue_keys"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "kura_supervisor_dismiss_attention",
+            "description": "Dismiss a stale or superseded pending attention request by its attention ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "attention_id": {
+                        "type": "string",
+                        "description": "Attention ID (e.g. att-1) to dismiss."
+                    }
+                },
+                "required": ["attention_id"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
 /// Strip the Linux `/proc/self/exe` `" (deleted)"` suffix appended by the kernel
 /// when a running daemon binary is replaced on disk (e.g. by `cargo build` or an upgrade).
 pub fn sanitize_exe_path(path: &Path) -> PathBuf {
@@ -360,9 +512,45 @@ pub fn build_parent_mcp_config_json(
     .to_string()
 }
 
+/// Build the JSON payload passed to `claude --mcp-config` for the global Supervisor heartbeat agent.
+pub fn build_supervisor_mcp_config_json(exe_path: &Path, socket_path: &Path) -> String {
+    let exe = sanitize_exe_path(exe_path);
+    json!({
+        "mcpServers": {
+            "kura": {
+                "command": exe.to_string_lossy(),
+                "args": [
+                    "mcp",
+                    "--supervisor",
+                    "--socket",
+                    socket_path.to_string_lossy()
+                ]
+            }
+        }
+    })
+    .to_string()
+}
+
 /// Run the stdio JSON-RPC 2.0 MCP server bridging tool calls to the resident kura daemon.
 pub fn run_mcp_server(parent_issue_id: IssueId, socket_path: &Path) -> Result<()> {
     let client = IpcClient::new(socket_path);
+    run_stdio_mcp_loop(mcp_tool_definitions(), |tool, args| {
+        client.mcp_call(&parent_issue_id, tool, args)
+    })
+}
+
+/// Run the stdio JSON-RPC 2.0 MCP server for the top-level Supervisor heartbeat agent.
+pub fn run_supervisor_mcp_server(socket_path: &Path) -> Result<()> {
+    let client = IpcClient::new(socket_path);
+    run_stdio_mcp_loop(supervisor_mcp_tool_definitions(), |tool, args| {
+        client.supervisor_mcp_call(tool, args)
+    })
+}
+
+fn run_stdio_mcp_loop<F>(tools: Value, mut call_tool: F) -> Result<()>
+where
+    F: FnMut(&str, Value) -> Result<Value>,
+{
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -393,9 +581,7 @@ pub fn run_mcp_server(parent_issue_id: IssueId, socket_path: &Path) -> Result<()
             }
         };
 
-        if let Some(resp) = handle_jsonrpc_message(&msg, |tool, args| {
-            client.mcp_call(&parent_issue_id, tool, args)
-        }) {
+        if let Some(resp) = handle_jsonrpc_message_with_tools(&msg, &tools, &mut call_tool) {
             writeln!(out, "{resp}")?;
             out.flush()?;
         }
@@ -403,8 +589,29 @@ pub fn run_mcp_server(parent_issue_id: IssueId, socket_path: &Path) -> Result<()
     Ok(())
 }
 
-/// Pure JSON-RPC 2.0 MCP message handler (unit-testable without stdio/sockets).
-pub fn handle_jsonrpc_message<F>(msg: &Value, mut call_tool: F) -> Option<Value>
+/// Pure JSON-RPC 2.0 MCP message handler for Parent Orchestrator (unit-testable without stdio/sockets).
+pub fn handle_jsonrpc_message<F>(msg: &Value, call_tool: F) -> Option<Value>
+where
+    F: FnMut(&str, Value) -> Result<Value>,
+{
+    let tools = mcp_tool_definitions();
+    handle_jsonrpc_message_with_tools(msg, &tools, call_tool)
+}
+
+/// Pure JSON-RPC 2.0 MCP message handler for Supervisor heartbeat agent (unit-testable without stdio/sockets).
+pub fn handle_supervisor_jsonrpc_message<F>(msg: &Value, call_tool: F) -> Option<Value>
+where
+    F: FnMut(&str, Value) -> Result<Value>,
+{
+    let tools = supervisor_mcp_tool_definitions();
+    handle_jsonrpc_message_with_tools(msg, &tools, call_tool)
+}
+
+fn handle_jsonrpc_message_with_tools<F>(
+    msg: &Value,
+    tools: &Value,
+    mut call_tool: F,
+) -> Option<Value>
 where
     F: FnMut(&str, Value) -> Result<Value>,
 {
@@ -445,7 +652,7 @@ where
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "tools": mcp_tool_definitions()
+                "tools": tools
             }
         })),
         "tools/call" => {
@@ -581,5 +788,43 @@ mod tests {
             parsed["mcpServers"]["kura"]["command"],
             "/home/user/kura/target/debug/kura"
         );
+    }
+
+    #[test]
+    fn builds_supervisor_mcp_config_and_lists_supervisor_tools() {
+        let cfg = build_supervisor_mcp_config_json(
+            Path::new("/usr/local/bin/kura (deleted)"),
+            Path::new("/tmp/kura.sock"),
+        );
+        let parsed: Value = serde_json::from_str(&cfg).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["kura"]["command"],
+            "/usr/local/bin/kura"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["kura"]["args"],
+            json!(["mcp", "--supervisor", "--socket", "/tmp/kura.sock"])
+        );
+
+        let list_req = json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" });
+        let list_resp = handle_supervisor_jsonrpc_message(&list_req, |_, _| Ok(json!({}))).unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 9);
+        for expected in [
+            "kura_supervisor_overview",
+            "kura_supervisor_get_worker_logs",
+            "kura_supervisor_get_issue_diff",
+            "kura_supervisor_wake_parent",
+            "kura_supervisor_message_parent",
+            "kura_supervisor_pause_worker",
+            "kura_supervisor_resume_worker",
+            "kura_supervisor_reorder_queue",
+            "kura_supervisor_dismiss_attention",
+        ] {
+            assert!(
+                tools.iter().any(|t| t["name"] == expected),
+                "missing supervisor tool {expected}"
+            );
+        }
     }
 }
