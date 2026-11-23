@@ -10,10 +10,9 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine,
-    ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
-    StateSnapshot, UiConfig, diagnose_repo_review, run_daemon_from_config_path, run_mcp_server,
-    spawn_detached_daemon,
+    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
+    ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot, UiConfig,
+    diagnose_repo_review, run_daemon_from_config_path, run_mcp_server, spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -151,18 +150,19 @@ fn main() -> Result<()> {
         }
     }
 
-    let (backend, review_config, repo_review_modes, ui_config, claude_binary) = if cli.demo {
+    let (backend, review_config, repo_review_modes, ui_config, agent_binaries) = if cli.demo {
         (
             KuraBackend::local(KuraEngine::with_demo_data()),
             ReviewConfig::default(),
             HashMap::new(),
             UiConfig::default(),
-            "claude".to_string(),
+            app::AgentBinaries::default(),
         )
     } else if config_path.exists() {
         let cfg = KuraConfig::load(&config_path)?;
         let review_cfg = cfg.review.clone();
         let ui_cfg = cfg.ui.clone();
+        let agent_binaries = app::AgentBinaries::from_config(&cfg);
         let repo_modes: HashMap<RepoId, ReviewMode> = cfg
             .repos
             .iter()
@@ -173,13 +173,7 @@ fn main() -> Result<()> {
             review_cfg,
             repo_modes,
             ui_cfg,
-            match cfg.harness {
-                AgentBackend::GrokBuild => cfg.grok.binary.clone(),
-                AgentBackend::ClaudeCode
-                | AgentBackend::Antigravity
-                | AgentBackend::Codex
-                | AgentBackend::Simulated => cfg.claude.binary.clone(),
-            },
+            agent_binaries,
         )
     } else {
         eprintln!(
@@ -211,7 +205,7 @@ fn main() -> Result<()> {
 
     let mut app =
         App::with_backend_and_config(backend, review_config, repo_review_modes, ui_config);
-    app.claude_binary = claude_binary;
+    app.agent_binaries = agent_binaries;
     if app.backend.is_outdated_daemon() {
         app.set_toast(
             "Outdated daemon with active workers — run `kura daemon restart --force` to upgrade & auto-resume",
