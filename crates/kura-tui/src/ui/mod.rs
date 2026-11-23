@@ -826,7 +826,6 @@ mod tests {
             ui: Default::default(),
             sandbox: Default::default(),
             storage: Default::default(),
-            ui: Default::default(),
             repos,
         };
         let store = kura_core::InMemoryStore::new(snapshot);
