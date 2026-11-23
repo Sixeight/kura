@@ -41,6 +41,8 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.resolve_attention {
                 pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
                 pairs.push(("x", t.action_dismiss(), None));
+            } else if actions.open_review_menu {
+                pairs.push(("⏎", t.action_review_menu(), Some(Color::Cyan)));
             }
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
@@ -124,9 +126,11 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.resolve_attention {
                 pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
                 pairs.push(("x", t.action_dismiss(), None));
+            } else if actions.open_review_menu {
+                pairs.push(("⏎", t.action_review_menu(), Some(Color::Cyan)));
             }
             if actions.view_diff {
-                pairs.push(("⏎/d", t.action_diff(), Some(Color::Cyan)));
+                pairs.push(("d", t.action_diff(), None));
             }
             if actions.open_viewer {
                 pairs.push((
@@ -171,6 +175,8 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.resolve_attention {
                 pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
                 pairs.push(("x", t.action_dismiss(), None));
+            } else if actions.open_review_menu {
+                pairs.push(("⏎", t.action_review_menu(), Some(Color::Cyan)));
             }
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));

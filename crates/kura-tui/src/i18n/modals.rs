@@ -36,6 +36,10 @@ impl Text {
         self.pick(" confirm   ", " 確定   ")
     }
 
+    pub const fn hint_run(self) -> &'static str {
+        self.pick(" run   ", " 実行   ")
+    }
+
     pub const fn hint_custom_reply(self) -> &'static str {
         self.pick(" custom reply   ", " 自由入力   ")
     }
@@ -87,6 +91,46 @@ impl Text {
 
     pub const fn branch_placeholder(self) -> &'static str {
         self.pick("(branch)", "(ブランチ)")
+    }
+
+    pub const fn modal_review_menu_title(self) -> &'static str {
+        self.pick(" Review Actions ", " レビュー操作 ")
+    }
+
+    pub const fn modal_review_menu_prompt(self) -> &'static str {
+        self.pick("Choose an action:", "実行する操作を選択:")
+    }
+
+    pub const fn review_menu_view_diff(self) -> &'static str {
+        self.pick("View diff", "Diff を表示")
+    }
+
+    pub const fn review_menu_open_pr(self) -> &'static str {
+        self.pick("Open PR", "PR を開く")
+    }
+
+    pub const fn review_menu_open_viewer(self) -> &'static str {
+        self.pick("Open external viewer", "外部ビューアを開く")
+    }
+
+    pub const fn review_menu_resolve_conflicts(self) -> &'static str {
+        self.pick("Ask worker to resolve conflicts", "コンフリクト解消を依頼")
+    }
+
+    pub const fn review_menu_create_pr(self) -> &'static str {
+        self.pick("Create GitHub PR", "GitHub PR を作成")
+    }
+
+    pub const fn review_menu_run_review(self) -> &'static str {
+        self.pick("Run AI review", "AI レビューを実行")
+    }
+
+    pub const fn review_menu_request_changes(self) -> &'static str {
+        self.pick("Request changes", "修正を依頼")
+    }
+
+    pub const fn review_menu_approve(self) -> &'static str {
+        self.pick("Approve & merge", "承認してマージ")
     }
 
     pub const fn modal_create_pr_title(self) -> &'static str {
@@ -390,7 +434,10 @@ impl Text {
                 ("C", "Request changes (resume worker with feedback)"),
                 ("M", "Ask worker to resolve merge conflicts"),
                 ("A", "Approve & merge Sub Issue (PR or local)"),
-                ("Enter / a", "Resolve decision (or start Ready parent)"),
+                (
+                    "Enter / a",
+                    "Resolve decision / Review menu / Start Ready parent",
+                ),
                 ("x", "Dismiss pending attention notification"),
                 ("T", "Move Backlog issue to Todo"),
                 ("s", "Start selected issue (parent or sub-issue)"),
@@ -433,7 +480,10 @@ impl Text {
                 ("C", "修正依頼 (フィードバック付きでワーカー再開)"),
                 ("M", "ワーカーにマージコンフリクト解消を依頼"),
                 ("A", "サブイシューを承認・マージ (PR / ローカル)"),
-                ("Enter / a", "判断に回答 (待機中の親なら開始)"),
+                (
+                    "Enter / a",
+                    "判断に回答 / レビュー操作メニュー / 待機中の親を開始",
+                ),
                 ("x", "確認待ち通知を消去"),
                 ("T", "Backlog イシューを Todo へ移動"),
                 ("s", "選択中のイシューを開始 (親・サブ)"),

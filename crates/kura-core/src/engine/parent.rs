@@ -707,6 +707,11 @@ impl KuraEngine {
             }
             out.push('\n');
         }
+        let repo_id = parent.map(|p| p.repo_id.0.as_str());
+        if let Some(knowledge) = self.format_shared_knowledge_prompt_section(repo_id) {
+            out.push_str(&knowledge);
+            out.push_str("\n\n");
+        }
         out.push_str("Sub-Issues:\n");
         if subs.is_empty()
             && let Some(p) = parent

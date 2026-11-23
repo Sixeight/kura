@@ -2,6 +2,7 @@ mod actions;
 mod heartbeat;
 mod keybindings;
 mod knowledge;
+mod review_menu;
 mod search;
 
 use crate::app::{self, App};
@@ -46,6 +47,17 @@ pub(super) fn shortcut_screens() -> Vec<(&'static str, App)> {
 
     let mut app = App::new(KuraEngine::with_demo_data());
     let issue_id = app.selected_issue_id().unwrap();
+    app.review_modal = Some(app::ReviewModal::Menu {
+        issue_id: issue_id.clone(),
+        actions: vec![
+            app::ReviewMenuAction::ViewDiff,
+            app::ReviewMenuAction::Approve,
+        ],
+        selected_option: 0,
+    });
+    screens.push(("review menu modal", app));
+
+    let mut app = App::new(KuraEngine::with_demo_data());
     app.review_modal = Some(app::ReviewModal::CreatePr {
         issue_id: issue_id.clone(),
         selected_option: 0,

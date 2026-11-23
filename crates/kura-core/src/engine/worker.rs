@@ -218,6 +218,11 @@ impl KuraEngine {
 
         let worker_sys = worker_system_prompt(&sub.key, &agent_language);
 
+        let shared_knowledge = self
+            .format_shared_knowledge_prompt_section(Some(&sub.repo_id.0))
+            .map(|k| format!("\n\n{k}"))
+            .unwrap_or_default();
+
         let now = Utc::now();
         let build_fresh_prompt = |state: &StateSnapshot| {
             let parent_decisions = state
@@ -238,7 +243,7 @@ impl KuraEngine {
                 .unwrap_or_default();
 
             format!(
-                "Implement Linear {} {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}{extra}",
+                "Implement Linear {} {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}{shared_knowledge}{extra}",
                 if sub.is_parent() {
                     "issue"
                 } else {
@@ -1639,6 +1644,9 @@ impl KuraEngine {
                 issue_id,
                 Some(SessionRole::SubWorker),
                 "Resolved by worker completion",
+            );
+            self.extract_knowledge_from_worker_completion(
+                session_id, issue_id, repo_id, &issue_key, final_text,
             );
 
             let comment_body = format_worker_completed_comment(

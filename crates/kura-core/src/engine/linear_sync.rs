@@ -208,6 +208,7 @@ impl KuraEngine {
             let EngineMode::Live {
                 config,
                 config_watcher: Some(w),
+                runners,
                 linear,
                 sync_in_flight,
                 sync_pending_after_inflight,
@@ -246,6 +247,7 @@ impl KuraEngine {
                 || api_keys_changed;
 
             let restart_notes = config.restart_required_changes(&new_config);
+            runners.reload_config(config, &new_config);
 
             **config = new_config.clone();
 

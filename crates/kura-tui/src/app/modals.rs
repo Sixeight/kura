@@ -358,6 +358,42 @@ impl App {
         };
 
         match modal {
+            ReviewModal::Menu {
+                issue_id,
+                actions,
+                selected_option,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    let max_idx = actions.len().saturating_sub(1);
+                    self.review_modal = Some(ReviewModal::Menu {
+                        issue_id,
+                        actions,
+                        selected_option: (selected_option + 1).min(max_idx),
+                    });
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.review_modal = Some(ReviewModal::Menu {
+                        issue_id,
+                        actions,
+                        selected_option: selected_option.saturating_sub(1),
+                    });
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                    let idx = (c as usize) - ('1' as usize);
+                    if let Some(&action) = actions.get(idx) {
+                        self.review_modal = None;
+                        self.execute_review_menu_action(issue_id, action);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(&action) = actions.get(selected_option) {
+                        self.review_modal = None;
+                        self.execute_review_menu_action(issue_id, action);
+                    }
+                }
+                _ => {}
+            },
             ReviewModal::CreatePr {
                 issue_id,
                 selected_option,
