@@ -5,6 +5,7 @@ use kura_core::{
     ParentState, RepoId, ReviewConfig, ReviewMode, SessionStatus, StateSnapshot, binary_in_path,
     collect_issue_diff, detect_github_remote, detect_merge_conflicts,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -225,7 +226,11 @@ pub struct ParentMessageModal {
     pub parent_id: IssueId,
     pub input: TextInput,
     /// Number of wrapped lines scrolled up from the bottom of the message history (0 = pinned to bottom).
-    pub scroll_offset: u16,
+    scroll_offset: Cell<u16>,
+    /// Maximum valid `scroll_offset` observed during the most recent render (`None` before first render).
+    max_scroll: Cell<Option<u16>>,
+    /// Visible height of the message history viewport from the most recent render.
+    viewport_height: Cell<u16>,
 }
 
 impl ParentMessageModal {
@@ -233,7 +238,44 @@ impl ParentMessageModal {
         Self {
             parent_id,
             input: TextInput::new(),
-            scroll_offset: 0,
+            scroll_offset: Cell::new(0),
+            max_scroll: Cell::new(None),
+            viewport_height: Cell::new(0),
+        }
+    }
+
+    pub fn scroll_offset(&self) -> u16 {
+        self.scroll_offset.get()
+    }
+
+    pub fn reset_scroll(&self) {
+        self.scroll_offset.set(0);
+    }
+
+    pub fn scroll_up(&self, lines: u16) {
+        let next = self.scroll_offset.get().saturating_add(lines);
+        let clamped = match self.max_scroll.get() {
+            Some(max) => next.min(max),
+            None => next,
+        };
+        self.scroll_offset.set(clamped);
+    }
+
+    pub fn scroll_down(&self, lines: u16) {
+        let next = self.scroll_offset.get().saturating_sub(lines);
+        self.scroll_offset.set(next);
+    }
+
+    pub fn page_step(&self) -> u16 {
+        let h = self.viewport_height.get();
+        if h == 0 { 5 } else { (h / 2).max(5) }
+    }
+
+    pub fn sync_scroll_metrics(&self, max_scroll: u16, viewport_height: u16) {
+        self.max_scroll.set(Some(max_scroll));
+        self.viewport_height.set(viewport_height);
+        if self.scroll_offset.get() > max_scroll {
+            self.scroll_offset.set(max_scroll);
         }
     }
 }
@@ -1177,7 +1219,7 @@ impl App {
                     Ok(()) => {
                         if let Some(ActiveModal::ParentMessage(m)) = &mut self.modal {
                             m.input.clear();
-                            m.scroll_offset = 0;
+                            m.reset_scroll();
                         }
                         if was_awake && !self.backend.is_demo() {
                             self.set_toast(format!(
@@ -1192,10 +1234,10 @@ impl App {
                     Err(e) => self.set_toast(format!("Error: {e}")),
                 }
             }
-            KeyCode::Up => modal.scroll_offset = modal.scroll_offset.saturating_add(1),
-            KeyCode::Down => modal.scroll_offset = modal.scroll_offset.saturating_sub(1),
-            KeyCode::PageUp => modal.scroll_offset = modal.scroll_offset.saturating_add(5),
-            KeyCode::PageDown => modal.scroll_offset = modal.scroll_offset.saturating_sub(5),
+            KeyCode::Up => modal.scroll_up(1),
+            KeyCode::Down => modal.scroll_down(1),
+            KeyCode::PageUp => modal.scroll_up(modal.page_step()),
+            KeyCode::PageDown => modal.scroll_down(modal.page_step()),
             _ => {}
         }
     }
