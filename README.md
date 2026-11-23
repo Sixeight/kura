@@ -321,7 +321,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
-| `t` | Attach to the selected worker's interactive agent session (`claude --resume`, `codex resume`, `antigravity --conversation`, or `grok --resume` in its worktree). Opens in a floating pane when running inside Rex. A running worker is paused first; press `p` after exiting to hand it back |
+| `t` | Attach to the selected worker's interactive agent session (`claude --resume`, `codex resume`, `antigravity --conversation`, or `grok --resume` in its worktree). Opens in a floating pane when running inside Rex. A running worker is paused while attached and automatically resumed when the session/pane closes |
 | `?` | Toggle help overlay |
 | Mouse click | Select a task, Inbox card, or Board card; switch view (header) or detail tab (Tree). Ignored while a modal is open |
 | Mouse wheel | Move selection in the list under the pointer; scroll the Diff tab or the parent message history. In most terminals, hold `Shift` to select text |
