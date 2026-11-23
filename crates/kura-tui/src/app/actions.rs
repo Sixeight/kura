@@ -19,7 +19,11 @@ impl App {
                             || issue.pr_url.is_some()
                             || worker_sess.and_then(|s| s.worktree_path.as_ref()).is_some();
                         let has_conflicts = !self.conflicts_for_issue(&issue_id).is_empty();
+                        let has_pending_attention =
+                            state.pending_attention_for_issue(&issue_id).is_some();
 
+                        actions.resolve_attention = has_pending_attention;
+                        actions.open_review_menu = !has_pending_attention;
                         actions.has_pr = issue.pr_url.is_some();
                         actions.message_parent = self.selected_parent_id().is_some();
                         actions.attach_worker = worker_sess.is_some_and(|s| {
@@ -75,6 +79,10 @@ impl App {
         actions.has_pr = issue.pr_url.is_some();
         actions.move_to_todo = issue.status == IssueStatus::Backlog;
         actions.resolve_attention = state.pending_attention_for_issue(&issue_id).is_some();
+        actions.open_review_menu = matches!(self.view, ViewMode::Tree | ViewMode::Board)
+            && !actions.resolve_attention
+            && is_leaf
+            && issue.status == IssueStatus::InReview;
         actions.fold_parent = self.view == ViewMode::Tree && is_container && !self.is_searching();
 
         if let Some(parent_id) = self.selected_parent_id() {
@@ -506,18 +514,82 @@ impl App {
         self.clamp_selections();
     }
 
-    pub fn open_attention_for_selection(&mut self) {
-        if self.view == ViewMode::Inbox
-            && let Some(InboxItem::Review(issue_id)) = self.selected_inbox_item()
-        {
-            self.jump_to_issue_diff(&issue_id);
-            return;
+    pub fn review_menu_actions_for_issue(&self, issue_id: &IssueId) -> Vec<ReviewMenuAction> {
+        let state = self.state();
+        let Some(issue) = state.issue_by_id(issue_id) else {
+            return Vec::new();
+        };
+        if state.has_sub_issues(&issue.id) || issue.status != IssueStatus::InReview {
+            return Vec::new();
         }
+        let worker_sess = state.latest_worker_session_for_issue(issue_id);
+        let has_worktree_or_branch = issue.branch_name.is_some()
+            || issue.pr_url.is_some()
+            || worker_sess.and_then(|s| s.worktree_path.as_ref()).is_some();
+        let has_conflicts = !self.conflicts_for_issue(issue_id).is_empty();
 
+        let mut menu = Vec::new();
+        let can_view_diff = (self.view != ViewMode::Tree || self.detail_tab != DetailTab::Diff)
+            && (has_worktree_or_branch || issue.review_summary.is_some());
+        if can_view_diff {
+            menu.push(ReviewMenuAction::ViewDiff);
+        }
+        let can_open_viewer = issue.pr_url.is_some()
+            || if self.backend.is_demo() {
+                has_worktree_or_branch
+            } else {
+                worker_sess
+                    .and_then(|s| s.worktree_path.as_deref())
+                    .is_some_and(|p| Path::new(p).exists())
+            };
+        if can_open_viewer {
+            menu.push(ReviewMenuAction::OpenViewer);
+        }
+        if has_conflicts {
+            menu.push(ReviewMenuAction::ResolveConflicts);
+        }
+        if issue.pr_url.is_none()
+            && has_worktree_or_branch
+            && self.is_github_pr_available_for_issue(issue)
+        {
+            menu.push(ReviewMenuAction::CreatePr);
+        }
+        if !state.has_running_review(issue_id) && (self.backend.is_demo() || has_worktree_or_branch)
+        {
+            menu.push(ReviewMenuAction::RunReview);
+        }
+        menu.push(ReviewMenuAction::RequestChanges);
+        if !has_conflicts {
+            menu.push(ReviewMenuAction::Approve);
+        }
+        menu
+    }
+
+    pub(super) fn execute_review_menu_action(
+        &mut self,
+        issue_id: IssueId,
+        action: ReviewMenuAction,
+    ) {
+        match action {
+            ReviewMenuAction::ViewDiff => self.jump_to_issue_diff(&issue_id),
+            ReviewMenuAction::OpenViewer => self.open_external_viewer(),
+            ReviewMenuAction::ResolveConflicts => self.open_resolve_conflicts_modal(),
+            ReviewMenuAction::CreatePr => self.open_create_pr_modal(),
+            ReviewMenuAction::RunReview => self.run_review_for_selection(),
+            ReviewMenuAction::RequestChanges => self.open_request_changes_modal(),
+            ReviewMenuAction::Approve => self.open_approve_modal(),
+        }
+    }
+
+    pub fn open_attention_for_selection(&mut self) {
         let pending_id = match self.view {
             ViewMode::Inbox => match self.selected_inbox_item() {
                 Some(InboxItem::Attention(att_id)) => Some(att_id),
-                _ => None,
+                Some(InboxItem::Review(issue_id)) => self
+                    .state()
+                    .pending_attention_for_issue(&issue_id)
+                    .map(|a| a.id.clone()),
+                None => None,
             },
             ViewMode::Tree
             | ViewMode::Board
@@ -542,6 +614,32 @@ impl App {
                 custom_input: TextInput::new(),
             }));
             return;
+        }
+
+        let review_issue_id = match self.view {
+            ViewMode::Inbox => match self.selected_inbox_item() {
+                Some(InboxItem::Review(issue_id)) => Some(issue_id),
+                _ => None,
+            },
+            ViewMode::Tree | ViewMode::Board => self.selected_issue_id().filter(|id| {
+                let state = self.state();
+                state.issue_by_id(id).is_some_and(|i| {
+                    i.status == IssueStatus::InReview && !state.has_sub_issues(&i.id)
+                })
+            }),
+            ViewMode::Usage | ViewMode::Monitor | ViewMode::Settings => None,
+        };
+
+        if let Some(issue_id) = review_issue_id {
+            let actions = self.review_menu_actions_for_issue(&issue_id);
+            if !actions.is_empty() {
+                self.review_modal = Some(ReviewModal::Menu {
+                    issue_id,
+                    actions,
+                    selected_option: 0,
+                });
+                return;
+            }
         }
 
         // If on a Ready/Backlog/Idle parent and user pressed Enter, start it!

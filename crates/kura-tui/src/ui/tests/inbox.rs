@@ -112,11 +112,21 @@ fn inbox_includes_review_requests_with_details_and_actions() {
         "Footer should advertise approve action for review item:\n{review_screen}"
     );
 
-    // Pressing Enter on a review item in Inbox jumps to Tree Diff view for that issue,
-    // even if its parent was collapsed.
+    // Pressing Enter on a review item in Inbox opens the Review Action Menu modal;
+    // selecting ViewDiff from the menu jumps to Tree Diff view even if its parent was collapsed.
     let core100 = issue_id_by_key(&app, "CORE-100");
     app.collapsed_parents.insert(core100.clone());
     app.open_attention_for_selection();
+    assert!(matches!(
+        &app.review_modal,
+        Some(crate::app::ReviewModal::Menu { actions, .. })
+            if actions.first() == Some(&crate::app::ReviewMenuAction::ViewDiff)
+    ));
+    app.handle_review_modal_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(app.review_modal.is_none());
     assert_eq!(app.view, ViewMode::Tree);
     assert_eq!(app.detail_tab, DetailTab::Diff);
     assert!(!app.collapsed_parents.contains(&core100));
@@ -177,6 +187,7 @@ fn app_from_snapshot(snapshot: kura_core::StateSnapshot) -> App {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         repos,
         ..Default::default()

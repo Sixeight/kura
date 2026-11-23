@@ -776,8 +776,11 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
     }
 
     let mut action_items: Vec<(&str, &str, Color)> = Vec::new();
+    if actions.open_review_menu {
+        action_items.push(("⏎", t.btn_review_menu(), Color::Cyan));
+    }
     if actions.view_diff {
-        action_items.push(("⏎/d", t.btn_diff(), Color::Cyan));
+        action_items.push(("d", t.btn_diff(), Color::Cyan));
     }
     if actions.open_viewer {
         action_items.push((
