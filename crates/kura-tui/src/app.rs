@@ -1490,7 +1490,7 @@ impl App {
         {
             Ok(()) => {
                 self.invalidate_diff_cache();
-                self.set_toast(format!("Creating GitHub {label}..."));
+                self.set_toast(format!("Parent agent drafting GitHub {label}..."));
             }
             Err(e) => self.set_toast(format!("Error: {e}")),
         }

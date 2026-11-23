@@ -168,7 +168,7 @@ linear_label = "repo:web"
 | Key | Default | Description |
 |---|---|---|
 | `mode` | `"auto"` | Review mode: `"auto"` (GitHub PR when origin is GitHub & `gh` is authenticated, else local), `"github_pr"`, or `"local"`. |
-| `pr_creation` | `"manual"` | Per-Sub-Issue PR creation timing: `"manual"` (press `P` in TUI), `"auto_draft"`, or `"auto"`. |
+| `pr_creation` | `"manual"` | Per-Sub-Issue PR creation timing (drafted by the Parent Agent in English following repository conventions & PR templates): `"manual"` (press `P` in TUI), `"auto_draft"`, or `"auto"`. |
 | `local_merge_strategy` | `"merge"` | Merge strategy when approving locally: `"merge"`, `"squash"`, or `"ff_only"`. |
 | `cleanup_worktree_on_approve` | `true` | Remove the Sub Issue's worktree and branch after approving/merging. |
 | `viewer_command` | *(unset)* | Optional external command for local review (default: `git diff {base}...HEAD \| $PAGER`; e.g. `"rui --local"`, `"lazygit"`). Supports `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`. |
