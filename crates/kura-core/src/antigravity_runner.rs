@@ -209,7 +209,8 @@ impl StreamState {
                                 let first_line = trimmed.lines().next().unwrap_or(trimmed);
                                 let summary = truncate_line(first_line, 140);
                                 log(LogLevel::Info, summary.clone());
-                                if !first_line.starts_with("<<<") && !first_line.starts_with("```") {
+                                if !first_line.starts_with("<<<") && !first_line.starts_with("```")
+                                {
                                     let _ = tx.send(RunnerEvent::Summary {
                                         session_id: session_id.clone(),
                                         text: summary,
