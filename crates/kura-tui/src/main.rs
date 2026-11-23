@@ -11,7 +11,7 @@ use crossterm::terminal::{
 };
 use kura_core::{
     AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine,
-    ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
+    Language, ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
     StateSnapshot, UiConfig, diagnose_repo_review, run_daemon_from_config_path, run_mcp_server,
     spawn_detached_daemon,
 };
@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 mod app;
 mod backend;
 mod hyperlink;
+mod i18n;
 mod mouse;
 mod notification;
 mod rex_pane;
@@ -47,6 +48,10 @@ struct Cli {
     /// Run with built-in demo dataset instead of live Linear + Claude Code
     #[arg(long)]
     demo: bool,
+
+    /// Override UI display language ("en" or "ja")
+    #[arg(long, env = "KURA_LANG")]
+    lang: Option<Language>,
 
     #[command(subcommand)]
     command: Option<CliCommand>,
@@ -180,7 +185,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let (backend, review_config, repo_review_modes, ui_config, agent_binaries) = if cli.demo {
+    let (backend, review_config, repo_review_modes, mut ui_config, agent_binaries) = if cli.demo {
         (
             KuraBackend::local(KuraEngine::with_demo_data()),
             ReviewConfig::default(),
@@ -213,6 +218,9 @@ fn main() -> Result<()> {
         );
         return Ok(());
     };
+    if let Some(lang) = cli.lang {
+        ui_config.language = lang.code().to_string();
+    }
 
     let attached_pid = backend.daemon_pid();
 
@@ -237,9 +245,7 @@ fn main() -> Result<()> {
         App::with_backend_and_config(backend, review_config, repo_review_modes, ui_config);
     app.agent_binaries = agent_binaries;
     if app.backend.is_outdated_daemon() {
-        app.set_toast(
-            "Outdated daemon with active workers — run `kura daemon restart --force` to upgrade & auto-resume",
-        );
+        app.set_toast(app.t().toast_outdated_daemon());
     }
 
     let run_result = run_loop(&mut terminal, &mut app);
@@ -1059,9 +1065,10 @@ fn run_external_viewer(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
+        let t = app.t();
         match spawn_res {
-            Ok(_) => app.set_toast(format!("Opened {}", launch.label)),
-            Err(e) => app.set_toast(format!("Failed to open {}: {e}", launch.label)),
+            Ok(_) => app.set_toast(t.toast_opened(&launch.label)),
+            Err(e) => app.set_toast(t.toast_failed_to_open(&launch.label, e)),
         }
         return Ok(false);
     }
@@ -1070,7 +1077,8 @@ fn run_external_viewer(
         && let Some(rex_session_id) = rex_pane::current_session_id()
         && let Ok(block_id) = rex_pane::open_floating_pane(&rex_session_id, &launch)
     {
-        let msg = format!("Opened {} in Rex floating pane", launch.label);
+        let t = app.t();
+        let msg = t.toast_opened_in_rex(&launch.label);
         if let Some(worker_session_id) = launch.resume_session_on_exit {
             if let Some(block_id) = block_id {
                 let tx = app.attach_resume_sender();
@@ -1078,9 +1086,9 @@ fn run_external_viewer(
                 rex_pane::spawn_wait_for_block(rex_session_id, block_id, move || {
                     let _ = tx.send((worker_session_id, label));
                 });
-                app.set_toast(format!("{msg} — worker will auto-resume when closed"));
+                app.set_toast(format!("{msg} — {}", t.attach_rex_auto_resume_note()));
             } else {
-                app.set_toast(format!("{msg} — worker stays Paused, press p to resume it"));
+                app.set_toast(format!("{msg} — {}", t.attach_exit_note_paused()));
             }
         } else {
             match launch.exit_note {
@@ -1112,16 +1120,17 @@ fn run_external_viewer(
     terminal.clear()?;
     app.invalidate_diff_cache();
 
+    let t = app.t();
     let msg = match status {
-        Ok(s) if s.success() => format!("Closed {}", launch.label),
-        Ok(s) => format!(
-            "{} exited with status {}",
-            launch.label,
-            s.code()
+        Ok(s) if s.success() => t.toast_closed(&launch.label),
+        Ok(s) => {
+            let code = s
+                .code()
                 .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".into())
-        ),
-        Err(e) => format!("Failed to launch {}: {e}", launch.label),
+                .unwrap_or_else(|| "signal".into());
+            t.toast_exited_with_status(&launch.label, &code)
+        }
+        Err(e) => t.toast_failed_to_launch(&launch.label, e),
     };
     let note = if let Some(worker_session_id) = launch.resume_session_on_exit {
         match app.resume_session_if_paused(&worker_session_id) {
@@ -1844,6 +1853,18 @@ mod tests {
             h2.join().unwrap();
         }
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn cli_lang_flag_parses_en_and_ja() {
+        let ja = Cli::try_parse_from(["kura", "--demo", "--lang", "ja"]).unwrap();
+        assert!(ja.demo);
+        assert_eq!(ja.lang, Some(Language::Ja));
+
+        let en = Cli::try_parse_from(["kura", "--lang", "en"]).unwrap();
+        assert_eq!(en.lang, Some(Language::En));
+
+        assert!(Cli::try_parse_from(["kura", "--lang", "fr"]).is_err());
     }
 
     #[test]

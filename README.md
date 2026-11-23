@@ -73,6 +73,7 @@ Commands:
 Options:
   -c, --config <PATH>   Path to config.toml [env: KURA_CONFIG]
       --demo            Run with built-in demo dataset instead of live Linear + Claude Code
+      --lang <LANG>     Override UI display language ("en" or "ja") [env: KURA_LANG]
 ```
 
 ### Background Daemon & Detaching
@@ -130,7 +131,7 @@ cleanup_worktree_on_approve = true
 [ui]
 # Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
 show_backlog = true
-# UI display language (also used as the default for `agent_language`)
+# UI display language: "en" (default) | "ja" (also used as the default for `agent_language`)
 language = "en"
 
 [sandbox]
@@ -252,7 +253,7 @@ Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-me
 | Key | Default | Description |
 |---|---|---|
 | `show_backlog` | `true` | Initial visibility of `Backlog` issues in Tree and Board on startup. Can still be toggled anytime with `b`. |
-| `language` | `"en"` | UI display language (e.g. `"en"`, `"ja"`). Also serves as the default language for agents when `agent_language` is unset. |
+| `language` | `"en"` | UI display language: `"en"` (English) or `"ja"` (Japanese). Can be overridden per launch with `--lang` or `KURA_LANG`. Also serves as the default language for agents when `agent_language` is unset. |
 
 ### `[sandbox]`
 
