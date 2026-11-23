@@ -2023,6 +2023,38 @@ impl App {
         (base_branch, Vec::new())
     }
 
+    pub fn open_selected_in_linear(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            return;
+        };
+        if issue.linear_url.trim().is_empty() {
+            self.set_toast(format!("{}: no Linear URL", issue.key));
+            return;
+        }
+        if self.backend.is_demo() {
+            self.set_toast(format!("Demo mode: would open {}", issue.linear_url));
+            return;
+        }
+        let Some((program, args)) = browser_open_command(&issue.linear_url) else {
+            self.set_toast(format!(
+                "No browser opener found in PATH ({})",
+                issue.linear_url
+            ));
+            return;
+        };
+        self.pending_viewer = Some(ExternalViewerLaunch {
+            working_dir: ".".into(),
+            program,
+            args,
+            label: format!("{} in Linear", issue.key),
+            interactive: false,
+            exit_note: None,
+        });
+    }
+
     pub fn open_external_viewer(&mut self) {
         let Some(issue_id) = self.selected_issue_id() else {
             return;

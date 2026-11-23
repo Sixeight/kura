@@ -1001,6 +1001,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('J') => app.scroll_diff_down(),
         KeyCode::Char('K') => app.scroll_diff_up(),
         KeyCode::Char('v') => app.open_external_viewer(),
+        KeyCode::Char('O') => app.open_selected_in_linear(),
         KeyCode::Char('P') => app.open_create_pr_modal(),
         KeyCode::Char('A') => app.open_approve_modal(),
         KeyCode::Char('C') => app.open_request_changes_modal(),
@@ -1415,6 +1416,26 @@ mod tests {
         assert!(app.pending_viewer.is_none());
         let (toast, _) = app.toast.clone().unwrap();
         assert!(toast.contains("--resume"), "{toast}");
+    }
+
+    #[test]
+    fn shift_o_opens_selected_issue_in_linear() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.tree_idx = 0;
+        let issue_id = app.selected_issue_id().unwrap();
+        let url = app
+            .state()
+            .issue_by_id(&issue_id)
+            .unwrap()
+            .linear_url
+            .clone();
+        assert!(!url.is_empty());
+
+        handle_key(&mut app, press(KeyCode::Char('O'), KeyModifiers::SHIFT));
+
+        assert!(app.pending_viewer.is_none());
+        let (toast, _) = app.toast.clone().unwrap();
+        assert!(toast.contains(&url), "{toast}");
     }
 
     #[test]
