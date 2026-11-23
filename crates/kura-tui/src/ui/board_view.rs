@@ -161,7 +161,9 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             let pointer = if is_selected {
                 Span::styled(
                     "❯ ",
-                    Style::default().fg(badge_color).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
                 )
             } else {
                 Span::raw("  ")

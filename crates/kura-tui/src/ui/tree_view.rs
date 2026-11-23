@@ -599,6 +599,20 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         lines.push(Line::from(""));
     }
 
+    if !state.has_sub_issues(&issue.id)
+        && let Some(report) = state
+            .latest_worker_session_for_issue(&issue.id)
+            .filter(|s| s.status == SessionStatus::Completed)
+            .and_then(|s| s.final_report.as_deref())
+    {
+        lines.push(Line::from(Span::styled(
+            "Worker Report",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.extend(report.lines().map(|l| Line::from(l.to_string())));
+        lines.push(Line::from(""));
+    }
+
     lines.push(Line::from(Span::styled(
         "Description",
         Style::default().fg(Color::DarkGray),
@@ -689,7 +703,10 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 Span::styled(track, Style::default().fg(Color::DarkGray)),
                 Span::raw(format!(" {:>3}%", sess.progress_pct)),
                 Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{} tok", format_tokens(sess.effective_total_tokens()))),
+                Span::raw(format!(
+                    "{} tok",
+                    format_tokens(sess.effective_total_tokens())
+                )),
             ]));
             if !sess.token_usage.is_zero() {
                 lines.push(Line::from(vec![
@@ -705,7 +722,10 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                         format_tokens(sess.token_usage.cache_creation_input_tokens)
                     )),
                     Span::styled("out ", Style::default().fg(Color::Green)),
-                    Span::raw(format!("{}  ", format_tokens(sess.token_usage.output_tokens))),
+                    Span::raw(format!(
+                        "{}  ",
+                        format_tokens(sess.token_usage.output_tokens)
+                    )),
                     Span::styled(
                         format_usd(sess.effective_cost_usd()),
                         Style::default().fg(Color::Yellow),

@@ -92,7 +92,8 @@ impl SqliteStore {
                 started_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 logs_json TEXT NOT NULL,
-                sort_order INTEGER NOT NULL
+                sort_order INTEGER NOT NULL,
+                final_report TEXT
             );
 
             CREATE TABLE IF NOT EXISTS attention_requests (
@@ -140,15 +141,17 @@ impl SqliteStore {
             conn.execute("ALTER TABLE issues ADD COLUMN review_json TEXT", [])?;
         }
 
-        // Backwards-compatible migration for existing DBs created before token_usage_json existed
-        let has_token_usage_col = {
+        // Backwards-compatible migrations for existing DBs
+        let session_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            cols.filter_map(Result::ok)
-                .any(|c| c == "token_usage_json")
+            cols.filter_map(Result::ok).collect()
         };
-        if !has_token_usage_col {
+        if !session_cols.iter().any(|c| c == "token_usage_json") {
             conn.execute("ALTER TABLE sessions ADD COLUMN token_usage_json TEXT", [])?;
+        }
+        if !session_cols.iter().any(|c| c == "final_report") {
+            conn.execute("ALTER TABLE sessions ADD COLUMN final_report TEXT", [])?;
         }
 
         Ok(Self {
@@ -334,7 +337,7 @@ impl StateStore for SqliteStore {
             let mut stmt = conn.prepare(
                 "SELECT id, issue_id, repo_id, role_json, status_json, backend_json,
                         model, external_session_id, worktree_path, progress_pct,
-                        tokens_used, token_usage_json, started_at, updated_at, logs_json
+                        tokens_used, token_usage_json, started_at, updated_at, logs_json, final_report
                  FROM sessions ORDER BY sort_order ASC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -354,6 +357,7 @@ impl StateStore for SqliteStore {
                     row.get::<_, String>(12)?,
                     row.get::<_, String>(13)?,
                     row.get::<_, String>(14)?,
+                    row.get::<_, Option<String>>(15)?,
                 ))
             })?;
             for r in rows {
@@ -373,6 +377,7 @@ impl StateStore for SqliteStore {
                     started_at,
                     updated_at,
                     logs_json,
+                    final_report,
                 ) = r?;
                 let token_usage = match token_usage_json {
                     Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
@@ -394,6 +399,7 @@ impl StateStore for SqliteStore {
                     started_at: parse_ts(&started_at)?,
                     updated_at: parse_ts(&updated_at)?,
                     logs: serde_json::from_str(&logs_json)?,
+                    final_report,
                 });
             }
         }
@@ -574,8 +580,8 @@ impl StateStore for SqliteStore {
                 "INSERT INTO sessions (
                     id, issue_id, repo_id, role_json, status_json, backend_json,
                     model, external_session_id, worktree_path, progress_pct,
-                    tokens_used, token_usage_json, started_at, updated_at, logs_json, sort_order
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    tokens_used, token_usage_json, started_at, updated_at, logs_json, sort_order, final_report
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?;
             for (idx, sess) in state.sessions.iter().enumerate() {
                 let token_usage_json = if sess.token_usage.is_zero() {
@@ -600,6 +606,7 @@ impl StateStore for SqliteStore {
                     sess.updated_at.to_rfc3339(),
                     serde_json::to_string(&sess.logs)?,
                     idx as i64,
+                    sess.final_report,
                 ])?;
             }
         }
@@ -703,5 +710,24 @@ mod tests {
         assert_eq!(loaded.attentions.len(), snapshot.attentions.len());
         assert_eq!(loaded.events.len(), snapshot.events.len());
         assert_eq!(loaded.issues[0].key, snapshot.issues[0].key);
+    }
+
+    #[test]
+    fn sqlite_store_round_trips_worker_final_report() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut snapshot = demo_snapshot();
+        snapshot.sessions[0].final_report = Some("Added hi()\nTests pass".into());
+
+        store.save(&snapshot).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert_eq!(
+            loaded.sessions[0].final_report.as_deref(),
+            Some("Added hi()\nTests pass")
+        );
+        assert_eq!(
+            loaded.sessions[1].final_report,
+            snapshot.sessions[1].final_report
+        );
     }
 }

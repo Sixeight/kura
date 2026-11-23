@@ -1,4 +1,7 @@
 use crate::backend::KuraBackend;
+use crate::notification::{
+    Notification, NotificationTracker, expire_notifications, push_notifications,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
@@ -388,6 +391,10 @@ pub struct App {
     pub usage_include_archived: bool,
     pub usage_sort: UsageSortMode,
     pub collapsed_parents: HashSet<IssueId>,
+    /// Query that narrows Tree rows and Board cards; empty means no filter.
+    pub search: TextInput,
+    /// True while `/` search input has keyboard focus.
+    pub search_editing: bool,
     pub show_help: bool,
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
@@ -402,6 +409,8 @@ pub struct App {
     /// `claude.binary` from config, used to attach to worker sessions interactively.
     pub claude_binary: String,
     pub toast: Option<(String, u8)>,
+    pub notifications: Vec<Notification>,
+    notification_tracker: NotificationTracker,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
 }
@@ -436,6 +445,8 @@ impl App {
             usage_include_archived: true,
             usage_sort: UsageSortMode::Tokens,
             collapsed_parents: HashSet::new(),
+            search: TextInput::new(),
+            search_editing: false,
             show_help: false,
             modal: None,
             review_modal: None,
@@ -448,6 +459,8 @@ impl App {
             pending_viewer: None,
             claude_binary: "claude".into(),
             toast: None,
+            notifications: Vec::new(),
+            notification_tracker: NotificationTracker::default(),
             pending_g_ttl: 0,
             should_quit: false,
         }
@@ -495,12 +508,9 @@ impl App {
             return;
         }
         let current_tick = state.tick_count;
-        let cache_fresh = self
-            .conflict_cache
-            .as_ref()
-            .is_some_and(|(id, _, tick)| {
-                id == &issue_id && current_tick.saturating_sub(*tick) < 12
-            });
+        let cache_fresh = self.conflict_cache.as_ref().is_some_and(|(id, _, tick)| {
+            id == &issue_id && current_tick.saturating_sub(*tick) < 12
+        });
         if cache_fresh {
             return;
         }
@@ -515,7 +525,11 @@ impl App {
         {
             return files.clone();
         }
-        if let Some(diff) = self.cached_diff.as_ref().filter(|d| &d.issue_id == issue_id) {
+        if let Some(diff) = self
+            .cached_diff
+            .as_ref()
+            .filter(|d| &d.issue_id == issue_id)
+        {
             return diff.conflict_files.clone();
         }
         self.state()
@@ -538,9 +552,9 @@ impl App {
                 if self.backend.is_demo() {
                     true
                 } else {
-                    self.state().repo_by_id(&issue.repo_id).is_some_and(|r| {
-                        detect_github_remote(Path::new(&r.local_path)).is_some()
-                    })
+                    self.state()
+                        .repo_by_id(&issue.repo_id)
+                        .is_some_and(|r| detect_github_remote(Path::new(&r.local_path)).is_some())
                 }
             }
         }
@@ -574,21 +588,21 @@ impl App {
         let worker_sess = state.latest_worker_session_for_issue(&issue_id);
         let has_worktree_or_branch = issue.branch_name.is_some()
             || issue.pr_url.is_some()
-            || worker_sess
-                .and_then(|s| s.worktree_path.as_ref())
-                .is_some();
+            || worker_sess.and_then(|s| s.worktree_path.as_ref()).is_some();
         let has_conflicts = !self.conflicts_for_issue(&issue_id).is_empty();
 
         actions.has_pr = issue.pr_url.is_some();
         actions.resolve_attention = state.pending_attention_for_issue(&issue_id).is_some();
-        actions.fold_parent = self.view == ViewMode::Tree && is_container;
+        actions.fold_parent = self.view == ViewMode::Tree && is_container && !self.is_searching();
 
         if let Some(parent_id) = self.selected_parent_id() {
             actions.message_parent = true;
             let parent_status = state.issue_by_id(&parent_id).map(|i| i.status);
             let parent_state = state.parent_context(&parent_id).map(|c| c.state);
-            let can_start = matches!(parent_status, Some(IssueStatus::Ready | IssueStatus::Backlog))
-                || matches!(parent_state, Some(ParentState::Idle) | None);
+            let can_start = matches!(
+                parent_status,
+                Some(IssueStatus::Ready | IssueStatus::Backlog)
+            ) || matches!(parent_state, Some(ParentState::Idle) | None);
             actions.start_parent = can_start;
             actions.wake_parent = !can_start
                 && matches!(
@@ -783,7 +797,10 @@ impl App {
                 *ttl -= 1;
             }
         }
+        expire_notifications(&mut self.notifications);
         self.backend.poll_tick();
+        let new = self.notification_tracker.observe(self.backend.state());
+        push_notifications(&mut self.notifications, new);
         self.clamp_selections();
     }
 
@@ -1031,16 +1048,82 @@ impl App {
         }
     }
 
+    pub fn is_searching(&self) -> bool {
+        !self.search.value.trim().is_empty()
+    }
+
+    pub fn start_search(&mut self) {
+        self.search_editing = true;
+        self.search.move_end();
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search.clear();
+        self.search_editing = false;
+        self.clamp_selections();
+    }
+
+    pub fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.clear_search(),
+            KeyCode::Enter => self.search_editing = false,
+            KeyCode::Down => self.move_down(),
+            KeyCode::Up => self.move_up(),
+            _ => {
+                if self.search.handle_edit_key(key) {
+                    self.on_search_changed();
+                }
+            }
+        }
+    }
+
+    fn on_search_changed(&mut self) {
+        self.diff_scroll = 0;
+        self.tree_idx = 0;
+        self.board_row = 0;
+        self.clamp_selections();
+    }
+
+    /// True when every whitespace-separated word of the query appears in the issue's key or
+    /// title, ignoring case.
+    fn issue_matches_search(&self, issue: &kura_core::Issue) -> bool {
+        let key = issue.key.to_lowercase();
+        let title = issue.title.to_lowercase();
+        self.search
+            .value
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| key.contains(word) || title.contains(word))
+    }
+
+    /// Matches the issue itself or its parent, so searching a parent lists all of its tasks.
+    fn issue_or_parent_matches_search(&self, issue: &kura_core::Issue) -> bool {
+        self.issue_matches_search(issue)
+            || issue
+                .parent_id()
+                .and_then(|pid| self.state().issue_by_id(pid))
+                .is_some_and(|parent| self.issue_matches_search(parent))
+    }
+
     pub fn tree_rows(&self) -> Vec<TreeRow> {
         let state = self.state();
         let rf = self.repo_filter.as_ref();
+        let searching = self.is_searching();
         let mut rows = Vec::new();
         for parent in state.visible_parent_issues(rf) {
+            let parent_hit = !searching || self.issue_matches_search(parent);
+            let subs: Vec<_> = state
+                .visible_sub_issues(&parent.id, rf)
+                .into_iter()
+                .filter(|sub| parent_hit || self.issue_matches_search(sub))
+                .collect();
+            if !parent_hit && subs.is_empty() {
+                continue;
+            }
             rows.push(TreeRow::Parent(parent.id.clone()));
-            if !self.collapsed_parents.contains(&parent.id) {
-                for sub in state.visible_sub_issues(&parent.id, rf) {
-                    rows.push(TreeRow::Sub(sub.id.clone()));
-                }
+            // Folding would hide the hits, so search results are always expanded.
+            if searching || !self.collapsed_parents.contains(&parent.id) {
+                rows.extend(subs.into_iter().map(|sub| TreeRow::Sub(sub.id.clone())));
             }
         }
         rows
@@ -1060,6 +1143,9 @@ impl App {
             if let Some(f) = rf
                 && &issue.repo_id != f
             {
+                continue;
+            }
+            if self.is_searching() && !self.issue_or_parent_matches_search(issue) {
                 continue;
             }
             let col_idx = match issue.status {
@@ -1516,6 +1602,14 @@ impl App {
         )));
     }
 
+    /// True while a modal is capturing typed characters, so letter keys must not act as shortcuts.
+    pub fn is_text_input_active(&self) -> bool {
+        self.search_editing
+            || matches!(self.modal, Some(ActiveModal::ParentMessage(_)))
+            || matches!(&self.modal, Some(ActiveModal::Attention(m)) if m.custom_mode)
+            || matches!(self.review_modal, Some(ReviewModal::RequestChanges { .. }))
+    }
+
     pub fn handle_modal_key(&mut self, key: KeyEvent) {
         match self.modal {
             Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),
@@ -1531,6 +1625,10 @@ impl App {
             }
             Some(ActiveModal::Attention(modal)) if modal.custom_mode => {
                 modal.custom_input.insert_str(text);
+            }
+            _ if self.search_editing => {
+                self.search.insert_str(text);
+                self.on_search_changed();
             }
             _ => {}
         }
@@ -1720,10 +1818,7 @@ impl App {
             return;
         }
         if !self.is_github_pr_available_for_issue(&issue) {
-            self.set_toast(format!(
-                "GitHub PR is not configured for {}",
-                issue.key
-            ));
+            self.set_toast(format!("GitHub PR is not configured for {}", issue.key));
             return;
         }
         self.review_modal = Some(ReviewModal::CreatePr {
@@ -1829,7 +1924,10 @@ impl App {
                 .latest_worker_session_for_issue(&issue_id)
                 .is_some();
         if !has_work {
-            self.set_toast(format!("No worker session or changes yet for {}", issue.key));
+            self.set_toast(format!(
+                "No worker session or changes yet for {}",
+                issue.key
+            ));
             return;
         }
         self.review_modal = Some(ReviewModal::RequestChanges {
@@ -2388,11 +2486,30 @@ mod tests {
             started_at: now,
             updated_at: now,
             logs: vec![],
+            final_report: None,
         }
     }
 
     fn existing_dir() -> Option<String> {
         Some(std::env::temp_dir().to_string_lossy().to_string())
+    }
+
+    #[test]
+    fn ticking_shows_a_notification_for_a_status_change_and_expires_it() {
+        let mut app = App::new(kura_core::KuraEngine::with_demo_data());
+        let mut shown = None;
+        for _ in 0..200 {
+            app.on_tick();
+            if let Some(n) = app.notifications.first() {
+                shown = Some(n.issue_key.clone());
+                break;
+            }
+        }
+        let key = shown.expect("demo engine produces a status change within 200 ticks");
+        for _ in 0..crate::notification::NOTIFICATION_TTL {
+            app.on_tick();
+        }
+        assert!(app.notifications.iter().all(|n| n.issue_key != key));
     }
 
     #[test]

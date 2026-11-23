@@ -408,6 +408,7 @@ mod tests {
             repo_id: RepoId("r-1".into()),
             role: SessionRole::SubWorker,
             working_dir: "/tmp".into(),
+            repo_dir: "/tmp".into(),
             prompt: "Implement SIX-1".into(),
             append_system_prompt: Some("You are a worker.".into()),
             model: "gemini-4-neon-high".into(),

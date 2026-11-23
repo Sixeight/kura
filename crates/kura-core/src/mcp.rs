@@ -3,7 +3,7 @@ use crate::model::IssueId;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -303,16 +303,50 @@ pub fn mcp_tool_definitions() -> Value {
     ])
 }
 
+/// Strip the Linux `/proc/self/exe` `" (deleted)"` suffix appended by the kernel
+/// when a running daemon binary is replaced on disk (e.g. by `cargo build` or an upgrade).
+pub fn sanitize_exe_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Resolve the executable path to invoke `kura mcp`, tolerating in-place binary replacement
+/// while the daemon is running.
+pub fn resolve_current_exe_for_mcp() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let sanitized = sanitize_exe_path(&exe);
+        if sanitized.exists() {
+            return sanitized;
+        }
+        if exe.exists() {
+            return exe;
+        }
+        return sanitized;
+    }
+    if let Some(arg0) = std::env::args_os().next() {
+        let p = PathBuf::from(arg0);
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from("kura")
+}
+
 /// Build the JSON payload passed to `claude --mcp-config`.
 pub fn build_parent_mcp_config_json(
     exe_path: &Path,
     parent_issue_id: &IssueId,
     socket_path: &Path,
 ) -> String {
+    let exe = sanitize_exe_path(exe_path);
     json!({
         "mcpServers": {
             "kura": {
-                "command": exe_path.to_string_lossy(),
+                "command": exe.to_string_lossy(),
                 "args": [
                     "mcp",
                     "--parent-issue",
@@ -526,6 +560,26 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("scope denied")
+        );
+    }
+
+    #[test]
+    fn strips_linux_deleted_suffix_from_mcp_command_path() {
+        let deleted = Path::new("/home/user/kura/target/debug/kura (deleted)");
+        assert_eq!(
+            sanitize_exe_path(deleted),
+            PathBuf::from("/home/user/kura/target/debug/kura")
+        );
+
+        let cfg = build_parent_mcp_config_json(
+            deleted,
+            &IssueId("p-1".into()),
+            Path::new("/tmp/kura.sock"),
+        );
+        let parsed: Value = serde_json::from_str(&cfg).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["kura"]["command"],
+            "/home/user/kura/target/debug/kura"
         );
     }
 }

@@ -268,6 +268,10 @@ pub enum AgentBackend {
     ClaudeCode,
     #[serde(alias = "antigravity")]
     Antigravity,
+    #[serde(alias = "codex")]
+    Codex,
+    #[serde(alias = "grok-build")]
+    GrokBuild,
     Simulated,
 }
 
@@ -276,6 +280,8 @@ impl AgentBackend {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::GrokBuild => "grok-build",
             Self::Simulated => "claude-code (sim)",
         }
     }
@@ -378,6 +384,9 @@ pub struct AgentSession {
     pub started_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub logs: Vec<LogEntry>,
+    /// The agent's closing message from its last successful run.
+    #[serde(default)]
+    pub final_report: Option<String>,
 }
 
 impl AgentSession {

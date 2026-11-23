@@ -5,12 +5,13 @@ mod tree_view;
 mod usage_view;
 
 use crate::app::{ActiveModal, App, ViewMode};
+use crate::notification::NotificationLevel;
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 pub fn render(frame: &mut Frame, app: &App) {
     // Generous outer breathing room (Claude Code / yazi style)
@@ -49,6 +50,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         ViewMode::Board => board_view::render(frame, app, chunks[2]),
         ViewMode::Usage => usage_view::render(frame, app, chunks[2]),
     }
+
+    render_notifications(frame, app, chunks[2]);
 
     render_footer(
         frame,
@@ -220,7 +223,67 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+/// Stacks recent notifications in the bottom-right corner of the body, inset so the
+/// underlying pane keeps its border.
+fn render_notifications(frame: &mut Frame, app: &App, area: Rect) {
+    if app.notifications.is_empty() {
+        return;
+    }
+    let area = area.inner(Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+    let lines: Vec<Line> = app
+        .notifications
+        .iter()
+        .map(|n| {
+            let color = match n.level {
+                NotificationLevel::Info => Color::Cyan,
+                NotificationLevel::Success => Color::Green,
+                NotificationLevel::Attention => Color::Yellow,
+                NotificationLevel::Error => Color::Red,
+            };
+            Line::from(vec![
+                Span::styled("● ", Style::default().fg(color)),
+                Span::styled(
+                    format!("{} ", n.issue_key),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(n.message.as_str()),
+            ])
+        })
+        .collect();
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = (content_width + 4)
+        .min(area.width / 2)
+        .max(20)
+        .min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let rect = Rect {
+        x: area.right().saturating_sub(width),
+        y: area.bottom().saturating_sub(height),
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .padding(ratatui::widgets::Padding::horizontal(1)),
+        ),
+        rect,
+    );
+}
+
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    if app.search_editing {
+        render_search_input(frame, app, area);
+        return;
+    }
+
     if let Some((msg, _)) = &app.toast {
         let toast = Paragraph::new(Line::from(vec![
             Span::styled("● ", Style::default().fg(Color::Cyan)),
@@ -232,6 +295,13 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 
     let actions = app.available_actions();
     let mut pairs: Vec<(&str, &str, Option<Color>)> = Vec::new();
+    let search_label = format!("/{}", app.search.value);
+    if app.is_searching() {
+        pairs.push((search_label.as_str(), "", Some(Color::Cyan)));
+        pairs.push(("esc", "clear", None));
+    } else if app.view != ViewMode::Inbox {
+        pairs.push(("/", "search", None));
+    }
 
     match app.view {
         ViewMode::Tree => {
@@ -280,7 +350,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 pairs.push(("Space", "fold", None));
             }
             pairs.push(("?", "help", None));
-            pairs.push(("q", "quit", None));
+            pairs.push(("Q", "quit", None));
         }
         ViewMode::Inbox => {
             pairs.push(("1-4", "view", None));
@@ -294,7 +364,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("r", "repo", None));
             pairs.push(("R", "sync", None));
             pairs.push(("?", "help", None));
-            pairs.push(("q", "quit", None));
+            pairs.push(("Q", "quit", None));
         }
         ViewMode::Board => {
             pairs.push(("1-4", "view", None));
@@ -333,7 +403,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 pairs.push(("c", "msg", None));
             }
             pairs.push(("?", "help", None));
-            pairs.push(("q", "quit", None));
+            pairs.push(("Q", "quit", None));
         }
         ViewMode::Usage => {
             pairs.push(("1-4", "view", None));
@@ -360,8 +430,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             None => Style::default().fg(Color::DarkGray),
         };
         spans.push(Span::styled(*k, key_style));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(*label, label_style));
+        if !label.is_empty() {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(*label, label_style));
+        }
     }
 
     let mode_tag = if app.backend.is_demo() {
@@ -394,6 +466,32 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(right_status).alignment(Alignment::Right),
         cols[1],
     );
+}
+
+/// Footer line for the `/` search input, with the hardware cursor at the insertion point so
+/// IME preedit text anchors correctly.
+fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
+    let (before, after) = app.search.split_at_cursor();
+    let hint = "   ⏎ apply   esc clear";
+    let line = Line::from(vec![
+        Span::styled(
+            "/",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(before),
+        Span::raw(after),
+        Span::styled(hint, Style::default().fg(Color::DarkGray)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+
+    let offset = Span::raw("/").width() + Span::raw(before).width();
+    let cursor_x = area
+        .x
+        .saturating_add(offset as u16)
+        .min(area.x.saturating_add(area.width.saturating_sub(1)));
+    frame.set_cursor_position(ratatui::layout::Position::new(cursor_x, area.y));
 }
 
 pub fn status_color(status: IssueStatus) -> Color {
@@ -470,6 +568,58 @@ mod tests {
     use kura_core::KuraEngine;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    fn buffer_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notification_renders_in_bottom_right_of_body() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.notifications.push(crate::notification::Notification {
+            level: NotificationLevel::Success,
+            issue_key: "ENG-42".into(),
+            message: "Done: 通知のテスト".into(),
+            ttl: 10,
+        });
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let rows = buffer_rows(&terminal);
+        let (y, row) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.contains("ENG-42"))
+            .expect("notification is drawn");
+        // Below the body: outer margin, footer, gap (3 rows), the inset row, and the box border.
+        assert_eq!(y, 40 - 3 - 1 - 2, "{row}");
+        let col = row[..row.find("ENG-42").unwrap()].chars().count();
+        assert!(col > 70, "{row}");
+    }
+
+    #[test]
+    fn notification_with_long_wide_text_fits_small_terminal() {
+        let backend = TestBackend::new(30, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        for i in 0..3 {
+            app.notifications.push(crate::notification::Notification {
+                level: NotificationLevel::Error,
+                issue_key: format!("ENG-{i}"),
+                message: "とても長い日本語のタイトルが入ると幅を超える".repeat(4),
+                ttl: 10,
+            });
+        }
+        terminal.draw(|f| render(f, &app)).unwrap();
+    }
 
     #[test]
     fn renders_all_views_and_modals_without_panic() {
@@ -603,11 +753,7 @@ mod tests {
 
         app.cycle_usage_sort();
         let cost_rows = app.usage_rows();
-        assert!(
-            cost_rows
-                .windows(2)
-                .all(|w| w[0].cost_usd >= w[1].cost_usd)
-        );
+        assert!(cost_rows.windows(2).all(|w| w[0].cost_usd >= w[1].cost_usd));
         terminal.draw(|f| render(f, &app)).unwrap();
 
         app.toggle_usage_archived();
@@ -722,6 +868,29 @@ mod tests {
         assert!(!overview_screen.contains("A Approve"));
     }
 
+    #[test]
+    fn overview_shows_completed_worker_report() {
+        let backend = TestBackend::new(140, 50);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(ViewMode::Tree);
+        let core101 = issue_id_by_key(&app, "CORE-101");
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == &core101)
+            .unwrap();
+        app.detail_tab = DetailTab::Overview;
+
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("Worker Report"), "{screen}");
+        assert!(
+            screen.contains("cargo test auth::oidc: 14 passed"),
+            "{screen}"
+        );
+    }
+
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
         let buf = terminal.backend().buffer();
         let area = buf.area;
@@ -733,6 +902,44 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn footer_shows_search_input_while_typing_and_query_after_enter() {
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.start_search();
+        app.handle_paste("jwks");
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let rows = buffer_rows(&terminal);
+        let footer = &rows[38];
+        assert!(footer.contains("/jwks"), "{footer}");
+        assert!(footer.contains("esc"), "{footer}");
+        // Hardware cursor sits right after the query for IME input.
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!(cursor.y, 38);
+        let slash_x = footer.find("/jwks").unwrap() as u16;
+        assert_eq!(cursor.x, slash_x + 5);
+
+        app.handle_search_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let footer = &buffer_rows(&terminal)[38];
+        assert!(footer.contains("/jwks"), "{footer}");
+        assert!(footer.contains("esc clear"), "{footer}");
+        assert!(!footer.contains("fold"), "{footer}");
+
+        // No hits leaves Tree and Board empty without panicking.
+        app.search.clear();
+        app.start_search();
+        app.handle_paste("zzz-no-such-task");
+        for view in [ViewMode::Tree, ViewMode::Board] {
+            app.set_view(view);
+            assert!(app.selected_issue_id().is_none());
+            terminal.draw(|f| render(f, &app)).unwrap();
+        }
     }
 
     fn issue_id_by_key(app: &App, key: &str) -> kura_core::IssueId {
@@ -991,6 +1198,8 @@ mod tests {
             })
             .collect();
         let cfg = kura_core::KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
             linear: kura_core::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -1001,6 +1210,7 @@ mod tests {
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
+            sandbox: Default::default(),
             storage: Default::default(),
             repos,
         };
@@ -1126,7 +1336,14 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
-        let last_tail_marker: String = last_msg_tail.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+        let last_tail_marker: String = last_msg_tail
+            .chars()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
 
         let backend = TestBackend::new(96, 26);
         let mut terminal = Terminal::new(backend).unwrap();

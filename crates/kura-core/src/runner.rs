@@ -10,6 +10,8 @@ pub struct AgentLaunchSpec {
     pub repo_id: RepoId,
     pub role: SessionRole,
     pub working_dir: String,
+    /// kura が管理するリポジトリ本体のパス (sandbox で共有 `.git` を求めるのに使う)
+    pub repo_dir: String,
     pub prompt: String,
     pub append_system_prompt: Option<String>,
     pub model: String,

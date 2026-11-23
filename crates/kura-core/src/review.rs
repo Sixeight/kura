@@ -9,6 +9,8 @@ pub const DEFAULT_MAX_DIFF_BYTES: usize = 64 * 1024;
 pub const PR_DRAFT_MAX_DIFF_BYTES: usize = 24 * 1024;
 const PR_TEMPLATE_MAX_BYTES: usize = 4 * 1024;
 const REPO_GUIDELINE_MAX_BYTES: usize = 3 * 1024;
+const RECENT_PR_LIMIT: &str = "3";
+const RECENT_PR_BODY_MAX_BYTES: usize = 1536;
 
 /// Context gathered from the repository and worktree for the Parent Agent to draft a PR
 /// following the repository's own conventions (template, guidelines, commit style, and diff).
@@ -19,6 +21,8 @@ pub struct PrDraftContext {
     pub pr_template: Option<(String, String)>,
     pub repo_guidelines: Vec<(String, String)>,
     pub recent_base_commits: Vec<String>,
+    /// `(title, body)` of recently merged PRs, the strongest signal of the repository's PR language and format.
+    pub recent_prs: Vec<(String, String)>,
     pub branch_commits: String,
     pub diff_stat: String,
     pub unified_diff: String,
@@ -525,6 +529,7 @@ pub fn collect_pr_draft_context(
 
     let pr_template = read_pr_template(worktree_path);
     let repo_guidelines = read_repo_guidelines(worktree_path);
+    let recent_prs = read_recent_merged_prs(worktree_path);
 
     Ok(PrDraftContext {
         base_branch: base_ref,
@@ -532,6 +537,7 @@ pub fn collect_pr_draft_context(
         pr_template,
         repo_guidelines,
         recent_base_commits,
+        recent_prs,
         branch_commits,
         diff_stat,
         unified_diff,
@@ -614,6 +620,48 @@ fn read_repo_guidelines(root: &Path) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn read_recent_merged_prs(root: &Path) -> Vec<(String, String)> {
+    Command::new("gh")
+        .current_dir(root)
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "merged",
+            "--limit",
+            RECENT_PR_LIMIT,
+            "--json",
+            "title,body",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_recent_prs(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_recent_prs(json: &str) -> Vec<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct GhPr {
+        title: String,
+        #[serde(default)]
+        body: String,
+    }
+    serde_json::from_str::<Vec<GhPr>>(json)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|pr| {
+            let (body, truncated) = truncate_utf8(pr.body.trim(), RECENT_PR_BODY_MAX_BYTES);
+            let body = if truncated {
+                format!("{body}\n...(truncated)")
+            } else {
+                body
+            };
+            (pr.title.trim().to_string(), body)
+        })
+        .collect()
 }
 
 /// Ensure the Linear issue URL is present in the PR body for traceability.
@@ -1330,5 +1378,27 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_recent_pr_titles_and_bodies_from_gh_json() {
+        let json = serde_json::json!([
+            {"title": "SIX-21: Rexの通知プロトコルに対応する", "body": "## 概要\n- 通知を送る\n"},
+            {"title": "fix(tui): empty body", "body": "   "}
+        ])
+        .to_string();
+        let prs = parse_recent_prs(&json);
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].0, "SIX-21: Rexの通知プロトコルに対応する");
+        assert_eq!(prs[0].1, "## 概要\n- 通知を送る");
+        assert_eq!(prs[1].1, "");
+
+        let long_body = "あ".repeat(RECENT_PR_BODY_MAX_BYTES);
+        let json = serde_json::json!([{ "title": "t", "body": long_body }]).to_string();
+        let prs = parse_recent_prs(&json);
+        assert!(prs[0].1.len() <= RECENT_PR_BODY_MAX_BYTES + "\n...(truncated)".len());
+        assert!(prs[0].1.ends_with("...(truncated)"));
+
+        assert!(parse_recent_prs("not json").is_empty());
     }
 }

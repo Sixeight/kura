@@ -10,14 +10,15 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
-    ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
-    diagnose_repo_review, run_daemon_from_config_path, run_mcp_server, spawn_detached_daemon,
+    AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine,
+    ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
+    StateSnapshot, diagnose_repo_review, run_daemon_from_config_path, run_mcp_server,
+    spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -25,10 +26,13 @@ use std::time::{Duration, Instant};
 
 mod app;
 mod backend;
+mod notification;
+mod rex_status;
 mod ui;
 
 use app::App;
 use backend::KuraBackend;
+use rex_status::RexStatus;
 
 #[derive(Debug, Parser)]
 #[command(name = "kura", about = "Linear-driven multi-agent control center")]
@@ -164,7 +168,13 @@ fn main() -> Result<()> {
             connect_or_spawn_daemon(&config_path, &cfg)?,
             review_cfg,
             repo_modes,
-            cfg.claude.binary.clone(),
+            match cfg.harness {
+                AgentBackend::GrokBuild => cfg.grok.binary.clone(),
+                AgentBackend::ClaudeCode
+                | AgentBackend::Antigravity
+                | AgentBackend::Codex
+                | AgentBackend::Simulated => cfg.claude.binary.clone(),
+            },
         )
     } else {
         eprintln!(
@@ -751,6 +761,8 @@ fn run_doctor(config_path: &Path) -> Result<()> {
 fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     let tick_rate = Duration::from_millis(250);
     let mut last_tick = Instant::now();
+    // Demo data must not reach the terminal's status records (and Rex notifications).
+    let mut rex_status = (!app.backend.is_demo()).then(RexStatus::default);
 
     loop {
         app.ensure_diff_loaded();
@@ -763,7 +775,12 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         draw_res?;
 
         if let Some(launch) = app.pending_viewer.take() {
+            let interactive = launch.interactive;
             run_external_viewer(terminal, app, launch)?;
+            // An interactive viewer (e.g. claude) had the terminal and may have replaced the root record.
+            if interactive && let Some(rex) = rex_status.as_mut() {
+                rex.invalidate();
+            }
             continue;
         }
 
@@ -778,6 +795,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
                     {
                         handle_key(app, key);
                         if app.should_quit {
+                            if let Some(rex) = rex_status.as_mut() {
+                                write_terminal_reports(terminal, &rex.shutdown());
+                            }
                             return Ok(());
                         }
                     }
@@ -794,9 +814,27 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
 
         if last_tick.elapsed() >= tick_rate {
             app.on_tick();
+            if let Some(rex) = rex_status.as_mut() {
+                write_terminal_reports(terminal, &rex.update(app.state()));
+            }
             last_tick = Instant::now();
         }
     }
+}
+
+/// Best-effort: terminals ignore sequences they do not know, and a failed write only loses status.
+fn write_terminal_reports(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    reports: &[String],
+) {
+    if reports.is_empty() {
+        return;
+    }
+    let out = terminal.backend_mut();
+    for report in reports {
+        let _ = out.write_all(report.as_bytes());
+    }
+    let _ = out.flush();
 }
 
 fn run_external_viewer(
@@ -859,6 +897,16 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    if key.code == KeyCode::Char('Q')
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !app.is_text_input_active()
+    {
+        app.should_quit = true;
+        return;
+    }
+
     if app.show_help {
         match key.code {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => app.show_help = false,
@@ -876,6 +924,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     if app.review_modal.is_some() {
         app.pending_g_ttl = 0;
         app.handle_review_modal_key(key);
+        return;
+    }
+
+    if app.search_editing {
+        app.pending_g_ttl = 0;
+        app.handle_search_key(key);
         return;
     }
 
@@ -906,8 +960,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     match key.code {
-        KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.show_help = true,
+        KeyCode::Char('/') if matches!(app.view, app::ViewMode::Tree | app::ViewMode::Board) => {
+            app.start_search()
+        }
+        KeyCode::Esc if app.is_searching() => app.clear_search(),
         KeyCode::Char('1') => app.set_view(app::ViewMode::Tree),
         KeyCode::Char('2') => app.set_view(app::ViewMode::Inbox),
         KeyCode::Char('3') => app.set_view(app::ViewMode::Board),
@@ -979,6 +1036,127 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
+    fn press_shift_q(app: &mut App) {
+        handle_key(app, press(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+    }
+
+    fn press_q(app: &mut App) {
+        handle_key(app, press(KeyCode::Char('q'), KeyModifiers::NONE));
+    }
+
+    /// One app per screen where letter keys act as shortcuts: each view, help, and the selection modals.
+    fn shortcut_screens() -> Vec<(&'static str, App)> {
+        let mut screens = Vec::new();
+        for (name, view) in [
+            ("tree", app::ViewMode::Tree),
+            ("inbox", app::ViewMode::Inbox),
+            ("board", app::ViewMode::Board),
+        ] {
+            let mut app = App::new(KuraEngine::with_demo_data());
+            app.set_view(view);
+            screens.push((name, app));
+        }
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.show_help = true;
+        screens.push(("help", app));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let issue_id = app.selected_issue_id().unwrap();
+        app.review_modal = Some(app::ReviewModal::CreatePr {
+            issue_id: issue_id.clone(),
+            selected_option: 0,
+        });
+        screens.push(("create pr modal", app));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.review_modal = Some(app::ReviewModal::Approve {
+            issue_id,
+            selected_option: 0,
+            warn_no_pr_on_github: true,
+        });
+        screens.push(("approve modal", app));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.modal = Some(app::ActiveModal::Attention(app::AttentionModal {
+            attention_id: kura_core::AttentionId("att".into()),
+            selected_option: 0,
+            custom_mode: false,
+            custom_input: app::TextInput::new(),
+        }));
+        screens.push(("decision modal", app));
+
+        screens
+    }
+
+    #[test]
+    fn shift_q_quits_from_every_screen() {
+        for (name, mut app) in shortcut_screens() {
+            press_shift_q(&mut app);
+            assert!(app.should_quit, "Q should quit from {name}");
+        }
+
+        // Some terminals report Shift+q as an uppercase char without the SHIFT modifier.
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('Q'), KeyModifiers::NONE));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn lowercase_q_does_not_quit() {
+        for (name, mut app) in shortcut_screens() {
+            press_q(&mut app);
+            assert!(!app.should_quit, "q should not quit from {name}");
+        }
+    }
+
+    #[test]
+    fn lowercase_q_closes_help() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.show_help = true;
+        press_q(&mut app);
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn shift_q_is_typed_into_text_inputs() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let issue_id = app.selected_issue_id().unwrap();
+        app.review_modal = Some(app::ReviewModal::RequestChanges {
+            issue_id,
+            feedback: String::new(),
+        });
+        press_shift_q(&mut app);
+        assert!(!app.should_quit);
+        assert!(matches!(
+            &app.review_modal,
+            Some(app::ReviewModal::RequestChanges { feedback, .. }) if feedback == "Q"
+        ));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.open_parent_message_modal();
+        press_shift_q(&mut app);
+        assert!(!app.should_quit);
+        assert!(matches!(
+            &app.modal,
+            Some(app::ActiveModal::ParentMessage(m)) if m.input.value == "Q"
+        ));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.modal = Some(app::ActiveModal::Attention(app::AttentionModal {
+            attention_id: kura_core::AttentionId("att".into()),
+            selected_option: 0,
+            custom_mode: true,
+            custom_input: app::TextInput::new(),
+        }));
+        press_shift_q(&mut app);
+        assert!(!app.should_quit);
+        assert!(matches!(
+            &app.modal,
+            Some(app::ActiveModal::Attention(m)) if m.custom_input.value == "Q"
+        ));
+    }
+
     #[test]
     fn vim_motions_work_in_tree() {
         let mut app = App::new(KuraEngine::with_demo_data());
@@ -1012,6 +1190,136 @@ mod tests {
         assert!(app.tree_rows().len() < total);
         handle_key(&mut app, press(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(app.tree_rows().len(), total);
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            handle_key(app, press(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+
+    fn tree_keys(app: &App) -> Vec<String> {
+        app.tree_rows()
+            .iter()
+            .map(|r| app.state().issue_by_id(r.issue_id()).unwrap().key.clone())
+            .collect()
+    }
+
+    fn board_keys(app: &App) -> Vec<String> {
+        app.board_columns()
+            .iter()
+            .flatten()
+            .map(|id| app.state().issue_by_id(id).unwrap().key.clone())
+            .collect()
+    }
+
+    #[test]
+    fn slash_search_filters_tree_by_title_live() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        type_text(&mut app, "jwks");
+        assert_eq!(tree_keys(&app), vec!["CORE-100", "CORE-101"]);
+        assert_eq!(app.tree_idx, 0);
+    }
+
+    #[test]
+    fn search_matches_issue_key_case_insensitively_and_shows_children_of_matching_parent() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        type_text(&mut app, "core-120");
+        assert_eq!(tree_keys(&app), vec!["CORE-120", "CORE-121", "CORE-122"]);
+    }
+
+    #[test]
+    fn search_requires_every_word_to_match() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        type_text(&mut app, "SSO api");
+        assert_eq!(tree_keys(&app), vec!["CORE-100", "CORE-102"]);
+    }
+
+    #[test]
+    fn search_filters_board_cards_by_own_or_parent_match() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(app::ViewMode::Board);
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        type_text(&mut app, "kura.toml");
+        let mut keys = board_keys(&app);
+        keys.sort();
+        assert_eq!(keys, vec!["CLI-43", "CLI-44", "CLI-50"]);
+    }
+
+    #[test]
+    fn search_shows_matching_sub_issues_of_folded_parent() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(
+            tree_keys(&app)[..2],
+            ["CORE-100".to_string(), "CORE-120".into()]
+        );
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        type_text(&mut app, "jwks");
+        assert_eq!(tree_keys(&app), vec!["CORE-100", "CORE-101"]);
+    }
+
+    #[test]
+    fn search_input_takes_shortcut_keys_as_text() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+        type_text(&mut app, "jsa");
+        assert!(!app.should_quit);
+        assert!(app.modal.is_none());
+        assert_eq!(app.search.value, "Qjsa");
+        assert_eq!(app.view, app::ViewMode::Tree);
+    }
+
+    #[test]
+    fn enter_keeps_search_and_returns_to_navigation_and_esc_clears_it() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let total = app.tree_rows().len();
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        type_text(&mut app, "kura.toml");
+        handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.search_editing);
+        assert_eq!(
+            tree_keys(&app),
+            vec!["CLI-42", "CLI-43", "CLI-44", "CLI-50"]
+        );
+
+        handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.tree_idx, 1);
+        assert_eq!(app.search.value, "kura.toml");
+
+        // `/` reopens the current query for editing.
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.search_editing);
+        assert_eq!(app.search.value, "kura.toml");
+        handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+
+        handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.search.value.is_empty());
+        assert_eq!(app.tree_rows().len(), total);
+    }
+
+    #[test]
+    fn esc_while_typing_cancels_search() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let total = app.tree_rows().len();
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        type_text(&mut app, "jwks");
+        handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.search_editing);
+        assert!(app.search.value.is_empty());
+        assert_eq!(app.tree_rows().len(), total);
+    }
+
+    #[test]
+    fn pasting_into_search_input_filters() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
+        app.handle_paste("JWKS");
+        assert_eq!(tree_keys(&app), vec!["CORE-100", "CORE-101"]);
     }
 
     #[test]

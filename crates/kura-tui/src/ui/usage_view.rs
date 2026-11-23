@@ -104,9 +104,7 @@ fn render_summary_strip(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
 
     // Card 2: Worker vs Parent Split
     let role_bar_w = cards[1].width.saturating_sub(6).clamp(8, 28) as usize;
-    let worker_pct = (worker_tokens * 100)
-        .checked_div(total_tokens)
-        .unwrap_or(0);
+    let worker_pct = (worker_tokens * 100).checked_div(total_tokens).unwrap_or(0);
     let parent_pct = if total_tokens > 0 {
         100u64.saturating_sub(worker_pct)
     } else {
@@ -290,8 +288,14 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
                     format!(" {:>7}", format_tokens(row.total_tokens)),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("  {cost_str:>6}"), Style::default().fg(Color::Yellow)),
-                Span::styled(format!("  {counts:>6}"), Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("  {cost_str:>6}"),
+                    Style::default().fg(Color::Yellow),
+                ),
+                Span::styled(
+                    format!("  {counts:>6}"),
+                    Style::default().fg(Color::DarkGray),
+                ),
             ]))
         })
         .collect();

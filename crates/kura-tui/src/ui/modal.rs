@@ -405,7 +405,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             }
 
             lines.push(Line::from(
-                "Ask the Parent Agent to draft the PR title & body (in English, following repo conventions), push the branch, and open a GitHub PR?",
+                "Ask the Parent Agent to draft the PR title & body (following repo conventions), push the branch, and open a GitHub PR?",
             ));
             lines.push(Line::from(""));
 
@@ -795,13 +795,17 @@ pub fn render_help_modal(frame: &mut Frame) {
     frame.render_widget(Clear, area);
 
     let bindings = [
-        ("1-4 / Tab / S-Tab", "Switch view (Tree / Inbox / Board / Usage)"),
+        (
+            "1-4 / Tab / S-Tab",
+            "Switch view (Tree / Inbox / Board / Usage)",
+        ),
         ("r / R", "Cycle repo filter / Sync Linear issues"),
         ("j / k  (↑ / ↓)", "Move selection"),
         ("gg / G", "Jump to top / bottom"),
         ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
         ("{ / }", "Jump to previous / next parent group"),
         ("Space", "Fold / unfold parent issue group"),
+        ("/  (esc)", "Search tasks by key or title (clear)"),
         ("h / l  (← / →)", "Switch detail tab / Board column"),
         ("o / L / m / d", "Jump to Overview / Logs / Memo / Diff"),
         ("J / K", "Scroll Diff tab down / up"),
@@ -816,7 +820,7 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("c", "Message parent orchestrator agent"),
         ("p", "Pause / resume selected worker"),
         ("t", "Attach to worker's Claude Code session"),
-        ("q / Ctrl+C", "Quit"),
+        ("Q / Ctrl+C", "Quit"),
     ];
 
     let mut lines = vec![
