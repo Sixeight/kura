@@ -1,9 +1,12 @@
 use crate::backend::KuraBackend;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
-    AttentionId, Command, IssueId, IssueStatus, RepoId, SessionStatus, StateSnapshot,
+    AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
+    ParentState, RepoId, ReviewConfig, ReviewMode, SessionStatus, StateSnapshot, binary_in_path,
+    collect_issue_diff, detect_github_remote, detect_merge_conflicts,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -27,6 +30,7 @@ pub enum DetailTab {
     Overview,
     Logs,
     ParentMemo,
+    Diff,
 }
 
 #[derive(Debug, Clone)]
@@ -43,16 +47,246 @@ impl TreeRow {
     }
 }
 
+/// Single-line UTF-8-safe text input state shared by modals.
+#[derive(Debug, Clone, Default)]
+pub struct TextInput {
+    pub value: String,
+    /// Character index (not byte index) within `value`.
+    pub cursor: usize,
+}
+
+impl TextInput {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn byte_idx(&self, char_idx: usize) -> usize {
+        self.value
+            .char_indices()
+            .nth(char_idx)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.value.len())
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.value.chars().count()
+    }
+
+    pub fn split_at_cursor(&self) -> (&str, &str) {
+        let b = self.byte_idx(self.cursor);
+        (&self.value[..b], &self.value[b..])
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
+        let b = self.byte_idx(self.cursor);
+        self.value.insert(b, c);
+        self.cursor += 1;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        for c in s.chars() {
+            if c == '\r' || c == '\n' {
+                self.insert_char(' ');
+            } else if !c.is_control() {
+                self.insert_char(c);
+            }
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.byte_idx(self.cursor - 1);
+        let curr = self.byte_idx(self.cursor);
+        self.value.replace_range(prev..curr, "");
+        self.cursor -= 1;
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor >= self.char_len() {
+            return;
+        }
+        let curr = self.byte_idx(self.cursor);
+        let next = self.byte_idx(self.cursor + 1);
+        self.value.replace_range(curr..next, "");
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.char_len());
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.char_len();
+    }
+
+    pub fn clear(&mut self) {
+        self.value.clear();
+        self.cursor = 0;
+    }
+
+    pub fn delete_prev_word(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.value.chars().collect();
+        let mut new_cursor = self.cursor;
+        while new_cursor > 0 && chars[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        while new_cursor > 0 && !chars[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        let start = self.byte_idx(new_cursor);
+        let end = self.byte_idx(self.cursor);
+        self.value.replace_range(start..end, "");
+        self.cursor = new_cursor;
+    }
+
+    /// Handle common single-line editing keys; returns `true` if handled.
+    pub fn handle_edit_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('a') => {
+                    self.move_home();
+                    return true;
+                }
+                KeyCode::Char('e') => {
+                    self.move_end();
+                    return true;
+                }
+                KeyCode::Char('u') => {
+                    self.clear();
+                    return true;
+                }
+                KeyCode::Char('w') => {
+                    self.delete_prev_word();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        match key.code {
+            KeyCode::Backspace => {
+                self.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                self.delete();
+                true
+            }
+            KeyCode::Left => {
+                self.move_left();
+                true
+            }
+            KeyCode::Right => {
+                self.move_right();
+                true
+            }
+            KeyCode::Home => {
+                self.move_home();
+                true
+            }
+            KeyCode::End => {
+                self.move_end();
+                true
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.insert_char(c);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AttentionModal {
     pub attention_id: AttentionId,
     pub selected_option: usize,
     pub custom_mode: bool,
-    pub custom_input: String,
+    pub custom_input: TextInput,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParentMessageModal {
+    pub parent_id: IssueId,
+    pub input: TextInput,
+    /// Number of wrapped lines scrolled up from the bottom of the message history (0 = pinned to bottom).
+    pub scroll_offset: u16,
+}
+
+impl ParentMessageModal {
+    pub fn new(parent_id: IssueId) -> Self {
+        Self {
+            parent_id,
+            input: TextInput::new(),
+            scroll_offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ActiveModal {
+    Attention(AttentionModal),
+    ParentMessage(ParentMessageModal),
+}
+
+#[derive(Debug, Clone)]
+pub enum ReviewModal {
+    CreatePr {
+        issue_id: IssueId,
+        selected_option: usize, // 0 = Draft PR, 1 = Ready PR
+    },
+    Approve {
+        issue_id: IssueId,
+        selected_option: usize,
+        /// True when the repo has a GitHub remote (or `github_pr` mode) but no PR exists yet.
+        warn_no_pr_on_github: bool,
+    },
+    RequestChanges {
+        issue_id: IssueId,
+        feedback: String,
+    },
+    ResolveConflicts {
+        issue_id: IssueId,
+        base_branch: String,
+        conflict_files: Vec<String>,
+        trigger_error: Option<String>,
+        selected_option: usize, // 0 = Ask worker to resolve, 1 = Cancel
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalViewerLaunch {
+    pub working_dir: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub label: String,
+    /// True for interactive TTY tools (e.g. `rui`, `lazygit`, `less`) that need the terminal;
+    /// false for background openers (e.g. browser `xdg-open` / `gh pr view --web`) that must not
+    /// tear down the TUI alternate screen.
+    pub interactive: bool,
+    /// Appended to the toast shown when an interactive launch exits, whatever its status.
+    pub exit_note: Option<String>,
 }
 
 pub struct App {
     pub backend: KuraBackend,
+    pub review_config: ReviewConfig,
+    pub repo_review_modes: HashMap<RepoId, ReviewMode>,
     pub view: ViewMode,
     pub detail_tab: DetailTab,
     pub repo_filter: Option<RepoId>,
@@ -62,7 +296,16 @@ pub struct App {
     pub board_row: usize,
     pub collapsed_parents: HashSet<IssueId>,
     pub show_help: bool,
-    pub modal: Option<AttentionModal>,
+    pub modal: Option<ActiveModal>,
+    pub review_modal: Option<ReviewModal>,
+    pub diff_scroll: u16,
+    pub cached_diff: Option<IssueDiff>,
+    pub diff_error: Option<(IssueId, String)>,
+    pub diff_daemon_fallback: bool,
+    diff_cache_tick: u64,
+    pub pending_viewer: Option<ExternalViewerLaunch>,
+    /// `claude.binary` from config, used to attach to worker sessions interactively.
+    pub claude_binary: String,
     pub toast: Option<(String, u8)>,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
@@ -71,12 +314,22 @@ pub struct App {
 impl App {
     #[cfg(test)]
     pub fn new(engine: kura_core::KuraEngine) -> Self {
-        Self::with_backend(KuraBackend::local(engine))
+        Self::with_backend_and_config(
+            KuraBackend::local(engine),
+            ReviewConfig::default(),
+            HashMap::new(),
+        )
     }
 
-    pub fn with_backend(backend: KuraBackend) -> Self {
+    pub fn with_backend_and_config(
+        backend: KuraBackend,
+        review_config: ReviewConfig,
+        repo_review_modes: HashMap<RepoId, ReviewMode>,
+    ) -> Self {
         Self {
             backend,
+            review_config,
+            repo_review_modes,
             view: ViewMode::Tree,
             detail_tab: DetailTab::Overview,
             repo_filter: None,
@@ -87,9 +340,132 @@ impl App {
             collapsed_parents: HashSet::new(),
             show_help: false,
             modal: None,
+            review_modal: None,
+            diff_scroll: 0,
+            cached_diff: None,
+            diff_error: None,
+            diff_daemon_fallback: false,
+            diff_cache_tick: 0,
+            pending_viewer: None,
+            claude_binary: "claude".into(),
             toast: None,
             pending_g_ttl: 0,
             should_quit: false,
+        }
+    }
+
+    pub fn invalidate_diff_cache(&mut self) {
+        self.cached_diff = None;
+        self.diff_error = None;
+        self.diff_daemon_fallback = false;
+    }
+
+    pub fn ensure_diff_loaded(&mut self) {
+        if self.view != ViewMode::Tree || self.detail_tab != DetailTab::Diff {
+            return;
+        }
+        let Some(issue_id) = self.selected_issue_id() else {
+            self.cached_diff = None;
+            self.diff_error = None;
+            return;
+        };
+        let current_tick = self.state().tick_count;
+        let cache_fresh = (self
+            .cached_diff
+            .as_ref()
+            .is_some_and(|d| d.issue_id == issue_id)
+            || self
+                .diff_error
+                .as_ref()
+                .is_some_and(|(id, _)| id == &issue_id))
+            && current_tick.saturating_sub(self.diff_cache_tick) < 8;
+        if cache_fresh {
+            return;
+        }
+        match self.backend.fetch_issue_diff(&issue_id) {
+            Ok(diff) => {
+                self.cached_diff = Some(diff);
+                self.diff_error = None;
+                self.diff_daemon_fallback = false;
+                self.diff_cache_tick = current_tick;
+            }
+            Err(err) => {
+                let err_str = format!("{err:#}");
+                // If connected to an older daemon that predates `GetIssueDiff`, compute locally
+                // from the worktree path in StateSnapshot so the Diff tab still works immediately.
+                if err_str.contains("Malformed IPC request")
+                    && let Some(fallback) = self.compute_local_diff_fallback(&issue_id)
+                {
+                    self.cached_diff = Some(fallback);
+                    self.diff_error = None;
+                    self.diff_daemon_fallback = true;
+                    self.diff_cache_tick = current_tick;
+                    return;
+                }
+                self.cached_diff = None;
+                self.diff_error = Some((issue_id, err_str));
+                self.diff_daemon_fallback = false;
+                self.diff_cache_tick = current_tick;
+            }
+        }
+    }
+
+    fn compute_local_diff_fallback(&self, issue_id: &IssueId) -> Option<IssueDiff> {
+        let state = self.state();
+        let issue = state.issue_by_id(issue_id)?;
+        let repo = state.repo_by_id(&issue.repo_id);
+        let default_branch = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
+        let repo_path = repo
+            .map(|r| Path::new(r.local_path.as_str()))
+            .unwrap_or_else(|| Path::new("."));
+        let mode = self
+            .repo_review_modes
+            .get(&issue.repo_id)
+            .copied()
+            .unwrap_or(self.review_config.mode);
+
+        let wt_path = state.sessions.iter().rev().find_map(|s| {
+            if &s.issue_id == issue_id {
+                s.worktree_path.as_deref().map(Path::new)
+            } else {
+                None
+            }
+        });
+
+        if let Some(wt) = wt_path.filter(|p| p.exists())
+            && let Ok(diff) = collect_issue_diff(
+                issue,
+                wt,
+                repo_path,
+                default_branch,
+                mode,
+                DEFAULT_MAX_DIFF_BYTES,
+            )
+        {
+            return Some(diff);
+        }
+
+        Some(IssueDiff {
+            issue_id: issue.id.clone(),
+            base_branch: default_branch.to_string(),
+            branch_name: issue.branch_name.clone(),
+            worktree_path: None,
+            pr_url: issue.pr_url.clone(),
+            github_pr_available: mode != ReviewMode::Local
+                && detect_github_remote(repo_path).is_some(),
+            ..Default::default()
+        })
+    }
+
+    pub fn scroll_diff_down(&mut self) {
+        if self.view == ViewMode::Tree && self.detail_tab == DetailTab::Diff {
+            self.diff_scroll = self.diff_scroll.saturating_add(4);
+        }
+    }
+
+    pub fn scroll_diff_up(&mut self) {
+        if self.view == ViewMode::Tree && self.detail_tab == DetailTab::Diff {
+            self.diff_scroll = self.diff_scroll.saturating_sub(4);
         }
     }
 
@@ -208,10 +584,10 @@ impl App {
         let state = self.state();
         let rf = self.repo_filter.as_ref();
         let mut rows = Vec::new();
-        for parent in state.parent_issues(rf) {
+        for parent in state.visible_parent_issues(rf) {
             rows.push(TreeRow::Parent(parent.id.clone()));
             if !self.collapsed_parents.contains(&parent.id) {
-                for sub in state.sub_issues(&parent.id, rf) {
+                for sub in state.visible_sub_issues(&parent.id, rf) {
                     rows.push(TreeRow::Sub(sub.id.clone()));
                 }
             }
@@ -224,7 +600,10 @@ impl App {
         let rf = self.repo_filter.as_ref();
         let mut cols: [Vec<IssueId>; 4] = Default::default();
         for issue in &state.issues {
-            if issue.is_parent() {
+            if state.is_issue_archived(issue) {
+                continue;
+            }
+            if state.has_sub_issues(&issue.id) {
                 continue;
             }
             if let Some(f) = rf
@@ -234,9 +613,10 @@ impl App {
             }
             let col_idx = match issue.status {
                 IssueStatus::WaitingHuman | IssueStatus::Failed => 0,
-                IssueStatus::InProgress => 1,
-                IssueStatus::Ready | IssueStatus::Backlog => 2,
+                IssueStatus::Ready | IssueStatus::Backlog => 1,
+                IssueStatus::InProgress => 2,
                 IssueStatus::Done | IssueStatus::InReview => 3,
+                IssueStatus::Archived => continue,
             };
             cols[col_idx].push(issue.id.clone());
         }
@@ -274,6 +654,12 @@ impl App {
     }
 
     fn clamp_selections(&mut self) {
+        if let Some(rf) = &self.repo_filter
+            && self.state().repo_by_id(rf).is_none()
+        {
+            self.repo_filter = None;
+        }
+
         let tree_len = self.tree_rows().len();
         if tree_len == 0 {
             self.tree_idx = 0;
@@ -302,6 +688,7 @@ impl App {
     }
 
     pub fn move_down(&mut self) {
+        self.diff_scroll = 0;
         match self.view {
             ViewMode::Tree => {
                 let len = self.tree_rows().len();
@@ -328,6 +715,7 @@ impl App {
     }
 
     pub fn move_up(&mut self) {
+        self.diff_scroll = 0;
         match self.view {
             ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(1),
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(1),
@@ -336,6 +724,7 @@ impl App {
     }
 
     pub fn move_top(&mut self) {
+        self.diff_scroll = 0;
         match self.view {
             ViewMode::Tree => self.tree_idx = 0,
             ViewMode::Inbox => self.inbox_idx = 0,
@@ -344,6 +733,7 @@ impl App {
     }
 
     pub fn move_bottom(&mut self) {
+        self.diff_scroll = 0;
         match self.view {
             ViewMode::Tree => {
                 let len = self.tree_rows().len();
@@ -370,6 +760,7 @@ impl App {
     }
 
     pub fn move_half_page_down(&mut self) {
+        self.diff_scroll = 0;
         const STEP: usize = 5;
         match self.view {
             ViewMode::Tree => {
@@ -397,6 +788,7 @@ impl App {
     }
 
     pub fn move_half_page_up(&mut self) {
+        self.diff_scroll = 0;
         const STEP: usize = 5;
         match self.view {
             ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(STEP),
@@ -442,10 +834,12 @@ impl App {
                 self.clamp_selections();
             }
             ViewMode::Tree => {
+                self.diff_scroll = 0;
                 self.detail_tab = match self.detail_tab {
-                    DetailTab::Overview => DetailTab::ParentMemo,
+                    DetailTab::Overview => DetailTab::Diff,
                     DetailTab::Logs => DetailTab::Overview,
                     DetailTab::ParentMemo => DetailTab::Logs,
+                    DetailTab::Diff => DetailTab::ParentMemo,
                 };
             }
             ViewMode::Inbox => {}
@@ -459,10 +853,12 @@ impl App {
                 self.clamp_selections();
             }
             ViewMode::Tree => {
+                self.diff_scroll = 0;
                 self.detail_tab = match self.detail_tab {
                     DetailTab::Overview => DetailTab::Logs,
                     DetailTab::Logs => DetailTab::ParentMemo,
-                    DetailTab::ParentMemo => DetailTab::Overview,
+                    DetailTab::ParentMemo => DetailTab::Diff,
+                    DetailTab::Diff => DetailTab::Overview,
                 };
             }
             ViewMode::Inbox => {}
@@ -482,11 +878,10 @@ impl App {
             self.set_toast("Parent issue already started (press [w] to wake parent)");
             return;
         }
-        match self
-            .backend
-            .dispatch(Command::StartParentIssue { issue_id: parent_id })
-        {
-            Ok(()) => self.set_toast("Parent agent woken (one-shot) — dispatching sub-issues soon"),
+        match self.backend.dispatch(Command::StartParentIssue {
+            issue_id: parent_id,
+        }) {
+            Ok(()) => self.set_toast("Parent agent woken (one-shot) — dispatching workers soon"),
             Err(e) => self.set_toast(format!("Error: {e}")),
         }
     }
@@ -509,9 +904,11 @@ impl App {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
+        // A parent without sub-issues has both an orchestrator and a worker; pause the worker.
         let sess_info = self
             .state()
-            .latest_session_for_issue(&issue_id)
+            .latest_worker_session_for_issue(&issue_id)
+            .or_else(|| self.state().latest_session_for_issue(&issue_id))
             .map(|s| (s.id.clone(), s.status));
         let Some((session_id, status)) = sess_info else {
             self.set_toast("No active session for the selected issue");
@@ -527,6 +924,48 @@ impl App {
         {
             self.set_toast(format!("Error: {e}"));
         }
+    }
+
+    /// Opens the selected worker's Claude Code session interactively (`claude --resume`),
+    /// pausing the headless worker first if it is running.
+    pub fn attach_selected_worker(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue_key) = self.state().issue_by_id(&issue_id).map(|i| i.key.clone()) else {
+            return;
+        };
+        let Some(session) = self
+            .state()
+            .latest_worker_session_for_issue(&issue_id)
+            .cloned()
+        else {
+            self.set_toast(format!("{issue_key}: no worker session to attach to"));
+            return;
+        };
+        if self.backend.is_demo() {
+            self.set_toast(format!(
+                "Demo mode: would attach via `{} --resume` in the worktree",
+                self.claude_binary
+            ));
+            return;
+        }
+        let plan = match plan_attach(&session, &issue_key, &self.claude_binary) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                self.set_toast(msg);
+                return;
+            }
+        };
+        if plan.pause_first
+            && let Err(e) = self.backend.dispatch(Command::TogglePauseSession {
+                session_id: session.id.clone(),
+            })
+        {
+            self.set_toast(format!("Error: {e}"));
+            return;
+        }
+        self.pending_viewer = Some(plan.launch);
     }
 
     pub fn open_attention_for_selection(&mut self) {
@@ -548,17 +987,17 @@ impl App {
         };
 
         if let Some(attention_id) = pending_id {
-            self.modal = Some(AttentionModal {
+            self.modal = Some(ActiveModal::Attention(AttentionModal {
                 attention_id,
                 selected_option: 0,
                 custom_mode: false,
-                custom_input: String::new(),
-            });
+                custom_input: TextInput::new(),
+            }));
             return;
         }
 
-        // If on a Ready/Backlog/Idle parent in Tree view and user pressed Enter, start it!
-        if self.view == ViewMode::Tree
+        // If on a Ready/Backlog/Idle parent and user pressed Enter, start it!
+        if matches!(self.view, ViewMode::Tree | ViewMode::Board)
             && let Some(issue_id) = self.selected_issue_id()
             && let Some(issue) = self.state().issue_by_id(&issue_id)
             && issue.is_parent()
@@ -566,7 +1005,7 @@ impl App {
                 || self
                     .state()
                     .parent_context(&issue_id)
-                    .is_none_or(|c| c.state == kura_core::ParentState::Idle))
+                    .is_none_or(|c| c.state == ParentState::Idle))
         {
             self.start_selected_parent();
             return;
@@ -584,8 +1023,38 @@ impl App {
         }
     }
 
+    pub fn open_parent_message_modal(&mut self) {
+        let Some(parent_id) = self.selected_parent_id() else {
+            self.set_toast("Select an issue to message its parent agent");
+            return;
+        };
+        self.modal = Some(ActiveModal::ParentMessage(ParentMessageModal::new(
+            parent_id,
+        )));
+    }
+
     pub fn handle_modal_key(&mut self, key: KeyEvent) {
-        let Some(modal) = &mut self.modal else {
+        match self.modal {
+            Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),
+            Some(ActiveModal::ParentMessage(_)) => self.handle_parent_message_modal_key(key),
+            None => {}
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        match &mut self.modal {
+            Some(ActiveModal::ParentMessage(modal)) => {
+                modal.input.insert_str(text);
+            }
+            Some(ActiveModal::Attention(modal)) if modal.custom_mode => {
+                modal.custom_input.insert_str(text);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_attention_modal_key(&mut self, key: KeyEvent) {
+        let Some(ActiveModal::Attention(modal)) = &mut self.modal else {
             return;
         };
 
@@ -603,11 +1072,8 @@ impl App {
                 KeyCode::Esc => {
                     modal.custom_mode = false;
                 }
-                KeyCode::Backspace => {
-                    modal.custom_input.pop();
-                }
                 KeyCode::Enter => {
-                    let answer = modal.custom_input.trim().to_string();
+                    let answer = modal.custom_input.value.trim().to_string();
                     if !answer.is_empty() {
                         let attention_id = modal.attention_id.clone();
                         self.modal = None;
@@ -620,10 +1086,9 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Char(c) => {
-                    modal.custom_input.push(c);
+                _ => {
+                    modal.custom_input.handle_edit_key(key);
                 }
-                _ => {}
             }
             return;
         }
@@ -672,5 +1137,746 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn handle_parent_message_modal_key(&mut self, key: KeyEvent) {
+        let Some(ActiveModal::ParentMessage(modal)) = &mut self.modal else {
+            return;
+        };
+
+        if modal.input.handle_edit_key(key) {
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = None;
+            }
+            KeyCode::Enter => {
+                let message = modal.input.value.trim().to_string();
+                if message.is_empty() {
+                    return;
+                }
+                let parent_id = modal.parent_id.clone();
+                let was_awake = self
+                    .backend
+                    .state()
+                    .parent_context(&parent_id)
+                    .is_some_and(|c| c.state == ParentState::Awake);
+                let parent_key = self
+                    .backend
+                    .state()
+                    .issue_by_id(&parent_id)
+                    .map(|i| i.key.clone())
+                    .unwrap_or_else(|| parent_id.0.clone());
+
+                match self.backend.dispatch(Command::SendParentMessage {
+                    issue_id: parent_id,
+                    message,
+                }) {
+                    Ok(()) => {
+                        if let Some(ActiveModal::ParentMessage(m)) = &mut self.modal {
+                            m.input.clear();
+                            m.scroll_offset = 0;
+                        }
+                        if was_awake && !self.backend.is_demo() {
+                            self.set_toast(format!(
+                                "Queued message for {parent_key} (parent is currently awake)"
+                            ));
+                        } else {
+                            self.set_toast(format!(
+                                "Message sent to {parent_key} — parent agent woken"
+                            ));
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Error: {e}")),
+                }
+            }
+            KeyCode::Up => modal.scroll_offset = modal.scroll_offset.saturating_add(1),
+            KeyCode::Down => modal.scroll_offset = modal.scroll_offset.saturating_sub(1),
+            KeyCode::PageUp => modal.scroll_offset = modal.scroll_offset.saturating_add(5),
+            KeyCode::PageDown => modal.scroll_offset = modal.scroll_offset.saturating_sub(5),
+            _ => {}
+        }
+    }
+
+    pub fn open_create_pr_modal(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id) else {
+            return;
+        };
+        if self.state().has_sub_issues(&issue.id) {
+            self.set_toast("Select a Sub Issue to create a Pull Request");
+            return;
+        }
+        if issue.status == IssueStatus::InProgress {
+            self.set_toast("Wait for the worker to finish before creating a PR");
+            return;
+        }
+        self.review_modal = Some(ReviewModal::CreatePr {
+            issue_id,
+            selected_option: 0,
+        });
+    }
+
+    pub fn open_approve_modal(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            return;
+        };
+        if self.state().has_sub_issues(&issue.id) {
+            self.set_toast("Select a Sub Issue to approve");
+            return;
+        }
+        if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
+            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
+            return;
+        }
+        if issue.status == IssueStatus::InProgress {
+            self.set_toast("Wait for the worker to finish before approving");
+            return;
+        }
+
+        let warn_no_pr_on_github = if issue.pr_url.is_some() {
+            false
+        } else {
+            let mode = self
+                .repo_review_modes
+                .get(&issue.repo_id)
+                .copied()
+                .unwrap_or(self.review_config.mode);
+            match mode {
+                ReviewMode::Local => false,
+                ReviewMode::GithubPr => true,
+                ReviewMode::Auto => {
+                    if self.backend.is_demo() {
+                        true
+                    } else {
+                        self.state().repo_by_id(&issue.repo_id).is_some_and(|r| {
+                            detect_github_remote(Path::new(&r.local_path)).is_some()
+                        })
+                    }
+                }
+            }
+        };
+
+        // Default to Cancel (index 2) when warning is shown so pressing Enter hastily never bypasses PR/CI
+        let selected_option = if warn_no_pr_on_github { 2 } else { 0 };
+        self.review_modal = Some(ReviewModal::Approve {
+            issue_id,
+            selected_option,
+            warn_no_pr_on_github,
+        });
+    }
+
+    pub fn open_request_changes_modal(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id) else {
+            return;
+        };
+        if self.state().has_sub_issues(&issue.id) {
+            self.set_toast("Select a Sub Issue to request changes");
+            return;
+        }
+        if issue.status == IssueStatus::InProgress {
+            self.set_toast("Worker is already running");
+            return;
+        }
+        self.review_modal = Some(ReviewModal::RequestChanges {
+            issue_id,
+            feedback: String::new(),
+        });
+    }
+
+    pub fn open_resolve_conflicts_modal(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            return;
+        };
+        if self.state().has_sub_issues(&issue.id) {
+            self.set_toast("Select a Sub Issue to resolve conflicts");
+            return;
+        }
+        if issue.status == IssueStatus::Done {
+            self.set_toast(format!("{} is already Done", issue.key));
+            return;
+        }
+        if issue.status == IssueStatus::InProgress {
+            self.set_toast("Worker is already running");
+            return;
+        }
+        let (base_branch, conflict_files) = self.detect_issue_conflicts(&issue_id);
+        self.review_modal = Some(ReviewModal::ResolveConflicts {
+            issue_id,
+            base_branch,
+            conflict_files,
+            trigger_error: None,
+            selected_option: 0,
+        });
+    }
+
+    fn detect_issue_conflicts(&self, issue_id: &IssueId) -> (String, Vec<String>) {
+        let state = self.state();
+        let Some(issue) = state.issue_by_id(issue_id) else {
+            return ("main".into(), Vec::new());
+        };
+        let repo = state.repo_by_id(&issue.repo_id);
+        let base_branch = repo
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+
+        if !self.backend.is_demo() {
+            let wt_path = state
+                .latest_worker_session_for_issue(issue_id)
+                .and_then(|s| s.worktree_path.as_deref())
+                .map(Path::new);
+            if let Some(wt) = wt_path.filter(|p| p.exists()) {
+                let detected = detect_merge_conflicts(wt, &base_branch, "HEAD");
+                if !detected.is_empty() {
+                    return (base_branch, detected);
+                }
+            }
+            if let (Some(r), Some(branch)) = (repo, issue.branch_name.as_deref()) {
+                let detected =
+                    detect_merge_conflicts(Path::new(&r.local_path), &base_branch, branch);
+                if !detected.is_empty() {
+                    return (base_branch, detected);
+                }
+            }
+        }
+
+        if let Some(diff) = self
+            .cached_diff
+            .as_ref()
+            .filter(|d| &d.issue_id == issue_id)
+            && !diff.conflict_files.is_empty()
+        {
+            return (base_branch, diff.conflict_files.clone());
+        }
+        if let Some(summary) = &issue.review_summary
+            && !summary.conflict_files.is_empty()
+        {
+            return (base_branch, summary.conflict_files.clone());
+        }
+
+        (base_branch, Vec::new())
+    }
+
+    pub fn open_external_viewer(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            return;
+        };
+        if self.state().has_sub_issues(&issue.id) {
+            self.set_toast("Select a Sub Issue to open in review viewer");
+            return;
+        }
+
+        let repo = self.state().repo_by_id(&issue.repo_id).cloned();
+        let wt_path = self
+            .state()
+            .latest_worker_session_for_issue(&issue_id)
+            .and_then(|s| s.worktree_path.clone());
+        let base_branch = repo
+            .as_ref()
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+        let repo_path = repo
+            .as_ref()
+            .map(|r| r.local_path.clone())
+            .unwrap_or_else(|| ".".into());
+        let branch = issue.branch_name.clone().unwrap_or_default();
+
+        if self.backend.is_demo() {
+            if let Some(pr) = &issue.pr_url {
+                let cmd = self
+                    .review_config
+                    .pr_viewer_command
+                    .as_deref()
+                    .unwrap_or("gh pr view --web");
+                self.set_toast(format!("Demo mode: would open {pr} via `{cmd}`"));
+            } else {
+                let cmd = self
+                    .review_config
+                    .viewer_command
+                    .as_deref()
+                    .unwrap_or("git diff | $PAGER");
+                self.set_toast(format!("Demo mode: would open worktree via `{cmd}`"));
+            }
+            return;
+        }
+
+        // Case 1: PR exists -> configured pr_viewer_command -> fallback `gh pr view --web`
+        if let Some(pr_url) = &issue.pr_url {
+            let working_dir = wt_path
+                .clone()
+                .filter(|p| Path::new(p).exists())
+                .unwrap_or_else(|| repo_path.clone());
+
+            if let Some(tpl) = &self.review_config.pr_viewer_command {
+                let cmd_str = expand_viewer_template(
+                    tpl,
+                    &working_dir,
+                    &repo_path,
+                    &base_branch,
+                    &branch,
+                    pr_url,
+                    &issue.key,
+                );
+                self.pending_viewer = Some(ExternalViewerLaunch {
+                    working_dir,
+                    program: "sh".into(),
+                    args: vec!["-c".into(), cmd_str],
+                    label: format!("PR viewer ({})", issue.key),
+                    interactive: true,
+                    exit_note: None,
+                });
+                return;
+            }
+            if let Some((prog, args)) = browser_open_command(pr_url) {
+                self.pending_viewer = Some(ExternalViewerLaunch {
+                    working_dir,
+                    program: prog,
+                    args,
+                    label: format!("PR in browser ({})", issue.key),
+                    interactive: false,
+                    exit_note: None,
+                });
+                return;
+            }
+            if binary_in_path("gh") {
+                self.pending_viewer = Some(ExternalViewerLaunch {
+                    working_dir,
+                    program: "gh".into(),
+                    args: vec!["pr".into(), "view".into(), "--web".into(), pr_url.clone()],
+                    label: format!("PR in browser ({})", issue.key),
+                    interactive: false,
+                    exit_note: None,
+                });
+                return;
+            }
+            self.set_toast(
+                "No browser opener or `gh` found in PATH (set review.pr_viewer_command in config.toml)",
+            );
+            return;
+        }
+
+        // Case 2: Local review (no PR yet) -> configured viewer_command -> fallback `git diff | $PAGER`
+        let Some(working_dir) = wt_path.filter(|p| Path::new(p).exists()) else {
+            self.set_toast(format!(
+                "No active worktree on disk for {} (press [d] to inspect summary)",
+                issue.key
+            ));
+            return;
+        };
+
+        if let Some(tpl) = &self.review_config.viewer_command {
+            let cmd_str = expand_viewer_template(
+                tpl,
+                &working_dir,
+                &repo_path,
+                &base_branch,
+                &branch,
+                "",
+                &issue.key,
+            );
+            self.pending_viewer = Some(ExternalViewerLaunch {
+                working_dir,
+                program: "sh".into(),
+                args: vec!["-c".into(), cmd_str],
+                label: format!("viewer ({})", issue.key),
+                interactive: true,
+                exit_note: None,
+            });
+            return;
+        }
+
+        let quoted_base = shell_quote(&base_branch);
+        let fallback_cmd =
+            format!("git diff --color=always {quoted_base}...HEAD | ${{PAGER:-less -R}}");
+        self.pending_viewer = Some(ExternalViewerLaunch {
+            working_dir,
+            program: "sh".into(),
+            args: vec!["-c".into(), fallback_cmd],
+            label: format!("git diff ({})", issue.key),
+            interactive: true,
+            exit_note: None,
+        });
+    }
+
+    pub fn handle_review_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = self.review_modal.clone() else {
+            return;
+        };
+
+        match modal {
+            ReviewModal::CreatePr {
+                issue_id,
+                selected_option,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.review_modal = Some(ReviewModal::CreatePr {
+                        issue_id,
+                        selected_option: (selected_option + 1).min(1),
+                    });
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.review_modal = Some(ReviewModal::CreatePr {
+                        issue_id,
+                        selected_option: selected_option.saturating_sub(1),
+                    });
+                }
+                KeyCode::Char('1') => {
+                    self.review_modal = None;
+                    self.dispatch_create_pr(issue_id, true);
+                }
+                KeyCode::Char('2') => {
+                    self.review_modal = None;
+                    self.dispatch_create_pr(issue_id, false);
+                }
+                KeyCode::Enter => {
+                    self.review_modal = None;
+                    self.dispatch_create_pr(issue_id, selected_option == 0);
+                }
+                _ => {}
+            },
+            ReviewModal::Approve {
+                issue_id,
+                selected_option,
+                warn_no_pr_on_github,
+            } => {
+                let max_idx = if warn_no_pr_on_github { 2 } else { 1 };
+                match key.code {
+                    KeyCode::Esc => self.review_modal = None,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.review_modal = Some(ReviewModal::Approve {
+                            issue_id,
+                            selected_option: (selected_option + 1).min(max_idx),
+                            warn_no_pr_on_github,
+                        });
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.review_modal = Some(ReviewModal::Approve {
+                            issue_id,
+                            selected_option: selected_option.saturating_sub(1),
+                            warn_no_pr_on_github,
+                        });
+                    }
+                    KeyCode::Char('1') => {
+                        self.review_modal = None;
+                        self.dispatch_approve(issue_id);
+                    }
+                    KeyCode::Char('2') => {
+                        self.review_modal = None;
+                        if warn_no_pr_on_github {
+                            self.dispatch_create_pr(issue_id, true);
+                        }
+                    }
+                    KeyCode::Char('3') if warn_no_pr_on_github => {
+                        self.review_modal = None;
+                    }
+                    KeyCode::Enter => {
+                        self.review_modal = None;
+                        match (warn_no_pr_on_github, selected_option) {
+                            (_, 0) => self.dispatch_approve(issue_id),
+                            (true, 1) => self.dispatch_create_pr(issue_id, true),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ReviewModal::RequestChanges {
+                issue_id,
+                mut feedback,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Backspace => {
+                    feedback.pop();
+                    self.review_modal = Some(ReviewModal::RequestChanges { issue_id, feedback });
+                }
+                KeyCode::Enter => {
+                    let trimmed = feedback.trim().to_string();
+                    if !trimmed.is_empty() {
+                        self.review_modal = None;
+                        match self.backend.dispatch(Command::RequestChanges {
+                            issue_id,
+                            feedback: trimmed,
+                        }) {
+                            Ok(()) => {
+                                self.invalidate_diff_cache();
+                                self.set_toast("Review feedback sent — worker resumed");
+                            }
+                            Err(e) => self.set_toast(format!("Error: {e}")),
+                        }
+                    }
+                }
+                KeyCode::Char(c) => {
+                    feedback.push(c);
+                    self.review_modal = Some(ReviewModal::RequestChanges { issue_id, feedback });
+                }
+                _ => {}
+            },
+            ReviewModal::ResolveConflicts {
+                issue_id,
+                base_branch,
+                conflict_files,
+                trigger_error,
+                selected_option,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error,
+                        selected_option: (selected_option + 1).min(1),
+                    });
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error,
+                        selected_option: selected_option.saturating_sub(1),
+                    });
+                }
+                KeyCode::Char('1') => {
+                    self.review_modal = None;
+                    self.dispatch_resolve_conflicts(issue_id);
+                }
+                KeyCode::Char('2') => {
+                    self.review_modal = None;
+                }
+                KeyCode::Enter => {
+                    self.review_modal = None;
+                    if selected_option == 0 {
+                        self.dispatch_resolve_conflicts(issue_id);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn dispatch_create_pr(&mut self, issue_id: IssueId, draft: bool) {
+        let label = if draft { "Draft PR" } else { "PR" };
+        match self
+            .backend
+            .dispatch(Command::CreatePullRequest { issue_id, draft })
+        {
+            Ok(()) => {
+                self.invalidate_diff_cache();
+                self.set_toast(format!("Parent agent drafting GitHub {label}..."));
+            }
+            Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
+    fn dispatch_approve(&mut self, issue_id: IssueId) {
+        match self.backend.dispatch(Command::ApproveIssue {
+            issue_id: issue_id.clone(),
+        }) {
+            Ok(()) => {
+                self.invalidate_diff_cache();
+                self.set_toast("Approved & merged task");
+            }
+            Err(e) => {
+                let err_str = format!("{e:#}");
+                if err_str.contains("Merge conflict") {
+                    self.invalidate_diff_cache();
+                    let (base_branch, conflict_files) = self.detect_issue_conflicts(&issue_id);
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error: Some(err_str),
+                        selected_option: 0,
+                    });
+                } else {
+                    self.set_toast(format!("Error: {e}"));
+                }
+            }
+        }
+    }
+
+    fn dispatch_resolve_conflicts(&mut self, issue_id: IssueId) {
+        match self
+            .backend
+            .dispatch(Command::ResolveConflicts { issue_id })
+        {
+            Ok(()) => {
+                self.invalidate_diff_cache();
+                self.set_toast("Conflict resolution requested — worker resumed");
+            }
+            Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+}
+
+fn expand_viewer_template(
+    template: &str,
+    worktree: &str,
+    repo: &str,
+    base: &str,
+    branch: &str,
+    pr_url: &str,
+    issue_key: &str,
+) -> String {
+    template
+        .replace("{worktree}", &shell_quote(worktree))
+        .replace("{repo}", &shell_quote(repo))
+        .replace("{base}", &shell_quote(base))
+        .replace("{branch}", &shell_quote(branch))
+        .replace("{pr_url}", &shell_quote(pr_url))
+        .replace("{issue_key}", &shell_quote(issue_key))
+}
+
+fn browser_open_command(url: &str) -> Option<(String, Vec<String>)> {
+    #[cfg(target_os = "macos")]
+    {
+        if binary_in_path("open") {
+            return Some(("open".into(), vec![url.to_string()]));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if binary_in_path("xdg-open") {
+            return Some(("xdg-open".into(), vec![url.to_string()]));
+        }
+    }
+    None
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Interactive `claude --resume` launch for a worker session, plus whether the
+/// headless worker must be paused first so two processes never drive one session.
+#[derive(Debug)]
+pub struct AttachPlan {
+    pub pause_first: bool,
+    pub launch: ExternalViewerLaunch,
+}
+
+pub fn plan_attach(
+    session: &AgentSession,
+    issue_key: &str,
+    claude_binary: &str,
+) -> Result<AttachPlan, String> {
+    let Some(external_id) = session.external_session_id.clone() else {
+        return Err(format!(
+            "{issue_key}: worker has no Claude Code session to attach to yet"
+        ));
+    };
+    let Some(working_dir) = session
+        .worktree_path
+        .clone()
+        .filter(|p| Path::new(p).exists())
+    else {
+        return Err(format!("{issue_key}: worker worktree is not on disk"));
+    };
+    let pause_first = session.status == SessionStatus::Running;
+    let exit_note = matches!(
+        session.status,
+        SessionStatus::Running | SessionStatus::Paused
+    )
+    .then(|| "worker stays Paused, press p to resume it".to_string());
+    Ok(AttachPlan {
+        pause_first,
+        launch: ExternalViewerLaunch {
+            working_dir,
+            program: claude_binary.to_string(),
+            args: vec!["--resume".into(), external_id],
+            label: format!("Claude Code session ({issue_key})"),
+            interactive: true,
+            exit_note,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use kura_core::{AgentBackend, SessionId, SessionRole};
+
+    fn worker(status: SessionStatus, ext: Option<&str>, wt: Option<String>) -> AgentSession {
+        let now = Utc::now();
+        AgentSession {
+            id: SessionId("worker-1".into()),
+            issue_id: IssueId("sub-1".into()),
+            repo_id: RepoId("repo-1".into()),
+            role: SessionRole::SubWorker,
+            status,
+            backend: AgentBackend::ClaudeCode,
+            model: "opus".into(),
+            external_session_id: ext.map(String::from),
+            worktree_path: wt,
+            progress_pct: 40,
+            tokens_used: 0,
+            started_at: now,
+            updated_at: now,
+            logs: vec![],
+        }
+    }
+
+    fn existing_dir() -> Option<String> {
+        Some(std::env::temp_dir().to_string_lossy().to_string())
+    }
+
+    #[test]
+    fn attach_to_running_worker_pauses_then_resumes_session_in_worktree() {
+        let sess = worker(SessionStatus::Running, Some("ext-123"), existing_dir());
+        let plan = plan_attach(&sess, "ENG-2", "/opt/bin/claude").unwrap();
+        assert!(plan.pause_first);
+        assert_eq!(plan.launch.program, "/opt/bin/claude");
+        assert_eq!(plan.launch.args, vec!["--resume", "ext-123"]);
+        assert_eq!(Some(plan.launch.working_dir), existing_dir());
+        assert!(plan.launch.interactive);
+    }
+
+    #[test]
+    fn attach_to_stopped_worker_does_not_pause() {
+        for status in [
+            SessionStatus::Paused,
+            SessionStatus::WaitingHuman,
+            SessionStatus::Completed,
+            SessionStatus::Failed,
+        ] {
+            let sess = worker(status, Some("ext-123"), existing_dir());
+            let plan = plan_attach(&sess, "ENG-2", "claude").unwrap();
+            assert!(!plan.pause_first, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn attach_refuses_without_session_id_or_worktree() {
+        let no_ext = worker(SessionStatus::Running, None, existing_dir());
+        assert!(plan_attach(&no_ext, "ENG-2", "claude").is_err());
+
+        let no_wt = worker(SessionStatus::Running, Some("ext-123"), None);
+        assert!(plan_attach(&no_wt, "ENG-2", "claude").is_err());
+
+        let missing_wt = worker(
+            SessionStatus::Running,
+            Some("ext-123"),
+            Some("/nonexistent/kura/worktree".into()),
+        );
+        assert!(plan_attach(&missing_wt, "ENG-2", "claude").is_err());
     }
 }

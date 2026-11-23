@@ -63,6 +63,9 @@ pub fn build_args(spec: &AgentLaunchSpec, skip_permissions: bool) -> Vec<String>
             args.push("--dangerously-skip-permissions".into());
         }
     }
+    for dir in &spec.add_dirs {
+        args.extend(["--add-dir".into(), dir.clone()]);
+    }
     if let Some(conversation_id) = &spec.resume_session_id {
         args.extend(["--conversation".into(), conversation_id.clone()]);
     }
@@ -385,6 +388,11 @@ mod tests {
             one_shot: false,
             json_schema: None,
             resume_session_id: None,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
         }
     }
 
@@ -454,6 +462,15 @@ mod tests {
                 "--settings",
                 r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#
             ]));
+    }
+
+    #[test]
+    fn add_dirs_are_passed_as_add_dir() {
+        let mut s = spec();
+        s.add_dirs = vec!["/repo/a".into(), "/repo/b".into()];
+        let args = build_args(&s, false);
+        assert!(args.windows(2).any(|w| w == ["--add-dir", "/repo/a"]));
+        assert!(args.windows(2).any(|w| w == ["--add-dir", "/repo/b"]));
     }
 
     #[test]

@@ -16,7 +16,10 @@ kura/
 │  │     ├─ store.rs        # StateStore trait + InMemoryStore
 │  │     ├─ sqlite_store.rs # SQLite (WAL) implementation of StateStore
 │  │     ├─ linear.rs       # Linear GraphQL client & multi-repo routing
+│  │     ├─ linear_status.rs# kura ↔ Linear status mapping & ordered status push (In Progress / In Review / Done)
+│  │     ├─ mcp.rs          # Stdio JSON-RPC 2.0 MCP server bridging Parent tool calls to daemon IPC
 │  │     ├─ worktree.rs     # Isolated git worktree manager
+│  │     ├─ review.rs       # Git diff/commit/merge helpers, GitHub PR (gh) integration & auto-detection
 │  │     ├─ runner.rs       # AgentRunner trait & RunnerEvent stream
 │  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume)
 │  │     ├─ antigravity_runner.rs # Antigravity CLI runner (stream-json, --json-schema, --conversation)
@@ -41,10 +44,16 @@ kura/
   - `SyncLinear`
   - `StartParentIssue { issue_id }`
   - `WakeParent { issue_id, reason }`
+  - `SendParentMessage { issue_id, message }`
   - `TogglePauseSession { session_id }`
   - `ResolveAttention { attention_id, answer }`
-  - `Tick` (run every 250ms inside the daemon to drain Linear sync & Claude runner events)
-- **Core → UI**: `IpcRequest::GetStatus` → `IpcResponse::Status { state: StateSnapshot, is_syncing, pid }`
+  - `CreatePullRequest { issue_id, draft }`
+  - `RequestChanges { issue_id, feedback }`
+  - `ApproveIssue { issue_id }`
+  - `DiscardWorktree { issue_id }`
+  - `Tick` (run every 250ms inside the daemon to drain Linear sync, review jobs & Claude runner events)
+- **Core → Linear status**: after every `dispatch`, kura compares each issue's status with the previous dispatch. A kura-side change to `InProgress`, `InReview`, or `Done` is pushed to Linear in order on one background thread. Before writing, it reads the issue's current Linear state and skips the write if it already maps to the same status. Status changes that come from a Linear sync are never written back.
+- **Core → UI**: `IpcRequest::GetStatus` → `IpcResponse::Status { state: StateSnapshot, is_syncing, pid }`, and `IpcRequest::GetIssueDiff { issue_id }` → `IpcResponse::IssueDiff(IssueDiff)` (fetched on demand for the TUI Diff tab)
 
 In live mode, `kura` spawns `kura daemon run` in a detached POSIX session (`setsid`) with stdio redirected to `~/.local/share/kura/daemon.log`. Closing the TUI (`q`) or closing the terminal window only disconnects the UI client while the daemon and all Claude Code child processes keep running. Future UIs (Web UI, CLI scripts) can connect to the same `kura.sock` simultaneously.
 
@@ -62,6 +71,8 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent
    - Operator manually wakes the parent (`w`)
+   - A GitHub Pull Request is requested (`P` or `pr_creation = "auto_draft" | "auto"`), where a one-shot parent run (`PR_DRAFT_SCHEMA`) inspects the worktree commits, git diff, PR template, repo guidelines, and recent commit style to author the PR title & body in English following the repository's conventions before `kura-core` pushes and calls `gh pr create`
+   - Operator sends a message to the parent (`c` in TUI or `kura message <KEY> <MSG>`)
 3. On wake, `ClaudeCodeRunner` executes:
    ```bash
    claude -p "<compact handoff prompt>" \
@@ -69,14 +80,26 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
      --verbose \
      --model <parent_model> \
      --restricted \
+     --tools "Read,Grep,Glob" \
+     --mcp-config '{"mcpServers":{"kura":{"command":"<kura>","args":["mcp","--parent-issue","<id>","--socket","<kura.sock>"]}}}' \
+     --strict-mcp-config \
+     --allowedTools "Read,Grep,Glob,mcp__kura__*" \
+     --permission-prompts none \
+     --add-dir <other_repos_and_worktrees> \
      --json-schema '<PARENT_DECISION_SCHEMA>'
    ```
+   This gives the parent read-only codebase visibility (`Read`, `Grep`, `Glob`) across configured repositories and active worktrees, plus scoped `mcp__kura__*` tools (bridged over `kura.sock` via `IpcRequest::McpCall`) to:
+   - Inspect context, worker logs, and git diffs (`kura_get_context`, `kura_get_worker_logs`, `kura_get_issue_diff`)
+   - Control child workers (`kura_dispatch_worker`, `kura_message_worker`, `kura_pause_worker`, `kura_resume_worker`, `kura_request_changes`, `kura_discard_worktree`, `kura_create_pr`, `kura_approve_issue`)
+   - Read and edit this Linear parent issue and its sub-issues (`kura_linear_get_issue`, `kura_linear_create_sub_issue`, `kura_linear_update_issue`, `kura_linear_add_comment`)
+   All MCP operations are strictly scoped inside `KuraEngine` to the bound `parent_issue_id` and its direct sub-issues.
 4. The parent returns a validated JSON object (`ParentDecisionOutput`):
    - `summary`: Updated concise handoff summary
    - `plan`: Ordered checklist of steps
    - `decisions_to_record`: Durable decisions appended to `ParentContext.decisions`
-   - `dispatch_sub_keys`: Ready Sub Issue keys to launch now (capped by `max_concurrent_workers`)
+   - `dispatch_sub_keys`: Ready Sub Issue keys to launch now (capped by `max_concurrent_workers`). A parent with no Sub Issues dispatches its own key; its worker's clean exit marks the parent `Completed` without another wake, and `all_done` is ignored until that worker has finished
    - `all_done`: Whether all Sub Issues are complete
+   - `reply`: Optional direct reply to an operator message (stored in `ParentContext.messages`)
    - `attention_request`: Optional human decision request
 5. `KuraEngine` applies the decision, persists `ParentContext` to SQLite, spawns any requested Sub Workers, and transitions the parent back to `ParentState::Sleeping`.
 
@@ -125,6 +148,7 @@ antigravity -p "<kura instructions>\n\n<prompt>" \
 
 - Antigravity has no `--append-system-prompt`, so kura's instructions are prepended to the prompt.
 - Antigravity has no `--restricted`; parent runs pass `--settings` deny rules for file writes and shell commands instead. Only `write_file`, `edit_file`, and `run_command` were verified blocked; MCP, browser, subagent, and scheduling tools are not covered.
+- `add_dirs` maps to `--add-dir`. The Claude-specific launch fields (`mcp_config_json`, `builtin_tools`, `allowed_tools`, `permission_prompts`) are ignored, so Antigravity parents do not get kura's MCP tools.
 - `conversation_id` (from `init` / `result`) becomes `external_session_id`; `step_update` text deltas and tool steps become `LogEntry` items; `result.response`, `result.structured_output`, and `result.usage.total_tokens` feed the same `RunnerEvent`s as Claude Code.
 - Headless mode cannot prompt for permissions: a denied tool still exits 0 with `status: SUCCESS`. kura logs `denied_actions` as a warning and treats a run with denied actions and an empty response as failed.
 
@@ -137,6 +161,7 @@ antigravity -p "<kura instructions>\n\n<prompt>" \
 - `repositories` — Configured local repositories synced from `config.toml`
 - `issues` — Cached Linear Parent & Sub Issues, repo routing, local status, branch/PR links
 - `parent_contexts` — Stateless parent handoff memos (`summary`, `plan_json`, `decisions_json`, wake count, cumulative tokens)
+- `parent_messages` — Operator ↔ Parent Orchestrator message history and delivery status
 - `sessions` — Parent & Worker sessions including `external_session_id`, `worktree_path`, tokens, and `logs_json`
 - `attention_requests` — Pending and resolved human decisions/approvals
 - `system_events` — Orchestrator activity log

@@ -10,6 +10,7 @@
 
 - **Linear as the Single Entry Point**
   Agent sessions are only spawned from Linear Parent Issues and their Sub Issues—no untracked ad-hoc sessions.
+  A Parent Issue without Sub Issues is implemented directly: the parent dispatches its own key and a single worker runs on it.
 - **Rate-Limit-Safe Parent Orchestrator (Stateless & One-Shot)**
   A parent agent never sits idle burning tokens. `kura-core` watches events in Rust (0 tokens/sec) and wakes the parent agent on demand (`claude -p --restricted --json-schema`) with only a structured handoff memo (`ParentContext`). The parent decides which Sub Issues to dispatch, updates its memo, and immediately sleeps.
 - **Isolated Sub-Issue Workers**
@@ -26,6 +27,7 @@
 - Rust toolchain (Edition 2024)
 - SQLite 3 (`libsqlite3` headers/library)
 - `git`
+- [`git-waku`](https://github.com/Sixeight/waku) available in `PATH` (used to create worktrees, so `waku.*` link/copy/hook settings apply)
 - `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`)
 - A Linear Personal API Key (for live mode)
 
@@ -64,7 +66,8 @@ kura [OPTIONS] [COMMAND]
 Commands:
   init      Generate a starter ~/.config/kura/config.toml (--force to overwrite)
   doctor    Diagnose Linear connectivity, team keys, labels, and matching issues
-  daemon    Manage the background daemon (start | stop | status | run)
+  daemon    Manage the background daemon (start | stop | restart | status | run)
+  message   Send a message to a Parent Issue's management agent (alias: msg)
 
 Options:
   -c, --config <PATH>   Path to config.toml [env: KURA_CONFIG]
@@ -77,7 +80,7 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 
 - Pressing `q` in the TUI **only detaches the UI**—Linear sync, parent wakeups, and Claude Code workers continue running in the background.
 - When an agent needs human judgment while the TUI is closed, the daemon sends an OS desktop notification via `notify-send` (best-effort) and queues the request in SQLite.
-- Re-run `kura` anytime to reattach, `kura daemon status` to inspect running workers, or `kura daemon stop` to gracefully stop the daemon and its child workers.
+- Re-run `kura` anytime to reattach, `kura daemon status` to inspect running workers, `kura daemon restart` (with `--force` if agents are active, automatically resuming interrupted workers via `--resume`), or `kura daemon stop` to gracefully stop the daemon and its child workers.
 
 ---
 
@@ -106,6 +109,18 @@ max_concurrent_workers = 3
 db_path = "~/.local/share/kura/kura.db"
 worktree_root = "~/.local/share/kura/worktrees"
 
+[review]
+# "auto" (GitHub PR if origin is GitHub & gh is authenticated, else local) | "github_pr" | "local"
+mode = "auto"
+# "manual" (default, press P in TUI) | "auto_draft" | "auto"
+pr_creation = "manual"
+# Local approve strategy: "merge" | "squash" | "ff_only"
+local_merge_strategy = "merge"
+cleanup_worktree_on_approve = true
+# Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
+# viewer_command = "rui --local"       # or "lazygit", etc.
+# pr_viewer_command = "rui {pr_url}"
+
 [[repos]]
 id = "api"
 name = "api-server"
@@ -113,6 +128,7 @@ path = "~/src/acme/api-server"
 default_branch = "main"
 linear_team = "CORE"
 linear_label = "repo:api"
+# review_mode = "auto"
 
 [[repos]]
 id = "web"
@@ -163,9 +179,20 @@ Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`
 | Key | Default | Description |
 |---|---|---|
 | `db_path` | `"~/.local/share/kura/kura.db"` | SQLite (WAL mode) database path. Supports `~/` expansion. |
-| `worktree_root` | `"~/.local/share/kura/worktrees"` | Root directory for per-Sub-Issue git worktrees (`<worktree_root>/<repo>/<issue-key>`). |
+| `worktree_root` | `"~/.local/share/kura/worktrees"` | Root directory for per-Sub-Issue git worktrees created with `git waku create` (`<worktree_root>/<repo>/kura-<issue-key>`). |
 | `socket_path` | `"~/.local/share/kura/kura.sock"` | Unix Domain Socket path for daemon ↔ UI IPC. |
 | `daemon_log_path` | `"~/.local/share/kura/daemon.log"` | Stdout/stderr log file for the detached background daemon. |
+
+### `[review]`
+
+| Key | Default | Description |
+|---|---|---|
+| `mode` | `"auto"` | Review mode: `"auto"` (GitHub PR when origin is GitHub & `gh` is authenticated, else local), `"github_pr"`, or `"local"`. |
+| `pr_creation` | `"manual"` | Per-Sub-Issue PR creation timing (drafted by the Parent Agent in English following repository conventions & PR templates): `"manual"` (press `P` in TUI), `"auto_draft"`, or `"auto"`. |
+| `local_merge_strategy` | `"merge"` | Merge strategy when approving locally: `"merge"`, `"squash"`, or `"ff_only"`. |
+| `cleanup_worktree_on_approve` | `true` | Remove the Sub Issue's worktree and branch after approving/merging. |
+| `viewer_command` | *(unset)* | Optional external command for local review (default: `git diff {base}...HEAD \| $PAGER`; e.g. `"rui --local"`, `"lazygit"`). Supports `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`. |
+| `pr_viewer_command` | *(unset)* | Optional external command for GitHub PR review (default: `gh pr view --web {pr_url}`; e.g. `"rui {pr_url}"`). |
 
 ### `[[repos]]`
 
@@ -191,9 +218,9 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 
 `kura` provides three switchable views over the same live state:
 
-1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`).
+1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`, `Diff`).
 2. **Inbox (`2`)** — Prioritized human attention cards (`Blocker`, `Approval`, `Decision`), active sessions table, and orchestrator event log.
-3. **Board (`3`)** — 4-column status board (`Needs Human`, `Running`, `Queued`, `Done / Review`) with card navigation.
+3. **Board (`3`)** — 4-column status board (`Needs Human`, `Queued`, `Running`, `Done / Review`) with card navigation.
 
 ### Keybindings
 
@@ -207,13 +234,20 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `{` / `}` | Jump to previous / next Parent Issue group (Tree) |
 | `Space` | Fold / unfold selected Parent Issue group (Tree) |
 | `h` / `l` (`←` / `→`) | Switch detail tab (Tree) / move column (Board) |
-| `o` / `L` / `m` | Jump directly to Overview / Logs / Parent Memo tab (Tree) |
+| `o` / `L` / `m` / `d` | Jump directly to Overview / Logs / Parent Memo / Diff tab (Tree) |
+| `J` / `K` | Scroll Diff tab down / up |
+| `v` | Open external review viewer (`viewer_command` / `pr_viewer_command`, or default `git diff` / `gh pr view --web`) |
+| `P` | Create GitHub PR for selected Sub Issue (Draft or Ready) |
+| `C` | Request changes on selected Sub Issue (resumes worker via `claude --resume`) |
+| `A` | Approve & merge selected Sub Issue (GitHub PR or local branch) + cleanup worktree |
 | `r` | Cycle repository filter (`All Repos` → individual repos) |
 | `R` | Trigger immediate Linear sync |
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
 | `s` | Start orchestration for the selected Linear Parent Issue |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
+| `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
+| `t` | Attach to the selected worker's Claude Code session (`claude --resume` in its worktree). A running worker is paused first; press `p` after exiting to hand it back |
 | `?` | Toggle help overlay |
 | `q` / `Ctrl+c` | Quit |
 
