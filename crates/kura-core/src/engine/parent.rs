@@ -146,6 +146,7 @@ impl KuraEngine {
                     message: format!("Dispatched from decomposed parent {key}"),
                 }],
                 final_report: None,
+                progress: SessionProgress::default(),
             });
             self.wake_parent_with_mode(
                 issue_id,
@@ -622,6 +623,7 @@ impl KuraEngine {
                 message: log_message,
             }],
             final_report: None,
+            progress: SessionProgress::default(),
         });
 
         Ok(())

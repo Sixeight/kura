@@ -161,6 +161,9 @@ impl SqliteStore {
         if !session_cols.iter().any(|c| c == "effort") {
             conn.execute("ALTER TABLE sessions ADD COLUMN effort TEXT", [])?;
         }
+        if !session_cols.iter().any(|c| c == "progress_json") {
+            conn.execute("ALTER TABLE sessions ADD COLUMN progress_json TEXT", [])?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -356,53 +359,68 @@ impl StateStore for SqliteStore {
             let mut stmt = conn.prepare(
                 "SELECT id, issue_id, repo_id, role_json, status_json, backend_json,
                         model, effort, external_session_id, worktree_path, progress_pct,
-                        tokens_used, token_usage_json, started_at, updated_at, logs_json, final_report
+                        tokens_used, token_usage_json, started_at, updated_at, logs_json, final_report,
+                        progress_json
                  FROM sessions ORDER BY sort_order ASC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, u8>(10)?,
-                    row.get::<_, u64>(11)?,
-                    row.get::<_, Option<String>>(12)?,
-                    row.get::<_, String>(13)?,
-                    row.get::<_, String>(14)?,
-                    row.get::<_, String>(15)?,
-                    row.get::<_, Option<String>>(16)?,
+                    (
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                    ),
+                    (
+                        row.get::<_, u8>(10)?,
+                        row.get::<_, u64>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, String>(13)?,
+                        row.get::<_, String>(14)?,
+                        row.get::<_, String>(15)?,
+                        row.get::<_, Option<String>>(16)?,
+                        row.get::<_, Option<String>>(17)?,
+                    ),
                 ))
             })?;
             for r in rows {
                 let (
-                    id,
-                    issue_id,
-                    repo_id,
-                    role_json,
-                    status_json,
-                    backend_json,
-                    model,
-                    effort,
-                    external_session_id,
-                    worktree_path,
-                    progress_pct,
-                    tokens_used,
-                    token_usage_json,
-                    started_at,
-                    updated_at,
-                    logs_json,
-                    final_report,
+                    (
+                        id,
+                        issue_id,
+                        repo_id,
+                        role_json,
+                        status_json,
+                        backend_json,
+                        model,
+                        effort,
+                        external_session_id,
+                        worktree_path,
+                    ),
+                    (
+                        progress_pct,
+                        tokens_used,
+                        token_usage_json,
+                        started_at,
+                        updated_at,
+                        logs_json,
+                        final_report,
+                        progress_json,
+                    ),
                 ) = r?;
                 let token_usage = match token_usage_json {
                     Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
                     None => TokenUsage::default(),
+                };
+                let progress = match progress_json {
+                    Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                    None => SessionProgress::default(),
                 };
                 sessions.push(AgentSession {
                     id: SessionId(id),
@@ -422,6 +440,7 @@ impl StateStore for SqliteStore {
                     updated_at: parse_ts(&updated_at)?,
                     logs: serde_json::from_str(&logs_json)?,
                     final_report,
+                    progress,
                 });
             }
         }
@@ -616,8 +635,9 @@ impl StateStore for SqliteStore {
                 "INSERT INTO sessions (
                     id, issue_id, repo_id, role_json, status_json, backend_json,
                     model, effort, external_session_id, worktree_path, progress_pct,
-                    tokens_used, token_usage_json, started_at, updated_at, logs_json, sort_order, final_report
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    tokens_used, token_usage_json, started_at, updated_at, logs_json, sort_order,
+                    final_report, progress_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             )?;
             for (idx, sess) in state.sessions.iter().enumerate() {
                 let token_usage_json = if sess.token_usage.is_zero() {
@@ -625,6 +645,7 @@ impl StateStore for SqliteStore {
                 } else {
                     Some(serde_json::to_string(&sess.token_usage)?)
                 };
+                let progress_json = serde_json::to_string(&sess.progress)?;
                 stmt.execute(params![
                     sess.id.0,
                     sess.issue_id.0,
@@ -644,6 +665,7 @@ impl StateStore for SqliteStore {
                     serde_json::to_string(&sess.logs)?,
                     idx as i64,
                     sess.final_report,
+                    progress_json,
                 ])?;
             }
         }

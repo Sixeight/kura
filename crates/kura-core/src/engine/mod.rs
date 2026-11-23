@@ -98,6 +98,10 @@ enum ReviewJobResult {
         branch_name: Option<String>,
         result: Result<(), String>,
     },
+    LiveWorktreeSummary {
+        issue_id: IssueId,
+        summary: ReviewSummary,
+    },
 }
 
 struct PendingPrDraft {

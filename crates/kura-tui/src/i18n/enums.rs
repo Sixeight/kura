@@ -14,6 +14,7 @@ impl Text {
             ViewMode::Board => self.pick("Board", "ボード"),
             ViewMode::Usage => self.pick("Usage", "使用量"),
             ViewMode::Settings => self.pick("Settings", "設定"),
+            ViewMode::Monitor => self.pick("Monitor", "進捗"),
         }
     }
 

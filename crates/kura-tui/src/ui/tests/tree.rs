@@ -572,7 +572,7 @@ fn overview_latest_message_and_parent_memo_render_markdown_with_line_breaks() {
 }
 
 #[test]
-fn tree_live_activity_strip_and_overview_prioritize_running_progress() {
+fn overview_shows_phase_stepper_intent_checklist_and_milestones_without_live_log_strip() {
     let mut app = App::new(KuraEngine::with_demo_data());
     app.set_view(ViewMode::Tree);
     let running_id = app
@@ -585,17 +585,29 @@ fn tree_live_activity_strip_and_overview_prioritize_running_progress() {
     let running_key = app.state().issue_by_id(&running_id).unwrap().key.clone();
     app.select_issue_in_tree(&running_id);
 
-    let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(150, 44)).unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
     let text = screen_text(&terminal);
 
     assert!(
-        text.contains("Live ("),
-        "Tree view should render Live activity strip when workers are running:\n{text}"
+        !text.contains("Live ("),
+        "Raw-log Live strip should no longer appear in Tree view:\n{text}"
     );
     assert!(
-        text.contains("Now       ▸"),
-        "Overview should highlight current activity for a running worker:\n{text}"
+        text.contains("Explore") && text.contains("Implement") && text.contains("Test"),
+        "Overview should render 4-stage phase stepper:\n{text}"
+    );
+    assert!(
+        text.contains("Focus     ▸"),
+        "Overview should highlight human-readable focus summary:\n{text}"
+    );
+    assert!(
+        text.contains("Checklist ("),
+        "Overview should render structured Todo checklist:\n{text}"
+    );
+    assert!(
+        text.contains("Milestones"),
+        "Overview should render milestone trail:\n{text}"
     );
     let worker_pos = text.find("Worker Session").expect("Worker Session heading");
     let desc_pos = text.find("Description").expect("Description heading");
@@ -604,6 +616,38 @@ fn tree_live_activity_strip_and_overview_prioritize_running_progress() {
         "Active Worker Session should appear above Description"
     );
     assert!(text.contains(&running_key));
+}
+
+#[test]
+fn monitor_view_renders_parallel_workers_dashboard_and_jumps_to_tree() {
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.set_view(ViewMode::Monitor);
+
+    let mut terminal = Terminal::new(TestBackend::new(150, 38)).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let text = screen_text(&terminal);
+
+    assert!(
+        text.contains("Parallel Workers ("),
+        "Monitor view should render Parallel Workers header:\n{text}"
+    );
+    assert!(
+        text.contains("Milestones"),
+        "Monitor view should render Milestones timeline:\n{text}"
+    );
+    assert!(
+        text.contains("Explore") && text.contains("Implement"),
+        "Monitor cards should show phase stepper:\n{text}"
+    );
+    assert!(
+        text.contains("CORE-103") && text.contains("CORE-122"),
+        "Monitor cards should show running parallel workers:\n{text}"
+    );
+
+    let expected_issue = app.monitor_sessions()[0].issue_id.clone();
+    app.open_selected_monitor_issue();
+    assert_eq!(app.view, ViewMode::Tree);
+    assert_eq!(app.selected_issue_id(), Some(expected_issue));
 }
 
 #[test]

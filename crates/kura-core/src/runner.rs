@@ -1,4 +1,4 @@
-use crate::model::{IssueId, LogLevel, RepoId, SessionId, SessionRole, TokenUsage};
+use crate::model::{IssueId, LogLevel, RepoId, SessionId, SessionRole, TodoItem, TokenUsage};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +67,14 @@ pub enum RunnerEvent {
     Progress {
         session_id: SessionId,
         progress_pct: u8,
+    },
+    TodoUpdated {
+        session_id: SessionId,
+        todos: Vec<TodoItem>,
+    },
+    Summary {
+        session_id: SessionId,
+        text: String,
     },
     Tokens {
         session_id: SessionId,

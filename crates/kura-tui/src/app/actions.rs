@@ -519,7 +519,11 @@ impl App {
                 Some(InboxItem::Attention(att_id)) => Some(att_id),
                 _ => None,
             },
-            ViewMode::Tree | ViewMode::Board | ViewMode::Usage | ViewMode::Settings => {
+            ViewMode::Tree
+            | ViewMode::Board
+            | ViewMode::Usage
+            | ViewMode::Monitor
+            | ViewMode::Settings => {
                 if let Some(issue_id) = self.selected_issue_id() {
                     self.state()
                         .pending_attention_for_issue(&issue_id)
@@ -570,7 +574,7 @@ impl App {
                 Some(InboxItem::Attention(att_id)) => Some(att_id),
                 _ => None,
             },
-            ViewMode::Tree | ViewMode::Board | ViewMode::Usage => {
+            ViewMode::Tree | ViewMode::Board | ViewMode::Usage | ViewMode::Monitor => {
                 self.selected_issue_id().and_then(|issue_id| {
                     self.state()
                         .pending_attention_for_issue(&issue_id)

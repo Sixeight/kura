@@ -12,7 +12,8 @@ pub enum MouseTarget {
     DetailTab(DetailTab),
     TreeList,
     TreeRow(usize),
-    LiveActivityRow(usize),
+    MonitorList,
+    MonitorCard(usize),
     DetailPane,
     InboxList,
     InboxCard(usize),
@@ -28,6 +29,7 @@ impl MouseTarget {
         !matches!(
             self,
             Self::TreeList
+                | Self::MonitorList
                 | Self::DetailPane
                 | Self::InboxList
                 | Self::BoardColumn(_)
@@ -39,6 +41,7 @@ impl MouseTarget {
         matches!(
             self,
             Self::TreeList
+                | Self::MonitorList
                 | Self::DetailPane
                 | Self::InboxList
                 | Self::BoardColumn(_)
@@ -154,9 +157,11 @@ impl App {
                     self.tree_idx = idx;
                 }
             }
-            MouseTarget::LiveActivityRow(idx) => {
-                if let Some(issue_id) = self.active_live_issue_ids().get(idx).cloned() {
-                    self.select_issue_in_tree(&issue_id);
+            MouseTarget::MonitorCard(idx) => {
+                if self.monitor_idx == idx {
+                    self.open_selected_monitor_issue();
+                } else {
+                    self.monitor_idx = idx;
                 }
             }
             MouseTarget::InboxCard(idx) => self.inbox_idx = idx,
@@ -174,6 +179,7 @@ impl App {
                 self.settings.clamp();
             }
             MouseTarget::TreeList
+            | MouseTarget::MonitorList
             | MouseTarget::DetailPane
             | MouseTarget::InboxList
             | MouseTarget::BoardColumn(_)
@@ -202,7 +208,9 @@ impl App {
                 self.settings.focus_fields();
                 self.move_selection(down);
             }
-            MouseTarget::TreeList | MouseTarget::InboxList => self.move_selection(down),
+            MouseTarget::TreeList | MouseTarget::MonitorList | MouseTarget::InboxList => {
+                self.move_selection(down)
+            }
             _ => {}
         }
     }

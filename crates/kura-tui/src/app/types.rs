@@ -7,6 +7,7 @@ pub enum ViewMode {
     Board,
     Usage,
     Settings,
+    Monitor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

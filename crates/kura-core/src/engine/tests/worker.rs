@@ -599,6 +599,7 @@ fn shutdown_and_resume_worker_uses_claude_resume_and_handles_missing_external_id
                     updated_at: now,
                     logs: vec![],
                     final_report: None,
+                    progress: SessionProgress::default(),
                 },
                 AgentSession {
                     id: s2_id.clone(),
@@ -618,6 +619,7 @@ fn shutdown_and_resume_worker_uses_claude_resume_and_handles_missing_external_id
                     updated_at: now,
                     logs: vec![],
                     final_report: None,
+                    progress: SessionProgress::default(),
                 },
             ],
             ..Default::default()
@@ -789,6 +791,7 @@ fn pausing_running_worker_ignores_exit_of_killed_process() {
         updated_at: now,
         logs: vec![],
         final_report: None,
+        progress: SessionProgress::default(),
     });
 
     engine
@@ -1124,6 +1127,7 @@ fn dismiss_attention_clears_worker_attention_without_launching_worker() {
         updated_at: now,
         logs: vec![],
         final_report: None,
+        progress: SessionProgress::default(),
     });
     initial.attentions.push(AttentionRequest {
         id: AttentionId("att-dismiss-1".into()),
