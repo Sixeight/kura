@@ -518,7 +518,8 @@ fn map_linear_state(state_type: &str) -> IssueStatus {
         "backlog" | "triage" => IssueStatus::Backlog,
         "unstarted" => IssueStatus::Ready,
         "started" => IssueStatus::InProgress,
-        "completed" => IssueStatus::Done,
+        // Canceled sub-issues are not work to run, so treat them as finished.
+        "completed" | "canceled" => IssueStatus::Done,
         _ => IssueStatus::Ready,
     }
 }
@@ -526,6 +527,13 @@ fn map_linear_state(state_type: &str) -> IssueStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canceled_linear_state_is_not_runnable() {
+        assert_eq!(map_linear_state("canceled"), IssueStatus::Done);
+        assert_eq!(map_linear_state("backlog"), IssueStatus::Backlog);
+        assert_eq!(map_linear_state("unstarted"), IssueStatus::Ready);
+    }
 
     #[test]
     fn routes_cross_repo_sub_issues_by_label_and_team() {

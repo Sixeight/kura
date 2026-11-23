@@ -688,8 +688,13 @@ impl KuraEngine {
 
     fn merge_synced_issues(&mut self, fetched: Vec<Issue>) {
         let count = fetched.len();
+        let mut moved_to_todo = Vec::new();
         for mut incoming in fetched {
             if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == incoming.id) {
+                if existing.status == IssueStatus::Backlog && incoming.status == IssueStatus::Ready
+                {
+                    moved_to_todo.push(incoming.id.clone());
+                }
                 existing.key = incoming.key;
                 existing.title = incoming.title;
                 existing.description = incoming.description;
@@ -728,6 +733,9 @@ impl KuraEngine {
                 }
             }
         }
+        for issue_id in moved_to_todo {
+            self.start_issue_moved_to_todo(&issue_id);
+        }
         let filter_hint = match &self.mode {
             EngineMode::Live { config, .. } if count == 0 => {
                 let teams: Vec<_> = config
@@ -745,6 +753,42 @@ impl KuraEngine {
             None,
             format!("Linear sync complete ({count} issues){filter_hint}"),
         );
+    }
+
+    /// Linear で Backlog → Todo に移された issue の実装を始める。
+    /// 親は未着手 (Idle) なら起動し、sub は既に動いている親を起こして dispatch を判断させる。
+    fn start_issue_moved_to_todo(&mut self, issue_id: &IssueId) {
+        let Some(issue) = self.state.issue_by_id(issue_id) else {
+            return;
+        };
+        let key = issue.key.clone();
+        let repo_id = issue.repo_id.clone();
+        let parent_id = issue.parent_id().cloned();
+        let target = parent_id.clone().unwrap_or_else(|| issue_id.clone());
+        let parent_state = self.state.parent_context(&target).map(|c| c.state);
+
+        let result = match parent_id {
+            None if matches!(parent_state, None | Some(ParentState::Idle)) => {
+                self.start_parent_issue(issue_id)
+            }
+            Some(_) if matches!(parent_state, Some(ParentState::Sleeping)) => {
+                self.wake_parent(&target, format!("Sub-issue {key} moved to Todo in Linear"))
+            }
+            _ => return,
+        };
+        if let Err(e) = result {
+            if parent_id.is_none()
+                && let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                && i.status == IssueStatus::InProgress
+            {
+                i.status = IssueStatus::Ready;
+            }
+            self.push_event(
+                Some(repo_id),
+                Some(key),
+                format!("Failed to auto-start after Linear moved it to Todo: {e:#}"),
+            );
+        }
     }
 
     fn start_parent_issue(&mut self, issue_id: &IssueId) -> Result<()> {
@@ -1308,9 +1352,9 @@ impl KuraEngine {
         }
         out.push_str(
             "\nReturn JSON matching the schema: update summary/plan, record any durable \
-             instructions in `decisions_to_record`, list any dispatchable (Ready, Backlog, or \
+             instructions in `decisions_to_record`, list any dispatchable (Ready, or \
              InProgress without an active worker) sub-issue keys to dispatch now in \
-             `dispatch_sub_keys`, set `all_done` if all sub-issues are completed, write a direct \
+             `dispatch_sub_keys` (Backlog sub-issues are not run until moved to Todo in Linear), set `all_done` if all sub-issues are completed, write a direct \
              concise response in `reply` whenever there is a New Operator Message (or null \
              otherwise), and set `attention_request` only if a human decision is needed.",
         );
@@ -2910,7 +2954,7 @@ impl KuraEngine {
                 continue;
             };
 
-            let dispatchable = matches!(sub_status, IssueStatus::Ready | IssueStatus::Backlog)
+            let dispatchable = sub_status == IssueStatus::Ready
                 || (sub_status == IssueStatus::InProgress && !self.has_active_worker(&sid));
 
             if !dispatchable {
@@ -5334,5 +5378,294 @@ linear_team = "CORE"
         assert_eq!(engine.state().repos[0].id, RepoId("repo-3".into()));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    mod linear_status_sync {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct RecordingRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+            parent_output: Arc<Mutex<Option<serde_json::Value>>>,
+        }
+        impl AgentRunner for RecordingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                if spec.one_shot
+                    && let Some(out) = self.parent_output.lock().unwrap().clone()
+                {
+                    self.events.lock().unwrap().push(RunnerEvent::Finished {
+                        session_id: spec.session_id.clone(),
+                        success: true,
+                        final_text: String::new(),
+                        structured_output: Some(out),
+                        error: None,
+                    });
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        const PARENT: &str = "lin-parent";
+        const SUB: &str = "lin-sub";
+
+        fn issue(id: &str, key: &str, kind: IssueKind, status: IssueStatus) -> Issue {
+            Issue {
+                id: IssueId(id.into()),
+                key: key.into(),
+                title: key.into(),
+                description: String::new(),
+                repo_id: RepoId("repo-1".into()),
+                kind,
+                status,
+                linear_url: format!("https://linear.app/test/{key}"),
+                branch_name: None,
+                pr_url: None,
+                review_summary: None,
+            }
+        }
+
+        fn parent(status: IssueStatus) -> Issue {
+            issue(PARENT, "ENG-1", IssueKind::Parent, status)
+        }
+
+        fn sub(status: IssueStatus) -> Issue {
+            issue(
+                SUB,
+                "ENG-2",
+                IssueKind::Sub {
+                    parent_id: IssueId(PARENT.into()),
+                },
+                status,
+            )
+        }
+
+        fn setup(
+            issues: Vec<Issue>,
+            parent_state: Option<ParentState>,
+        ) -> (KuraEngine, RecordingRunner) {
+            let cfg = KuraConfig {
+                linear: crate::config::LinearConfig {
+                    api_key: None,
+                    api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                    label: None,
+                    sync_interval_secs: 0,
+                },
+                claude: Default::default(),
+                review: Default::default(),
+                storage: Default::default(),
+                repos: vec![crate::config::RepoConfig {
+                    id: "repo-1".into(),
+                    name: "demo-repo".into(),
+                    path: "/nonexistent/kura-test-repo".into(),
+                    default_branch: "HEAD".into(),
+                    linear_team: "ENG".into(),
+                    linear_label: None,
+                    review_mode: None,
+                }],
+            };
+            let parent_contexts = parent_state
+                .map(|state| {
+                    vec![ParentContext {
+                        issue_id: IssueId(PARENT.into()),
+                        state,
+                        summary: String::new(),
+                        plan: vec![],
+                        decisions: vec![],
+                        messages: vec![],
+                        wake_count: 0,
+                        total_tokens: 0,
+                        last_woke_reason: None,
+                        last_woke_at: None,
+                        awake_ticks_remaining: 0,
+                    }]
+                })
+                .unwrap_or_default();
+            let mut store = SqliteStore::open_in_memory().unwrap();
+            store
+                .save(&StateSnapshot {
+                    repos: cfg.repositories(),
+                    issues,
+                    parent_contexts,
+                    ..Default::default()
+                })
+                .unwrap();
+            let runner = RecordingRunner::default();
+            let engine =
+                KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner.clone()))
+                    .unwrap();
+            (engine, runner)
+        }
+
+        fn parent_launches(runner: &RecordingRunner) -> usize {
+            runner
+                .launched
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.role == SessionRole::ParentOrchestrator)
+                .count()
+        }
+
+        fn status_of(engine: &KuraEngine, id: &str) -> IssueStatus {
+            engine
+                .state()
+                .issue_by_id(&IssueId(id.into()))
+                .unwrap()
+                .status
+        }
+
+        #[test]
+        fn parent_moved_from_backlog_to_todo_starts_automatically() {
+            let (mut engine, runner) =
+                setup(vec![parent(IssueStatus::Backlog)], Some(ParentState::Idle));
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::Ready)]);
+
+            assert_eq!(parent_launches(&runner), 1);
+            assert_eq!(status_of(&engine, PARENT), IssueStatus::InProgress);
+        }
+
+        #[test]
+        fn parent_staying_in_backlog_does_not_start() {
+            let (mut engine, runner) =
+                setup(vec![parent(IssueStatus::Backlog)], Some(ParentState::Idle));
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::Backlog)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+            assert_eq!(status_of(&engine, PARENT), IssueStatus::Backlog);
+        }
+
+        #[test]
+        fn parent_first_seen_in_todo_does_not_start() {
+            let (mut engine, runner) = setup(vec![], None);
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::Ready)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+            assert_eq!(status_of(&engine, PARENT), IssueStatus::Ready);
+        }
+
+        #[test]
+        fn parent_already_in_todo_does_not_start_again() {
+            let (mut engine, runner) =
+                setup(vec![parent(IssueStatus::Ready)], Some(ParentState::Idle));
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::Ready)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+        }
+
+        #[test]
+        fn locally_done_parent_with_linear_todo_does_not_restart() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::Done)],
+                Some(ParentState::Completed),
+            );
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::Ready)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+        }
+
+        #[test]
+        fn already_orchestrating_parent_is_not_started_again() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::Backlog)],
+                Some(ParentState::Sleeping),
+            );
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::Ready)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+        }
+
+        #[test]
+        fn running_parent_keeps_local_status() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::InProgress)],
+                Some(ParentState::Sleeping),
+            );
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::Backlog)]);
+            engine.merge_synced_issues(vec![parent(IssueStatus::Ready)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+            assert_eq!(status_of(&engine, PARENT), IssueStatus::InProgress);
+        }
+
+        #[test]
+        fn backlog_sub_issue_is_not_dispatched() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::Ready), sub(IssueStatus::Backlog)],
+                Some(ParentState::Idle),
+            );
+            *runner.parent_output.lock().unwrap() = Some(serde_json::json!({
+                "summary": "s",
+                "plan": [],
+                "decisions_to_record": [],
+                "dispatch_sub_keys": ["ENG-2"],
+                "all_done": false,
+                "attention_request": null
+            }));
+
+            engine
+                .dispatch(Command::StartParentIssue {
+                    issue_id: IssueId(PARENT.into()),
+                })
+                .unwrap();
+            engine.dispatch(Command::Tick).unwrap();
+
+            assert!(
+                !runner
+                    .launched
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.role == SessionRole::SubWorker)
+            );
+            assert_eq!(status_of(&engine, SUB), IssueStatus::Backlog);
+        }
+
+        #[test]
+        fn sub_moved_from_backlog_to_todo_wakes_sleeping_parent() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::InProgress), sub(IssueStatus::Backlog)],
+                Some(ParentState::Sleeping),
+            );
+
+            engine.merge_synced_issues(vec![
+                parent(IssueStatus::InProgress),
+                sub(IssueStatus::Ready),
+            ]);
+
+            assert_eq!(parent_launches(&runner), 1);
+            assert_eq!(status_of(&engine, SUB), IssueStatus::Ready);
+        }
+
+        #[test]
+        fn sub_moved_to_todo_does_not_wake_idle_parent() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::Backlog), sub(IssueStatus::Backlog)],
+                Some(ParentState::Idle),
+            );
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::Backlog), sub(IssueStatus::Ready)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+        }
     }
 }
