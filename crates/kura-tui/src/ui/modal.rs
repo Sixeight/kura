@@ -141,6 +141,8 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
             Span::styled(" submit   ", Style::default().fg(Color::DarkGray)),
             Span::styled("i", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" custom reply   ", Style::default().fg(Color::DarkGray)),
+            Span::styled("x", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(" dismiss   ", Style::default().fg(Color::DarkGray)),
             Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
         ]));
@@ -820,6 +822,7 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("M", "Ask worker to resolve merge conflicts"),
         ("A", "Approve & merge Sub Issue (PR or local)"),
         ("Enter / a", "Resolve decision (or start Ready parent)"),
+        ("x", "Dismiss pending attention notification"),
         ("T", "Move Backlog issue to Todo"),
         ("s", "Start selected issue (parent or sub-issue)"),
         ("w", "Wake parent orchestrator (one-shot)"),

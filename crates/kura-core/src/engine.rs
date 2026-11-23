@@ -436,6 +436,7 @@ impl KuraEngine {
                 attention_id,
                 answer,
             } => self.resolve_attention(&attention_id, answer)?,
+            Command::DismissAttention { attention_id } => self.dismiss_attention(&attention_id)?,
             Command::CreatePullRequest { issue_id, draft } => {
                 self.create_pull_request(&issue_id, draft)?
             }
@@ -961,6 +962,13 @@ impl KuraEngine {
                 }
                 let is_parent = existing.is_parent();
                 let issue_id = existing.id.clone();
+                if incoming_archived {
+                    self.resolve_pending_attentions_for_issue(
+                        &issue_id,
+                        None,
+                        "Issue archived in Linear",
+                    );
+                }
                 if is_parent {
                     if incoming_archived {
                         if let Some(ctx) = self
@@ -1016,13 +1024,22 @@ impl KuraEngine {
         // not fetched endlessly. Any previously synced issue no longer returned by Linear is
         // transitioned to Archived so it drops out of active views.
         let mut archived_parent_ids = Vec::new();
+        let mut archived_issue_ids = Vec::new();
         for existing in &mut self.state.issues {
             if !fetched_ids.contains(&existing.id) && !existing.is_archived() {
                 existing.status = IssueStatus::Archived;
+                archived_issue_ids.push(existing.id.clone());
                 if existing.is_parent() {
                     archived_parent_ids.push(existing.id.clone());
                 }
             }
+        }
+        for issue_id in &archived_issue_ids {
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                None,
+                "Issue archived in Linear",
+            );
         }
         for parent_id in archived_parent_ids {
             if let Some(ctx) = self
@@ -1800,6 +1817,11 @@ impl KuraEngine {
         } else if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
             sess.effort = effort;
         }
+        self.resolve_pending_attentions_for_issue(
+            sub_id,
+            Some(SessionRole::SubWorker),
+            "Superseded by worker relaunch",
+        );
 
         self.push_event(
             Some(sub.repo_id),
@@ -2184,14 +2206,11 @@ impl KuraEngine {
         let now = Utc::now();
 
         // If this worker had a pending human attention request, resolve it as answered by Parent.
-        for att in &mut self.state.attentions {
-            if att.is_pending() && &att.issue_id == issue_id && att.role == SessionRole::SubWorker {
-                att.status = AttentionStatus::Resolved {
-                    answer: format!("[Parent] {message}"),
-                    resolved_at: now,
-                };
-            }
-        }
+        self.resolve_pending_attentions_for_issue(
+            issue_id,
+            Some(SessionRole::SubWorker),
+            &format!("[Parent] {message}"),
+        );
 
         let queued_session = self
             .queued_worker_sessions()
@@ -3337,6 +3356,103 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn dismiss_attention(&mut self, attention_id: &AttentionId) -> Result<()> {
+        let now = Utc::now();
+        let (issue_id, session_id, repo_id, role, title) = {
+            let Some(att) = self
+                .state
+                .attentions
+                .iter_mut()
+                .find(|a| &a.id == attention_id)
+            else {
+                bail!("Attention request not found");
+            };
+            if !att.is_pending() {
+                bail!("Attention request is already resolved");
+            }
+            att.status = AttentionStatus::Resolved {
+                answer: "Dismissed by operator".into(),
+                resolved_at: now,
+            };
+            (
+                att.issue_id.clone(),
+                att.session_id.clone(),
+                att.repo_id.clone(),
+                att.role,
+                att.title.clone(),
+            )
+        };
+
+        let issue_key = self
+            .state
+            .issue_by_id(&issue_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| "UNKNOWN".into());
+
+        let has_other_pending = self
+            .state
+            .attentions
+            .iter()
+            .any(|a| a.is_pending() && a.issue_id == issue_id);
+
+        if !has_other_pending {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                && issue.status == IssueStatus::WaitingHuman
+            {
+                issue.status = IssueStatus::Ready;
+            }
+            if role == SessionRole::ParentOrchestrator
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| c.issue_id == issue_id)
+                && ctx.state == ParentState::WaitingHuman
+            {
+                ctx.state = ParentState::Sleeping;
+            }
+        }
+
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            if sess.status == SessionStatus::WaitingHuman {
+                sess.status = SessionStatus::Completed;
+            }
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Decision,
+                message: format!("Attention \"{title}\" dismissed by operator"),
+            });
+        }
+
+        self.push_event(
+            Some(repo_id),
+            Some(issue_key),
+            format!("Dismissed \"{title}\""),
+        );
+        Ok(())
+    }
+
+    fn resolve_pending_attentions_for_issue(
+        &mut self,
+        issue_id: &IssueId,
+        role_filter: Option<SessionRole>,
+        answer: &str,
+    ) {
+        let now = Utc::now();
+        for att in &mut self.state.attentions {
+            if att.is_pending()
+                && &att.issue_id == issue_id
+                && role_filter.is_none_or(|role| att.role == role)
+            {
+                att.status = AttentionStatus::Resolved {
+                    answer: answer.to_string(),
+                    resolved_at: now,
+                };
+            }
+        }
+    }
+
     fn create_pull_request(&mut self, issue_id: &IssueId, draft: bool) -> Result<()> {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
@@ -3862,6 +3978,11 @@ impl KuraEngine {
             if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 i.status = IssueStatus::InProgress;
             }
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                Some(SessionRole::SubWorker),
+                "Superseded by review feedback",
+            );
             if let Some(sess) = self
                 .state
                 .sessions
@@ -3984,6 +4105,11 @@ impl KuraEngine {
                     s.conflict_files.clear();
                 }
             }
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                Some(SessionRole::SubWorker),
+                "Superseded by conflict resolution",
+            );
             let detail = if conflict_files.is_empty() {
                 format!("Resolve merge conflicts against `{base_branch}`")
             } else {
@@ -4143,6 +4269,11 @@ impl KuraEngine {
             if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 i.status = IssueStatus::Done;
             }
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                None,
+                "Superseded by issue approval",
+            );
             if let Some(pid) = issue.parent_id() {
                 self.maybe_complete_parent(pid);
             }
@@ -4296,6 +4427,11 @@ impl KuraEngine {
         if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
             i.status = IssueStatus::Done;
         }
+        self.resolve_pending_attentions_for_issue(
+            issue_id,
+            None,
+            "Superseded by issue approval",
+        );
         if let Some(sess) = self
             .state
             .sessions
@@ -4376,6 +4512,11 @@ impl KuraEngine {
             i.pr_url = None;
             i.review_summary = None;
         }
+        self.resolve_pending_attentions_for_issue(
+            issue_id,
+            Some(SessionRole::SubWorker),
+            "Superseded by worktree discard",
+        );
         self.push_event(
             Some(issue.repo_id),
             Some(issue.key.clone()),
@@ -4543,6 +4684,11 @@ impl KuraEngine {
                     if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
                         issue.status = IssueStatus::Done;
                     }
+                    self.resolve_pending_attentions_for_issue(
+                        &issue_id,
+                        None,
+                        "Superseded by PR merge",
+                    );
                     if let Some(pid) = parent_id {
                         self.maybe_complete_parent(&pid);
                     }
@@ -5210,6 +5356,11 @@ impl KuraEngine {
                     issue.review_summary = summary.clone();
                 }
             }
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                Some(SessionRole::SubWorker),
+                "Resolved by worker completion",
+            );
 
             // Handle automatic push (if PR already exists) or automatic PR creation (if configured)
             if let (Some(wt_str), Some(issue), Some(repo)) =
@@ -10198,5 +10349,231 @@ linear_team = "SIX"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismiss_attention_clears_worker_attention_without_launching_worker() {
+        let fx = worker_queue_fixture("dismiss-worker-att");
+        let now = Utc::now();
+        let mut initial = fx.initial.clone();
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-1")
+            .unwrap()
+            .status = IssueStatus::WaitingHuman;
+        initial.sessions.push(AgentSession {
+            id: SessionId("w-1".into()),
+            issue_id: IssueId("s-1".into()),
+            repo_id: RepoId("r1".into()),
+            role: SessionRole::SubWorker,
+            status: SessionStatus::WaitingHuman,
+            backend: AgentBackend::ClaudeCode,
+            model: "sonnet".into(),
+            effort: None,
+            external_session_id: Some("ext-1".into()),
+            worktree_path: None,
+            progress_pct: 50,
+            tokens_used: 1000,
+            token_usage: TokenUsage::default(),
+            started_at: now,
+            updated_at: now,
+            logs: vec![],
+            final_report: None,
+        });
+        initial.attentions.push(AttentionRequest {
+            id: AttentionId("att-dismiss-1".into()),
+            issue_id: IssueId("s-1".into()),
+            session_id: SessionId("w-1".into()),
+            repo_id: RepoId("r1".into()),
+            role: SessionRole::SubWorker,
+            severity: AttentionSeverity::Blocker,
+            title: "Worker failed on ENG-11".into(),
+            question: "How should we proceed?".into(),
+            context: "exit 1".into(),
+            options: vec!["Resume".into(), "Escalate".into()],
+            created_at: now,
+            status: AttentionStatus::Pending,
+        });
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        engine
+            .dispatch(Command::DismissAttention {
+                attention_id: AttentionId("att-dismiss-1".into()),
+            })
+            .unwrap();
+
+        assert!(launched.lock().unwrap().is_empty());
+        assert!(engine.state.pending_attentions(None).is_empty());
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("s-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::Ready
+        );
+        assert_eq!(
+            engine
+                .state
+                .sessions
+                .iter()
+                .find(|s| s.id == SessionId("w-1".into()))
+                .unwrap()
+                .status,
+            SessionStatus::Completed
+        );
+        assert!(!engine.has_active_worker(&IssueId("s-1".into())));
+
+        // Dismissing an already-resolved attention returns an error.
+        assert!(
+            engine
+                .dispatch(Command::DismissAttention {
+                    attention_id: AttentionId("att-dismiss-1".into()),
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dismiss_attention_for_parent_returns_parent_to_sleeping() {
+        let fx = worker_queue_fixture("dismiss-parent-att");
+        let now = Utc::now();
+        let mut initial = fx.initial.clone();
+        if let Some(ctx) = initial.parent_contexts.iter_mut().find(|c| c.issue_id.0 == "p-1") {
+            ctx.state = ParentState::WaitingHuman;
+        } else {
+            initial.parent_contexts.push(ParentContext {
+                issue_id: IssueId("p-1".into()),
+                state: ParentState::WaitingHuman,
+                summary: String::new(),
+                plan: vec![],
+                decisions: vec![],
+                messages: vec![],
+                wake_count: 1,
+                total_tokens: 0,
+                last_woke_reason: None,
+                last_woke_at: None,
+                awake_ticks_remaining: 0,
+            });
+        }
+        initial.attentions.push(AttentionRequest {
+            id: AttentionId("att-parent-1".into()),
+            issue_id: IssueId("p-1".into()),
+            session_id: SessionId("p-sess-1".into()),
+            repo_id: RepoId("r1".into()),
+            role: SessionRole::ParentOrchestrator,
+            severity: AttentionSeverity::Decision,
+            title: "Parent decision".into(),
+            question: "Proceed?".into(),
+            context: String::new(),
+            options: vec!["Yes".into(), "No".into()],
+            created_at: now,
+            status: AttentionStatus::Pending,
+        });
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        engine
+            .dispatch(Command::DismissAttention {
+                attention_id: AttentionId("att-parent-1".into()),
+            })
+            .unwrap();
+
+        assert!(launched.lock().unwrap().is_empty());
+        assert!(engine.state.pending_attentions(None).is_empty());
+        assert_eq!(
+            engine
+                .state
+                .parent_context(&IssueId("p-1".into()))
+                .unwrap()
+                .state,
+            ParentState::Sleeping
+        );
+    }
+
+    #[test]
+    fn discard_worktree_and_approve_issue_clear_pending_worker_attentions() {
+        let mut engine = KuraEngine::with_demo_data();
+        let att_issue_id = engine
+            .state
+            .pending_attentions(None)
+            .into_iter()
+            .find(|a| a.role == SessionRole::SubWorker)
+            .map(|a| a.issue_id.clone())
+            .expect("demo data should include a pending SubWorker attention");
+
+        // Mark its worker session Failed so discard_worktree / approve_issue aren't blocked by an active worker
+        if let Some(sess) = engine
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| s.issue_id == att_issue_id && s.role == SessionRole::SubWorker)
+        {
+            sess.status = SessionStatus::Failed;
+        }
+
+        engine
+            .dispatch(Command::DiscardWorktree {
+                issue_id: att_issue_id.clone(),
+            })
+            .unwrap();
+        assert!(
+            engine
+                .state
+                .pending_attention_for_issue(&att_issue_id)
+                .is_none(),
+            "discarding worktree must clear pending SubWorker attention"
+        );
+
+        // Raise another pending attention on the same issue and verify ApproveIssue clears it
+        let sid = engine
+            .state
+            .latest_worker_session_for_issue(&att_issue_id)
+            .unwrap()
+            .id
+            .clone();
+        let repo_id = engine
+            .state
+            .issue_by_id(&att_issue_id)
+            .unwrap()
+            .repo_id
+            .clone();
+        engine.raise_attention(
+            &att_issue_id,
+            &sid,
+            &repo_id,
+            SessionRole::SubWorker,
+            AttentionPayload {
+                severity: "decision".into(),
+                title: "Need check".into(),
+                question: "OK?".into(),
+                context: String::new(),
+                options: vec!["Yes".into()],
+            },
+        );
+        assert!(
+            engine
+                .state
+                .pending_attention_for_issue(&att_issue_id)
+                .is_some()
+        );
+
+        engine
+            .dispatch(Command::ApproveIssue {
+                issue_id: att_issue_id.clone(),
+            })
+            .unwrap();
+        assert!(
+            engine
+                .state
+                .pending_attention_for_issue(&att_issue_id)
+                .is_none(),
+            "approving issue must clear pending attention"
+        );
     }
 }

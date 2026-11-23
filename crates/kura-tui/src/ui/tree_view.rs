@@ -614,7 +614,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Yellow)),
             Span::styled(
-                "Press Enter or a to answer / approve",
+                "Press Enter or a to answer / approve, or x to dismiss",
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),

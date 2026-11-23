@@ -1116,6 +1116,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.open_attention_for_selection();
             }
         }
+        KeyCode::Char('x') => app.dismiss_attention_for_selection(),
         KeyCode::Enter => app.open_attention_for_selection(),
         _ => {}
     }
@@ -1687,5 +1688,30 @@ mod tests {
             h2.join().unwrap();
         }
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn x_dismisses_pending_attention_in_inbox_and_in_attention_modal() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(app::ViewMode::Inbox);
+        let initial_att_count = app.state().pending_attentions(None).len();
+        assert!(initial_att_count >= 2);
+
+        // Pressing `x` directly in Inbox dismisses the selected pending attention
+        handle_key(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(
+            app.state().pending_attentions(None).len(),
+            initial_att_count - 1
+        );
+
+        // Opening AttentionModal and pressing `x` dismisses it and closes the modal
+        handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(app::ActiveModal::Attention(_))));
+        handle_key(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert_eq!(
+            app.state().pending_attentions(None).len(),
+            initial_att_count - 2
+        );
     }
 }

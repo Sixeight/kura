@@ -327,7 +327,7 @@ fn render_attention_details(frame: &mut Frame, att: &AttentionRequest, area: Rec
         Line::from(vec![
             Span::styled("Options  ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                "(press Enter or a to answer)",
+                "(Enter/a: answer · x: dismiss)",
                 Style::default().fg(Color::Yellow),
             ),
         ]),

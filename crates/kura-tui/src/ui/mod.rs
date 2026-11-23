@@ -363,6 +363,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.resolve_attention {
                 pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+                pairs.push(("x", "dismiss", None));
             }
             if actions.start_parent {
                 pairs.push(("s", "start", Some(Color::Green)));
@@ -413,6 +414,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.resolve_attention {
                 pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+                pairs.push(("x", "dismiss", None));
             }
             if actions.view_diff {
                 pairs.push(("⏎/d", "diff", Some(Color::Cyan)));
@@ -448,6 +450,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.resolve_attention {
                 pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+                pairs.push(("x", "dismiss", None));
             }
             if actions.start_parent {
                 pairs.push(("s", "start", Some(Color::Green)));

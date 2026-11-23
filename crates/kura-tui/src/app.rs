@@ -1895,6 +1895,38 @@ impl App {
         }
     }
 
+    pub fn dismiss_attention_for_selection(&mut self) {
+        let pending_id = match self.view {
+            ViewMode::Inbox => match self.selected_inbox_item() {
+                Some(InboxItem::Attention(att_id)) => Some(att_id),
+                _ => None,
+            },
+            ViewMode::Tree | ViewMode::Board | ViewMode::Usage => self
+                .selected_issue_id()
+                .and_then(|issue_id| {
+                    self.state()
+                        .pending_attention_for_issue(&issue_id)
+                        .map(|a| a.id.clone())
+                }),
+        };
+
+        let Some(attention_id) = pending_id else {
+            self.set_toast("No pending attention notification to dismiss");
+            return;
+        };
+
+        match self
+            .backend
+            .dispatch(Command::DismissAttention { attention_id })
+        {
+            Ok(()) => {
+                self.clamp_selections();
+                self.set_toast("Attention dismissed");
+            }
+            Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
     pub fn open_parent_message_modal(&mut self) {
         let Some(parent_id) = self.selected_parent_id() else {
             self.set_toast("Select an issue to message its parent agent");
@@ -1991,6 +2023,20 @@ impl App {
             }
             KeyCode::Char('i') => {
                 modal.custom_mode = true;
+            }
+            KeyCode::Char('x') => {
+                let attention_id = modal.attention_id.clone();
+                self.modal = None;
+                match self
+                    .backend
+                    .dispatch(Command::DismissAttention { attention_id })
+                {
+                    Ok(()) => {
+                        self.clamp_selections();
+                        self.set_toast("Attention dismissed");
+                    }
+                    Err(e) => self.set_toast(format!("Error: {e}")),
+                }
             }
             KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
                 let idx = (c as usize) - ('1' as usize);
