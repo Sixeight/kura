@@ -86,6 +86,33 @@ review_model = "grok-review"
 }
 
 #[test]
+fn conflict_purpose_falls_back_to_worker_harness_before_top_level() {
+    let cfg: KuraConfig = toml::from_str(
+        r#"
+harness = "claude-code"
+
+[harnesses]
+worker = "codex"
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        cfg.harness_for(HarnessPurpose::Conflict),
+        AgentBackend::Codex
+    );
+    assert_eq!(
+        cfg.agent_settings_for_purpose(HarnessPurpose::Conflict)
+            .backend,
+        AgentBackend::Codex
+    );
+    assert_eq!(
+        cfg.harness_for(HarnessPurpose::Review),
+        AgentBackend::ClaudeCode
+    );
+}
+
+#[test]
 fn save_preserving_comments_roundtrips_harnesses_and_removes_empty_table() {
     let dir = std::env::temp_dir().join(format!(
         "kura-save-harnesses-{}",

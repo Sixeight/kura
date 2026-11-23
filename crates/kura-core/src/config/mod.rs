@@ -171,9 +171,18 @@ impl KuraConfig {
         self.agent_settings_for(self.harness)
     }
 
-    /// Effective harness for `purpose`, falling back to top-level `harness`.
+    /// Effective harness for `purpose`.
+    /// `Conflict` falls back to `[harnesses].worker` before top-level `harness`;
+    /// all other purposes fall back directly to top-level `harness`.
     pub fn harness_for(&self, purpose: HarnessPurpose) -> AgentBackend {
-        self.harnesses.get(purpose).unwrap_or(self.harness)
+        match purpose {
+            HarnessPurpose::Conflict => self
+                .harnesses
+                .conflict
+                .or(self.harnesses.worker)
+                .unwrap_or(self.harness),
+            _ => self.harnesses.get(purpose).unwrap_or(self.harness),
+        }
     }
 
     /// Launch settings for the harness resolved for `purpose`.
