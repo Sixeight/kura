@@ -1215,18 +1215,31 @@ mod tests {
     #[test]
     fn b_toggles_backlog_issues_in_tree_and_board() {
         let mut app = App::new(KuraEngine::with_demo_data());
-        assert!(tree_keys(&app).contains(&"CLI-60".to_string()));
+        assert!(tree_keys(&app).contains(&"CORE-123".to_string()));
         app.set_view(app::ViewMode::Board);
-        assert!(board_keys(&app).contains(&"CLI-60".to_string()));
+        assert!(board_keys(&app).contains(&"CORE-123".to_string()));
 
         handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
-        assert!(!board_keys(&app).contains(&"CLI-60".to_string()));
+        assert!(!board_keys(&app).contains(&"CORE-123".to_string()));
         app.set_view(app::ViewMode::Tree);
-        assert!(!tree_keys(&app).contains(&"CLI-60".to_string()));
-        assert!(tree_keys(&app).contains(&"CLI-50".to_string()));
+        let keys = tree_keys(&app);
+        assert!(!keys.contains(&"CORE-123".to_string()));
+        assert!(keys.contains(&"CORE-122".to_string()));
 
         handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
-        assert!(tree_keys(&app).contains(&"CLI-60".to_string()));
+        assert!(tree_keys(&app).contains(&"CORE-123".to_string()));
+    }
+
+    #[test]
+    fn hidden_backlog_parent_stays_while_it_has_a_non_backlog_sub_issue() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
+
+        let keys = tree_keys(&app);
+        assert!(keys.contains(&"CLI-60".to_string()));
+        assert!(keys.contains(&"CLI-61".to_string()));
+        app.set_view(app::ViewMode::Board);
+        assert!(board_keys(&app).contains(&"CLI-61".to_string()));
     }
 
     #[test]
@@ -1266,7 +1279,10 @@ mod tests {
         let mut app = App::new(KuraEngine::with_demo_data());
         handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
         type_text(&mut app, "core-120");
-        assert_eq!(tree_keys(&app), vec!["CORE-120", "CORE-121", "CORE-122"]);
+        assert_eq!(
+            tree_keys(&app),
+            vec!["CORE-120", "CORE-121", "CORE-122", "CORE-123"]
+        );
     }
 
     #[test]

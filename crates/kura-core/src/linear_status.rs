@@ -290,6 +290,10 @@ mod tests {
             plan_state_change(todo, &states, IssueStatus::Done),
             expect("s-done", "Done")
         );
+        assert_eq!(
+            plan_state_change(&states[0], &states, IssueStatus::Ready),
+            expect("s-todo", "Todo")
+        );
     }
 
     #[test]
