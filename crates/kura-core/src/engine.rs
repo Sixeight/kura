@@ -1618,9 +1618,13 @@ impl KuraEngine {
         } else {
             effort_override.or(worker_effort)
         };
+        let new_session = new_session.map(|mut sess| {
+            sess.effort = effort.clone();
+            sess
+        });
 
         let spec = AgentLaunchSpec {
-            session_id,
+            session_id: session_id.clone(),
             issue_id: sub_id.clone(),
             repo_id: sub.repo_id.clone(),
             role: SessionRole::SubWorker,
@@ -1638,7 +1642,7 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: None,
-            effort,
+            effort: effort.clone(),
             max_budget_usd: worker_max_budget_usd,
         };
 
@@ -1652,6 +1656,8 @@ impl KuraEngine {
         }
         if let Some(sess) = new_session {
             self.state.sessions.push(sess);
+        } else if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            sess.effort = effort;
         }
 
         self.push_event(
