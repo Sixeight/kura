@@ -3,7 +3,7 @@ mod inbox_view;
 mod modal;
 mod tree_view;
 
-use crate::app::{App, ViewMode};
+use crate::app::{ActiveModal, App, ViewMode};
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
@@ -59,8 +59,15 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if app.show_help {
         modal::render_help_modal(frame);
-    } else if let Some(att_modal) = &app.modal {
-        modal::render_attention_modal(frame, app, att_modal);
+    } else if let Some(active_modal) = &app.modal {
+        match active_modal {
+            ActiveModal::Attention(att_modal) => {
+                modal::render_attention_modal(frame, app, att_modal);
+            }
+            ActiveModal::ParentMessage(msg_modal) => {
+                modal::render_parent_message_modal(frame, app, msg_modal);
+            }
+        }
     }
 }
 
@@ -132,6 +139,13 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         right.push(Span::styled(
             "  |  daemon disconnected",
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    } else if app.backend.is_outdated_daemon() {
+        right.push(Span::styled(
+            "  |  daemon outdated",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
         ));
     } else if app.backend.is_syncing() {
         right.push(Span::styled(
@@ -205,6 +219,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("⏎", "answer / start"),
             ("s", "start"),
             ("w", "wake"),
+            ("c", "msg"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -212,6 +227,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("1-3", "view"),
             ("j/k", "select"),
             ("⏎", "resolve"),
+            ("c", "msg"),
             ("r", "repo"),
             ("R", "sync"),
             ("?", "help"),
@@ -222,6 +238,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("h/l", "column"),
             ("j/k", "card"),
             ("⏎", "resolve"),
+            ("c", "msg"),
             ("p", "pause"),
             ("r", "repo"),
             ("R", "sync"),
@@ -343,8 +360,68 @@ mod tests {
         terminal.draw(|f| render(f, &app)).unwrap();
 
         app.modal = None;
+        app.set_view(ViewMode::Tree);
+        app.open_parent_message_modal();
+        assert!(matches!(app.modal, Some(ActiveModal::ParentMessage(_))));
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.modal = None;
         app.show_help = true;
         terminal.draw(|f| render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn text_input_modals_position_hardware_cursor_accurately_for_ime() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::backend::Backend;
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+
+        // 1) ParentMessageModal: empty input -> hardware cursor at prompt end
+        app.set_view(ViewMode::Tree);
+        app.open_parent_message_modal();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let empty_pos = terminal.backend_mut().get_cursor_position().unwrap();
+
+        // Insert 2 Japanese wide chars ("進捗", display width = 4) + 1 ASCII char ('a', width = 1)
+        for ch in ['進', '捗', 'a'] {
+            app.handle_modal_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let typed_pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(typed_pos.y, empty_pos.y);
+        assert_eq!(typed_pos.x, empty_pos.x + 5);
+
+        // Move left across 'a' (-1) and '捗' (-2)
+        app.handle_modal_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_modal_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let moved_pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(moved_pos.y, empty_pos.y);
+        assert_eq!(moved_pos.x, empty_pos.x + 2);
+
+        // Long CJK text exceeding input width still keeps cursor strictly inside terminal width
+        app.handle_paste(&"日本語テスト入力".repeat(12));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let long_pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(long_pos.y, empty_pos.y);
+        assert!(long_pos.x < 120);
+
+        // 2) AttentionModal in custom_mode also sets hardware cursor accurately
+        app.modal = None;
+        app.set_view(ViewMode::Inbox);
+        app.open_attention_for_selection();
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let att_empty = terminal.backend_mut().get_cursor_position().unwrap();
+
+        app.handle_paste("承認します");
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let att_typed = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(att_typed.y, att_empty.y);
+        assert_eq!(att_typed.x, att_empty.x + 10);
     }
 
     #[test]

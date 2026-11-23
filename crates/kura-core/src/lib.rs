@@ -17,7 +17,7 @@ pub use command::Command;
 pub use config::KuraConfig;
 pub use daemon::{run_daemon, spawn_detached_daemon};
 pub use engine::KuraEngine;
-pub use ipc::{DaemonStatus, IpcClient};
+pub use ipc::{DaemonStatus, IPC_PROTOCOL_VERSION, IpcClient};
 pub use linear::LinearClient;
 pub use model::*;
 pub use runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};

@@ -65,7 +65,8 @@ kura [OPTIONS] [COMMAND]
 Commands:
   init      Generate a starter ~/.config/kura/config.toml (--force to overwrite)
   doctor    Diagnose Linear connectivity, team keys, labels, and matching issues
-  daemon    Manage the background daemon (start | stop | status | run)
+  daemon    Manage the background daemon (start | stop | restart | status | run)
+  message   Send a message to a Parent Issue's management agent (alias: msg)
 
 Options:
   -c, --config <PATH>   Path to config.toml [env: KURA_CONFIG]
@@ -78,7 +79,7 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 
 - Pressing `q` in the TUI **only detaches the UI**—Linear sync, parent wakeups, and Claude Code workers continue running in the background.
 - When an agent needs human judgment while the TUI is closed, the daemon sends an OS desktop notification via `notify-send` (best-effort) and queues the request in SQLite.
-- Re-run `kura` anytime to reattach, `kura daemon status` to inspect running workers, or `kura daemon stop` to gracefully stop the daemon and its child workers.
+- Re-run `kura` anytime to reattach, `kura daemon status` to inspect running workers, `kura daemon restart` (with `--force` if agents are active, automatically resuming interrupted workers via `--resume`), or `kura daemon stop` to gracefully stop the daemon and its child workers.
 
 ---
 
@@ -175,7 +176,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 
 1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`).
 2. **Inbox (`2`)** — Prioritized human attention cards (`Blocker`, `Approval`, `Decision`), active sessions table, and orchestrator event log.
-3. **Board (`3`)** — 4-column status board (`Needs Human`, `Running`, `Queued`, `Done / Review`) with card navigation.
+3. **Board (`3`)** — 4-column status board (`Needs Human`, `Queued`, `Running`, `Done / Review`) with card navigation.
 
 ### Keybindings
 
@@ -195,6 +196,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
 | `s` | Start orchestration for the selected Linear Parent Issue |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
+| `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
 | `?` | Toggle help overlay |
 | `q` / `Ctrl+c` | Quit |

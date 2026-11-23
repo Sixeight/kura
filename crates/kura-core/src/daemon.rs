@@ -1,7 +1,7 @@
 use crate::command::Command;
 use crate::config::KuraConfig;
 use crate::engine::KuraEngine;
-use crate::ipc::{IpcClient, IpcRequest, IpcResponse};
+use crate::ipc::{IPC_PROTOCOL_VERSION, IpcClient, IpcRequest, IpcResponse};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -77,6 +77,7 @@ pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Res
                         state: Box::new(engine.state().clone()),
                         is_syncing: engine.is_syncing(),
                         pid,
+                        protocol_version: IPC_PROTOCOL_VERSION,
                     };
                     let _ = incoming.reply_tx.send(resp);
                 }
@@ -224,6 +225,7 @@ mod tests {
 
         let status = client.fetch_status().unwrap();
         assert!(!status.state.issues.is_empty());
+        assert_eq!(status.protocol_version, IPC_PROTOCOL_VERSION);
 
         client
             .dispatch(Command::ResolveAttention {

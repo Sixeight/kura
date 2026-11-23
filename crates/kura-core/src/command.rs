@@ -11,6 +11,8 @@ pub enum Command {
     StartParentIssue { issue_id: IssueId },
     /// 親エージェントを明示的に短命起動して進捗確認・次手判断させる
     WakeParent { issue_id: IssueId, reason: String },
+    /// 親 Issue の管理エージェントへメッセージを送信し、短命起動して応答・反映させる
+    SendParentMessage { issue_id: IssueId, message: String },
     /// 実行中セッションの一時停止 / 再開をトグルする
     TogglePauseSession { session_id: SessionId },
     /// 人間の判断待ちリクエストに回答し、対象エージェントを再開させる

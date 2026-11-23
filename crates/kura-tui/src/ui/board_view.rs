@@ -24,8 +24,8 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     let meta = [
         ("!", "Needs Human", Color::Yellow),
-        ("●", "Running", Color::Cyan),
         ("○", "Queued", Color::Reset),
+        ("●", "Running", Color::Cyan),
         ("✓", "Done / Review", Color::Green),
     ];
 
@@ -182,5 +182,59 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
             frame.render_widget(card, card_area);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ViewMode;
+    use kura_core::{IssueStatus, KuraEngine};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn board_columns_order_is_needs_human_queued_running_done() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(ViewMode::Board);
+
+        let cols = app.board_columns();
+        let state = app.state();
+
+        for id in &cols[0] {
+            let status = state.issue_by_id(id).unwrap().status;
+            assert!(matches!(
+                status,
+                IssueStatus::WaitingHuman | IssueStatus::Failed
+            ));
+        }
+        for id in &cols[1] {
+            let status = state.issue_by_id(id).unwrap().status;
+            assert!(matches!(status, IssueStatus::Ready | IssueStatus::Backlog));
+        }
+        for id in &cols[2] {
+            let status = state.issue_by_id(id).unwrap().status;
+            assert_eq!(status, IssueStatus::InProgress);
+        }
+        for id in &cols[3] {
+            let status = state.issue_by_id(id).unwrap().status;
+            assert!(matches!(status, IssueStatus::Done | IssueStatus::InReview));
+        }
+
+        let backend = TestBackend::new(140, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render(f, &app, f.area()))
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let header_row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+        let pos_needs_human = header_row.find("Needs Human").unwrap();
+        let pos_queued = header_row.find("Queued").unwrap();
+        let pos_running = header_row.find("Running").unwrap();
+        let pos_done = header_row.find("Done / Review").unwrap();
+        assert!(pos_needs_human < pos_queued);
+        assert!(pos_queued < pos_running);
+        assert!(pos_running < pos_done);
     }
 }

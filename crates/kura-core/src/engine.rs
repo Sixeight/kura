@@ -16,6 +16,22 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
+enum WorkerResumePrompt {
+    AttentionAnswer {
+        session_id: SessionId,
+        external_session_id: String,
+        answer: String,
+    },
+    ContinueWork {
+        session_id: SessionId,
+        external_session_id: String,
+        reason: String,
+    },
+    RestartInWorktree {
+        session_id: SessionId,
+    },
+}
+
 enum EngineMode {
     Demo,
     Live {
@@ -170,6 +186,9 @@ impl KuraEngine {
             Command::SyncLinear => self.trigger_linear_sync()?,
             Command::StartParentIssue { issue_id } => self.start_parent_issue(&issue_id)?,
             Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
+            Command::SendParentMessage { issue_id, message } => {
+                self.send_parent_message(&issue_id, message)?
+            }
             Command::TogglePauseSession { session_id } => self.toggle_pause_session(&session_id)?,
             Command::ResolveAttention {
                 attention_id,
@@ -265,6 +284,7 @@ impl KuraEngine {
                             .into(),
                         plan: vec![],
                         decisions: vec![],
+                        messages: vec![],
                         wake_count: 0,
                         total_tokens: 0,
                         last_woke_reason: None,
@@ -318,6 +338,95 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn send_parent_message(&mut self, parent_id: &IssueId, message: String) -> Result<()> {
+        let trimmed = message.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("Message cannot be empty");
+        }
+        let (key, repo_id, is_parent) = match self.state.issue_by_id(parent_id) {
+            Some(i) => (i.key.clone(), i.repo_id.clone(), i.is_parent()),
+            None => bail!("Parent issue not found"),
+        };
+        if !is_parent {
+            bail!("Messages can only be sent to a parent issue");
+        }
+
+        let now = Utc::now();
+        let is_demo = self.is_demo();
+        let was_awake = self
+            .state
+            .parent_context(parent_id)
+            .is_some_and(|c| c.state == ParentState::Awake);
+
+        let created_ctx = if let Some(ctx) = self
+            .state
+            .parent_contexts
+            .iter_mut()
+            .find(|c| &c.issue_id == parent_id)
+        {
+            ctx.messages.push(ParentMessage {
+                sender: ParentMessageSender::Operator,
+                content: trimmed.clone(),
+                timestamp: now,
+                delivered: false,
+            });
+            trim_parent_messages(&mut ctx.messages);
+            false
+        } else {
+            self.state.parent_contexts.push(ParentContext {
+                issue_id: parent_id.clone(),
+                state: ParentState::Idle,
+                summary: "Parent orchestrator evaluating operator message...".into(),
+                plan: vec![],
+                decisions: vec![],
+                messages: vec![ParentMessage {
+                    sender: ParentMessageSender::Operator,
+                    content: trimmed.clone(),
+                    timestamp: now,
+                    delivered: false,
+                }],
+                wake_count: 0,
+                total_tokens: 0,
+                last_woke_reason: None,
+                last_woke_at: None,
+                awake_ticks_remaining: 0,
+            });
+            true
+        };
+
+        let preview = truncate_preview(&trimmed, 80);
+        if was_awake && !is_demo {
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!("Queued message for parent {key} (currently awake): {preview}"),
+            );
+            return Ok(());
+        }
+
+        if let Err(e) = self.wake_parent(parent_id, format!("Operator message: {preview}")) {
+            if created_ctx {
+                self.state
+                    .parent_contexts
+                    .retain(|c| &c.issue_id != parent_id);
+            } else if let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| &c.issue_id == parent_id)
+                && ctx
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.sender == ParentMessageSender::Operator && !m.delivered && m.content == trimmed)
+            {
+                ctx.messages.pop();
+            }
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
     fn wake_parent(&mut self, parent_id: &IssueId, reason: String) -> Result<()> {
         let now = Utc::now();
         let is_demo = self.is_demo();
@@ -355,6 +464,7 @@ impl KuraEngine {
                 summary: "Parent orchestrator evaluating plan...".into(),
                 plan: vec![],
                 decisions: vec![],
+                messages: vec![],
                 wake_count: 1,
                 total_tokens: if is_demo { 2_850 } else { 0 },
                 last_woke_reason: Some(reason.clone()),
@@ -425,8 +535,9 @@ impl KuraEngine {
             prompt,
             append_system_prompt: Some(
                 "You are kura's stateless Parent Orchestrator. Make concise, concrete decisions, \
-                 dispatch ready sub-issues that can run safely in parallel, and raise an \
-                 attention_request only when human judgment is genuinely required."
+                 dispatch ready sub-issues that can run safely in parallel, answer operator \
+                 messages directly in the `reply` field (matching the operator's language), and \
+                 raise an attention_request only when human judgment is genuinely required."
                     .into(),
             ),
             model: model.clone(),
@@ -438,6 +549,19 @@ impl KuraEngine {
 
         if let EngineMode::Live { runner, .. } = &self.mode {
             runner.launch(&spec)?;
+        }
+
+        if let Some(ctx) = self
+            .state
+            .parent_contexts
+            .iter_mut()
+            .find(|c| &c.issue_id == parent_id)
+        {
+            for msg in &mut ctx.messages {
+                if msg.sender == ParentMessageSender::Operator {
+                    msg.delivered = true;
+                }
+            }
         }
 
         self.state.sessions.push(AgentSession {
@@ -467,7 +591,7 @@ impl KuraEngine {
     fn launch_live_worker_session(
         &mut self,
         sub_id: &IssueId,
-        resume_prompt: Option<(SessionId, String, String)>,
+        resume: Option<WorkerResumePrompt>,
     ) -> Result<()> {
         let sub = self
             .state
@@ -509,44 +633,70 @@ impl KuraEngine {
         );
 
         let now = Utc::now();
-        let (session_id, prompt, resume_id, new_session) =
-            if let Some((sid, ext_id, answer)) = resume_prompt {
+        let build_fresh_prompt = |state: &StateSnapshot| {
+            let parent_decisions = state
+                .parent_context(sub.parent_id().unwrap_or(&sub.id))
+                .map(|ctx| {
+                    if ctx.decisions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n\nRecorded Parent Decisions:\n- {}",
+                            ctx.decisions.join("\n- ")
+                        )
+                    }
+                })
+                .unwrap_or_default();
+
+            format!(
+                "Implement Linear {} {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}",
+                if sub.is_parent() {
+                    "issue"
+                } else {
+                    "sub-issue"
+                },
+                sub.key,
+                sub.title,
+                sub.description,
+                sub.linear_url
+            )
+        };
+
+        let (session_id, prompt, resume_id, new_session) = match resume {
+            Some(WorkerResumePrompt::AttentionAnswer {
+                session_id,
+                external_session_id,
+                answer,
+            }) => {
                 let p = format!(
                     "The operator answered your attention request:\n\n{answer}\n\n\
                      Please continue implementing {} accordingly.",
                     sub.key
                 );
-                (sid, p, Some(ext_id), None)
-            } else {
-                let sid = SessionId(self.next_id("worker"));
-                let parent_decisions = self
-                    .state
-                    .parent_context(sub.parent_id().unwrap_or(&sub.id))
-                    .map(|ctx| {
-                        if ctx.decisions.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                "\n\nRecorded Parent Decisions:\n- {}",
-                                ctx.decisions.join("\n- ")
-                            )
-                        }
-                    })
-                    .unwrap_or_default();
-
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ContinueWork {
+                session_id,
+                external_session_id,
+                reason,
+            }) => {
                 let p = format!(
-                    "Implement Linear {} {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}",
-                    if sub.is_parent() {
-                        "issue"
-                    } else {
-                        "sub-issue"
-                    },
-                    sub.key,
-                    sub.title,
-                    sub.description,
-                    sub.linear_url
+                    "{reason}\n\nPlease continue implementing {} from where you left off in this worktree.",
+                    sub.key
                 );
-
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::RestartInWorktree { session_id }) => {
+                let p = format!(
+                    "{}\n\nNote: A previous worker session was interrupted before completion. \
+                     Inspect the current git worktree state and continue from where it left off.",
+                    build_fresh_prompt(&self.state)
+                );
+                (session_id, p, None, None)
+            }
+            None => {
+                let sid = SessionId(self.next_id("worker"));
+                let p = build_fresh_prompt(&self.state);
                 let sess = AgentSession {
                     id: sid.clone(),
                     issue_id: sub_id.clone(),
@@ -568,7 +718,8 @@ impl KuraEngine {
                     }],
                 };
                 (sid, p, None, Some(sess))
-            };
+            }
+        };
 
         let spec = AgentLaunchSpec {
             session_id,
@@ -642,6 +793,30 @@ impl KuraEngine {
                     out.push_str(&format!("  - {d}\n"));
                 }
             }
+            let delivered_history: Vec<&ParentMessage> =
+                c.messages.iter().filter(|m| m.delivered).collect();
+            if !delivered_history.is_empty() {
+                out.push_str("Recent Conversation History:\n");
+                let start = delivered_history.len().saturating_sub(10);
+                for m in &delivered_history[start..] {
+                    let who = match m.sender {
+                        ParentMessageSender::Operator => "Operator",
+                        ParentMessageSender::Parent => "Parent",
+                    };
+                    out.push_str(&format!("  - {who}: {}\n", m.content));
+                }
+            }
+            let new_messages: Vec<&ParentMessage> = c
+                .messages
+                .iter()
+                .filter(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+                .collect();
+            if !new_messages.is_empty() {
+                out.push_str("New Operator Message(s) (respond directly in `reply`):\n");
+                for m in new_messages {
+                    out.push_str(&format!("  > {}\n", m.content));
+                }
+            }
             out.push('\n');
         }
         out.push_str("Sub-Issues:\n");
@@ -674,23 +849,31 @@ impl KuraEngine {
             ));
         }
         out.push_str(
-            "\nReturn JSON matching the schema: update summary/plan, list any dispatchable \
-             (Ready, Backlog, or InProgress without an active worker) sub-issue keys to dispatch \
-             now in `dispatch_sub_keys`, set `all_done` if all sub-issues are completed, and set \
-             `attention_request` only if a human decision is needed.",
+            "\nReturn JSON matching the schema: update summary/plan, record any durable \
+             instructions in `decisions_to_record`, list any dispatchable (Ready, Backlog, or \
+             InProgress without an active worker) sub-issue keys to dispatch now in \
+             `dispatch_sub_keys`, set `all_done` if all sub-issues are completed, write a direct \
+             concise response in `reply` whenever there is a New Operator Message (or null \
+             otherwise), and set `attention_request` only if a human decision is needed.",
         );
         out
     }
 
     fn toggle_pause_session(&mut self, session_id: &SessionId) -> Result<()> {
         let now = Utc::now();
-        let (issue_id, repo_id, old_status) = match self
+        let (issue_id, repo_id, role, old_status, ext_id) = match self
             .state
             .sessions
             .iter()
             .find(|s| &s.id == session_id)
         {
-            Some(s) => (s.issue_id.clone(), s.repo_id.clone(), s.status),
+            Some(s) => (
+                s.issue_id.clone(),
+                s.repo_id.clone(),
+                s.role,
+                s.status,
+                s.external_session_id.clone(),
+            ),
             None => bail!("Session not found"),
         };
 
@@ -701,34 +884,33 @@ impl KuraEngine {
                 }
                 (SessionStatus::Paused, "Session paused by operator")
             }
-            SessionStatus::Paused => (SessionStatus::Running, "Session resumed by operator"),
+            SessionStatus::Paused => {
+                if !self.is_demo() && role == SessionRole::SubWorker {
+                    let resume = match ext_id {
+                        Some(external_session_id) => WorkerResumePrompt::ContinueWork {
+                            session_id: session_id.clone(),
+                            external_session_id,
+                            reason: "Session resumed after pause/restart.".into(),
+                        },
+                        None => WorkerResumePrompt::RestartInWorktree {
+                            session_id: session_id.clone(),
+                        },
+                    };
+                    self.launch_live_worker_session(&issue_id, Some(resume))?;
+                }
+                (SessionStatus::Running, "Session resumed")
+            }
             _ => return Ok(()),
         };
 
-        let resume_info = self
-            .state
-            .sessions
-            .iter_mut()
-            .find(|s| &s.id == session_id)
-            .map(|sess| {
-                sess.status = new_status;
-                sess.updated_at = now;
-                sess.logs.push(LogEntry {
-                    timestamp: now,
-                    level: LogLevel::Info,
-                    message: log_msg.into(),
-                });
-                (sess.id.clone(), sess.external_session_id.clone())
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.status = new_status;
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: log_msg.into(),
             });
-
-        if !self.is_demo()
-            && new_status == SessionStatus::Running
-            && let Some((sid, Some(ext_id))) = resume_info
-        {
-            let _ = self.launch_live_worker_session(
-                &issue_id,
-                Some((sid, ext_id, "Resumed by operator. Continue your work.".into())),
-            );
         }
 
         let issue_key = self.state.issue_by_id(&issue_id).map(|i| i.key.clone());
@@ -785,7 +967,11 @@ impl KuraEngine {
                 if let Some(ext_id) = ext_session_id.clone() {
                     self.launch_live_worker_session(
                         &issue_id,
-                        Some((session_id.clone(), ext_id, answer.clone())),
+                        Some(WorkerResumePrompt::AttentionAnswer {
+                            session_id: session_id.clone(),
+                            external_session_id: ext_id,
+                            answer: answer.clone(),
+                        }),
                     )
                 } else {
                     self.launch_live_worker_session(&issue_id, None)
@@ -1087,11 +1273,18 @@ impl KuraEngine {
             return;
         }
 
+        let awaiting_reply = self
+            .state
+            .parent_context(parent_id)
+            .and_then(|c| c.messages.iter().rev().find(|m| m.delivered))
+            .is_some_and(|m| m.sender == ParentMessageSender::Operator);
+
         let decision: Option<ParentDecisionOutput> = structured_output
             .and_then(|v| serde_json::from_value(v).ok())
             .or_else(|| serde_json::from_str(final_text.trim()).ok());
 
         let Some(mut dec) = decision else {
+            let trimmed_text = final_text.trim();
             if let Some(ctx) = self
                 .state
                 .parent_contexts
@@ -1099,15 +1292,27 @@ impl KuraEngine {
                 .find(|c| &c.issue_id == parent_id)
             {
                 ctx.state = ParentState::Sleeping;
-                if !final_text.trim().is_empty() {
-                    ctx.summary = final_text.trim().to_string();
+                if !trimmed_text.is_empty() {
+                    ctx.summary = trimmed_text.to_string();
+                    if awaiting_reply {
+                        insert_parent_reply(&mut ctx.messages, trimmed_text.to_string(), now);
+                    }
                 }
             }
-            self.push_event(
-                Some(repo_id.clone()),
-                Some(parent_key),
-                "Parent finished wake and returned to sleep (0 tok/s)".into(),
-            );
+            if awaiting_reply && !trimmed_text.is_empty() {
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(parent_key.clone()),
+                    format!("Parent {parent_key} replied: {}", truncate_preview(trimmed_text, 80)),
+                );
+            } else {
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(parent_key.clone()),
+                    "Parent finished wake and returned to sleep (0 tok/s)".into(),
+                );
+            }
+            self.wake_if_queued_operator_messages(parent_id);
             return;
         };
 
@@ -1123,6 +1328,20 @@ impl KuraEngine {
             dec.all_done = false;
         }
 
+        let reply_text = dec
+            .reply
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if awaiting_reply && !dec.summary.trim().is_empty() {
+                    Some(dec.summary.trim().to_string())
+                } else {
+                    None
+                }
+            });
+
         if let Some(ctx) = self
             .state
             .parent_contexts
@@ -1136,6 +1355,9 @@ impl KuraEngine {
                     ctx.decisions.push(d);
                 }
             }
+            if let Some(ref reply) = reply_text {
+                insert_parent_reply(&mut ctx.messages, reply.clone(), now);
+            }
             ctx.state = if dec.all_done {
                 ParentState::Completed
             } else if dec.attention_request.is_some() {
@@ -1143,6 +1365,21 @@ impl KuraEngine {
             } else {
                 ParentState::Sleeping
             };
+        }
+
+        if let Some(ref reply) = reply_text {
+            if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: format!("Reply: {}", truncate_preview(reply, 120)),
+                });
+            }
+            self.push_event(
+                Some(repo_id.clone()),
+                Some(parent_key.clone()),
+                format!("Parent {parent_key} replied: {}", truncate_preview(reply, 80)),
+            );
         }
 
         if dec.all_done
@@ -1174,6 +1411,7 @@ impl KuraEngine {
             .count();
         let mut slots = max_workers.saturating_sub(active_workers);
         let has_sub_issues = !self.state.sub_issues(parent_id, None).is_empty();
+        let mut dispatched_any = false;
 
         for raw_sub_key in dec.dispatch_sub_keys {
             let sub_key = raw_sub_key.trim().to_string();
@@ -1277,7 +1515,16 @@ impl KuraEngine {
                 );
             } else {
                 slots -= 1;
+                dispatched_any = true;
             }
+        }
+
+        if dispatched_any
+            && !dec.all_done
+            && let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id)
+            && matches!(parent.status, IssueStatus::Ready | IssueStatus::Backlog)
+        {
+            parent.status = IssueStatus::InProgress;
         }
 
         self.push_event(
@@ -1285,6 +1532,24 @@ impl KuraEngine {
             Some(parent_key),
             "Parent finished decision & returned to sleep (0 tok/s)".into(),
         );
+
+        self.wake_if_queued_operator_messages(parent_id);
+    }
+
+    fn wake_if_queued_operator_messages(&mut self, parent_id: &IssueId) {
+        let queued_preview = self
+            .state
+            .parent_context(parent_id)
+            .and_then(|c| {
+                c.messages
+                    .iter()
+                    .find(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+            })
+            .map(|m| truncate_preview(&m.content, 80));
+
+        if let Some(preview) = queued_preview {
+            let _ = self.wake_parent(parent_id, format!("Queued operator message: {preview}"));
+        }
     }
 
     fn handle_live_worker_finished(
@@ -1684,13 +1949,50 @@ impl KuraEngine {
             })
             .collect();
 
+        let mut replied_to_operator = false;
         if let Some(ctx) = self
             .state
             .parent_contexts
             .iter_mut()
             .find(|c| &c.issue_id == parent_id)
         {
+            let undelivered: Vec<String> = ctx
+                .messages
+                .iter_mut()
+                .filter(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+                .map(|m| {
+                    m.delivered = true;
+                    m.content.clone()
+                })
+                .collect();
+
             ctx.plan = updated_plan;
+            if !undelivered.is_empty() {
+                replied_to_operator = true;
+                let joined = undelivered.join(" / ");
+                let decision_note = format!("[Operator] {}", truncate_preview(&joined, 100));
+                if !ctx.decisions.contains(&decision_note) {
+                    ctx.decisions.push(decision_note);
+                }
+                let reply = if let Some(ref dk) = dispatched_key {
+                    format!(
+                        "メッセージ「{}」を了解しました。引き継ぎメモへ反映し、{dk} を新規ディスパッチしてスリープします ({done}/{total} 完了)。",
+                        truncate_preview(&joined, 60)
+                    )
+                } else if all_done {
+                    format!(
+                        "メッセージ「{}」を確認しました。全 {total} 件の Sub Issue が完了済みです。",
+                        truncate_preview(&joined, 60)
+                    )
+                } else {
+                    format!(
+                        "メッセージ「{}」を了解しました。方針を引き継ぎメモに反映し、稼働中 Sub Issue の進捗 ({done}/{total} 完了) を監視します。",
+                        truncate_preview(&joined, 60)
+                    )
+                };
+                insert_parent_reply(&mut ctx.messages, reply, now);
+            }
+
             if all_done {
                 ctx.state = ParentState::Completed;
                 ctx.summary = format!(
@@ -1710,6 +2012,14 @@ impl KuraEngine {
             }
         }
 
+        if replied_to_operator {
+            self.push_event(
+                parent_repo.clone(),
+                Some(parent_key.clone()),
+                format!("Parent {parent_key} replied to operator message"),
+            );
+        }
+
         if all_done {
             if let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id) {
                 parent.status = IssueStatus::InReview;
@@ -1726,6 +2036,48 @@ impl KuraEngine {
                 format!("Parent {parent_key} returned to sleep (0 tok/s)"),
             );
         }
+    }
+}
+
+const MAX_PARENT_MESSAGES: usize = 50;
+
+fn trim_parent_messages(messages: &mut Vec<ParentMessage>) {
+    if messages.len() > MAX_PARENT_MESSAGES {
+        let drop_n = messages.len() - MAX_PARENT_MESSAGES;
+        messages.drain(0..drop_n);
+    }
+}
+
+fn insert_parent_reply(
+    messages: &mut Vec<ParentMessage>,
+    content: String,
+    timestamp: chrono::DateTime<Utc>,
+) {
+    let reply = ParentMessage {
+        sender: ParentMessageSender::Parent,
+        content,
+        timestamp,
+        delivered: true,
+    };
+    if let Some(pos) = messages
+        .iter()
+        .position(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+    {
+        messages.insert(pos, reply);
+    } else {
+        messages.push(reply);
+    }
+    trim_parent_messages(messages);
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let one_line = s.replace('\n', " ");
+    let mut chars = one_line.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
     }
 }
 
@@ -2084,6 +2436,446 @@ mod tests {
         let latest = engine.state().latest_session_for_issue(&sub_id).unwrap();
         assert_eq!(latest.status, SessionStatus::Running);
         assert!(latest.worktree_path.is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn send_parent_message_in_demo_wakes_and_replies() {
+        let mut engine = KuraEngine::with_demo_data();
+        let parent_id = IssueId("issue-core-100".into());
+        let initial_len = engine.state().parent_context(&parent_id).unwrap().messages.len();
+
+        // Rejects empty messages and sub-issues
+        assert!(
+            engine
+                .dispatch(Command::SendParentMessage {
+                    issue_id: parent_id.clone(),
+                    message: "   ".into(),
+                })
+                .is_err()
+        );
+        assert!(
+            engine
+                .dispatch(Command::SendParentMessage {
+                    issue_id: IssueId("issue-core-101".into()),
+                    message: "hello".into(),
+                })
+                .is_err()
+        );
+
+        engine
+            .dispatch(Command::SendParentMessage {
+                issue_id: parent_id.clone(),
+                message: "テストを優先して進めてください".into(),
+            })
+            .unwrap();
+
+        let ctx = engine.state().parent_context(&parent_id).unwrap();
+        assert_eq!(ctx.state, ParentState::Awake);
+        assert_eq!(ctx.messages.len(), initial_len + 1);
+        assert_eq!(ctx.messages.last().unwrap().sender, ParentMessageSender::Operator);
+        assert!(!ctx.messages.last().unwrap().delivered);
+
+        for _ in 0..6 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+
+        let ctx = engine.state().parent_context(&parent_id).unwrap();
+        assert_eq!(ctx.state, ParentState::Sleeping);
+        assert_eq!(ctx.messages.len(), initial_len + 2);
+        assert!(ctx.messages[initial_len].delivered);
+        assert_eq!(ctx.messages.last().unwrap().sender, ParentMessageSender::Parent);
+        assert!(ctx.messages.last().unwrap().content.contains("テストを優先して進めてください"));
+    }
+
+    #[test]
+    fn send_parent_message_live_queues_when_awake_and_delivers_in_followup_wake() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct SharedRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+        }
+        impl AgentRunner for SharedRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let cfg = KuraConfig {
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: ".".into(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-1".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![Issue {
+                    id: parent_id.clone(),
+                    key: "ENG-1".into(),
+                    title: "Parent task".into(),
+                    description: "Desc".into(),
+                    repo_id: RepoId("repo-1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/test/ENG-1".into(),
+                    branch_name: None,
+                    pr_url: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let runner = SharedRunner {
+            launched: Arc::clone(&launched),
+            events: Arc::clone(&events),
+        };
+
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // 1) First message wakes parent immediately
+        engine
+            .dispatch(Command::SendParentMessage {
+                issue_id: parent_id.clone(),
+                message: "最初の指示: REST API を優先".into(),
+            })
+            .unwrap();
+
+        let first_session_id = {
+            let calls = launched.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].prompt.contains("最初の指示: REST API を優先"));
+            calls[0].session_id.clone()
+        };
+
+        // 2) Second message while still Awake is queued without launching a concurrent wake
+        engine
+            .dispatch(Command::SendParentMessage {
+                issue_id: parent_id.clone(),
+                message: "追加の指示: OpenAPI スキーマも更新して".into(),
+            })
+            .unwrap();
+        assert_eq!(launched.lock().unwrap().len(), 1);
+
+        // 3) First run finishes with a reply -> automatically triggers follow-up wake for queued message
+        events.lock().unwrap().push(RunnerEvent::Finished {
+            session_id: first_session_id,
+            success: true,
+            final_text: String::new(),
+            structured_output: Some(serde_json::json!({
+                "summary": "REST API を優先する計画に更新しました",
+                "plan": ["[ ] 1. REST API"],
+                "decisions_to_record": ["REST API を優先"],
+                "dispatch_sub_keys": [],
+                "all_done": false,
+                "reply": "了解しました。REST API を優先して進めます。",
+                "attention_request": null
+            })),
+            error: None,
+        });
+        engine.dispatch(Command::Tick).unwrap();
+
+        let second_session_id = {
+            let calls = launched.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[1].prompt.contains("追加の指示: OpenAPI スキーマも更新して"));
+            assert!(calls[1].prompt.contains("了解しました。REST API を優先して進めます。"));
+            calls[1].session_id.clone()
+        };
+
+        // 4) Second run finishes with reply -> parent returns to Sleeping and messages are in chronological order
+        events.lock().unwrap().push(RunnerEvent::Finished {
+            session_id: second_session_id,
+            success: true,
+            final_text: String::new(),
+            structured_output: Some(serde_json::json!({
+                "summary": "REST API と OpenAPI スキーマ更新を計画に反映",
+                "plan": ["[ ] 1. REST API", "[ ] 2. OpenAPI schema"],
+                "decisions_to_record": ["OpenAPI スキーマも同時更新"],
+                "dispatch_sub_keys": [],
+                "all_done": false,
+                "reply": "承知しました。OpenAPI スキーマ更新も計画に追加しました。",
+                "attention_request": null
+            })),
+            error: None,
+        });
+        engine.dispatch(Command::Tick).unwrap();
+
+        let ctx = engine.state().parent_context(&parent_id).unwrap();
+        assert_eq!(ctx.state, ParentState::Sleeping);
+        assert_eq!(ctx.messages.len(), 4);
+        assert_eq!(ctx.messages[0].sender, ParentMessageSender::Operator);
+        assert_eq!(ctx.messages[1].sender, ParentMessageSender::Parent);
+        assert_eq!(ctx.messages[1].content, "了解しました。REST API を優先して進めます。");
+        assert_eq!(ctx.messages[2].sender, ParentMessageSender::Operator);
+        assert_eq!(ctx.messages[3].sender, ParentMessageSender::Parent);
+        assert_eq!(
+            ctx.messages[3].content,
+            "承知しました。OpenAPI スキーマ更新も計画に追加しました。"
+        );
+    }
+
+    #[test]
+    fn shutdown_and_resume_worker_uses_claude_resume_and_handles_missing_external_id() {
+        use std::fs;
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct RecordingRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+        }
+        impl AgentRunner for RecordingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-resume-worker-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "init\n").unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+            &["add", "README.md"][..],
+            &["commit", "-m", "Initial commit"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let cfg = KuraConfig {
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+            }],
+        };
+
+        let parent_id = IssueId("lin-parent-1".into());
+        let sub1_id = IssueId("lin-sub-1".into());
+        let sub2_id = IssueId("lin-sub-2".into());
+        let s1_id = SessionId("worker-1".into());
+        let s2_id = SessionId("worker-2".into());
+        let now = Utc::now();
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "Parent".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                    },
+                    Issue {
+                        id: sub1_id.clone(),
+                        key: "ENG-2".into(),
+                        title: "Sub with ext id".into(),
+                        description: "Sub1".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: None,
+                        pr_url: None,
+                    },
+                    Issue {
+                        id: sub2_id.clone(),
+                        key: "ENG-3".into(),
+                        title: "Sub without ext id".into(),
+                        description: "Sub2".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-3".into(),
+                        branch_name: None,
+                        pr_url: None,
+                    },
+                ],
+                sessions: vec![
+                    AgentSession {
+                        id: s1_id.clone(),
+                        issue_id: sub1_id.clone(),
+                        repo_id: RepoId("repo-1".into()),
+                        role: SessionRole::SubWorker,
+                        status: SessionStatus::Running,
+                        backend: AgentBackend::ClaudeCode,
+                        model: "opus".into(),
+                        external_session_id: Some("claude-ext-123".into()),
+                        worktree_path: None,
+                        progress_pct: 40,
+                        tokens_used: 1000,
+                        started_at: now,
+                        updated_at: now,
+                        logs: vec![],
+                    },
+                    AgentSession {
+                        id: s2_id.clone(),
+                        issue_id: sub2_id.clone(),
+                        repo_id: RepoId("repo-1".into()),
+                        role: SessionRole::SubWorker,
+                        status: SessionStatus::Running,
+                        backend: AgentBackend::ClaudeCode,
+                        model: "opus".into(),
+                        external_session_id: None,
+                        worktree_path: None,
+                        progress_pct: 5,
+                        tokens_used: 0,
+                        started_at: now,
+                        updated_at: now,
+                        logs: vec![],
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let runner = RecordingRunner {
+            launched: Arc::clone(&launched),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // On startup, previously Running sessions are safely marked Paused
+        assert_eq!(
+            engine
+                .state()
+                .sessions
+                .iter()
+                .find(|s| s.id == s1_id)
+                .unwrap()
+                .status,
+            SessionStatus::Paused
+        );
+        assert_eq!(
+            engine
+                .state()
+                .sessions
+                .iter()
+                .find(|s| s.id == s2_id)
+                .unwrap()
+                .status,
+            SessionStatus::Paused
+        );
+
+        // Resuming s1 uses --resume with its external_session_id
+        engine
+            .dispatch(Command::TogglePauseSession {
+                session_id: s1_id.clone(),
+            })
+            .unwrap();
+        // Resuming s2 (no external_session_id yet) restarts cleanly in the same worktree & session ID
+        engine
+            .dispatch(Command::TogglePauseSession {
+                session_id: s2_id.clone(),
+            })
+            .unwrap();
+
+        let specs = launched.lock().unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].session_id, s1_id);
+        assert_eq!(
+            specs[0].resume_session_id.as_deref(),
+            Some("claude-ext-123")
+        );
+        assert!(specs[0].prompt.contains("Session resumed after pause/restart"));
+        assert_eq!(specs[1].session_id, s2_id);
+        assert_eq!(specs[1].resume_session_id, None);
+        assert!(specs[1].prompt.contains("ENG-3"));
+
+        // No duplicate sessions created
+        assert_eq!(engine.state().sessions.len(), 2);
+        assert!(
+            engine
+                .state()
+                .sessions
+                .iter()
+                .all(|s| s.status == SessionStatus::Running)
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
