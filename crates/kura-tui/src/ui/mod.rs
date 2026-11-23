@@ -754,6 +754,131 @@ mod tests {
     }
 
     #[test]
+    fn tree_rows_show_linear_state_name_for_parents_and_sub_issues() {
+        let mut snapshot = kura_core::seed::demo_snapshot();
+        // Parent with sub-issues (CORE-100)
+        snapshot
+            .issues
+            .iter_mut()
+            .find(|i| i.key == "CORE-100")
+            .unwrap()
+            .linear_fields = Some(kura_core::LinearFields {
+            state_name: "In Progress".into(),
+            priority: 0,
+            assignee: None,
+            labels: vec![],
+        });
+        // Standalone parent without sub-issues (CLI-50)
+        snapshot
+            .issues
+            .iter_mut()
+            .find(|i| i.key == "CLI-50")
+            .unwrap()
+            .linear_fields = Some(kura_core::LinearFields {
+            state_name: "Todo".into(),
+            priority: 0,
+            assignee: None,
+            labels: vec![],
+        });
+        // Sub-issue with blank state_name should not render empty brackets
+        snapshot
+            .issues
+            .iter_mut()
+            .find(|i| i.key == "CORE-102")
+            .unwrap()
+            .linear_fields = Some(kura_core::LinearFields {
+            state_name: "   ".into(),
+            priority: 0,
+            assignee: None,
+            labels: vec![],
+        });
+
+        let repos = snapshot
+            .repos
+            .iter()
+            .map(|r| kura_core::config::RepoConfig {
+                id: r.id.0.clone(),
+                name: r.name.clone(),
+                path: r.local_path.clone(),
+                default_branch: r.default_branch.clone(),
+                linear_team: r.linear_team.clone(),
+                linear_label: None,
+                review_mode: None,
+            })
+            .collect();
+        let cfg = kura_core::KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
+            linear: kura_core::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            harness: Default::default(),
+            max_concurrent_workers: None,
+            claude: Default::default(),
+            antigravity: Default::default(),
+            review: Default::default(),
+            sandbox: Default::default(),
+            storage: Default::default(),
+            repos,
+        };
+        let store = kura_core::InMemoryStore::new(snapshot);
+        let runner = kura_core::ClaudeCodeRunner::new("claude");
+        let engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        let mut app = App::new(engine);
+        app.set_view(ViewMode::Tree);
+        // Collapse CORE-120 and CLI-42 so CLI-50 fits inside the viewport.
+        app.collapsed_parents
+            .insert(kura_core::IssueId("issue-core-120".into()));
+        app.collapsed_parents
+            .insert(kura_core::IssueId("issue-cli-42".into()));
+
+        let backend = TestBackend::new(160, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let left_rows: Vec<String> = buffer_rows(&terminal)
+            .into_iter()
+            .map(|r| r.chars().take(72).collect())
+            .collect();
+        let left_pane = left_rows.join("\n");
+
+        let find_row = |key: &str| {
+            left_rows
+                .iter()
+                .find(|r| r.contains(key))
+                .unwrap_or_else(|| {
+                    panic!("{key} should be visible in left tree pane:\n{left_pane}")
+                })
+        };
+
+        assert!(
+            find_row("CORE-100").contains("[In Progress]"),
+            "parent with sub-issues should show Linear state:\n{left_pane}"
+        );
+        assert!(
+            find_row("CORE-101").contains("[In Review]"),
+            "sub-issue should show Linear state:\n{left_pane}"
+        );
+        assert!(
+            find_row("CLI-50").contains("[Todo]"),
+            "standalone parent should show Linear state:\n{left_pane}"
+        );
+        assert!(
+            !find_row("CORE-102").contains("[]"),
+            "blank Linear state_name should not render empty brackets:\n{left_pane}"
+        );
+        assert!(
+            !find_row("CORE-103").contains('['),
+            "issue without Linear fields should not render state brackets:\n{left_pane}"
+        );
+    }
+
+    #[test]
     fn renders_all_views_and_modals_without_panic() {
         let backend = TestBackend::new(140, 40);
         let mut terminal = Terminal::new(backend).unwrap();
