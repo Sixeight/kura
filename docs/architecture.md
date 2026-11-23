@@ -25,7 +25,7 @@ kura/
 │  │     ├─ antigravity_runner.rs # Antigravity CLI runner (stream-json, --json-schema, --conversation)
 │  │     ├─ codex_runner.rs # Codex CLI runner (exec --json, --output-schema, exec resume)
 │  │     ├─ grok_runner.rs  # Grok Build CLI arguments (streaming-messages-json), run by ClaudeCodeRunner
-│  │     ├─ sandbox.rs      # SandboxBackend trait (none / nono / Agent Safehouse) wrapping agent launches
+│  │     ├─ sandbox.rs      # SandboxBackend (none / nono / Agent Safehouse) wrapping every harness's agent launches
 │  │     └─ seed.rs         # Demo dataset for `kura --demo`
 │  └─ kura-tui/             # Thin ratatui UI layer
 │     └─ src/

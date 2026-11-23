@@ -6,7 +6,7 @@ use crate::claude_runner::{
 };
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
-use crate::config::{KuraConfig, PrCreationMode, ReviewMode, SandboxBackendKind};
+use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
 use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
@@ -106,30 +106,21 @@ struct ConfigWatcher {
 }
 
 fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
-    let sandbox = &config.sandbox;
-    if sandbox.backend != SandboxBackendKind::None
-        && matches!(
-            config.harness,
-            AgentBackend::Antigravity | AgentBackend::Codex
-        )
-    {
-        bail!(
-            "[sandbox] backend {:?} is not supported with harness {:?}; use ClaudeCode or GrokBuild, or set backend = \"none\"",
-            sandbox.backend,
-            config.harness
-        );
-    }
+    let sandbox = config.harness_sandbox();
     Ok(match config.harness {
         AgentBackend::ClaudeCode => {
-            Box::new(ClaudeCodeRunner::new(&config.claude.binary).sandboxed(sandbox.clone()))
+            Box::new(ClaudeCodeRunner::new(&config.claude.binary).sandboxed(sandbox))
         }
-        AgentBackend::Antigravity => Box::new(AntigravityRunner::new(
-            &config.antigravity.binary,
-            config.antigravity.dangerously_skip_permissions,
-        )),
-        AgentBackend::Codex => Box::new(CodexRunner::new(&config.codex.binary)),
+        AgentBackend::Antigravity => Box::new(
+            AntigravityRunner::new(
+                &config.antigravity.binary,
+                config.antigravity.dangerously_skip_permissions,
+            )
+            .sandboxed(sandbox),
+        ),
+        AgentBackend::Codex => Box::new(CodexRunner::new(&config.codex.binary).sandboxed(sandbox)),
         AgentBackend::GrokBuild => {
-            Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary).sandboxed(sandbox.clone()))
+            Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary).sandboxed(sandbox))
         }
         AgentBackend::Simulated => bail!("harness \"Simulated\" is only available in demo mode"),
     })
@@ -5470,20 +5461,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_runner_rejects_sandbox_for_harnesses_that_ignore_it() {
+    fn build_runner_accepts_sandbox_for_every_harness() {
         use crate::config::SandboxBackendKind;
         let mut config: KuraConfig = toml::from_str("").unwrap();
         config.sandbox.backend = SandboxBackendKind::Nono;
-        for harness in [AgentBackend::ClaudeCode, AgentBackend::GrokBuild] {
+        for harness in [
+            AgentBackend::ClaudeCode,
+            AgentBackend::GrokBuild,
+            AgentBackend::Codex,
+            AgentBackend::Antigravity,
+        ] {
             config.harness = harness;
             assert!(build_runner(&config).is_ok(), "{harness:?}");
         }
-        for harness in [AgentBackend::Codex, AgentBackend::Antigravity] {
-            config.harness = harness;
-            assert!(build_runner(&config).is_err(), "{harness:?}");
-        }
-        config.sandbox.backend = SandboxBackendKind::None;
-        assert!(build_runner(&config).is_ok());
     }
 
     #[test]
