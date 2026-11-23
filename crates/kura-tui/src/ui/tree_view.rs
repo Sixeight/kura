@@ -41,7 +41,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
         match row {
             TreeRow::Parent(id) => {
-                // Blank spacer line between every tree row.
+                // Breathing room between parent issue clusters.
                 if logical_idx > 0 {
                     items.push(ListItem::new(Line::from("")));
                     item_rows.push(None);
@@ -180,14 +180,6 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 }
             }
             TreeRow::Sub(id) => {
-                // Spacer line between rows, keeping the vertical tree stem connected.
-                if logical_idx > 0 {
-                    items.push(ListItem::new(Line::from(Span::styled(
-                        "    │",
-                        Style::default().fg(Color::DarkGray),
-                    ))));
-                    item_rows.push(None);
-                }
                 if is_selected {
                     visual_selected = Some(items.len());
                 }
