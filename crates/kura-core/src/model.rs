@@ -266,6 +266,8 @@ pub enum AgentBackend {
     #[default]
     #[serde(alias = "claude-code")]
     ClaudeCode,
+    #[serde(alias = "antigravity")]
+    Antigravity,
     #[serde(alias = "codex")]
     Codex,
     Simulated,
@@ -275,6 +277,7 @@ impl AgentBackend {
     pub fn label(&self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
             Self::Codex => "codex",
             Self::Simulated => "claude-code (sim)",
         }

@@ -724,7 +724,6 @@ mod tests {
             })
             .collect();
         let cfg = kura_core::KuraConfig {
-            harness: Default::default(),
             codex: Default::default(),
             linear: kura_core::config::LinearConfig {
                 api_key: None,
@@ -732,7 +731,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             review: Default::default(),
             storage: Default::default(),
             repos,
@@ -820,5 +821,114 @@ mod tests {
             "archived sub-issue's worker session must not appear in Inbox Sessions table"
         );
         assert!(inbox_text.contains("CORE-102    api-server"));
+    }
+
+    #[test]
+    fn parent_message_modal_scrolls_accurately_with_wrapped_cjk_and_long_tokens() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use kura_core::Command;
+
+        let mut engine = KuraEngine::with_demo_data();
+        let parent_id = engine.state().parent_issues(None)[0].id.clone();
+
+        // Send messages with CJK text mixed with long non-breaking paths/identifiers so
+        // word wrapping produces significantly more visual lines than naive width / cols.
+        let messages = [
+            "FIRST_MSG_TOP_MARKER main の作業ツリーに `crates/kura-tui/src/app.rs` の `attach_selected_worker` (927行目) と `plan_attach` (1772行目) があります。確認をお願いします。",
+            "2番目のメッセージ: `kura/six-27` の4コミットと main の差分は空です。`worktree_path_and_very_long_identifier_name_without_spaces` も null なので片付け済みです。",
+            "3番目のメッセージ:\n1. 別のチェックアウトや古いビルドを見ている可能性 `cargo build --workspace --all-targets`\n2. 手元の main が古い可能性 `git log --oneline`\n3. LAST_MSG_BOTTOM_MARKER_END",
+        ];
+        for msg in messages {
+            engine
+                .dispatch(Command::SendParentMessage {
+                    issue_id: parent_id.clone(),
+                    message: msg.to_string(),
+                })
+                .unwrap();
+        }
+        // Clear any trailing demo reply? No, let's check the very last line of the last message!
+        let last_msg_tail = engine
+            .state()
+            .parent_context(&parent_id)
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .lines()
+            .last()
+            .unwrap()
+            .trim()
+            .to_string();
+        let last_tail_marker: String = last_msg_tail.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+
+        let backend = TestBackend::new(96, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(engine);
+        app.set_view(ViewMode::Tree);
+        app.open_parent_message_modal();
+
+        // 1) Initial render is pinned to bottom: the very bottom of the last message must be visible.
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let bottom_screen = screen_text(&terminal);
+        assert!(
+            bottom_screen.contains("LAST_MSG_BOTTOM_MARKER_END")
+                || bottom_screen.contains(&last_tail_marker),
+            "bottom of message log should not be clipped:\n{bottom_screen}"
+        );
+        assert!(
+            bottom_screen.contains(&last_tail_marker),
+            "tail of the latest message (`{last_tail_marker}`) must be visible at bottom:\n{bottom_screen}"
+        );
+        assert!(
+            bottom_screen.contains('█'),
+            "scrollbar thumb should render when message history overflows"
+        );
+
+        // 2) Scroll up to the very top (the seeded first message of CORE-100).
+        for _ in 0..40 {
+            app.handle_modal_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let top_screen = screen_text(&terminal);
+        assert!(
+            top_screen.contains("CORE-104"),
+            "scrolling up should reach the top of the message log:\n{top_screen}"
+        );
+
+        // 3) Pressing Up many extra times at top must be clamped (no deadzone on next Down).
+        let offset_at_top = match app.modal.as_ref().unwrap() {
+            ActiveModal::ParentMessage(m) => m.scroll_offset(),
+            _ => unreachable!(),
+        };
+        assert!(offset_at_top > 0);
+        for _ in 0..50 {
+            app.handle_modal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        }
+        let offset_after_extra_up = match app.modal.as_ref().unwrap() {
+            ActiveModal::ParentMessage(m) => m.scroll_offset(),
+            _ => unreachable!(),
+        };
+        assert_eq!(offset_after_extra_up, offset_at_top);
+
+        app.handle_modal_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let offset_after_one_down = match app.modal.as_ref().unwrap() {
+            ActiveModal::ParentMessage(m) => m.scroll_offset(),
+            _ => unreachable!(),
+        };
+        assert_eq!(offset_after_one_down, offset_at_top - 1);
+
+        // 4) PageDown back to the bottom restores the tail marker.
+        for _ in 0..40 {
+            app.handle_modal_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let back_to_bottom = screen_text(&terminal);
+        assert!(
+            back_to_bottom.contains(&last_tail_marker),
+            "scrolling back down should show the bottom of the message log:\n{back_to_bottom}"
+        );
     }
 }

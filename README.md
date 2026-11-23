@@ -89,7 +89,7 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 Default location: `~/.config/kura/config.toml`
 
 ```toml
-# Agent CLI for parent and worker sessions: "claude-code" (default) or "codex"
+# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", or "codex"
 harness = "claude-code"
 
 [linear]
@@ -160,7 +160,19 @@ linear_label = "repo:web"
 
 ### `harness`
 
-Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"codex"` (uses `[codex]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code.
+Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`), `"antigravity"` (uses `[antigravity]`), or `"codex"` (uses `[codex]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code. `max_concurrent_workers` is read from `[claude]` for every harness.
+
+### `[antigravity]`
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"antigravity"` | Path or command name for the Antigravity CLI. |
+| `parent_model` | `""` | Model passed to `--model` for parent wakes. Empty uses the CLI default (see `antigravity models`). |
+| `worker_model` | `""` | Model passed to `--model` for Sub Workers. Empty uses the CLI default. |
+| `mode` | `""` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty uses the CLI default. Headless `accept-edits` auto-denies shell commands, so workers cannot run tests under it. |
+| `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Use it only when the CLI default mode still denies commands your workers need; allowing them in Antigravity's `settings.json` is narrower. |
+
+Parent wakes run with `--settings` deny rules for file writes and shell commands (Antigravity has no `--restricted`).
 
 ### `[codex]`
 
@@ -171,7 +183,7 @@ Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`
 | `worker_model` | `""` | Model passed to `-m` for Sub Workers. Empty uses the model in `~/.codex/config.toml`. |
 | `sandbox` | `"workspace-write"` | Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`). `workspace-write` has no network and keeps `.git` read-only, so workers cannot fetch dependencies or commit inside a kura worktree; use `danger-full-access` to allow both. |
 
-`max_concurrent_workers` is read from `[claude]` for every harness. Parent wakes always run with `sandbox_mode = "read-only"`.
+Parent wakes always run with `sandbox_mode = "read-only"`.
 
 ### `[storage]`
 

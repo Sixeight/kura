@@ -5,7 +5,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
 
 pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionModal) {
     let area = centered_rect(68, 66, frame.area());
@@ -286,12 +289,51 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
         }
     }
 
-    let total_wrapped_lines = estimate_wrapped_line_count(&history_lines, sections[1].width);
     let history_paragraph = Paragraph::new(history_lines).wrap(Wrap { trim: false });
-    let visible_height = sections[1].height;
+    let history_area = sections[1];
+    let visible_height = history_area.height;
+    let initial_lines = history_paragraph
+        .line_count(history_area.width)
+        .min(u16::MAX as usize) as u16;
+    let show_scrollbar = initial_lines > visible_height && history_area.width > 3;
+    let text_area = if show_scrollbar {
+        Rect {
+            width: history_area.width.saturating_sub(2),
+            ..history_area
+        }
+    } else {
+        history_area
+    };
+    let total_wrapped_lines = if show_scrollbar {
+        history_paragraph
+            .line_count(text_area.width)
+            .min(u16::MAX as usize) as u16
+    } else {
+        initial_lines
+    };
     let max_scroll = total_wrapped_lines.saturating_sub(visible_height);
-    let scroll_y = max_scroll.saturating_sub(modal.scroll_offset.min(max_scroll));
-    frame.render_widget(history_paragraph.scroll((scroll_y, 0)), sections[1]);
+    modal.sync_scroll_metrics(max_scroll, visible_height);
+    let scroll_y = max_scroll.saturating_sub(modal.scroll_offset());
+    frame.render_widget(history_paragraph.scroll((scroll_y, 0)), text_area);
+
+    if show_scrollbar {
+        let scrollbar_area = Rect {
+            x: history_area.x.saturating_add(history_area.width - 1),
+            width: 1,
+            ..history_area
+        };
+        let mut scrollbar_state = ScrollbarState::new(usize::from(max_scroll).saturating_add(1))
+            .position(usize::from(scroll_y))
+            .viewport_content_length(usize::from(visible_height));
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(Style::default().fg(Color::DarkGray))
+            .thumb_symbol("█")
+            .thumb_style(Style::default().fg(border_color));
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+    }
 
     // 3) Input box with exact hardware cursor positioning for IME preedit & candidate windows
     render_single_line_input(frame, sections[2], &modal.input, Color::Cyan);
@@ -885,18 +927,6 @@ fn render_single_line_input(frame: &mut Frame, area: Rect, input: &TextInput, bo
         .saturating_add((prompt_width + visible_before_width) as u16)
         .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
     frame.set_cursor_position(Position::new(cursor_x, inner.y));
-}
-
-fn estimate_wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {
-    let w = usize::from(width.max(1));
-    let total: usize = lines
-        .iter()
-        .map(|line| {
-            let lw = line.width();
-            if lw == 0 { 1 } else { lw.div_ceil(w) }
-        })
-        .sum();
-    total.min(u16::MAX as usize) as u16
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {

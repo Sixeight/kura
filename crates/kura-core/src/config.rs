@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KuraConfig {
-    /// Agent CLI that runs parent and worker sessions (`"claude-code"` or `"codex"`).
+    /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, or `"codex"`).
     #[serde(default)]
     pub harness: AgentBackend,
     #[serde(default)]
     pub linear: LinearConfig,
     #[serde(default)]
     pub claude: ClaudeConfig,
+    #[serde(default)]
+    pub antigravity: AntigravityConfig,
     #[serde(default)]
     pub codex: CodexConfig,
     #[serde(default)]
@@ -173,6 +175,36 @@ impl Default for ClaudeConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityConfig {
+    #[serde(default = "default_antigravity_bin")]
+    pub binary: String,
+    /// Empty means the CLI's default model.
+    #[serde(default)]
+    pub parent_model: String,
+    /// Empty means the CLI's default model.
+    #[serde(default)]
+    pub worker_model: String,
+    /// Passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`); empty uses the CLI default.
+    #[serde(default)]
+    pub mode: String,
+    /// Passes `--dangerously-skip-permissions` to Sub Workers so headless runs can execute commands.
+    #[serde(default)]
+    pub dangerously_skip_permissions: bool,
+}
+
+impl Default for AntigravityConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_antigravity_bin(),
+            parent_model: String::new(),
+            worker_model: String::new(),
+            mode: String::new(),
+            dangerously_skip_permissions: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexConfig {
     #[serde(default = "default_codex_bin")]
     pub binary: String,
@@ -280,6 +312,12 @@ impl KuraConfig {
 
     pub fn agent_settings(&self) -> AgentSettings {
         match self.harness {
+            AgentBackend::Antigravity => AgentSettings {
+                backend: AgentBackend::Antigravity,
+                parent_model: self.antigravity.parent_model.clone(),
+                worker_model: self.antigravity.worker_model.clone(),
+                permission_mode: self.antigravity.mode.clone(),
+            },
             AgentBackend::Codex => AgentSettings {
                 backend: AgentBackend::Codex,
                 parent_model: self.codex.parent_model.clone(),
@@ -338,7 +376,7 @@ impl KuraConfig {
         let template = format!(
             r#"# kura control center configuration
 
-# Agent CLI for parent and worker sessions: "claude-code" (default) or "codex"
+# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", or "codex"
 # harness = "codex"
 
 [linear]
@@ -355,6 +393,13 @@ parent_model = "sonnet"
 worker_model = "opus"
 permission_mode = "acceptEdits"
 max_concurrent_workers = 3
+
+# Used when harness = "antigravity". Empty models use the CLI default.
+# [antigravity]
+# binary = "antigravity"
+# worker_model = "gemini-4-neon-high"
+# mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
+# dangerously_skip_permissions = false
 
 # Used when harness = "codex". Empty models use ~/.codex/config.toml.
 # `workspace-write` cannot commit inside a git worktree; use "danger-full-access" to allow it.
@@ -435,6 +480,10 @@ fn default_max_workers() -> usize {
     3
 }
 
+fn default_antigravity_bin() -> String {
+    "antigravity".into()
+}
+
 fn default_codex_bin() -> String {
     "codex".into()
 }
@@ -474,6 +523,8 @@ mod tests {
 
     #[test]
     fn harness_defaults_to_claude_code() {
+        let explicit: KuraConfig = toml::from_str(r#"harness = "claude-code""#).unwrap();
+        assert_eq!(explicit.harness, AgentBackend::ClaudeCode);
         let cfg: KuraConfig = toml::from_str("").unwrap();
         assert_eq!(cfg.harness, AgentBackend::ClaudeCode);
         let s = cfg.agent_settings();
@@ -481,6 +532,29 @@ mod tests {
         assert_eq!(s.parent_model, "sonnet");
         assert_eq!(s.worker_model, "opus");
         assert_eq!(s.permission_mode, "acceptEdits");
+    }
+
+    #[test]
+    fn antigravity_harness_uses_antigravity_settings() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "antigravity"
+
+[antigravity]
+worker_model = "gemini-4-neon-high"
+dangerously_skip_permissions = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.harness, AgentBackend::Antigravity);
+        assert_eq!(cfg.antigravity.binary, "antigravity");
+        assert!(cfg.antigravity.dangerously_skip_permissions);
+        let s = cfg.agent_settings();
+        assert_eq!(s.backend, AgentBackend::Antigravity);
+        assert_eq!(s.parent_model, "");
+        assert_eq!(s.worker_model, "gemini-4-neon-high");
+        // Headless `accept-edits` denies shell commands, so the default leaves the CLI's own mode.
+        assert_eq!(s.permission_mode, "");
     }
 
     #[test]
@@ -509,6 +583,10 @@ worker_model = "gpt-5.5-codex"
         assert_eq!(
             serde_json::to_string(&AgentBackend::ClaudeCode).unwrap(),
             "\"ClaudeCode\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentBackend>("\"ClaudeCode\"").unwrap(),
+            AgentBackend::ClaudeCode
         );
         assert_eq!(
             serde_json::from_str::<AgentBackend>("\"Codex\"").unwrap(),
