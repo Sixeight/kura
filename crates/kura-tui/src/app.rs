@@ -356,7 +356,10 @@ pub struct ExternalViewerLaunch {
     /// false for background openers (e.g. browser `xdg-open` / `gh pr view --web`) that must not
     /// tear down the TUI alternate screen.
     pub interactive: bool,
-    /// Appended to the toast shown when an interactive launch exits, whatever its status.
+    /// When true and `kura` is running inside Rex (`REX_SESSION`), open in a Rex floating pane
+    /// instead of taking over `kura`'s terminal.
+    pub prefer_rex_floating_pane: bool,
+    /// Appended to the toast shown when an interactive launch exits (or opens in a floating pane).
     pub exit_note: Option<String>,
 }
 
@@ -2205,6 +2208,7 @@ impl App {
             args,
             label: format!("{} in Linear", issue.key),
             interactive: false,
+            prefer_rex_floating_pane: false,
             exit_note: None,
         });
     }
@@ -2278,6 +2282,7 @@ impl App {
                     args: vec!["-c".into(), cmd_str],
                     label: format!("PR viewer ({})", issue.key),
                     interactive: true,
+                    prefer_rex_floating_pane: false,
                     exit_note: None,
                 });
                 return;
@@ -2289,6 +2294,7 @@ impl App {
                     args,
                     label: format!("PR in browser ({})", issue.key),
                     interactive: false,
+                    prefer_rex_floating_pane: false,
                     exit_note: None,
                 });
                 return;
@@ -2300,6 +2306,7 @@ impl App {
                     args: vec!["pr".into(), "view".into(), "--web".into(), pr_url.clone()],
                     label: format!("PR in browser ({})", issue.key),
                     interactive: false,
+                    prefer_rex_floating_pane: false,
                     exit_note: None,
                 });
                 return;
@@ -2335,6 +2342,7 @@ impl App {
                 args: vec!["-c".into(), cmd_str],
                 label: format!("viewer ({})", issue.key),
                 interactive: true,
+                prefer_rex_floating_pane: false,
                 exit_note: None,
             });
             return;
@@ -2349,6 +2357,7 @@ impl App {
             args: vec!["-c".into(), fallback_cmd],
             label: format!("git diff ({})", issue.key),
             interactive: true,
+            prefer_rex_floating_pane: false,
             exit_note: None,
         });
     }
@@ -2646,6 +2655,7 @@ pub fn plan_attach(
             args: vec!["--resume".into(), external_id],
             label: format!("Claude Code session ({issue_key})"),
             interactive: true,
+            prefer_rex_floating_pane: true,
             exit_note,
         },
     })
@@ -2711,6 +2721,7 @@ mod tests {
         assert_eq!(plan.launch.args, vec!["--resume", "ext-123"]);
         assert_eq!(Some(plan.launch.working_dir), existing_dir());
         assert!(plan.launch.interactive);
+        assert!(plan.launch.prefer_rex_floating_pane);
     }
 
     #[test]

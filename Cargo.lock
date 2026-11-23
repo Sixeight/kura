@@ -854,6 +854,7 @@ dependencies = [
  "crossterm",
  "kura-core",
  "ratatui",
+ "serde_json",
 ]
 
 [[package]]

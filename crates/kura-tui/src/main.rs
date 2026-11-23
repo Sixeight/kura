@@ -28,6 +28,7 @@ mod app;
 mod backend;
 mod mouse;
 mod notification;
+mod rex_pane;
 mod rex_status;
 mod ui;
 
@@ -793,10 +794,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         }
 
         if let Some(launch) = app.pending_viewer.take() {
-            let interactive = launch.interactive;
-            run_external_viewer(terminal, app, launch)?;
+            let took_terminal = run_external_viewer(terminal, app, launch)?;
             // An interactive viewer (e.g. claude) had the terminal and may have replaced the root record.
-            if interactive && let Some(rex) = rex_status.as_mut() {
+            if took_terminal && let Some(rex) = rex_status.as_mut() {
                 rex.invalidate();
             }
             needs_draw = true;
@@ -866,11 +866,12 @@ fn write_terminal_reports(
     let _ = out.flush();
 }
 
+/// Returns `true` when the viewer took over `kura`'s terminal (so OSC status must be re-sent).
 fn run_external_viewer(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     launch: app::ExternalViewerLaunch,
-) -> Result<()> {
+) -> Result<bool> {
     if !launch.interactive {
         let spawn_res = ProcessCommand::new(&launch.program)
             .args(&launch.args)
@@ -883,7 +884,19 @@ fn run_external_viewer(
             Ok(_) => app.set_toast(format!("Opened {}", launch.label)),
             Err(e) => app.set_toast(format!("Failed to open {}: {e}", launch.label)),
         }
-        return Ok(());
+        return Ok(false);
+    }
+
+    if launch.prefer_rex_floating_pane
+        && let Some(session_id) = rex_pane::current_session_id()
+        && rex_pane::open_floating_pane(&session_id, &launch).is_ok()
+    {
+        let msg = format!("Opened {} in Rex floating pane", launch.label);
+        match launch.exit_note {
+            Some(note) => app.set_toast(format!("{msg} — {note}")),
+            None => app.set_toast(msg),
+        }
+        return Ok(false);
     }
 
     restore_terminal()?;
@@ -922,7 +935,7 @@ fn run_external_viewer(
         Some(note) => app.set_toast(format!("{msg} — {note}")),
         None => app.set_toast(msg),
     }
-    Ok(())
+    Ok(true)
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
