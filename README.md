@@ -89,6 +89,9 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 Default location: `~/.config/kura/config.toml`
 
 ```toml
+# Agent CLI for parent and worker sessions: "claude-code" (default) or "antigravity"
+harness = "claude-code"
+
 [linear]
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
@@ -154,6 +157,22 @@ linear_label = "repo:web"
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
 | `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. |
+
+### `harness`
+
+Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"antigravity"` (uses `[antigravity]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code.
+
+### `[antigravity]`
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"antigravity"` | Path or command name for the Antigravity CLI. |
+| `parent_model` | `""` | Model passed to `--model` for parent wakes. Empty uses the CLI default (see `antigravity models`). |
+| `worker_model` | `""` | Model passed to `--model` for Sub Workers. Empty uses the CLI default. |
+| `mode` | `""` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty uses the CLI default. Headless `accept-edits` auto-denies shell commands, so workers cannot run tests under it. |
+| `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Use it only when the CLI default mode still denies commands your workers need; allowing them in Antigravity's `settings.json` is narrower. |
+
+`max_concurrent_workers` is read from `[claude]` for every harness. Parent wakes run with `--settings` deny rules for file writes and shell commands (Antigravity has no `--restricted`).
 
 ### `[storage]`
 

@@ -260,9 +260,14 @@ impl SessionStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Variant names are persisted in SQLite; the kebab-case aliases are for `harness` in config.toml.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentBackend {
+    #[default]
+    #[serde(alias = "claude-code")]
     ClaudeCode,
+    #[serde(alias = "antigravity")]
+    Antigravity,
     Simulated,
 }
 
@@ -270,6 +275,7 @@ impl AgentBackend {
     pub fn label(&self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
             Self::Simulated => "claude-code (sim)",
         }
     }

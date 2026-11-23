@@ -1,4 +1,4 @@
-use crate::model::{RepoId, Repository};
+use crate::model::{AgentBackend, RepoId, Repository};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -6,10 +6,15 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KuraConfig {
+    /// Agent CLI that runs parent and worker sessions (`"claude-code"` or `"antigravity"`).
+    #[serde(default)]
+    pub harness: AgentBackend,
     #[serde(default)]
     pub linear: LinearConfig,
     #[serde(default)]
     pub claude: ClaudeConfig,
+    #[serde(default)]
+    pub antigravity: AntigravityConfig,
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
@@ -168,6 +173,45 @@ impl Default for ClaudeConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityConfig {
+    #[serde(default = "default_antigravity_bin")]
+    pub binary: String,
+    /// Empty means the CLI's default model.
+    #[serde(default)]
+    pub parent_model: String,
+    /// Empty means the CLI's default model.
+    #[serde(default)]
+    pub worker_model: String,
+    /// Passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`); empty uses the CLI default.
+    #[serde(default)]
+    pub mode: String,
+    /// Passes `--dangerously-skip-permissions` to Sub Workers so headless runs can execute commands.
+    #[serde(default)]
+    pub dangerously_skip_permissions: bool,
+}
+
+impl Default for AntigravityConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_antigravity_bin(),
+            parent_model: String::new(),
+            worker_model: String::new(),
+            mode: String::new(),
+            dangerously_skip_permissions: false,
+        }
+    }
+}
+
+/// Launch settings of the harness selected by `KuraConfig::harness`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSettings {
+    pub backend: AgentBackend,
+    pub parent_model: String,
+    pub worker_model: String,
+    pub permission_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     #[serde(default = "default_db_path")]
     pub db_path: String,
@@ -237,6 +281,23 @@ impl KuraConfig {
         Ok(cfg)
     }
 
+    pub fn agent_settings(&self) -> AgentSettings {
+        match self.harness {
+            AgentBackend::Antigravity => AgentSettings {
+                backend: AgentBackend::Antigravity,
+                parent_model: self.antigravity.parent_model.clone(),
+                worker_model: self.antigravity.worker_model.clone(),
+                permission_mode: self.antigravity.mode.clone(),
+            },
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => AgentSettings {
+                backend: AgentBackend::ClaudeCode,
+                parent_model: self.claude.parent_model.clone(),
+                worker_model: self.claude.worker_model.clone(),
+                permission_mode: self.claude.permission_mode.clone(),
+            },
+        }
+    }
+
     pub fn db_path(&self) -> PathBuf {
         expand_tilde(&self.storage.db_path)
     }
@@ -280,6 +341,9 @@ impl KuraConfig {
         let template = format!(
             r#"# kura control center configuration
 
+# Agent CLI for parent and worker sessions: "claude-code" (default) or "antigravity"
+# harness = "antigravity"
+
 [linear]
 # Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
 api_key_env = "LINEAR_API_KEY"
@@ -294,6 +358,13 @@ parent_model = "sonnet"
 worker_model = "opus"
 permission_mode = "acceptEdits"
 max_concurrent_workers = 3
+
+# Used when harness = "antigravity". Empty models use the CLI default.
+# [antigravity]
+# binary = "antigravity"
+# worker_model = "gemini-4-neon-high"
+# mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
+# dangerously_skip_permissions = false
 
 [storage]
 db_path = "~/.local/share/kura/kura.db"
@@ -367,6 +438,10 @@ fn default_max_workers() -> usize {
     3
 }
 
+fn default_antigravity_bin() -> String {
+    "antigravity".into()
+}
+
 fn default_db_path() -> String {
     "~/.local/share/kura/kura.db".into()
 }
@@ -389,4 +464,59 @@ fn default_branch() -> String {
 
 fn default_cleanup_worktree() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AgentBackend;
+
+    #[test]
+    fn harness_defaults_to_claude_code() {
+        let explicit: KuraConfig = toml::from_str(r#"harness = "claude-code""#).unwrap();
+        assert_eq!(explicit.harness, AgentBackend::ClaudeCode);
+        let cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.harness, AgentBackend::ClaudeCode);
+        let s = cfg.agent_settings();
+        assert_eq!(s.backend, AgentBackend::ClaudeCode);
+        assert_eq!(s.parent_model, "sonnet");
+        assert_eq!(s.worker_model, "opus");
+        assert_eq!(s.permission_mode, "acceptEdits");
+    }
+
+    #[test]
+    fn antigravity_harness_uses_antigravity_settings() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "antigravity"
+
+[antigravity]
+worker_model = "gemini-4-neon-high"
+dangerously_skip_permissions = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.harness, AgentBackend::Antigravity);
+        assert_eq!(cfg.antigravity.binary, "antigravity");
+        assert!(cfg.antigravity.dangerously_skip_permissions);
+        let s = cfg.agent_settings();
+        assert_eq!(s.backend, AgentBackend::Antigravity);
+        assert_eq!(s.parent_model, "");
+        assert_eq!(s.worker_model, "gemini-4-neon-high");
+        // Headless `accept-edits` denies shell commands, so the default leaves the CLI's own mode.
+        assert_eq!(s.permission_mode, "");
+    }
+
+    #[test]
+    fn persisted_backend_names_are_unchanged() {
+        // Sessions store `backend` as JSON in SQLite; the config aliases must not change it.
+        assert_eq!(
+            serde_json::to_string(&AgentBackend::ClaudeCode).unwrap(),
+            "\"ClaudeCode\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentBackend>("\"ClaudeCode\"").unwrap(),
+            AgentBackend::ClaudeCode
+        );
+    }
 }

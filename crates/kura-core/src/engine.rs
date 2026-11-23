@@ -1,3 +1,4 @@
+use crate::antigravity_runner::AntigravityRunner;
 use crate::claude_runner::{
     ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
     PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
@@ -103,6 +104,17 @@ struct ConfigWatcher {
     last_error: Option<String>,
 }
 
+fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
+    Ok(match config.harness {
+        AgentBackend::ClaudeCode => Box::new(ClaudeCodeRunner::new(&config.claude.binary)),
+        AgentBackend::Antigravity => Box::new(AntigravityRunner::new(
+            &config.antigravity.binary,
+            config.antigravity.dangerously_skip_permissions,
+        )),
+        AgentBackend::Simulated => bail!("harness \"Simulated\" is only available in demo mode"),
+    })
+}
+
 enum EngineMode {
     Demo,
     Live {
@@ -157,8 +169,8 @@ impl KuraEngine {
     pub fn live(config: KuraConfig) -> Result<Self> {
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
-        let runner = ClaudeCodeRunner::new(&config.claude.binary);
-        Self::live_with_backends(config, Box::new(store), Box::new(runner))
+        let runner = build_runner(&config)?;
+        Self::live_with_backends(config, Box::new(store), runner)
     }
 
     pub fn live_from_path(config_path: &Path) -> Result<Self> {
@@ -169,12 +181,12 @@ impl KuraEngine {
         let canonical = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
-        let runner = ClaudeCodeRunner::new(&config.claude.binary);
+        let runner = build_runner(&config)?;
         Self::live_with_backends_and_config_path(
             config,
             Some((canonical, raw)),
             Box::new(store),
-            Box::new(runner),
+            runner,
         )
     }
 
@@ -746,6 +758,15 @@ impl KuraEngine {
             if config.claude.binary != new_config.claude.binary {
                 restart_notes.push("claude.binary");
             }
+            if config.harness != new_config.harness {
+                restart_notes.push("harness");
+            }
+            if config.antigravity.binary != new_config.antigravity.binary
+                || config.antigravity.dangerously_skip_permissions
+                    != new_config.antigravity.dangerously_skip_permissions
+            {
+                restart_notes.push("antigravity");
+            }
 
             **config = new_config.clone();
 
@@ -1122,14 +1143,12 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (model, permission_mode, socket_path) = match &self.mode {
-            EngineMode::Live { config, .. } => (
-                config.claude.parent_model.clone(),
-                config.claude.permission_mode.clone(),
-                config.socket_path(),
-            ),
+        let (settings, socket_path) = match &self.mode {
+            EngineMode::Live { config, .. } => (config.agent_settings(), config.socket_path()),
             EngineMode::Demo => return Ok(()),
         };
+        let model = settings.parent_model;
+        let permission_mode = settings.permission_mode;
 
         let mut add_dirs: Vec<String> = Vec::new();
         for repo in &self.state.repos {
@@ -1221,7 +1240,7 @@ impl KuraEngine {
             repo_id: parent.repo_id,
             role: SessionRole::ParentOrchestrator,
             status: SessionStatus::Running,
-            backend: AgentBackend::ClaudeCode,
+            backend: settings.backend,
             model,
             external_session_id: None,
             worktree_path: None,
@@ -1264,14 +1283,13 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, model, permission_mode) = match &self.mode {
-            EngineMode::Live { config, .. } => (
-                config.worktree_root(),
-                config.claude.worker_model.clone(),
-                config.claude.permission_mode.clone(),
-            ),
+        let (worktree_root, settings) = match &self.mode {
+            EngineMode::Live { config, .. } => (config.worktree_root(), config.agent_settings()),
             EngineMode::Demo => return Ok(()),
         };
+        let backend = settings.backend;
+        let model = settings.worker_model;
+        let permission_mode = settings.permission_mode;
 
         let (wt_path, branch_name) = ensure_worktree(
             Path::new(&repo.local_path),
@@ -1409,7 +1427,7 @@ impl KuraEngine {
                     repo_id: sub.repo_id.clone(),
                     role: SessionRole::SubWorker,
                     status: SessionStatus::Running,
-                    backend: AgentBackend::ClaudeCode,
+                    backend,
                     model: model.clone(),
                     external_session_id: None,
                     worktree_path: Some(wt_str.clone()),
@@ -1420,7 +1438,7 @@ impl KuraEngine {
                     logs: vec![LogEntry {
                         timestamp: now,
                         level: LogLevel::Info,
-                        message: format!("Spawned Claude Code worker in worktree {wt_str}"),
+                        message: format!("Spawned {} worker in worktree {wt_str}", backend.label()),
                     }],
                 };
                 (sid, p, None, Some(sess))
@@ -1462,7 +1480,12 @@ impl KuraEngine {
         self.push_event(
             Some(sub.repo_id),
             Some(sub.key.clone()),
-            format!("Claude Code worker running for {} ({})", sub.key, repo.name),
+            format!(
+                "{} worker running for {} ({})",
+                backend.label(),
+                sub.key,
+                repo.name
+            ),
         );
         Ok(())
     }
@@ -2855,13 +2878,13 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent-pr"));
         let now = Utc::now();
 
-        let (model, permission_mode) = match &self.mode {
-            EngineMode::Live { config, .. } => (
-                config.claude.parent_model.clone(),
-                config.claude.permission_mode.clone(),
-            ),
+        let settings = match &self.mode {
+            EngineMode::Live { config, .. } => config.agent_settings(),
             EngineMode::Demo => return Ok(()),
         };
+        let backend = settings.backend;
+        let model = settings.parent_model;
+        let permission_mode = settings.permission_mode;
 
         let spec = AgentLaunchSpec {
             session_id: session_id.clone(),
@@ -2922,7 +2945,7 @@ impl KuraEngine {
             repo_id: issue.repo_id.clone(),
             role: SessionRole::ParentOrchestrator,
             status: SessionStatus::Running,
-            backend: AgentBackend::ClaudeCode,
+            backend,
             model,
             external_session_id: None,
             worktree_path: Some(wt_path.to_string_lossy().to_string()),
@@ -4353,9 +4376,12 @@ impl KuraEngine {
             if let Err(e) = self.launch_live_worker_session(&sid, None) {
                 let err_msg = format!("{e:#}");
                 let failed_sid = SessionId(self.next_id("worker"));
-                let worker_model = match &self.mode {
-                    EngineMode::Live { config, .. } => config.claude.worker_model.clone(),
-                    EngineMode::Demo => "claude-opus-4-6".into(),
+                let (backend, worker_model) = match &self.mode {
+                    EngineMode::Live { config, .. } => {
+                        let settings = config.agent_settings();
+                        (settings.backend, settings.worker_model)
+                    }
+                    EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into()),
                 };
                 self.state.sessions.push(AgentSession {
                     id: failed_sid.clone(),
@@ -4363,7 +4389,7 @@ impl KuraEngine {
                     repo_id: sub_repo_id.clone(),
                     role: SessionRole::SubWorker,
                     status: SessionStatus::Failed,
-                    backend: AgentBackend::ClaudeCode,
+                    backend,
                     model: worker_model,
                     external_session_id: None,
                     worktree_path: None,
@@ -4632,7 +4658,7 @@ impl KuraEngine {
             {
                 return;
             }
-            let err_msg = error.unwrap_or_else(|| "Claude Code worker exited with error".into());
+            let err_msg = error.unwrap_or_else(|| "Worker process exited with error".into());
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::Failed;
                 sess.updated_at = now;
@@ -4653,8 +4679,7 @@ impl KuraEngine {
                 AttentionPayload {
                     severity: "blocker".into(),
                     title: format!("Worker failed on {issue_key}"),
-                    question: "The Claude Code worker exited with an error. How should we proceed?"
-                        .into(),
+                    question: "The worker exited with an error. How should we proceed?".into(),
                     context: err_msg,
                     options: vec![
                         "Resume session and ask worker to diagnose & fix".into(),
@@ -5252,7 +5277,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: Default::default(),
             review: Default::default(),
             repos: vec![crate::config::RepoConfig {
@@ -5377,7 +5404,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -5616,7 +5645,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: Default::default(),
             review: Default::default(),
             repos: vec![crate::config::RepoConfig {
@@ -5815,7 +5846,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -6116,7 +6149,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -6400,7 +6435,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -6639,7 +6676,9 @@ mod tests {
                     label: None,
                     sync_interval_secs: 0,
                 },
+                harness: Default::default(),
                 claude: Default::default(),
+                antigravity: Default::default(),
                 review: Default::default(),
                 storage: crate::config::StorageConfig {
                     worktree_root: base.join("worktrees").to_string_lossy().to_string(),
@@ -6855,7 +6894,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -7026,7 +7067,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: Default::default(),
             review: Default::default(),
             repos: vec![],
@@ -7427,7 +7470,9 @@ linear_team = "ENG"
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: crate::config::ClaudeConfig::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 db_path: ":memory:".into(),
                 worktree_root: base.join("wt").to_string_lossy().to_string(),
@@ -7579,7 +7624,9 @@ linear_team = "ENG"
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: crate::config::ClaudeConfig::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 db_path: ":memory:".into(),
                 worktree_root: base.join("wt").to_string_lossy().to_string(),

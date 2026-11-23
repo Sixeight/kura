@@ -1,3 +1,4 @@
+pub mod antigravity_runner;
 pub mod claude_runner;
 pub mod command;
 pub mod config;
@@ -15,6 +16,7 @@ pub mod sqlite_store;
 pub mod store;
 pub mod worktree;
 
+pub use antigravity_runner::AntigravityRunner;
 pub use claude_runner::ClaudeCodeRunner;
 pub use command::Command;
 pub use config::{KuraConfig, LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
