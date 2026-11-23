@@ -113,9 +113,7 @@ fn render_live_activity(frame: &mut Frame, app: &App, live_ids: &[IssueId], area
 
         let is_selected = selected_id.as_ref() == Some(issue_id);
         let key_style = if is_selected {
-            Style::default()
-                .fg(accent)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(accent).add_modifier(Modifier::BOLD)
         } else {
             Style::default().add_modifier(Modifier::BOLD)
         };
@@ -941,7 +939,10 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 lines.push(Line::from(vec![
                     Span::styled("│ ", Style::default().fg(Color::Magenta)),
                     Span::styled("▸ ", Style::default().fg(Color::Magenta)),
-                    Span::raw(truncate_chars(latest, area.width.saturating_sub(6) as usize)),
+                    Span::raw(truncate_chars(
+                        latest,
+                        area.width.saturating_sub(6) as usize,
+                    )),
                 ]));
             }
             for entry in ps.logs.iter().rev().take(4).rev() {
@@ -974,7 +975,10 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             if let Some(latest) = latest_activity_text(review_sess) {
                 lines.push(Line::from(vec![
                     Span::styled("  ▸ ", Style::default().fg(Color::Magenta)),
-                    Span::raw(truncate_chars(latest, area.width.saturating_sub(6) as usize)),
+                    Span::raw(truncate_chars(
+                        latest,
+                        area.width.saturating_sub(6) as usize,
+                    )),
                 ]));
             }
             lines.push(Line::from(""));
@@ -983,7 +987,10 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 kura_core::ReviewVerdict::Approved => ("✓ Approved", Color::Green),
                 kura_core::ReviewVerdict::ChangesRequested => {
                     if review.auto_fix_limit_reached {
-                        ("! Changes Requested (auto-fix limit reached)", Color::Yellow)
+                        (
+                            "! Changes Requested (auto-fix limit reached)",
+                            Color::Yellow,
+                        )
                     } else if review.auto_fix_dispatched {
                         ("! Changes Requested (auto-fix dispatched)", Color::Yellow)
                     } else {
@@ -1514,8 +1521,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     if let Some(h_area) = header_area {
         if let Some(first_header) = header_lines.first_mut()
             && (max_scroll > 0
-                || active_stream_session
-                    .is_some_and(|(s, _)| s.status == SessionStatus::Running))
+                || active_stream_session.is_some_and(|(s, _)| s.status == SessionStatus::Running))
         {
             first_header.spans.push(Span::raw("  "));
             if from_bottom > 0 {
@@ -1525,8 +1531,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 ));
-            } else if active_stream_session
-                .is_some_and(|(s, _)| s.status == SessionStatus::Running)
+            } else if active_stream_session.is_some_and(|(s, _)| s.status == SessionStatus::Running)
             {
                 first_header.spans.push(Span::styled(
                     t.live_badge(),

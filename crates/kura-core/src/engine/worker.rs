@@ -1,0 +1,1479 @@
+use super::*;
+
+impl KuraEngine {
+    pub(super) fn start_sub_issue(&mut self, issue_id: &IssueId) -> Result<()> {
+        let (key, repo_id, parent_id, prev_sub_status, is_archived) =
+            match self.state.issue_by_id(issue_id) {
+                Some(i) => (
+                    i.key.clone(),
+                    i.repo_id.clone(),
+                    i.parent_id().cloned(),
+                    i.status,
+                    i.is_archived(),
+                ),
+                None => bail!("Issue not found"),
+            };
+        let Some(parent_id) = parent_id else {
+            bail!("Issue {key} is not a sub-issue");
+        };
+        if is_archived {
+            bail!("{key} is archived");
+        }
+        let has_active_or_queued_worker = self.state.sessions.iter().any(|s| {
+            &s.issue_id == issue_id
+                && s.role == SessionRole::SubWorker
+                && matches!(
+                    s.status,
+                    SessionStatus::Queued
+                        | SessionStatus::Running
+                        | SessionStatus::WaitingHuman
+                        | SessionStatus::Paused
+                )
+        });
+        if has_active_or_queued_worker {
+            bail!("{key} already has an active or queued worker");
+        }
+        if !matches!(
+            prev_sub_status,
+            IssueStatus::Backlog | IssueStatus::Ready | IssueStatus::InProgress
+        ) {
+            bail!("{key} is {} and cannot be started", prev_sub_status.label());
+        }
+
+        let (parent_key, prev_parent_status, parent_archived) =
+            match self.state.issue_by_id(&parent_id) {
+                Some(p) => (p.key.clone(), p.status, p.is_archived()),
+                None => bail!("Parent issue not found"),
+            };
+        if parent_archived {
+            bail!("Parent issue {parent_key} is archived");
+        }
+
+        if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            issue.status = IssueStatus::InProgress;
+        }
+        let parent_promoted = matches!(
+            prev_parent_status,
+            IssueStatus::Ready | IssueStatus::Backlog
+        );
+        if parent_promoted
+            && let Some(parent) = self.state.issues.iter_mut().find(|i| i.id == parent_id)
+        {
+            parent.status = IssueStatus::InProgress;
+        }
+
+        let parent_awake = self
+            .state
+            .parent_context(&parent_id)
+            .is_some_and(|c| c.state == ParentState::Awake);
+        if parent_awake && !self.is_demo() {
+            if !self.parents_to_rewake.contains(&parent_id) {
+                self.parents_to_rewake.push(parent_id);
+            }
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!(
+                    "Sub-issue {key} started -> queued parent {parent_key} wake (currently awake)"
+                ),
+            );
+            return Ok(());
+        }
+
+        if let Err(e) = self.wake_parent(&parent_id, format!("Operator started sub-issue {key}")) {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                issue.status = prev_sub_status;
+            }
+            if parent_promoted
+                && let Some(parent) = self.state.issues.iter_mut().find(|i| i.id == parent_id)
+            {
+                parent.status = prev_parent_status;
+            }
+            return Err(e);
+        }
+
+        self.push_event(
+            Some(repo_id),
+            Some(key.clone()),
+            format!(
+                "Sub-issue {key} started -> waking Parent Orchestrator {parent_key} (one-shot)"
+            ),
+        );
+        Ok(())
+    }
+
+    pub(super) fn launch_live_worker_session(
+        &mut self,
+        sub_id: &IssueId,
+        resume: Option<WorkerResumePrompt>,
+    ) -> Result<()> {
+        self.launch_live_worker_session_with_options(sub_id, resume, None, None)
+    }
+
+    pub(super) fn launch_live_worker_session_with_note(
+        &mut self,
+        sub_id: &IssueId,
+        resume: Option<WorkerResumePrompt>,
+        extra_prompt_note: Option<String>,
+    ) -> Result<()> {
+        self.launch_live_worker_session_with_options(sub_id, resume, extra_prompt_note, None)
+    }
+
+    pub(super) fn launch_live_worker_session_with_options(
+        &mut self,
+        sub_id: &IssueId,
+        resume: Option<WorkerResumePrompt>,
+        extra_prompt_note: Option<String>,
+        effort_override: Option<String>,
+    ) -> Result<()> {
+        let sub = self
+            .state
+            .issue_by_id(sub_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Sub issue not found"))?;
+        let repo = self
+            .state
+            .repo_by_id(&sub.repo_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
+
+        let (worktree_root, max_decisions, agent_language) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.worktree_root(),
+                config.claude.parent_max_decisions,
+                config.effective_agent_language().to_string(),
+            ),
+            EngineMode::Demo => return Ok(()),
+        };
+        let (
+            mut backend,
+            mut model,
+            mut worker_effort,
+            mut permission_mode,
+            mut worker_max_budget_usd,
+        ) = self.effective_worker_settings();
+
+        // Resuming an existing external session ID must stay on the backend that created it
+        // so `--resume` / `--conversation` / `exec resume` finds the session.
+        if let Some(resume_sid) = resume.as_ref().and_then(|r| match r {
+            WorkerResumePrompt::AttentionAnswer { session_id, .. }
+            | WorkerResumePrompt::ContinueWork { session_id, .. }
+            | WorkerResumePrompt::ReviewFeedback { session_id, .. }
+            | WorkerResumePrompt::ResolveConflicts { session_id, .. }
+            | WorkerResumePrompt::ParentMessage { session_id, .. } => Some(session_id),
+            WorkerResumePrompt::RestartInWorktree { .. } => None,
+        }) && let Some(orig) = self.state.sessions.iter().find(|s| &s.id == resume_sid)
+            && orig.backend != backend
+            && let EngineMode::Live { config, .. } = &self.mode
+        {
+            let orig_settings = config.agent_settings_for(orig.backend);
+            backend = orig.backend;
+            model = orig.model.clone();
+            worker_effort = orig.effort.clone();
+            permission_mode = orig_settings.permission_mode;
+            worker_max_budget_usd = (backend == AgentBackend::ClaudeCode)
+                .then_some(config.claude.worker_max_budget_usd)
+                .flatten();
+        }
+
+        let (wt_path, branch_name) = ensure_worktree(
+            Path::new(&repo.local_path),
+            &repo.default_branch,
+            &worktree_root,
+            &repo.name,
+            &sub.key,
+        )?;
+        let wt_str = wt_path.to_string_lossy().to_string();
+
+        let worker_sys = worker_system_prompt(&sub.key, &agent_language);
+
+        let now = Utc::now();
+        let build_fresh_prompt = |state: &StateSnapshot| {
+            let parent_decisions = state
+                .parent_context(sub.parent_id().unwrap_or(&sub.id))
+                .map(|ctx| {
+                    let recent = slice_recent_decisions(&ctx.decisions, max_decisions);
+                    if recent.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n\nRecorded Parent Decisions:\n- {}", recent.join("\n- "))
+                    }
+                })
+                .unwrap_or_default();
+
+            let extra = extra_prompt_note
+                .as_deref()
+                .map(|note| format!("\n\nOperator Review Feedback:\n{note}"))
+                .unwrap_or_default();
+
+            format!(
+                "Implement Linear {} {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}{extra}",
+                if sub.is_parent() {
+                    "issue"
+                } else {
+                    "sub-issue"
+                },
+                sub.key,
+                sub.title,
+                sub.description,
+                sub.linear_url
+            )
+        };
+
+        let is_conflict_resolution =
+            matches!(resume, Some(WorkerResumePrompt::ResolveConflicts { .. }));
+        let (session_id, prompt, resume_id, new_session) = match resume {
+            Some(WorkerResumePrompt::AttentionAnswer {
+                session_id,
+                external_session_id,
+                answer,
+            }) => {
+                let p = format!(
+                    "The operator answered your attention request:\n\n{answer}\n\n\
+                     Please continue implementing {} accordingly.",
+                    sub.key
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ContinueWork {
+                session_id,
+                external_session_id,
+                reason,
+            }) => {
+                let p = format!(
+                    "{reason}\n\nPlease continue implementing {} from where you left off in this worktree.",
+                    sub.key
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ReviewFeedback {
+                session_id,
+                external_session_id,
+                feedback,
+            }) => {
+                let p = format!(
+                    "The operator reviewed your changes for {} and requested changes:\n\n{feedback}\n\n\
+                     Please address this feedback in the worktree, verify tests, and commit your updates cleanly.",
+                    sub.key
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ResolveConflicts {
+                session_id,
+                external_session_id,
+                base_branch,
+                conflict_files,
+                has_pr,
+            }) => {
+                let p = build_conflict_resolution_prompt(
+                    &sub.key,
+                    &base_branch,
+                    &conflict_files,
+                    has_pr,
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ParentMessage {
+                session_id,
+                external_session_id,
+                message,
+            }) => {
+                let p = format!(
+                    "Message from the Parent Orchestrator regarding {}:\n\n{message}\n\n\
+                     Please act on this in your worktree, verify tests, and commit any updates cleanly.",
+                    sub.key
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::RestartInWorktree { session_id }) => {
+                let p = format!(
+                    "{}\n\nNote: A previous worker session was interrupted before completion. \
+                     Inspect the current git worktree state and continue from where it left off.",
+                    build_fresh_prompt(&self.state)
+                );
+                (session_id, p, None, None)
+            }
+            None => {
+                let sid = SessionId(self.next_id("worker"));
+                let p = build_fresh_prompt(&self.state);
+                let sess = AgentSession {
+                    id: sid.clone(),
+                    issue_id: sub_id.clone(),
+                    repo_id: sub.repo_id.clone(),
+                    role: SessionRole::SubWorker,
+                    status: SessionStatus::Running,
+                    backend,
+                    model: model.clone(),
+                    effort: worker_effort.clone(),
+                    external_session_id: None,
+                    worktree_path: Some(wt_str.clone()),
+                    progress_pct: 5,
+                    tokens_used: 0,
+                    token_usage: TokenUsage::default(),
+                    started_at: now,
+                    updated_at: now,
+                    logs: vec![LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Info,
+                        message: format!("Spawned {} worker in worktree {wt_str}", backend.label()),
+                    }],
+                    final_report: None,
+                };
+                (sid, p, None, Some(sess))
+            }
+        };
+
+        let effort = if is_conflict_resolution {
+            Some("low".to_string())
+        } else {
+            effort_override.or(worker_effort)
+        };
+        let new_session = new_session.map(|mut sess| {
+            sess.effort = effort.clone();
+            sess
+        });
+
+        let spec = AgentLaunchSpec {
+            session_id: session_id.clone(),
+            issue_id: sub_id.clone(),
+            repo_id: sub.repo_id.clone(),
+            role: SessionRole::SubWorker,
+            working_dir: wt_str,
+            repo_dir: repo.local_path.clone(),
+            prompt,
+            append_system_prompt: Some(worker_sys),
+            model: model.clone(),
+            permission_mode,
+            one_shot: false,
+            json_schema: None,
+            resume_session_id: resume_id,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
+            effort: effort.clone(),
+            max_budget_usd: worker_max_budget_usd,
+        };
+
+        if let EngineMode::Live {
+            config, runners, ..
+        } = &mut self.mode
+        {
+            runners.launch(backend, config, &spec)?;
+        }
+
+        if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == sub_id) {
+            issue.status = IssueStatus::InProgress;
+            issue.branch_name = Some(branch_name);
+        }
+        if let Some(sess) = new_session {
+            self.state.sessions.push(sess);
+        } else if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            sess.backend = backend;
+            sess.model = model;
+            sess.effort = effort;
+        }
+        self.resolve_pending_attentions_for_issue(
+            sub_id,
+            Some(SessionRole::SubWorker),
+            "Superseded by worker relaunch",
+        );
+
+        self.push_event(
+            Some(sub.repo_id),
+            Some(sub.key.clone()),
+            format!(
+                "{} worker running for {} ({})",
+                backend.label(),
+                sub.key,
+                repo.name
+            ),
+        );
+        Ok(())
+    }
+
+    pub(super) fn has_active_worker(&self, issue_id: &IssueId) -> bool {
+        self.state.sessions.iter().any(|s| {
+            &s.issue_id == issue_id
+                && s.role == SessionRole::SubWorker
+                && matches!(
+                    s.status,
+                    SessionStatus::Running | SessionStatus::WaitingHuman | SessionStatus::Paused
+                )
+        })
+    }
+
+    pub(super) fn max_concurrent_workers(&self) -> usize {
+        match &self.mode {
+            EngineMode::Live { config, .. } => config.max_concurrent_workers(),
+            EngineMode::Demo => 3,
+        }
+    }
+
+    pub(super) fn running_worker_count(&self) -> usize {
+        self.state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .count()
+    }
+
+    pub(super) fn queued_worker_sessions(&self) -> impl Iterator<Item = &AgentSession> {
+        self.state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Queued)
+    }
+
+    /// 1-based position of the issue in the worker queue.
+    pub(super) fn worker_queue_position(&self, issue_id: &IssueId) -> Option<usize> {
+        self.queued_worker_sessions()
+            .position(|s| &s.issue_id == issue_id)
+            .map(|i| i + 1)
+    }
+
+    /// A new dispatch also waits while others are queued, so it cannot overtake them.
+    pub(super) fn must_queue_worker(&self) -> bool {
+        self.running_worker_count() >= self.max_concurrent_workers()
+            || self.queued_worker_sessions().next().is_some()
+    }
+
+    /// Adds the issue to the worker queue and returns its 1-based position.
+    /// An issue already in the queue keeps its place; new instructions are appended.
+    pub(super) fn enqueue_worker(
+        &mut self,
+        issue_id: &IssueId,
+        instructions: Option<String>,
+    ) -> Result<usize> {
+        let issue = self
+            .state
+            .issue_by_id(issue_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Issue not found"))?;
+
+        let existing = self
+            .queued_worker_sessions()
+            .find(|s| &s.issue_id == issue_id)
+            .map(|s| s.id.clone());
+        let session_id = match existing {
+            Some(sid) => sid,
+            None => {
+                let now = Utc::now();
+                let (backend, model, worker_effort) = match &self.mode {
+                    EngineMode::Live { .. } => {
+                        let (b, m, e, _, _) = self.effective_worker_settings();
+                        (b, m, e)
+                    }
+                    EngineMode::Demo => {
+                        if let Some(ov) = &self.worker_override {
+                            (ov.harness, ov.model.clone(), ov.effort.clone())
+                        } else {
+                            (AgentBackend::Simulated, "claude-opus-4-6".into(), None)
+                        }
+                    }
+                };
+                let max_workers = self.max_concurrent_workers();
+                let sid = SessionId(self.next_id("worker"));
+                self.state.sessions.push(AgentSession {
+                    id: sid.clone(),
+                    issue_id: issue_id.clone(),
+                    repo_id: issue.repo_id.clone(),
+                    role: SessionRole::SubWorker,
+                    status: SessionStatus::Queued,
+                    backend,
+                    model,
+                    effort: worker_effort,
+                    external_session_id: None,
+                    worktree_path: None,
+                    progress_pct: 0,
+                    tokens_used: 0,
+                    token_usage: TokenUsage::default(),
+                    started_at: now,
+                    updated_at: now,
+                    logs: vec![LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Info,
+                        message: format!(
+                            "Queued: starts when one of the {max_workers} worker slots frees up"
+                        ),
+                    }],
+                    final_report: None,
+                });
+                sid
+            }
+        };
+        if let Some(note) = instructions {
+            self.append_queued_worker_note(&session_id, note);
+        }
+
+        let position = self.worker_queue_position(issue_id).unwrap_or(1);
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("Worker for {} queued (#{position})", issue.key),
+        );
+        Ok(position)
+    }
+
+    pub(super) fn append_queued_worker_note(&mut self, session_id: &SessionId, note: String) {
+        self.queued_worker_notes
+            .entry(session_id.clone())
+            .and_modify(|existing| {
+                existing.push_str("\n\n");
+                existing.push_str(&note);
+            })
+            .or_insert(note);
+    }
+
+    /// Starts queued workers in FIFO order while worker slots are free.
+    pub(super) fn start_queued_workers(&mut self) {
+        while self.running_worker_count() < self.max_concurrent_workers() {
+            let Some(queued) = self.queued_worker_sessions().next().cloned() else {
+                break;
+            };
+            let note = self.queued_worker_notes.remove(&queued.id);
+            let issue = self.state.issue_by_id(&queued.issue_id).cloned();
+            let startable = issue.as_ref().is_some_and(|i| {
+                !self.state.is_issue_archived(i)
+                    && !matches!(i.status, IssueStatus::Done | IssueStatus::InReview)
+                    && !self.has_active_worker(&i.id)
+            });
+            let Some(issue) = issue.filter(|_| startable) else {
+                self.state.sessions.retain(|s| s.id != queued.id);
+                self.push_event(
+                    Some(queued.repo_id.clone()),
+                    None,
+                    "Dropped a queued worker: its issue is done, archived, or already running"
+                        .into(),
+                );
+                continue;
+            };
+
+            if self.is_demo() {
+                let now = Utc::now();
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == queued.id) {
+                    sess.status = SessionStatus::Running;
+                    sess.progress_pct = 5;
+                    sess.updated_at = now;
+                }
+                if let Some(i) = self.state.issues.iter_mut().find(|i| i.id == issue.id) {
+                    i.status = IssueStatus::InProgress;
+                }
+            } else {
+                self.state.sessions.retain(|s| s.id != queued.id);
+                if let Err(e) = self.launch_live_worker_session_with_note(&issue.id, None, note) {
+                    self.record_worker_launch_failure(
+                        &issue.id,
+                        &issue.repo_id,
+                        &issue.key,
+                        format!("{e:#}"),
+                    );
+                    continue;
+                }
+            }
+            self.push_event(
+                Some(issue.repo_id.clone()),
+                Some(issue.key.clone()),
+                format!("Started queued worker for {}", issue.key),
+            );
+        }
+    }
+
+    /// Records a failed worker launch as a Failed session and asks the operator how to proceed.
+    pub(super) fn record_worker_launch_failure(
+        &mut self,
+        issue_id: &IssueId,
+        repo_id: &RepoId,
+        issue_key: &str,
+        err_msg: String,
+    ) {
+        let now = Utc::now();
+        let failed_sid = SessionId(self.next_id("worker"));
+        let (backend, worker_model, worker_effort) = match &self.mode {
+            EngineMode::Live { .. } => {
+                let (b, m, e, _, _) = self.effective_worker_settings();
+                (b, m, e)
+            }
+            EngineMode::Demo => {
+                let (b, m, e, _, _) = self.effective_worker_settings();
+                (b, m, e)
+            }
+        };
+        self.state.sessions.push(AgentSession {
+            id: failed_sid.clone(),
+            issue_id: issue_id.clone(),
+            repo_id: repo_id.clone(),
+            role: SessionRole::SubWorker,
+            status: SessionStatus::Failed,
+            backend,
+            model: worker_model,
+            effort: worker_effort,
+            external_session_id: None,
+            worktree_path: None,
+            progress_pct: 0,
+            tokens_used: 0,
+            token_usage: TokenUsage::default(),
+            started_at: now,
+            updated_at: now,
+            logs: vec![LogEntry {
+                timestamp: now,
+                level: LogLevel::Warn,
+                message: format!("Failed to launch worker: {err_msg}"),
+            }],
+            final_report: None,
+        });
+        if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            issue.status = IssueStatus::WaitingHuman;
+        }
+        self.push_event(
+            Some(repo_id.clone()),
+            Some(issue_key.to_string()),
+            format!("Failed to launch worker: {err_msg}"),
+        );
+        self.raise_attention(
+            issue_id,
+            &failed_sid,
+            repo_id,
+            SessionRole::SubWorker,
+            AttentionPayload {
+                severity: "blocker".into(),
+                title: format!("Failed to launch worker for {issue_key}"),
+                question: "Launching the sub-issue worker failed. Resolve the underlying issue and choose how to proceed.".into(),
+                context: err_msg,
+                options: vec![
+                    "Retry worker launch".into(),
+                    "Wake parent orchestrator".into(),
+                ],
+            },
+        );
+    }
+
+    pub(super) fn send_worker_message(
+        &mut self,
+        issue_id: &IssueId,
+        message: String,
+    ) -> Result<()> {
+        let message = message.trim().to_string();
+        if message.is_empty() {
+            bail!("Worker message cannot be empty");
+        }
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!(
+                "Issue {} has sub-issues; message a specific sub-issue worker instead",
+                issue.key
+            );
+        }
+
+        let now = Utc::now();
+
+        // If this worker had a pending human attention request, resolve it as answered by Parent.
+        self.resolve_pending_attentions_for_issue(
+            issue_id,
+            Some(SessionRole::SubWorker),
+            &format!("[Parent] {message}"),
+        );
+
+        let queued_session = self
+            .queued_worker_sessions()
+            .find(|s| &s.issue_id == issue_id)
+            .map(|s| s.id.clone());
+        if let Some(sid) = queued_session {
+            self.append_queued_worker_note(&sid, message.clone());
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!(
+                    "Message for queued worker {} will be sent when it starts: {}",
+                    issue.key,
+                    truncate_preview(&message, 80)
+                ),
+            );
+            return Ok(());
+        }
+
+        if self.is_demo() {
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::InProgress;
+            }
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .rev()
+                .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            {
+                sess.status = SessionStatus::Running;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: format!("Parent message: {}", truncate_preview(&message, 120)),
+                });
+            } else {
+                let sid = SessionId(self.next_id("worker"));
+                self.state.sessions.push(AgentSession {
+                    id: sid,
+                    issue_id: issue_id.clone(),
+                    repo_id: issue.repo_id.clone(),
+                    role: SessionRole::SubWorker,
+                    status: SessionStatus::Running,
+                    backend: AgentBackend::Simulated,
+                    model: "claude-opus-4-6".into(),
+                    effort: Some("high".into()),
+                    external_session_id: None,
+                    worktree_path: None,
+                    progress_pct: 10,
+                    tokens_used: 0,
+                    token_usage: TokenUsage::default(),
+                    started_at: now,
+                    updated_at: now,
+                    logs: vec![LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: format!("Parent message: {}", truncate_preview(&message, 120)),
+                    }],
+                    final_report: None,
+                });
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!(
+                    "Parent messaged worker {}: {}",
+                    issue.key,
+                    truncate_preview(&message, 80)
+                ),
+            );
+            return Ok(());
+        }
+
+        let latest_worker = self
+            .state
+            .sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            .map(|s| (s.id.clone(), s.status, s.external_session_id.clone()));
+
+        match latest_worker {
+            Some((sid, status, ext_id)) => {
+                if status == SessionStatus::Running
+                    && let EngineMode::Live { runners, .. } = &self.mode
+                {
+                    runners.stop(&sid);
+                }
+
+                match ext_id {
+                    Some(external_session_id) => {
+                        self.launch_live_worker_session(
+                            issue_id,
+                            Some(WorkerResumePrompt::ParentMessage {
+                                session_id: sid.clone(),
+                                external_session_id,
+                                message: message.clone(),
+                            }),
+                        )?;
+                    }
+                    None => {
+                        self.launch_live_worker_session_with_note(
+                            issue_id,
+                            Some(WorkerResumePrompt::RestartInWorktree {
+                                session_id: sid.clone(),
+                            }),
+                            Some(message.clone()),
+                        )?;
+                    }
+                }
+
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                    sess.status = SessionStatus::Running;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: format!("Parent message: {}", truncate_preview(&message, 120)),
+                    });
+                }
+            }
+            None => {
+                self.launch_live_worker_session_with_note(issue_id, None, Some(message.clone()))?;
+            }
+        }
+
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!(
+                "Parent messaged worker {}: {}",
+                issue.key,
+                truncate_preview(&message, 80)
+            ),
+        );
+        Ok(())
+    }
+
+    pub(super) fn toggle_pause_session(&mut self, session_id: &SessionId) -> Result<()> {
+        let now = Utc::now();
+        let (issue_id, repo_id, role, old_status, ext_id) =
+            match self.state.sessions.iter().find(|s| &s.id == session_id) {
+                Some(s) => (
+                    s.issue_id.clone(),
+                    s.repo_id.clone(),
+                    s.role,
+                    s.status,
+                    s.external_session_id.clone(),
+                ),
+                None => bail!("Session not found"),
+            };
+
+        let (new_status, log_msg) = match old_status {
+            SessionStatus::Running => {
+                if let EngineMode::Live { runners, .. } = &self.mode {
+                    runners.stop(session_id);
+                }
+                (SessionStatus::Paused, "Session paused by operator")
+            }
+            SessionStatus::Paused => {
+                if !self.is_demo() && role == SessionRole::SubWorker {
+                    let resume = match ext_id {
+                        Some(external_session_id) => WorkerResumePrompt::ContinueWork {
+                            session_id: session_id.clone(),
+                            external_session_id,
+                            reason: "Session resumed after pause/restart.".into(),
+                        },
+                        None => WorkerResumePrompt::RestartInWorktree {
+                            session_id: session_id.clone(),
+                        },
+                    };
+                    self.launch_live_worker_session(&issue_id, Some(resume))?;
+                }
+                (SessionStatus::Running, "Session resumed")
+            }
+            _ => return Ok(()),
+        };
+
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.status = new_status;
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: log_msg.into(),
+            });
+        }
+
+        let issue_key = self.state.issue_by_id(&issue_id).map(|i| i.key.clone());
+        self.push_event(Some(repo_id), issue_key, log_msg.into());
+        Ok(())
+    }
+
+    pub(super) fn resolve_attention(
+        &mut self,
+        attention_id: &AttentionId,
+        answer: String,
+    ) -> Result<()> {
+        let now = Utc::now();
+        let (issue_id, session_id, repo_id, role, title) = {
+            let Some(att) = self
+                .state
+                .attentions
+                .iter_mut()
+                .find(|a| &a.id == attention_id)
+            else {
+                bail!("Attention request not found");
+            };
+            att.status = AttentionStatus::Resolved {
+                answer: answer.clone(),
+                resolved_at: now,
+            };
+            (
+                att.issue_id.clone(),
+                att.session_id.clone(),
+                att.repo_id.clone(),
+                att.role,
+                att.title.clone(),
+            )
+        };
+
+        let (issue_key, parent_id, prev_issue_status) = self
+            .state
+            .issue_by_id(&issue_id)
+            .map(|i| (i.key.clone(), i.parent_id().cloned(), Some(i.status)))
+            .unwrap_or_else(|| ("UNKNOWN".into(), None, None));
+
+        let is_demo = self.is_demo();
+        let (ext_session_id, prev_sess_status) = self
+            .state
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| (s.external_session_id.clone(), Some(s.status)))
+            .unwrap_or((None, None));
+
+        let target_parent = parent_id.clone().unwrap_or_else(|| issue_id.clone());
+        let escalate_to_parent = role == SessionRole::SubWorker
+            && (answer.eq_ignore_ascii_case("Wake parent orchestrator")
+                || answer.eq_ignore_ascii_case("Escalate to Parent Orchestrator"));
+
+        if !is_demo {
+            let launch_res = if role == SessionRole::SubWorker && !escalate_to_parent {
+                if let Some(ext_id) = ext_session_id.clone() {
+                    self.launch_live_worker_session(
+                        &issue_id,
+                        Some(WorkerResumePrompt::AttentionAnswer {
+                            session_id: session_id.clone(),
+                            external_session_id: ext_id,
+                            answer: answer.clone(),
+                        }),
+                    )
+                } else {
+                    self.launch_live_worker_session(&issue_id, None)
+                }
+            } else {
+                self.wake_parent(
+                    &target_parent,
+                    format!("Operator answered \"{title}\": {answer}"),
+                )
+            };
+
+            if let Err(e) = launch_res {
+                // Keep the attention request pending and preserve issue/session state on failure
+                if let Some(att) = self
+                    .state
+                    .attentions
+                    .iter_mut()
+                    .find(|a| &a.id == attention_id)
+                {
+                    att.status = AttentionStatus::Pending;
+                }
+                if let Some(prev) = prev_issue_status
+                    && let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                {
+                    issue.status = prev;
+                }
+                if let Some(prev) = prev_sess_status
+                    && let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
+                {
+                    sess.status = prev;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Warn,
+                        message: format!("Retry failed: {e:#}"),
+                    });
+                }
+                self.push_event(
+                    Some(repo_id),
+                    Some(issue_key),
+                    format!("Failed to resume after decision: {e:#}"),
+                );
+                return Err(e);
+            }
+        }
+
+        if is_demo
+            || (role == SessionRole::SubWorker && ext_session_id.is_some() && !escalate_to_parent)
+        {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
+                issue.status = IssueStatus::InProgress;
+            }
+            if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                sess.status = SessionStatus::Running;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: format!("Operator answered: \"{answer}\" -> resuming"),
+                });
+            }
+        } else if escalate_to_parent
+            && let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+        {
+            issue.status = IssueStatus::Ready;
+        }
+
+        if let Some(ctx) = self
+            .state
+            .parent_contexts
+            .iter_mut()
+            .find(|c| c.issue_id == target_parent)
+        {
+            ctx.decisions
+                .push(format!("[{issue_key}] {title} -> {answer}"));
+        }
+
+        self.push_event(
+            Some(repo_id),
+            Some(issue_key),
+            format!("Resolved \"{title}\" -> agent resumed"),
+        );
+        Ok(())
+    }
+
+    pub(super) fn dismiss_attention(&mut self, attention_id: &AttentionId) -> Result<()> {
+        let now = Utc::now();
+        let (issue_id, session_id, repo_id, role, title) = {
+            let Some(att) = self
+                .state
+                .attentions
+                .iter_mut()
+                .find(|a| &a.id == attention_id)
+            else {
+                bail!("Attention request not found");
+            };
+            if !att.is_pending() {
+                bail!("Attention request is already resolved");
+            }
+            att.status = AttentionStatus::Resolved {
+                answer: "Dismissed by operator".into(),
+                resolved_at: now,
+            };
+            (
+                att.issue_id.clone(),
+                att.session_id.clone(),
+                att.repo_id.clone(),
+                att.role,
+                att.title.clone(),
+            )
+        };
+
+        let issue_key = self
+            .state
+            .issue_by_id(&issue_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| "UNKNOWN".into());
+
+        let has_other_pending = self
+            .state
+            .attentions
+            .iter()
+            .any(|a| a.is_pending() && a.issue_id == issue_id);
+
+        if !has_other_pending {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                && issue.status == IssueStatus::WaitingHuman
+            {
+                issue.status = IssueStatus::Ready;
+            }
+            if role == SessionRole::ParentOrchestrator
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| c.issue_id == issue_id)
+                && ctx.state == ParentState::WaitingHuman
+            {
+                ctx.state = ParentState::Sleeping;
+            }
+        }
+
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            if sess.status == SessionStatus::WaitingHuman {
+                sess.status = SessionStatus::Completed;
+            }
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Decision,
+                message: format!("Attention \"{title}\" dismissed by operator"),
+            });
+        }
+
+        self.push_event(
+            Some(repo_id),
+            Some(issue_key),
+            format!("Dismissed \"{title}\""),
+        );
+        Ok(())
+    }
+
+    pub(super) fn resolve_pending_attentions_for_issue(
+        &mut self,
+        issue_id: &IssueId,
+        role_filter: Option<SessionRole>,
+        answer: &str,
+    ) {
+        let now = Utc::now();
+        for att in &mut self.state.attentions {
+            if att.is_pending()
+                && &att.issue_id == issue_id
+                && role_filter.is_none_or(|role| att.role == role)
+            {
+                att.status = AttentionStatus::Resolved {
+                    answer: answer.to_string(),
+                    resolved_at: now,
+                };
+            }
+        }
+    }
+
+    pub(super) fn move_issue_to_todo(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) else {
+            bail!("Issue not found");
+        };
+        if issue.status != IssueStatus::Backlog {
+            bail!("{} is not in Backlog", issue.key);
+        }
+        issue.status = IssueStatus::Ready;
+        let (repo_id, key) = (issue.repo_id.clone(), issue.key.clone());
+        self.push_event(
+            Some(repo_id),
+            Some(key.clone()),
+            format!("Moved {key} to Todo"),
+        );
+        Ok(())
+    }
+
+    pub(super) fn discard_worktree(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!("Discard applies to Sub Issues");
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Pause or stop the active worker for {} first", issue.key);
+        }
+        self.stop_running_reviews(issue_id);
+
+        if !self.is_demo()
+            && let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned()
+        {
+            let wt_path = self.resolve_issue_worktree_path(&issue);
+            remove_worktree_and_branch(
+                Path::new(&repo.local_path),
+                wt_path.as_deref(),
+                issue.branch_name.as_deref(),
+            )?;
+        }
+
+        if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            i.status = IssueStatus::Ready;
+            i.branch_name = None;
+            i.pr_url = None;
+            i.review_summary = None;
+            i.agent_review = None;
+        }
+        self.resolve_pending_attentions_for_issue(
+            issue_id,
+            Some(SessionRole::SubWorker),
+            "Superseded by worktree discard",
+        );
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("Discarded worktree for {} -> reset to Ready", issue.key),
+        );
+        Ok(())
+    }
+
+    pub(super) fn handle_live_worker_finished(
+        &mut self,
+        session_id: &SessionId,
+        issue_id: &IssueId,
+        repo_id: &RepoId,
+        success: bool,
+        final_text: &str,
+        error: Option<String>,
+    ) {
+        let now = Utc::now();
+        let (issue_key, parent_id) = self
+            .state
+            .issue_by_id(issue_id)
+            .map(|i| (i.key.clone(), i.parent_id().cloned()))
+            .unwrap_or_else(|| ("UNKNOWN".into(), None));
+
+        if let Some(att_payload) = extract_attention_payload(final_text) {
+            if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.status = SessionStatus::WaitingHuman;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Warn,
+                    message: format!("Raised human attention: {}", att_payload.title),
+                });
+            }
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                issue.status = IssueStatus::WaitingHuman;
+            }
+            self.raise_attention(
+                issue_id,
+                session_id,
+                repo_id,
+                SessionRole::SubWorker,
+                att_payload,
+            );
+            return;
+        }
+
+        if success {
+            let worktree_path = self
+                .state
+                .sessions
+                .iter()
+                .find(|s| &s.id == session_id)
+                .and_then(|s| s.worktree_path.clone());
+            let issue_snapshot = self.state.issue_by_id(issue_id).cloned();
+            let repo_snapshot = self.state.repo_by_id(repo_id).cloned();
+
+            let mut auto_commit_note: Option<(LogLevel, String)> = None;
+            let mut summary: Option<ReviewSummary> = None;
+
+            if let (Some(wt_str), Some(issue), Some(repo)) =
+                (&worktree_path, &issue_snapshot, &repo_snapshot)
+            {
+                let wt = Path::new(wt_str);
+                if wt.exists() {
+                    match ensure_worktree_committed(wt, &issue.key, &issue.title) {
+                        Ok(true) => {
+                            auto_commit_note = Some((
+                                LogLevel::Info,
+                                "Auto-committed uncommitted worktree changes for review".into(),
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            auto_commit_note = Some((
+                                LogLevel::Warn,
+                                format!("Could not auto-commit worktree changes: {e:#}"),
+                            ));
+                        }
+                    }
+                    if let Ok(s) = collect_review_summary(wt, &repo.default_branch) {
+                        summary = Some(s);
+                    }
+                }
+            }
+
+            if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.status = SessionStatus::Completed;
+                sess.progress_pct = 100;
+                sess.updated_at = now;
+                let report = final_text.trim();
+                sess.final_report = (!report.is_empty()).then(|| report.to_string());
+                if let Some((lvl, msg)) = auto_commit_note {
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: lvl,
+                        message: msg,
+                    });
+                }
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Success,
+                    message: "Worker session completed cleanly — ready for review".into(),
+                });
+            }
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                issue.status = IssueStatus::InReview;
+                if summary.is_some() {
+                    issue.review_summary = summary.clone();
+                }
+            }
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                Some(SessionRole::SubWorker),
+                "Resolved by worker completion",
+            );
+
+            // Handle automatic push (if PR already exists) or automatic PR creation (if configured)
+            if let (Some(wt_str), Some(issue), Some(repo)) =
+                (worktree_path, issue_snapshot, repo_snapshot)
+            {
+                let wt_path = PathBuf::from(&wt_str);
+                let configured_mode = self.configured_review_mode(repo_id);
+                let (pr_creation, review_tx) = match &self.mode {
+                    EngineMode::Live {
+                        config, review_tx, ..
+                    } => (config.review.pr_creation, Some(review_tx.clone())),
+                    EngineMode::Demo => (PrCreationMode::Manual, None),
+                };
+
+                if let (Some(tx), Some(branch_name)) = (review_tx, issue.branch_name.clone()) {
+                    if issue.pr_url.is_some() && wt_path.exists() {
+                        let iid = issue.id.clone();
+                        let rid = issue.repo_id.clone();
+                        let key = issue.key.clone();
+                        thread::spawn(move || {
+                            let res =
+                                push_branch(&wt_path, &branch_name).map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(ReviewJobResult::BranchPushed {
+                                issue_id: iid,
+                                repo_id: rid,
+                                issue_key: key,
+                                result: res,
+                            });
+                        });
+                    } else if matches!(
+                        pr_creation,
+                        PrCreationMode::AutoDraft | PrCreationMode::Auto
+                    ) && wt_path.exists()
+                        && summary.as_ref().is_some_and(|s| s.commits_ahead > 0)
+                        && resolve_effective_review_mode(
+                            Path::new(&repo.local_path),
+                            configured_mode,
+                        ) == EffectiveReviewMode::GithubPr
+                    {
+                        let draft = pr_creation == PrCreationMode::AutoDraft;
+                        if let Err(e) = self.launch_parent_pr_draft(
+                            &issue,
+                            &repo,
+                            &wt_path,
+                            &branch_name,
+                            draft,
+                        ) {
+                            self.push_event(
+                                Some(issue.repo_id.clone()),
+                                Some(issue.key.clone()),
+                                format!("Failed to start parent PR draft for {}: {e:#}", issue.key),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Automatically launch Review Agent when configured and there are changes to review.
+            let auto_review = match &self.mode {
+                EngineMode::Live { config, .. } => config.review.auto_review,
+                EngineMode::Demo => false,
+            };
+            if auto_review
+                && summary
+                    .as_ref()
+                    .is_some_and(|s| s.commits_ahead > 0 || s.has_uncommitted_changes)
+                && let Err(e) = self.launch_live_review_session(issue_id)
+            {
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(issue_key.clone()),
+                    format!("Failed to start review agent for {issue_key}: {e:#}"),
+                );
+            }
+
+            self.push_event(
+                Some(repo_id.clone()),
+                Some(issue_key.clone()),
+                format!("Worker completed {issue_key} (In Review) -> waking Parent Orchestrator"),
+            );
+            match parent_id {
+                Some(pid) => {
+                    let _ = self.wake_parent(
+                        &pid,
+                        format!("Sub-issue {issue_key} completed -> evaluate next steps"),
+                    );
+                }
+                // The worker implemented a parent without sub-issues: nothing left to schedule.
+                None => {
+                    if let Some(ctx) = self
+                        .state
+                        .parent_contexts
+                        .iter_mut()
+                        .find(|c| &c.issue_id == issue_id)
+                    {
+                        ctx.state = ParentState::Completed;
+                    }
+                }
+            }
+        } else {
+            // Pausing kills the process; its failed exit is expected, not a worker failure.
+            if self
+                .state
+                .sessions
+                .iter()
+                .any(|s| &s.id == session_id && s.status == SessionStatus::Paused)
+            {
+                return;
+            }
+            let err_msg = error.unwrap_or_else(|| "Worker process exited with error".into());
+            if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.status = SessionStatus::Failed;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Warn,
+                    message: err_msg.clone(),
+                });
+            }
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                issue.status = IssueStatus::WaitingHuman;
+            }
+            self.raise_attention(
+                issue_id,
+                session_id,
+                repo_id,
+                SessionRole::SubWorker,
+                AttentionPayload {
+                    severity: "blocker".into(),
+                    title: format!("Worker failed on {issue_key}"),
+                    question: "The worker exited with an error. How should we proceed?".into(),
+                    context: err_msg,
+                    options: vec![
+                        "Resume session and ask worker to diagnose & fix".into(),
+                        "Escalate to Parent Orchestrator".into(),
+                    ],
+                },
+            );
+        }
+    }
+
+    pub(super) fn raise_attention(
+        &mut self,
+        issue_id: &IssueId,
+        session_id: &SessionId,
+        repo_id: &RepoId,
+        role: SessionRole,
+        payload: AttentionPayload,
+    ) {
+        let severity = match payload.severity.to_lowercase().as_str() {
+            "blocker" => AttentionSeverity::Blocker,
+            "approval" => AttentionSeverity::Approval,
+            _ => AttentionSeverity::Decision,
+        };
+        let id = AttentionId(self.next_id("att"));
+        let issue_key = self.state.issue_by_id(issue_id).map(|i| i.key.clone());
+        let title = payload.title.clone();
+
+        self.state.attentions.push(AttentionRequest {
+            id,
+            issue_id: issue_id.clone(),
+            session_id: session_id.clone(),
+            repo_id: repo_id.clone(),
+            role,
+            severity,
+            title: payload.title,
+            question: payload.question,
+            context: payload.context,
+            options: if payload.options.is_empty() {
+                vec!["Proceed".into(), "Abort".into()]
+            } else {
+                payload.options
+            },
+            created_at: Utc::now(),
+            status: AttentionStatus::Pending,
+        });
+
+        self.push_event(
+            Some(repo_id.clone()),
+            issue_key.clone(),
+            format!("[{}] {title}", severity.label()),
+        );
+
+        // Best-effort OS desktop notification in live mode so the user is notified even if TUI is closed
+        if !self.is_demo() {
+            let summary = format!(
+                "kura [{}] {}",
+                severity.label(),
+                issue_key.as_deref().unwrap_or("task")
+            );
+            crate::desktop_notification::notify(summary, title);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Demo Simulation Mode (used only with `kura --demo`)
+    // -------------------------------------------------------------------------
+}

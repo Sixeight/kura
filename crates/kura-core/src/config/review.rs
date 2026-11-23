@@ -1,0 +1,104 @@
+use super::{default_auto_review, default_cleanup_worktree, default_max_auto_fix_rounds};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    /// Use GitHub PR if the repo has a GitHub remote and `gh` is authenticated, otherwise local review.
+    #[default]
+    Auto,
+    /// Always use GitHub Pull Requests.
+    GithubPr,
+    /// Always use local review (diff + merge into default_branch).
+    Local,
+}
+
+impl ReviewMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::GithubPr => "github_pr",
+            Self::Local => "local",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrCreationMode {
+    /// Safe default: user manually triggers PR creation from TUI (`P`).
+    #[default]
+    Manual,
+    /// Automatically push and open a Draft PR when a Sub Worker finishes cleanly.
+    AutoDraft,
+    /// Automatically push and open a Ready PR when a Sub Worker finishes cleanly.
+    Auto,
+}
+
+impl PrCreationMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AutoDraft => "auto_draft",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalMergeStrategy {
+    #[default]
+    Merge,
+    Squash,
+    FfOnly,
+}
+
+impl LocalMergeStrategy {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::FfOnly => "ff_only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewConfig {
+    #[serde(default)]
+    pub mode: ReviewMode,
+    #[serde(default)]
+    pub pr_creation: PrCreationMode,
+    #[serde(default)]
+    pub local_merge_strategy: LocalMergeStrategy,
+    #[serde(default = "default_cleanup_worktree")]
+    pub cleanup_worktree_on_approve: bool,
+    /// Automatically launch a Review Agent when a task transitions to `InReview`.
+    #[serde(default = "default_auto_review")]
+    pub auto_review: bool,
+    /// Maximum number of automatic worker fix rounds triggered by Review Agent feedback (0 = report only).
+    #[serde(default = "default_max_auto_fix_rounds")]
+    pub max_auto_fix_rounds: u32,
+    /// Optional external command for local review (e.g. `rui --local`, `lazygit`).
+    /// Placeholders: `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`.
+    pub viewer_command: Option<String>,
+    /// Optional external command for GitHub PR review (e.g. `rui {pr_url}`).
+    /// Placeholders: `{pr_url}`, `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`.
+    pub pr_viewer_command: Option<String>,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            mode: ReviewMode::default(),
+            pr_creation: PrCreationMode::default(),
+            local_merge_strategy: LocalMergeStrategy::default(),
+            cleanup_worktree_on_approve: default_cleanup_worktree(),
+            auto_review: default_auto_review(),
+            max_auto_fix_rounds: default_max_auto_fix_rounds(),
+            viewer_command: None,
+            pr_viewer_command: None,
+        }
+    }
+}

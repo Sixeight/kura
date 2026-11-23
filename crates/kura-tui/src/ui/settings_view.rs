@@ -63,10 +63,7 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Green),
         ));
     } else {
-        right_spans.push(Span::styled(
-            "demo",
-            Style::default().fg(Color::DarkGray),
-        ));
+        right_spans.push(Span::styled("demo", Style::default().fg(Color::DarkGray)));
     }
 
     let block = Block::default()
@@ -99,7 +96,11 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
 fn render_sections_pane(frame: &mut Frame, app: &App, area: Rect) {
     let s = &app.settings;
     let focused = s.focus == SettingsPaneFocus::Sections && !s.is_editing();
-    let border_color = if focused { Color::Cyan } else { Color::DarkGray };
+    let border_color = if focused {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
 
     let block = Block::default()
         .title(" Sections ")
@@ -356,12 +357,7 @@ fn render_field_rows(frame: &mut Frame, app: &App, fields: &[SettingsField], are
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_field_inspector(
-    frame: &mut Frame,
-    app: &App,
-    field: Option<&SettingsField>,
-    area: Rect,
-) {
+fn render_field_inspector(frame: &mut Frame, app: &App, field: Option<&SettingsField>, area: Rect) {
     let s = &app.settings;
     if let Some(edit) = &s.editing {
         let chunks = Layout::default()
@@ -447,7 +443,10 @@ fn render_field_inspector(
             Span::styled("n", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" add repo   ", Style::default().fg(Color::DarkGray)),
             Span::styled("D", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" delete selected repo", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                " delete selected repo",
+                Style::default().fg(Color::DarkGray),
+            ),
         ]));
     }
 

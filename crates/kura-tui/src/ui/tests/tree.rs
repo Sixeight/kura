@@ -1,0 +1,690 @@
+use super::*;
+
+#[test]
+fn issue_header_shows_linear_state_priority_assignee_and_labels() {
+    let backend = TestBackend::new(140, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.set_view(ViewMode::Tree);
+
+    // CORE-100 has no Linear fields yet (e.g. before the first sync)
+    terminal.draw(|f| render(f, &app)).unwrap();
+    assert!(!buffer_rows(&terminal).iter().any(|r| r.contains("Linear:")));
+
+    // CORE-101 carries Linear fields in the demo data
+    app.move_down();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let rows = buffer_rows(&terminal);
+    let row = rows
+        .iter()
+        .find(|r| r.contains("Linear: In Review"))
+        .expect("Linear fields line is drawn");
+    assert!(row.contains("High"), "{row}");
+    assert!(row.contains("Alice"), "{row}");
+    assert!(row.contains("backend, auth"), "{row}");
+}
+
+#[test]
+fn tree_rows_show_linear_state_name_for_parents_and_sub_issues() {
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    // Parent with sub-issues (CORE-100)
+    snapshot
+        .issues
+        .iter_mut()
+        .find(|i| i.key == "CORE-100")
+        .unwrap()
+        .linear_fields = Some(kura_core::LinearFields {
+        state_name: "In Progress".into(),
+        priority: 0,
+        assignee: None,
+        labels: vec![],
+    });
+    // Standalone parent without sub-issues (CLI-50)
+    snapshot
+        .issues
+        .iter_mut()
+        .find(|i| i.key == "CLI-50")
+        .unwrap()
+        .linear_fields = Some(kura_core::LinearFields {
+        state_name: "Todo".into(),
+        priority: 0,
+        assignee: None,
+        labels: vec![],
+    });
+    // Sub-issue with blank state_name should not render empty brackets
+    snapshot
+        .issues
+        .iter_mut()
+        .find(|i| i.key == "CORE-102")
+        .unwrap()
+        .linear_fields = Some(kura_core::LinearFields {
+        state_name: "   ".into(),
+        priority: 0,
+        assignee: None,
+        labels: vec![],
+    });
+
+    let repos = snapshot
+        .repos
+        .iter()
+        .map(|r| kura_core::config::RepoConfig {
+            id: r.id.0.clone(),
+            name: r.name.clone(),
+            path: r.local_path.clone(),
+            default_branch: r.default_branch.clone(),
+            linear_workspace: None,
+            linear_team: r.linear_team.clone(),
+            linear_label: None,
+            review_mode: None,
+        })
+        .collect();
+    let cfg = kura_core::KuraConfig {
+        linear: kura_core::config::LinearConfig {
+            api_key: None,
+            api_key_env: "KURA_TEST_UNSET_KEY".into(),
+            label: None,
+            assignee: vec![],
+            sync_interval_secs: 0,
+            workspaces: Default::default(),
+        },
+        harness: Default::default(),
+        max_concurrent_workers: None,
+        repos,
+        ..Default::default()
+    };
+    let store = kura_core::InMemoryStore::new(snapshot);
+    let runner = kura_core::ClaudeCodeRunner::new("claude");
+    let engine = KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+    let mut app = App::new(engine);
+    app.set_view(ViewMode::Tree);
+    // Collapse CORE-120 and CLI-42 so CLI-50 fits inside the viewport.
+    app.collapsed_parents
+        .insert(kura_core::IssueId("issue-core-120".into()));
+    app.collapsed_parents
+        .insert(kura_core::IssueId("issue-cli-42".into()));
+
+    let backend = TestBackend::new(160, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+
+    let left_rows: Vec<String> = buffer_rows(&terminal)
+        .into_iter()
+        .map(|r| r.chars().take(72).collect())
+        .collect();
+    let left_pane = left_rows.join("\n");
+
+    let find_row = |key: &str| {
+        left_rows
+            .iter()
+            .find(|r| r.contains(key))
+            .unwrap_or_else(|| panic!("{key} should be visible in left tree pane:\n{left_pane}"))
+    };
+
+    assert!(
+        find_row("CORE-100").contains("[In Progress]"),
+        "parent with sub-issues should show Linear state:\n{left_pane}"
+    );
+    assert!(
+        find_row("CORE-101").contains("[In Review]"),
+        "sub-issue should show Linear state:\n{left_pane}"
+    );
+    assert!(
+        find_row("CLI-50").contains("[Todo]"),
+        "standalone parent should show Linear state:\n{left_pane}"
+    );
+    assert!(
+        !find_row("CORE-102").contains("[]"),
+        "blank Linear state_name should not render empty brackets:\n{left_pane}"
+    );
+    assert!(
+        !find_row("CORE-103").contains('['),
+        "issue without Linear fields should not render state brackets:\n{left_pane}"
+    );
+}
+
+#[test]
+fn overview_shows_completed_worker_report() {
+    let backend = TestBackend::new(140, 50);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.set_view(ViewMode::Tree);
+    let core101 = issue_id_by_key(&app, "CORE-101");
+    app.tree_idx = app
+        .tree_rows()
+        .iter()
+        .position(|r| r.issue_id() == &core101)
+        .unwrap();
+    app.detail_tab = DetailTab::Overview;
+
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let screen = screen_text(&terminal);
+    assert!(screen.contains("Worker Report"), "{screen}");
+    assert!(
+        screen.contains("cargo test auth::oidc: 14 passed"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn header_shows_hidden_backlog_and_footer_offers_todo_on_backlog_issue() {
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.tree_idx = app
+        .tree_rows()
+        .iter()
+        .position(|r| app.state().issue_by_id(r.issue_id()).unwrap().key == "CORE-123")
+        .unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let rows = buffer_rows(&terminal);
+    assert!(rows[38].contains("T todo"), "{}", rows[38]);
+    assert!(!screen_text(&terminal).contains("backlog hidden"));
+
+    app.toggle_backlog_visible();
+    app.toast = None;
+    terminal.draw(|f| render(f, &app)).unwrap();
+    assert!(screen_text(&terminal).contains("backlog hidden"));
+}
+
+#[test]
+fn tree_detail_of_parent_without_sub_issues_shows_its_worker() {
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    let mut app = App::new(KuraEngine::with_demo_data());
+    let childless = issue_id_by_key(&app, "CLI-50");
+    app.set_view(ViewMode::Tree);
+    app.tree_idx = app
+        .tree_rows()
+        .iter()
+        .position(|r| r.issue_id() == &childless)
+        .unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let before_start = screen_text(&terminal);
+    assert!(!before_start.contains("(0/0)"));
+    assert!(!before_start.contains("Queued — waiting"));
+    let childless_row = before_start
+        .lines()
+        .find(|l| l.contains("▎") && l.contains("CLI-50"))
+        .unwrap();
+    assert!(!childless_row.contains("▾"));
+    assert!(!childless_row.contains("(Ready)"));
+    assert!(childless_row.contains(IssueStatus::Ready.icon()));
+
+    app.start_selected_parent();
+    wait_for_worker(&mut app, &childless);
+    assert_eq!(
+        app.state().parent_context(&childless).unwrap().state,
+        ParentState::Sleeping
+    );
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let running_screen = screen_text(&terminal);
+    assert!(running_screen.contains("Recent Logs"));
+    let expected_spinner = spinner_char(app.state().tick_count);
+    let worker_pct = app
+        .state()
+        .latest_worker_session_for_issue(&childless)
+        .unwrap()
+        .progress_pct;
+    let running_row = running_screen
+        .lines()
+        .find(|l| l.contains("▎") && l.contains("CLI-50"))
+        .expect("childless parent row should be rendered");
+    assert!(
+        running_row.contains(expected_spinner)
+            && running_row.contains(&format!("{worker_pct}%"))
+            && !running_row.contains("(Running)"),
+        "childless parent row should render like a Sub Issue while worker is active: {running_row}"
+    );
+
+    app.toggle_pause_selected_session();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let paused_row = screen_text(&terminal)
+        .lines()
+        .find(|l| l.contains("▎") && l.contains("CLI-50"))
+        .unwrap()
+        .to_string();
+    assert!(
+        paused_row.contains(IssueStatus::InProgress.icon()) && paused_row.contains("paused"),
+        "paused childless parent row should show status icon and paused badge: {paused_row}"
+    );
+    app.toggle_pause_selected_session();
+
+    app.detail_tab = DetailTab::Logs;
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let logs = screen_text(&terminal);
+    assert!(!logs.contains("Sub-Issue Event Stream"));
+    assert!(logs.contains("git worktree add"));
+
+    app.detail_tab = DetailTab::Diff;
+    app.ensure_diff_loaded();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    assert!(!screen_text(&terminal).contains("Select a Sub Issue"));
+}
+
+#[test]
+fn archived_issues_are_hidden_from_tree_board_and_inbox() {
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    // Archive parent CORE-120 (which has sub-issues CORE-121 with pending attention & CORE-122 running)
+    // and archive sub-issue CORE-101 under active parent CORE-100.
+    for issue in &mut snapshot.issues {
+        if issue.key == "CORE-120" || issue.key == "CORE-101" {
+            issue.status = IssueStatus::Archived;
+        }
+    }
+    let repos = snapshot
+        .repos
+        .iter()
+        .map(|r| kura_core::config::RepoConfig {
+            id: r.id.0.clone(),
+            name: r.name.clone(),
+            path: r.local_path.clone(),
+            default_branch: r.default_branch.clone(),
+            linear_workspace: None,
+            linear_team: r.linear_team.clone(),
+            linear_label: None,
+            review_mode: None,
+        })
+        .collect();
+    let cfg = kura_core::KuraConfig {
+        linear: kura_core::config::LinearConfig {
+            api_key: None,
+            api_key_env: "KURA_TEST_UNSET_KEY".into(),
+            label: None,
+            assignee: vec![],
+            sync_interval_secs: 0,
+            workspaces: Default::default(),
+        },
+        harness: Default::default(),
+        max_concurrent_workers: None,
+        repos,
+        ..Default::default()
+    };
+    let store = kura_core::InMemoryStore::new(snapshot);
+    let runner = kura_core::ClaudeCodeRunner::new("claude");
+    let engine = KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+    let mut app = App::new(engine);
+
+    // Tree rows must hide archived parent CORE-120, its sub-issues CORE-121/122, and archived sub CORE-101
+    let tree_keys: Vec<String> = app
+        .tree_rows()
+        .iter()
+        .map(|r| app.state().issue_by_id(r.issue_id()).unwrap().key.clone())
+        .collect();
+    assert!(tree_keys.iter().any(|k| k == "CORE-100"));
+    assert!(tree_keys.iter().any(|k| k == "CORE-102"));
+    assert!(!tree_keys.iter().any(|k| k == "CORE-101"));
+    assert!(!tree_keys.iter().any(|k| k == "CORE-120"));
+    assert!(!tree_keys.iter().any(|k| k == "CORE-121"));
+    assert!(!tree_keys.iter().any(|k| k == "CORE-122"));
+
+    // Archived sub-issue CORE-101 still counts toward parent CORE-100's progress
+    let p1_id = issue_id_by_key(&app, "CORE-100");
+    assert_eq!(app.state().parent_progress(&p1_id), (1, 4));
+
+    // Board columns must hide archived issues and children of archived parents
+    let board_keys: Vec<String> = app
+        .board_columns()
+        .into_iter()
+        .flatten()
+        .map(|id| app.state().issue_by_id(&id).unwrap().key.clone())
+        .collect();
+    assert!(!board_keys.iter().any(|k| k == "CORE-101"));
+    assert!(!board_keys.iter().any(|k| k == "CORE-120"));
+    assert!(!board_keys.iter().any(|k| k == "CORE-121"));
+    assert!(!board_keys.iter().any(|k| k == "CORE-122"));
+
+    // Inbox pending attentions must hide attentions belonging to archived parent's sub-issues
+    let pending_keys: Vec<String> = app
+        .state()
+        .pending_attentions(None)
+        .iter()
+        .map(|a| app.state().issue_by_id(&a.issue_id).unwrap().key.clone())
+        .collect();
+    assert!(pending_keys.iter().any(|k| k == "CORE-102"));
+    assert!(!pending_keys.iter().any(|k| k == "CORE-121"));
+
+    // Render all views to ensure no panic; Tree and Board must not render archived keys at all.
+    let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    for view in [ViewMode::Tree, ViewMode::Board] {
+        app.set_view(view);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(
+            !text.contains("CORE-120"),
+            "view={view:?} should not render archived parent CORE-120"
+        );
+        assert!(
+            !text.contains("CORE-121"),
+            "view={view:?} should not render sub-issue CORE-121 of archived parent"
+        );
+        assert!(
+            !text.contains("CORE-122"),
+            "view={view:?} should not render sub-issue CORE-122 of archived parent"
+        );
+    }
+
+    // Inbox renders without panic and hides archived issues from Attention Inbox & Sessions table
+    app.set_view(ViewMode::Inbox);
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let inbox_text = screen_text(&terminal);
+    assert!(
+        !inbox_text.contains("Attention Inbox (2)"),
+        "archived parent's pending attention must not be counted in Inbox"
+    );
+    assert!(inbox_text.contains("Attention Inbox (1)"));
+    assert!(
+        !inbox_text.contains("CORE-122  api-server"),
+        "archived parent's worker session must not appear in Inbox Sessions table"
+    );
+    assert!(
+        !inbox_text.contains("CORE-101  api-server"),
+        "archived sub-issue's worker session must not appear in Inbox Sessions table"
+    );
+    assert!(inbox_text.contains("CORE-102  api-server"));
+}
+
+#[test]
+fn tree_adds_blank_line_between_parents_but_not_sub_issues() {
+    let backend = TestBackend::new(140, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.set_view(ViewMode::Tree);
+
+    // Collapse CLI-42 so it sits directly above standalone parent CLI-50,
+    // while keeping CORE-100, CORE-120, and CLI-60 expanded.
+    app.collapsed_parents
+        .insert(kura_core::IssueId("issue-cli-42".into()));
+
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let screen = screen_text(&terminal);
+    let lines: Vec<&str> = screen.lines().collect();
+    let line_of = |key: &str| {
+        lines
+            .iter()
+            .position(|l| {
+                // Inspect only the left Tasks pane so Detail pane text never matches.
+                let left_pane: String = l.chars().take(60).collect();
+                left_pane.contains(key)
+            })
+            .unwrap_or_else(|| panic!("{key} should be visible in tree pane:\n{screen}"))
+    };
+
+    // Parent -> Sub and Sub -> Sub stay compact without blank lines.
+    let core_100 = line_of("CORE-100");
+    let core_101 = line_of("CORE-101");
+    assert_eq!(
+        core_101,
+        core_100 + 1,
+        "no blank line expected between parent and sub:\n{screen}"
+    );
+    assert_eq!(
+        line_of("CORE-102"),
+        core_101 + 1,
+        "no blank line expected between sub rows:\n{screen}"
+    );
+
+    // Every Parent row after the first is preceded by a blank line.
+    assert_eq!(
+        line_of("CORE-120"),
+        line_of("CORE-104") + 2,
+        "blank line expected before CORE-120:\n{screen}"
+    );
+    assert_eq!(
+        line_of("CLI-42"),
+        line_of("CORE-123") + 2,
+        "blank line expected before CLI-42:\n{screen}"
+    );
+    assert_eq!(
+        line_of("CLI-50"),
+        line_of("CLI-42") + 2,
+        "blank line expected before CLI-50:\n{screen}"
+    );
+    assert_eq!(
+        line_of("CLI-60"),
+        line_of("CLI-50") + 2,
+        "blank line expected before CLI-60:\n{screen}"
+    );
+}
+
+#[test]
+fn overview_latest_message_and_parent_memo_render_markdown_with_line_breaks() {
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    let parent_id = snapshot.issues[0].id.clone();
+    let ctx = snapshot
+        .parent_contexts
+        .iter_mut()
+        .find(|c| c.issue_id == parent_id)
+        .expect("parent context exists");
+    ctx.summary = "## 進捗\n- **SIX-40** (`O` キー) 完了\n- `SIX-41` 確認中".into();
+    ctx.plan = vec![
+        "[x] **Step 1**: `main.rs` 更新".into(),
+        "[!] `tree_view.rs` の確認".into(),
+    ];
+    ctx.decisions = vec!["**Markdown** を `ratatui` の `Line` に変換する".into()];
+    ctx.messages.push(kura_core::ParentMessage {
+        sender: kura_core::ParentMessageSender::Parent,
+        content: "ソースコードを確認したところ、`main` に入っている。\n- **SIX-40 (`O` で Linear を開く)**: `30848e3b`\n1. **バイナリ未再ビルド**: 再起動が必要".into(),
+        timestamp: chrono::Utc::now(),
+        delivered: true,
+    });
+
+    let repos = snapshot
+        .repos
+        .iter()
+        .map(|r| kura_core::config::RepoConfig {
+            id: r.id.0.clone(),
+            name: r.name.clone(),
+            path: r.local_path.clone(),
+            default_branch: r.default_branch.clone(),
+            linear_workspace: None,
+            linear_team: r.linear_team.clone(),
+            linear_label: None,
+            review_mode: None,
+        })
+        .collect();
+    let cfg = kura_core::KuraConfig {
+        linear: kura_core::config::LinearConfig {
+            api_key: None,
+            api_key_env: "KURA_TEST_UNSET_KEY".into(),
+            label: None,
+            assignee: vec![],
+            sync_interval_secs: 0,
+            workspaces: Default::default(),
+        },
+        harness: Default::default(),
+        max_concurrent_workers: None,
+        repos,
+        ..Default::default()
+    };
+    let store = kura_core::InMemoryStore::new(snapshot);
+    let runner = kura_core::ClaudeCodeRunner::new("claude");
+    let engine = KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+    let mut app = App::new(engine);
+    app.set_view(ViewMode::Tree);
+    app.detail_tab = DetailTab::Overview;
+
+    let backend = TestBackend::new(160, 46);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+
+    let overview_rows = buffer_rows(&terminal);
+    let overview_text = overview_rows.join("\n");
+    assert!(
+        !overview_text.contains("**SIX-40"),
+        "bold markers should be stripped in Overview:\n{overview_text}"
+    );
+    assert!(
+        !overview_text.contains("`main`"),
+        "inline code backticks should be stripped in Overview:\n{overview_text}"
+    );
+    let bullet_row = overview_rows
+        .iter()
+        .position(|r| r.contains("• SIX-40 (") && r.contains("30848e3b"))
+        .unwrap_or_else(|| panic!("bullet list line should render separately:\n{overview_text}"));
+    let numbered_row = overview_rows
+        .iter()
+        .position(|r| r.contains("1. ") && r.contains("再 起 動"))
+        .unwrap_or_else(|| panic!("numbered list line should render separately:\n{overview_text}"));
+    assert!(
+        numbered_row > bullet_row,
+        "numbered list must appear on a later line than bullet list:\n{overview_text}"
+    );
+
+    // Switch to Parent Memo tab and verify Summary, Plan, Decisions, and Messages
+    app.detail_tab = DetailTab::ParentMemo;
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+
+    let memo_rows = buffer_rows(&terminal);
+    let memo_text = memo_rows.join("\n");
+    assert!(
+        !memo_text.contains("**"),
+        "bold markers should be stripped in Parent Memo:\n{memo_text}"
+    );
+    assert!(
+        !memo_text.contains('`'),
+        "backticks should be stripped in Parent Memo:\n{memo_text}"
+    );
+    assert!(
+        memo_text.contains("進 捗") && !memo_text.contains("## "),
+        "heading prefix should be stripped in Parent Memo summary:\n{memo_text}"
+    );
+    assert!(
+        memo_text.contains("✓ Step 1: main.rs"),
+        "completed plan step should render formatted:\n{memo_text}"
+    );
+    assert!(
+        memo_text.contains("· Markdown ") && memo_text.contains("ratatui"),
+        "decision should render formatted:\n{memo_text}"
+    );
+    let memo_bullet_row = memo_rows
+        .iter()
+        .position(|r| r.contains("• SIX-40 (") && r.contains("30848e3b"))
+        .unwrap_or_else(|| panic!("message bullet list missing in Parent Memo:\n{memo_text}"));
+    let memo_numbered_row = memo_rows
+        .iter()
+        .position(|r| r.contains("1. ") && r.contains("再 起 動"))
+        .unwrap_or_else(|| panic!("message numbered list missing in Parent Memo:\n{memo_text}"));
+    assert!(
+        memo_numbered_row > memo_bullet_row,
+        "message lines must keep line breaks in Parent Memo:\n{memo_text}"
+    );
+}
+
+#[test]
+fn tree_live_activity_strip_and_overview_prioritize_running_progress() {
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.set_view(ViewMode::Tree);
+    let running_id = app
+        .state()
+        .sessions
+        .iter()
+        .find(|s| s.status == SessionStatus::Running)
+        .map(|s| s.issue_id.clone())
+        .expect("demo has a running worker");
+    let running_key = app.state().issue_by_id(&running_id).unwrap().key.clone();
+    app.select_issue_in_tree(&running_id);
+
+    let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let text = screen_text(&terminal);
+
+    assert!(
+        text.contains("Live ("),
+        "Tree view should render Live activity strip when workers are running:\n{text}"
+    );
+    assert!(
+        text.contains("Now       ▸"),
+        "Overview should highlight current activity for a running worker:\n{text}"
+    );
+    let worker_pos = text.find("Worker Session").expect("Worker Session heading");
+    let desc_pos = text.find("Description").expect("Description heading");
+    assert!(
+        worker_pos < desc_pos,
+        "Active Worker Session should appear above Description"
+    );
+    assert!(text.contains(&running_key));
+}
+
+#[test]
+fn logs_tab_auto_tails_and_scrolls_up_from_bottom() {
+    let mut demo_app = App::new(KuraEngine::with_demo_data());
+    demo_app.set_view(ViewMode::Tree);
+    let running_id = demo_app
+        .state()
+        .sessions
+        .iter()
+        .find(|s| s.status == SessionStatus::Running)
+        .map(|s| s.issue_id.clone())
+        .expect("demo has a running worker");
+    demo_app.select_issue_in_tree(&running_id);
+    demo_app.detail_tab = crate::app::DetailTab::Logs;
+    let mut terminal = Terminal::new(TestBackend::new(140, 26)).unwrap();
+    terminal.draw(|f| render(f, &demo_app)).unwrap();
+    let demo_logs = screen_text(&terminal);
+    assert!(
+        demo_logs.contains("LIVE"),
+        "Running logs tab should show LIVE indicator:\n{demo_logs}"
+    );
+
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    let sess = snapshot
+        .sessions
+        .iter_mut()
+        .find(|s| s.status == SessionStatus::Running)
+        .expect("running session");
+    let issue_id = sess.issue_id.clone();
+    sess.logs = (0..50)
+        .map(|i| kura_core::LogEntry {
+            timestamp: chrono::Utc::now(),
+            level: kura_core::LogLevel::Tool,
+            message: format!("Step #{i:02} executing"),
+        })
+        .collect();
+
+    let cfg = kura_core::KuraConfig {
+        linear: kura_core::config::LinearConfig {
+            api_key: None,
+            api_key_env: "KURA_TEST_UNSET_KEY".into(),
+            label: None,
+            assignee: vec![],
+            sync_interval_secs: 0,
+            workspaces: Default::default(),
+        },
+        ..Default::default()
+    };
+    let store = kura_core::InMemoryStore::new(snapshot);
+    let runner = kura_core::ClaudeCodeRunner::new("claude");
+    let engine = KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+    let mut app = App::new(engine);
+    app.set_view(ViewMode::Tree);
+    app.select_issue_in_tree(&issue_id);
+    app.detail_tab = crate::app::DetailTab::Logs;
+
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let at_bottom = screen_text(&terminal);
+    assert!(
+        at_bottom.contains("Step #49 executing"),
+        "Logs tab should auto-tail to the newest entry:\n{at_bottom}"
+    );
+    assert!(
+        !at_bottom.contains("Step #00 executing"),
+        "Oldest entry should be scrolled off-screen at the bottom"
+    );
+
+    for _ in 0..15 {
+        app.scroll_diff_up();
+    }
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let scrolled_up = screen_text(&terminal);
+    assert!(
+        scrolled_up.contains("↑ +"),
+        "Scrolled logs tab should show scroll-up indicator:\n{scrolled_up}"
+    );
+    assert!(
+        scrolled_up.contains("Step #00 executing"),
+        "Scrolling up should reveal earliest log entries:\n{scrolled_up}"
+    );
+}

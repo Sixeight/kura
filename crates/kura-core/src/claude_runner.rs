@@ -659,7 +659,11 @@ fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
                     .and_then(|t| t.get("content").and_then(Value::as_str))
             });
         return match active {
-            Some(label) => format!("Todo ({completed}/{}): {}", todos.len(), truncate_line(label, 70)),
+            Some(label) => format!(
+                "Todo ({completed}/{}): {}",
+                todos.len(),
+                truncate_line(label, 70)
+            ),
             None => format!("Todo ({completed}/{})", todos.len()),
         };
     }
