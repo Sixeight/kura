@@ -519,7 +519,7 @@ parent_max_decisions = 20
 # `workspace-write` cannot commit inside a git worktree; use "danger-full-access" to allow it.
 # [codex]
 # binary = "codex"
-# worker_model = "gpt-5.5-codex"
+# worker_model = "gpt-6.2-astra"
 # sandbox = "workspace-write"
 
 # Used when harness = "grok-build". Headless Grok refuses tool calls that need approval,
@@ -770,7 +770,7 @@ dangerously_skip_permissions = true
 harness = "codex"
 
 [codex]
-worker_model = "gpt-5.5-codex"
+worker_model = "gpt-6.2-astra"
 "#,
         )
         .unwrap();
@@ -779,7 +779,7 @@ worker_model = "gpt-5.5-codex"
         let s = cfg.agent_settings();
         assert_eq!(s.backend, AgentBackend::Codex);
         assert_eq!(s.parent_model, "");
-        assert_eq!(s.worker_model, "gpt-5.5-codex");
+        assert_eq!(s.worker_model, "gpt-6.2-astra");
         assert_eq!(s.permission_mode, "workspace-write");
     }
 
