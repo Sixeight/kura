@@ -13,6 +13,7 @@ pub mod linear_status;
 pub mod mcp;
 pub mod model;
 pub mod review;
+pub mod rui;
 pub mod runner;
 pub mod sandbox;
 pub mod seed;
@@ -41,6 +42,10 @@ pub use model::*;
 pub use review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, ReviewDiagnosis, binary_in_path,
     collect_issue_diff, detect_github_remote, detect_merge_conflicts, diagnose_repo_review,
+};
+pub use rui::{
+    RuiClient, default_rui_socket_path, parse_github_owner_repo, parse_pr_number,
+    resolve_rui_socket_path,
 };
 pub use runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
 pub use sandbox::{SandboxBackend, build_sandbox};
