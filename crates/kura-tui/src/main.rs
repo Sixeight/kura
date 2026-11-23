@@ -6,8 +6,8 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    Command, IpcClient, KuraConfig, KuraEngine, ParentState, SessionStatus, run_daemon,
-    spawn_detached_daemon,
+    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState,
+    SessionId, SessionRole, SessionStatus, StateSnapshot, run_daemon, spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -70,6 +70,12 @@ enum DaemonAction {
     Start,
     /// Gracefully stop the running background daemon and its child workers
     Stop,
+    /// Restart the background daemon with the current kura binary
+    Restart {
+        /// Force restart even while agents are running (interrupted workers are auto-resumed)
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Show daemon status, PID, active workers, and pending attention requests
     Status,
     /// Run the daemon in the foreground (used internally by auto-spawn or systemd)
@@ -140,6 +146,11 @@ fn main() -> Result<()> {
     let mut terminal = Terminal::new(term_backend)?;
 
     let mut app = App::with_backend(backend);
+    if app.backend.is_outdated_daemon() {
+        app.set_toast(
+            "Outdated daemon with active workers — run `kura daemon restart --force` to upgrade & auto-resume",
+        );
+    }
 
     let run_result = run_loop(&mut terminal, &mut app);
 
@@ -159,11 +170,43 @@ fn main() -> Result<()> {
 fn connect_or_spawn_daemon(config_path: &Path, cfg: &KuraConfig) -> Result<KuraBackend> {
     let socket_path = cfg.socket_path();
     let client = IpcClient::new(&socket_path);
-    if !client.ping() {
-        let exe = std::env::current_exe().context("Failed to determine kura binary path")?;
-        spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
+    match client.fetch_status() {
+        Ok(status) => {
+            if status.protocol_version != IPC_PROTOCOL_VERSION {
+                let running_sessions = status
+                    .state
+                    .sessions
+                    .iter()
+                    .filter(|s| s.status == SessionStatus::Running)
+                    .count();
+                if running_sessions == 0 {
+                    let _ = stop_daemon_and_wait(&client, &socket_path);
+                    let exe =
+                        std::env::current_exe().context("Failed to determine kura binary path")?;
+                    spawn_detached_daemon(
+                        &exe,
+                        config_path,
+                        &socket_path,
+                        &cfg.daemon_log_path(),
+                    )?;
+                }
+            }
+        }
+        Err(_) => {
+            let exe = std::env::current_exe().context("Failed to determine kura binary path")?;
+            spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
+        }
     }
     KuraBackend::connect_daemon(client)
+}
+
+fn stop_daemon_and_wait(client: &IpcClient, socket_path: &Path) -> Result<()> {
+    client.shutdown()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && (socket_path.exists() || client.ping()) {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    Ok(())
 }
 
 fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()> {
@@ -202,8 +245,33 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                 println!("kura daemon is not running.");
                 return Ok(());
             }
-            client.shutdown()?;
+            stop_daemon_and_wait(&client, &socket_path)?;
             println!("Stopped kura daemon.");
+            Ok(())
+        }
+        DaemonAction::Restart { force } => {
+            let exe = std::env::current_exe().context("Failed to determine kura binary path")?;
+            let log_path = cfg.daemon_log_path();
+            let report = restart_daemon(&client, &socket_path, force, || {
+                spawn_detached_daemon(&exe, config_path, &socket_path, &log_path)
+            })?;
+            if report.stopped_previous {
+                println!("Stopped previous kura daemon.");
+            }
+            println!(
+                "Started kura daemon (pid {}, socket {}).",
+                report.new_pid,
+                socket_path.display()
+            );
+            for key in &report.resumed_workers {
+                println!("  Resumed worker: {key}");
+            }
+            for key in &report.rewoke_parents {
+                println!("  Re-woke parent: {key}");
+            }
+            for err in &report.resume_errors {
+                eprintln!("  [WARN] {err}");
+            }
             Ok(())
         }
         DaemonAction::Status => {
@@ -218,6 +286,12 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                     let pending = status.state.pending_attentions(None).len();
                     println!("kura daemon: running (pid {})", status.pid);
                     println!("  socket:          {}", socket_path.display());
+                    println!("  protocol:        v{}", status.protocol_version);
+                    if status.protocol_version != IPC_PROTOCOL_VERSION {
+                        println!(
+                            "  warning:         outdated daemon (current binary expects v{IPC_PROTOCOL_VERSION}; run `kura daemon restart`)"
+                        );
+                    }
                     println!("  issues synced:   {}", status.state.issues.len());
                     println!("  running workers: {workers}");
                     println!("  needs human:     {pending}");
@@ -230,6 +304,135 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
             Ok(())
         }
     }
+}
+
+struct ActiveSessions {
+    workers: Vec<(SessionId, String)>,
+    parents: Vec<(IssueId, String)>,
+}
+
+impl ActiveSessions {
+    fn from_state(state: &StateSnapshot) -> Self {
+        let mut workers = Vec::new();
+        let mut parents: Vec<(IssueId, String)> = Vec::new();
+
+        for sess in &state.sessions {
+            if sess.status != SessionStatus::Running {
+                continue;
+            }
+            let key = state
+                .issue_by_id(&sess.issue_id)
+                .map(|i| i.key.clone())
+                .unwrap_or_else(|| sess.issue_id.0.clone());
+            match sess.role {
+                SessionRole::SubWorker => workers.push((sess.id.clone(), key)),
+                SessionRole::ParentOrchestrator => {
+                    if !parents.iter().any(|(id, _)| id == &sess.issue_id) {
+                        parents.push((sess.issue_id.clone(), key));
+                    }
+                }
+            }
+        }
+
+        for ctx in &state.parent_contexts {
+            if ctx.state == ParentState::Awake
+                && !parents.iter().any(|(id, _)| id == &ctx.issue_id)
+            {
+                let key = state
+                    .issue_by_id(&ctx.issue_id)
+                    .map(|i| i.key.clone())
+                    .unwrap_or_else(|| ctx.issue_id.0.clone());
+                parents.push((ctx.issue_id.clone(), key));
+            }
+        }
+
+        Self { workers, parents }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.workers.is_empty() && self.parents.is_empty()
+    }
+
+    fn summary_list(&self) -> String {
+        let mut items: Vec<String> = self
+            .workers
+            .iter()
+            .map(|(_, key)| format!("{key} (Worker)"))
+            .collect();
+        items.extend(
+            self.parents
+                .iter()
+                .map(|(_, key)| format!("{key} (Parent)")),
+        );
+        items.join(", ")
+    }
+}
+
+struct RestartReport {
+    stopped_previous: bool,
+    new_pid: u32,
+    resumed_workers: Vec<String>,
+    rewoke_parents: Vec<String>,
+    resume_errors: Vec<String>,
+}
+
+fn restart_daemon(
+    client: &IpcClient,
+    socket_path: &Path,
+    force: bool,
+    spawn_new: impl FnOnce() -> Result<u32>,
+) -> Result<RestartReport> {
+    let mut stopped_previous = false;
+    let mut active = ActiveSessions {
+        workers: Vec::new(),
+        parents: Vec::new(),
+    };
+
+    if let Ok(status) = client.fetch_status() {
+        active = ActiveSessions::from_state(&status.state);
+        if !active.is_empty() && !force {
+            anyhow::bail!(
+                "Refusing to restart while {} active session(s) are running: {}.\n\
+                 Wait for them to finish, or run `kura daemon restart --force` \
+                 (interrupted workers will be automatically resumed via --resume).",
+                active.workers.len() + active.parents.len(),
+                active.summary_list()
+            );
+        }
+        stop_daemon_and_wait(client, socket_path)?;
+        stopped_previous = true;
+    }
+
+    let new_pid = spawn_new()?;
+
+    let mut resumed_workers = Vec::new();
+    let mut rewoke_parents = Vec::new();
+    let mut resume_errors = Vec::new();
+
+    for (session_id, issue_key) in active.workers {
+        match client.dispatch(Command::TogglePauseSession { session_id }) {
+            Ok(()) => resumed_workers.push(issue_key),
+            Err(e) => resume_errors.push(format!("Failed to resume worker {issue_key}: {e:#}")),
+        }
+    }
+
+    for (parent_id, issue_key) in active.parents {
+        match client.dispatch(Command::WakeParent {
+            issue_id: parent_id,
+            reason: "Resumed after daemon restart".into(),
+        }) {
+            Ok(()) => rewoke_parents.push(issue_key),
+            Err(e) => resume_errors.push(format!("Failed to re-wake parent {issue_key}: {e:#}")),
+        }
+    }
+
+    Ok(RestartReport {
+        stopped_previous,
+        new_pid,
+        resumed_workers,
+        rewoke_parents,
+        resume_errors,
+    })
 }
 
 fn handle_message_command(config_path: &Path, issue_key: &str, message: &str) -> Result<()> {
@@ -594,5 +797,92 @@ mod tests {
 
         handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn daemon_restart_guards_running_workers_and_force_auto_resumes() {
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let sock = std::env::temp_dir().join(format!("kr-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+
+        // Start first daemon with demo data (has Running workers CORE-103 and CORE-122)
+        let sock1 = sock.clone();
+        let h1 = thread::spawn(move || {
+            let engine = KuraEngine::with_demo_data();
+            kura_core::daemon::run_daemon_with_engine(engine, &sock1).unwrap();
+        });
+
+        let client = IpcClient::new(&sock);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !client.ping() {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Snapshot running worker IDs before force-restart
+        let initial_status = client.fetch_status().unwrap();
+        let running_worker_ids: Vec<SessionId> = initial_status
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(!running_worker_ids.is_empty());
+
+        // 1) Without --force: refuses to restart and leaves daemon untouched
+        let refused = restart_daemon(&client, &sock, false, || Ok(99999));
+        let err_msg = refused.err().expect("expected refusal").to_string();
+        assert!(err_msg.contains("Refusing to restart"));
+        assert!(err_msg.contains("--force"));
+        assert!(client.ping(), "daemon should still be running after refusal");
+
+        // 2) With --force: stops old daemon, spawns new daemon, and auto-resumes interrupted workers
+        let h2_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let h2_ref = Arc::clone(&h2_slot);
+        let sock2 = sock.clone();
+
+        let report = restart_daemon(&client, &sock, true, move || {
+            // Simulate new daemon loading previously-running sessions as Paused from SQLite
+            let mut engine2 = KuraEngine::with_demo_data();
+            engine2.shutdown_all_running();
+
+            let s = sock2.clone();
+            let handle = thread::spawn(move || {
+                kura_core::daemon::run_daemon_with_engine(engine2, &s).unwrap();
+            });
+            let c = IpcClient::new(&sock2);
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl && !c.ping() {
+                thread::sleep(Duration::from_millis(20));
+            }
+            *h2_ref.lock().unwrap() = Some(handle);
+            Ok(c.fetch_status()?.pid)
+        })
+        .unwrap();
+
+        h1.join().unwrap();
+
+        assert!(report.stopped_previous);
+        assert_eq!(report.resumed_workers.len(), running_worker_ids.len());
+        assert!(report.resume_errors.is_empty());
+
+        let after_status = client.fetch_status().unwrap();
+        for sid in &running_worker_ids {
+            let sess = after_status
+                .state
+                .sessions
+                .iter()
+                .find(|s| &s.id == sid)
+                .unwrap();
+            assert_eq!(sess.status, SessionStatus::Running);
+        }
+
+        client.shutdown().unwrap();
+        if let Some(h2) = h2_slot.lock().unwrap().take() {
+            h2.join().unwrap();
+        }
+        let _ = std::fs::remove_file(&sock);
     }
 }

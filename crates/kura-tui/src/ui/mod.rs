@@ -140,6 +140,13 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             "  |  daemon disconnected",
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
+    } else if app.backend.is_outdated_daemon() {
+        right.push(Span::styled(
+            "  |  daemon outdated",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
     } else if app.backend.is_syncing() {
         right.push(Span::styled(
             "  |  syncing...",
