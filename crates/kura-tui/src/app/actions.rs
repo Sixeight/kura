@@ -319,6 +319,10 @@ impl App {
             self.set_toast("Select an In Review issue to run AI review");
             return;
         };
+        self.run_review_for_issue(issue_id);
+    }
+
+    pub fn run_review_for_issue(&mut self, issue_id: IssueId) {
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             self.set_toast("Select an In Review issue to run AI review");
             return;
@@ -572,12 +576,14 @@ impl App {
     ) {
         match action {
             ReviewMenuAction::ViewDiff => self.jump_to_issue_diff(&issue_id),
-            ReviewMenuAction::OpenViewer => self.open_external_viewer(),
-            ReviewMenuAction::ResolveConflicts => self.open_resolve_conflicts_modal(),
-            ReviewMenuAction::CreatePr => self.open_create_pr_modal(),
-            ReviewMenuAction::RunReview => self.run_review_for_selection(),
-            ReviewMenuAction::RequestChanges => self.open_request_changes_modal(),
-            ReviewMenuAction::Approve => self.open_approve_modal(),
+            ReviewMenuAction::OpenViewer => self.open_external_viewer_for_issue(issue_id),
+            ReviewMenuAction::ResolveConflicts => {
+                self.open_resolve_conflicts_modal_for_issue(issue_id)
+            }
+            ReviewMenuAction::CreatePr => self.open_create_pr_modal_for_issue(issue_id),
+            ReviewMenuAction::RunReview => self.run_review_for_issue(issue_id),
+            ReviewMenuAction::RequestChanges => self.open_request_changes_modal_for_issue(issue_id),
+            ReviewMenuAction::Approve => self.open_approve_modal_for_issue(issue_id),
         }
     }
 
@@ -670,7 +676,11 @@ impl App {
         let pending_id = match self.view {
             ViewMode::Inbox => match self.selected_inbox_item() {
                 Some(InboxItem::Attention(att_id)) => Some(att_id),
-                _ => None,
+                Some(InboxItem::Review(issue_id)) => self
+                    .state()
+                    .pending_attention_for_issue(&issue_id)
+                    .map(|a| a.id.clone()),
+                None => None,
             },
             ViewMode::Tree | ViewMode::Board | ViewMode::Usage | ViewMode::Monitor => {
                 self.selected_issue_id().and_then(|issue_id| {
@@ -802,10 +812,14 @@ impl App {
     }
 
     pub fn open_external_viewer(&mut self) {
-        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
+        self.open_external_viewer_for_issue(issue_id);
+    }
+
+    pub fn open_external_viewer_for_issue(&mut self, issue_id: IssueId) {
+        let t = self.t();
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };

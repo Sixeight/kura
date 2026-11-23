@@ -463,3 +463,99 @@ fn review_menu_and_hints_render_in_english_and_japanese() {
             .any(|(k, d)| *k == "Enter / a" && d.contains("レビュー操作メニュー"))
     );
 }
+
+#[test]
+fn review_menu_action_targets_modal_issue_even_if_selection_shifted() {
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.set_view(ViewMode::Tree);
+    select_tree_key(&mut app, "CORE-101");
+    let core101 = issue_id_by_key(&app, "CORE-101");
+
+    // Open ReviewModal::Menu on CORE-101
+    handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        &app.review_modal,
+        Some(ReviewModal::Menu { issue_id, .. }) if issue_id == &core101
+    ));
+
+    // Simulate selection shifting to another issue (e.g., parent CORE-100) while modal is open
+    select_tree_key(&mut app, "CORE-100");
+    assert_ne!(app.selected_issue_id(), Some(core101.clone()));
+
+    // Triggering Approve ('5') must still target CORE-101, not the shifted selection
+    handle_key(&mut app, press(KeyCode::Char('5'), KeyModifiers::NONE));
+    assert!(matches!(
+        &app.review_modal,
+        Some(ReviewModal::Approve { issue_id, .. }) if issue_id == &core101
+    ));
+    app.review_modal = None;
+
+    // Re-open directly with CORE-101 while selection stays on CORE-100 and trigger RunReview
+    app.review_modal = Some(ReviewModal::Menu {
+        issue_id: core101.clone(),
+        actions: vec![ReviewMenuAction::RunReview],
+        selected_option: 0,
+    });
+    handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.review_modal.is_none());
+    assert!(app.state().has_running_review(&core101));
+}
+
+#[test]
+fn inbox_in_review_issue_with_pending_attention_resolves_or_dismisses_then_enters_review_menu() {
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    let core101 = snapshot
+        .issues
+        .iter()
+        .find(|i| i.key == "CORE-101")
+        .unwrap()
+        .clone();
+    let att_id = AttentionId("att-inbox-review-dismiss".into());
+    snapshot.attentions.push(AttentionRequest {
+        id: att_id.clone(),
+        issue_id: core101.id.clone(),
+        repo_id: core101.repo_id.clone(),
+        session_id: SessionId("sess-att".into()),
+        role: SessionRole::SubWorker,
+        severity: AttentionSeverity::Decision,
+        title: "Confirm before merge".into(),
+        question: "Proceed?".into(),
+        context: "Pending attention on In Review issue.".into(),
+        options: vec!["Yes".into(), "No".into()],
+        status: AttentionStatus::Pending,
+        created_at: chrono::Utc::now(),
+    });
+
+    let mut app = app_from_snapshot(snapshot);
+    app.set_view(ViewMode::Inbox);
+    app.inbox_idx = app
+        .inbox_items()
+        .iter()
+        .position(|item| item == &InboxItem::Attention(att_id.clone()))
+        .expect("CORE-101 pending attention in Inbox");
+
+    // While Attention is pending, Enter opens AttentionModal and `x` dismisses it
+    let actions = app.available_actions();
+    assert!(actions.resolve_attention);
+    assert!(!actions.open_review_menu);
+
+    handle_key(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(
+        app.state()
+            .pending_attention_for_issue(&core101.id)
+            .is_none()
+    );
+
+    // Once Attention is dismissed, CORE-101 appears as InboxItem::Review and Enter opens ReviewModal::Menu
+    app.inbox_idx = app
+        .inbox_items()
+        .iter()
+        .position(|item| item == &InboxItem::Review(core101.id.clone()))
+        .expect("CORE-101 review item appears in Inbox after attention dismissal");
+    assert!(app.available_actions().open_review_menu);
+    handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        &app.review_modal,
+        Some(ReviewModal::Menu { issue_id, .. }) if issue_id == &core101.id
+    ));
+}

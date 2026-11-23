@@ -776,7 +776,9 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
     }
 
     let mut action_items: Vec<(&str, &str, Color)> = Vec::new();
-    if actions.open_review_menu {
+    if actions.resolve_attention {
+        action_items.push(("⏎", t.action_resolve(), Color::Yellow));
+    } else if actions.open_review_menu {
         action_items.push(("⏎", t.btn_review_menu(), Color::Cyan));
     }
     if actions.view_diff {

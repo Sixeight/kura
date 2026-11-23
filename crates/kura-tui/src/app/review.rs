@@ -313,10 +313,14 @@ impl App {
     }
 
     pub fn open_create_pr_modal(&mut self) {
-        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
+        self.open_create_pr_modal_for_issue(issue_id);
+    }
+
+    pub fn open_create_pr_modal_for_issue(&mut self, issue_id: IssueId) {
+        let t = self.t();
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
@@ -357,10 +361,14 @@ impl App {
     }
 
     pub fn open_approve_modal(&mut self) {
-        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
+        self.open_approve_modal_for_issue(issue_id);
+    }
+
+    pub fn open_approve_modal_for_issue(&mut self, issue_id: IssueId) {
+        let t = self.t();
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
@@ -424,10 +432,14 @@ impl App {
     }
 
     pub fn open_request_changes_modal(&mut self) {
-        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
+        self.open_request_changes_modal_for_issue(issue_id);
+    }
+
+    pub fn open_request_changes_modal_for_issue(&mut self, issue_id: IssueId) {
+        let t = self.t();
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
@@ -462,10 +474,14 @@ impl App {
     }
 
     pub fn open_resolve_conflicts_modal(&mut self) {
-        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
+        self.open_resolve_conflicts_modal_for_issue(issue_id);
+    }
+
+    pub fn open_resolve_conflicts_modal_for_issue(&mut self, issue_id: IssueId) {
+        let t = self.t();
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
