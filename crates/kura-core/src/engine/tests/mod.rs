@@ -1,6 +1,7 @@
 mod conflict_resolution;
 mod harnesses;
 mod heartbeat;
+mod knowledge;
 mod linear;
 mod linear_comments;
 mod mcp;
@@ -159,6 +160,10 @@ pub(super) fn worker_queue_fixture(name: &str) -> QueueFixture {
             daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
         },
         review: crate::config::ReviewConfig::default(),
+        knowledge: crate::config::KnowledgeConfig {
+            dir: base.join("knowledge").to_string_lossy().to_string(),
+            ..Default::default()
+        },
         repos: vec![crate::config::RepoConfig {
             id: "r1".into(),
             name: "repo".into(),

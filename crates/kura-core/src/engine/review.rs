@@ -1107,6 +1107,11 @@ impl KuraEngine {
             }
         }
 
+        if let Some(knowledge) = self.format_shared_knowledge_prompt_section(Some(&issue.repo_id.0))
+        {
+            out.push_str(&format!("\n{knowledge}\n"));
+        }
+
         if let Some(report) = self
             .state
             .latest_worker_session_for_issue(&issue.id)
@@ -1288,6 +1293,10 @@ impl KuraEngine {
                 ),
             });
         }
+
+        self.extract_knowledge_from_review_completion(
+            session_id, issue_id, repo_id, &issue_key, &output, verdict, round,
+        );
 
         // Only act on the verdict if the issue is still InReview (human hasn't already acted).
         let still_in_review = self
