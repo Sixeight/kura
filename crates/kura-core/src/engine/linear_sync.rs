@@ -351,7 +351,7 @@ impl KuraEngine {
                 if matches!(existing.status, IssueStatus::Backlog | IssueStatus::Ready)
                     && incoming.status == IssueStatus::InProgress
                 {
-                    moved_to_in_progress.push((incoming.id.clone(), existing.status));
+                    moved_to_in_progress.push((incoming.id.clone(), Some(existing.status)));
                 }
                 existing.key = incoming.key;
                 existing.title = incoming.title;
@@ -413,6 +413,9 @@ impl KuraEngine {
             } else {
                 let is_parent = incoming.is_parent();
                 let issue_id = incoming.id.clone();
+                if incoming.status == IssueStatus::InProgress {
+                    moved_to_in_progress.push((issue_id.clone(), None));
+                }
                 self.state.issues.push(incoming);
                 if is_parent && !incoming_archived && self.state.parent_context(&issue_id).is_none()
                 {
@@ -507,10 +510,13 @@ impl KuraEngine {
         );
     }
 
-    /// Linear で In Progress に移された issue の実装を始める。
+    /// Linear で In Progress に移された、または新規同期時点で既に In Progress の issue の実装を始める。
     /// 親は未着手 (Idle) なら起動する。sub は親を起こして dispatch の判断を任せる。
     /// 親を先に処理し、同じ同期で起動した親の sub では起こし直さない（起動時のプロンプトに含まれるため）。
-    pub(super) fn start_issues_moved_to_in_progress(&mut self, moved: Vec<(IssueId, IssueStatus)>) {
+    pub(super) fn start_issues_moved_to_in_progress(
+        &mut self,
+        moved: Vec<(IssueId, Option<IssueStatus>)>,
+    ) {
         let (parents, subs): (Vec<_>, Vec<_>) = moved
             .into_iter()
             .partition(|(id, _)| self.state.issue_by_id(id).is_some_and(|i| i.is_parent()));
@@ -564,13 +570,15 @@ impl KuraEngine {
     pub(super) fn record_auto_start_failure(
         &mut self,
         issue_id: &IssueId,
-        previous: IssueStatus,
+        previous: Option<IssueStatus>,
         err: &anyhow::Error,
     ) {
         let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) else {
             return;
         };
-        issue.status = previous;
+        if let Some(previous) = previous {
+            issue.status = previous;
+        }
         let (key, repo_id) = (issue.key.clone(), issue.repo_id.clone());
         self.push_event(
             Some(repo_id),
