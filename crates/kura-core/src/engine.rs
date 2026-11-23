@@ -1,31 +1,131 @@
 use crate::claude_runner::{
     ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
-    PARENT_DECISION_SCHEMA, ParentDecisionOutput, extract_attention_payload,
+    PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
+    extract_attention_payload,
 };
 use crate::command::Command;
-use crate::config::KuraConfig;
-use crate::linear::LinearClient;
+use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
+use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
+use crate::linear_status::{
+    StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
+};
+use crate::mcp::build_parent_mcp_config_json;
 use crate::model::*;
+use crate::review::{
+    self, DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
+    collect_pr_draft_context, collect_review_summary, create_github_pr_with_content,
+    detect_github_remote, detect_merge_conflicts, ensure_linear_url_in_body,
+    ensure_worktree_committed, merge_github_pr, merge_local_branch, push_branch,
+    remove_worktree_and_branch, resolve_effective_review_mode,
+};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{InMemoryStore, StateStore};
 use crate::worktree::ensure_worktree;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use std::path::Path;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
+
+enum WorkerResumePrompt {
+    AttentionAnswer {
+        session_id: SessionId,
+        external_session_id: String,
+        answer: String,
+    },
+    ContinueWork {
+        session_id: SessionId,
+        external_session_id: String,
+        reason: String,
+    },
+    ReviewFeedback {
+        session_id: SessionId,
+        external_session_id: String,
+        feedback: String,
+    },
+    ResolveConflicts {
+        session_id: SessionId,
+        external_session_id: String,
+        base_branch: String,
+        conflict_files: Vec<String>,
+        has_pr: bool,
+    },
+    ParentMessage {
+        session_id: SessionId,
+        external_session_id: String,
+        message: String,
+    },
+    RestartInWorktree {
+        session_id: SessionId,
+    },
+}
+
+enum ReviewJobResult {
+    PrCreated {
+        issue_id: IssueId,
+        repo_id: RepoId,
+        issue_key: String,
+        result: Result<String, String>,
+    },
+    BranchPushed {
+        issue_id: IssueId,
+        repo_id: RepoId,
+        issue_key: String,
+        result: Result<(), String>,
+    },
+    PrMerged {
+        issue_id: IssueId,
+        repo_id: RepoId,
+        issue_key: String,
+        worktree_path: Option<String>,
+        branch_name: Option<String>,
+        result: Result<(), String>,
+    },
+}
+
+struct PendingPrDraft {
+    issue_id: IssueId,
+    repo_id: RepoId,
+    issue_key: String,
+    worktree_path: PathBuf,
+    default_branch: String,
+    branch_name: String,
+    draft: bool,
+    linear_url: String,
+}
+
+struct ConfigWatcher {
+    path: PathBuf,
+    last_raw: String,
+    last_error: Option<String>,
+}
 
 enum EngineMode {
     Demo,
     Live {
         config: Box<KuraConfig>,
+        config_watcher: Option<Box<ConfigWatcher>>,
         runner: Box<dyn AgentRunner>,
         linear: Option<LinearClient>,
         sync_rx: mpsc::Receiver<Result<Vec<Issue>, String>>,
         sync_tx: mpsc::Sender<Result<Vec<Issue>, String>>,
         sync_in_flight: bool,
+        sync_pending_after_inflight: bool,
+        review_rx: mpsc::Receiver<ReviewJobResult>,
+        review_tx: mpsc::Sender<ReviewJobResult>,
+        pending_pr_drafts: HashMap<SessionId, PendingPrDraft>,
     },
+}
+
+/// kura 側の状態遷移を Linear に反映するための状態。
+struct LinearStatusSync {
+    /// 直前に判定した時点の各 issue の状態。kura 側の遷移だけを検出するため。
+    baseline: HashMap<IssueId, IssueStatus>,
+    /// Live モードだけが持つ。
+    pusher: Option<StatusPusher>,
 }
 
 /// UI から完全に独立したコアオーケストレーションエンジン。
@@ -35,6 +135,17 @@ pub struct KuraEngine {
     state: StateSnapshot,
     mode: EngineMode,
     next_seq: u64,
+    linear_status: Box<LinearStatusSync>,
+}
+
+fn agent_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
+    Ok(match config.harness {
+        AgentBackend::ClaudeCode => Box::new(ClaudeCodeRunner::new(&config.claude.binary)),
+        AgentBackend::GrokBuild => Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary)),
+        AgentBackend::Simulated => {
+            bail!("harness \"Simulated\" is only available in demo mode")
+        }
+    })
 }
 
 impl KuraEngine {
@@ -46,24 +157,48 @@ impl KuraEngine {
             state: initial,
             mode: EngineMode::Demo,
             next_seq: 100,
+            linear_status: Box::new(LinearStatusSync {
+                baseline: HashMap::new(),
+                pusher: None,
+            }),
         }
     }
 
     pub fn live(config: KuraConfig) -> Result<Self> {
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
-        let runner: Box<dyn AgentRunner> = match config.harness {
-            AgentBackend::ClaudeCode => Box::new(ClaudeCodeRunner::new(&config.claude.binary)),
-            AgentBackend::GrokBuild => Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary)),
-            AgentBackend::Simulated => {
-                bail!("harness \"Simulated\" is only available in demo mode")
-            }
-        };
+        let runner = agent_runner(&config)?;
         Self::live_with_backends(config, Box::new(store), runner)
+    }
+
+    pub fn live_from_path(config_path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
+        let config: KuraConfig = toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse TOML config: {}", config_path.display()))?;
+        let canonical = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+        let db_path = config.db_path();
+        let store = SqliteStore::open(&db_path)?;
+        let runner = agent_runner(&config)?;
+        Self::live_with_backends_and_config_path(
+            config,
+            Some((canonical, raw)),
+            Box::new(store),
+            runner,
+        )
     }
 
     pub fn live_with_backends(
         config: KuraConfig,
+        store: Box<dyn StateStore>,
+        runner: Box<dyn AgentRunner>,
+    ) -> Result<Self> {
+        Self::live_with_backends_and_config_path(config, None, store, runner)
+    }
+
+    pub fn live_with_backends_and_config_path(
+        config: KuraConfig,
+        config_source: Option<(PathBuf, String)>,
         mut store: Box<dyn StateStore>,
         runner: Box<dyn AgentRunner>,
     ) -> Result<Self> {
@@ -87,21 +222,40 @@ impl KuraEngine {
             .resolve_api_key()
             .and_then(|key| LinearClient::new(key).ok());
 
+        let config_watcher = config_source.map(|(path, last_raw)| {
+            Box::new(ConfigWatcher {
+                path,
+                last_raw,
+                last_error: None,
+            })
+        });
+
         let (sync_tx, sync_rx) = mpsc::channel();
+        let (review_tx, review_rx) = mpsc::channel();
         store.save(&state)?;
+        let linear_status_baseline = status_baseline(&state);
 
         let mut engine = Self {
             store,
             state,
             mode: EngineMode::Live {
                 config: Box::new(config),
+                config_watcher,
                 runner,
                 linear,
                 sync_rx,
                 sync_tx,
                 sync_in_flight: false,
+                sync_pending_after_inflight: false,
+                review_rx,
+                review_tx,
+                pending_pr_drafts: HashMap::new(),
             },
             next_seq: Utc::now().timestamp_millis() as u64,
+            linear_status: Box::new(LinearStatusSync {
+                baseline: linear_status_baseline,
+                pusher: Some(StatusPusher::spawn()),
+            }),
         };
 
         // Trigger initial Linear sync automatically if API key is present
@@ -110,6 +264,16 @@ impl KuraEngine {
         }
 
         Ok(engine)
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        match &self.mode {
+            EngineMode::Live {
+                config_watcher: Some(w),
+                ..
+            } => Some(w.path.as_path()),
+            _ => None,
+        }
     }
 
     pub fn is_demo(&self) -> bool {
@@ -172,19 +336,314 @@ impl KuraEngine {
     }
 
     pub fn dispatch(&mut self, cmd: Command) -> Result<()> {
+        let result = self.apply_command(cmd);
+        self.push_status_changes_to_linear();
+        result?;
+        self.store.save(&self.state)?;
+        Ok(())
+    }
+
+    fn apply_command(&mut self, cmd: Command) -> Result<()> {
         match cmd {
-            Command::SyncLinear => self.trigger_linear_sync()?,
+            Command::SyncLinear => {
+                let reloaded = self.reload_config_if_changed();
+                if !(reloaded && self.is_syncing()) {
+                    self.trigger_linear_sync()?;
+                }
+            }
             Command::StartParentIssue { issue_id } => self.start_parent_issue(&issue_id)?,
             Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
+            Command::SendParentMessage { issue_id, message } => {
+                self.send_parent_message(&issue_id, message)?
+            }
+            Command::SendWorkerMessage { issue_id, message } => {
+                self.send_worker_message(&issue_id, message)?
+            }
             Command::TogglePauseSession { session_id } => self.toggle_pause_session(&session_id)?,
             Command::ResolveAttention {
                 attention_id,
                 answer,
             } => self.resolve_attention(&attention_id, answer)?,
+            Command::CreatePullRequest { issue_id, draft } => {
+                self.create_pull_request(&issue_id, draft)?
+            }
+            Command::RequestChanges { issue_id, feedback } => {
+                self.request_changes(&issue_id, feedback)?
+            }
+            Command::ResolveConflicts { issue_id } => self.resolve_conflicts(&issue_id)?,
+            Command::ApproveIssue { issue_id } => self.approve_issue(&issue_id)?,
+            Command::DiscardWorktree { issue_id } => self.discard_worktree(&issue_id)?,
             Command::Tick => self.tick(),
         }
-        self.store.save(&self.state)?;
         Ok(())
+    }
+
+    /// 前回の判定以降に kura 側で変わった状態のうち、Linear に反映するものを返す。
+    fn take_linear_status_changes(&mut self) -> Vec<(IssueId, String, IssueStatus)> {
+        let changes = self
+            .state
+            .issues
+            .iter()
+            .filter(|i| is_pushed_to_linear(i.status))
+            .filter(|i| {
+                self.linear_status
+                    .baseline
+                    .get(&i.id)
+                    .is_some_and(|prev| *prev != i.status)
+            })
+            .map(|i| (i.id.clone(), i.key.clone(), i.status))
+            .collect();
+        self.linear_status.baseline = status_baseline(&self.state);
+        changes
+    }
+
+    /// Linear 由来の状態を基準に取り込み、Linear へ書き戻さないようにする。
+    /// 取り込み中に kura 側が変えた状態（同期値と異なるもの）は基準に入れず、反映の対象に残す。
+    fn absorb_linear_synced_statuses(&mut self, fetched: &[(IssueId, IssueStatus)]) {
+        for (id, linear_status) in fetched {
+            let current = self.state.issue_by_id(id).map(|i| i.status);
+            let baseline = &mut self.linear_status.baseline;
+            if !baseline.contains_key(id) || current == Some(*linear_status) {
+                baseline.insert(id.clone(), *linear_status);
+            }
+        }
+    }
+
+    fn push_status_changes_to_linear(&mut self) {
+        let changes = self.take_linear_status_changes();
+        let (
+            EngineMode::Live {
+                linear: Some(client),
+                ..
+            },
+            Some(pusher),
+        ) = (&self.mode, &self.linear_status.pusher)
+        else {
+            return;
+        };
+        for (issue_id, issue_key, desired) in changes {
+            let _ = pusher.jobs.send(StatusPushJob {
+                client: client.clone(),
+                issue_id: issue_id.0,
+                issue_key,
+                desired,
+            });
+        }
+    }
+
+    fn drain_linear_status_results(&mut self) {
+        let results: Vec<StatusPushResult> = match &self.linear_status.pusher {
+            Some(pusher) => pusher.results.try_iter().collect(),
+            None => return,
+        };
+        for r in results {
+            let message = match r.outcome {
+                Ok(StateChange::Update { state_name, .. }) => {
+                    format!("Linear status of {} -> {state_name}", r.issue_key)
+                }
+                Ok(StateChange::AlreadyInState) => continue,
+                Ok(StateChange::NoMatchingState) => format!(
+                    "Linear status of {} not updated: team has no state for {}",
+                    r.issue_key,
+                    r.desired.label()
+                ),
+                Err(err) => format!(
+                    "Failed to update Linear status of {} to {}: {err}",
+                    r.issue_key,
+                    r.desired.label()
+                ),
+            };
+            self.push_event(None, Some(r.issue_key), message);
+        }
+    }
+
+    /// Fetch the full git diff & commit list for an issue on demand (used by the TUI Diff tab).
+    pub fn get_issue_diff(&self, issue_id: &IssueId) -> Result<IssueDiff> {
+        let Some(issue) = self.state.issue_by_id(issue_id) else {
+            bail!("Issue not found");
+        };
+        let repo = self.state.repo_by_id(&issue.repo_id);
+        let default_branch = repo
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+
+        if self.is_demo() {
+            return Ok(self.build_demo_issue_diff(issue, &default_branch));
+        }
+
+        let worktree_path = self.resolve_issue_worktree_path(issue);
+        let Some(wt_path) = worktree_path.filter(|p| p.exists()) else {
+            let commits = issue
+                .review_summary
+                .as_ref()
+                .map(|s| s.commit_subjects.clone())
+                .unwrap_or_default();
+            let github_pr_available = self.repo_github_available(&issue.repo_id);
+            return Ok(IssueDiff {
+                issue_id: issue.id.clone(),
+                base_branch: default_branch,
+                branch_name: issue.branch_name.clone(),
+                worktree_path: None,
+                commits,
+                files: vec![],
+                total_insertions: issue
+                    .review_summary
+                    .as_ref()
+                    .map(|s| s.insertions)
+                    .unwrap_or(0),
+                total_deletions: issue
+                    .review_summary
+                    .as_ref()
+                    .map(|s| s.deletions)
+                    .unwrap_or(0),
+                has_uncommitted_changes: false,
+                unified_diff: String::new(),
+                truncated: false,
+                pr_url: issue.pr_url.clone(),
+                github_pr_available,
+                conflict_files: issue
+                    .review_summary
+                    .as_ref()
+                    .map(|s| s.conflict_files.clone())
+                    .unwrap_or_default(),
+            });
+        };
+
+        let repo_path = repo
+            .map(|r| PathBuf::from(&r.local_path))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let configured_mode = self.configured_review_mode(&issue.repo_id);
+
+        collect_issue_diff(
+            issue,
+            &wt_path,
+            &repo_path,
+            &default_branch,
+            configured_mode,
+            DEFAULT_MAX_DIFF_BYTES,
+        )
+    }
+
+    fn build_demo_issue_diff(&self, issue: &Issue, default_branch: &str) -> IssueDiff {
+        let wt = self
+            .state
+            .latest_session_for_issue(&issue.id)
+            .and_then(|s| s.worktree_path.clone());
+        let Some(summary) = &issue.review_summary else {
+            return IssueDiff {
+                issue_id: issue.id.clone(),
+                base_branch: default_branch.to_string(),
+                branch_name: issue.branch_name.clone(),
+                worktree_path: wt,
+                pr_url: issue.pr_url.clone(),
+                github_pr_available: true,
+                ..Default::default()
+            };
+        };
+
+        let sample_diff = format!(
+            "diff --git a/src/auth/oidc_jwks.rs b/src/auth/oidc_jwks.rs\n\
+             new file mode 100644\n\
+             --- /dev/null\n\
+             +++ b/src/auth/oidc_jwks.rs\n\
+             @@ -0,0 +1,18 @@\n\
+             +use std::time::{{Duration, Instant}};\n\
+             +\n\
+             +pub struct JwksCache {{\n\
+             +    pub ttl: Duration,\n\
+             +    pub fetched_at: Option<Instant>,\n\
+             +}}\n\
+             +\n\
+             +impl JwksCache {{\n\
+             +    pub fn new() -> Self {{\n\
+             +        Self {{\n\
+             +            ttl: Duration::from_secs(15 * 60),\n\
+             +            fetched_at: None,\n\
+             +        }}\n\
+             +    }}\n\
+             +}}\n\
+             diff --git a/src/auth/mod.rs b/src/auth/mod.rs\n\
+             --- a/src/auth/mod.rs\n\
+             +++ b/src/auth/mod.rs\n\
+             @@ -1,4 +1,6 @@\n\
+              pub mod session;\n\
+             +pub mod oidc_jwks;\n\
+             +\n\
+             -pub const LEGACY_SSO: bool = true;\n\
+             +pub const LEGACY_SSO: bool = false;\n\
+             // Demo diff preview for {}\n",
+            issue.key
+        );
+
+        IssueDiff {
+            issue_id: issue.id.clone(),
+            base_branch: summary.base_branch.clone(),
+            branch_name: issue.branch_name.clone(),
+            worktree_path: wt,
+            commits: summary.commit_subjects.clone(),
+            files: vec![
+                DiffFileStat {
+                    status: "A".into(),
+                    path: "src/auth/oidc_jwks.rs".into(),
+                    insertions: 182,
+                    deletions: 0,
+                },
+                DiffFileStat {
+                    status: "M".into(),
+                    path: "src/auth/mod.rs".into(),
+                    insertions: 12,
+                    deletions: 4,
+                },
+                DiffFileStat {
+                    status: "A".into(),
+                    path: "tests/oidc_jwks_test.rs".into(),
+                    insertions: 20,
+                    deletions: 14,
+                },
+            ],
+            total_insertions: summary.insertions,
+            total_deletions: summary.deletions,
+            has_uncommitted_changes: summary.has_uncommitted_changes,
+            unified_diff: sample_diff,
+            truncated: false,
+            pr_url: issue.pr_url.clone(),
+            github_pr_available: true,
+            conflict_files: summary.conflict_files.clone(),
+        }
+    }
+
+    fn configured_review_mode(&self, repo_id: &RepoId) -> ReviewMode {
+        match &self.mode {
+            EngineMode::Live { config, .. } => config
+                .repos
+                .iter()
+                .find(|r| r.id == repo_id.0)
+                .map(|r| r.effective_review_mode(config.review.mode))
+                .unwrap_or(config.review.mode),
+            EngineMode::Demo => ReviewMode::Auto,
+        }
+    }
+
+    fn repo_github_available(&self, repo_id: &RepoId) -> bool {
+        let mode = self.configured_review_mode(repo_id);
+        match mode {
+            ReviewMode::Local => false,
+            ReviewMode::GithubPr => true,
+            ReviewMode::Auto => self
+                .state
+                .repo_by_id(repo_id)
+                .is_some_and(|r| detect_github_remote(Path::new(&r.local_path)).is_some()),
+        }
+    }
+
+    fn resolve_issue_worktree_path(&self, issue: &Issue) -> Option<PathBuf> {
+        self.state.sessions.iter().rev().find_map(|s| {
+            if s.issue_id == issue.id {
+                s.worktree_path.as_deref().map(PathBuf::from)
+            } else {
+                None
+            }
+        })
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -203,6 +662,141 @@ impl KuraEngine {
             let drain_len = self.state.events.len() - 100;
             self.state.events.drain(0..drain_len);
         }
+    }
+
+    fn reload_config_if_changed(&mut self) -> bool {
+        let (path, prev_raw, prev_err) = match &self.mode {
+            EngineMode::Live {
+                config_watcher: Some(w),
+                ..
+            } => (w.path.clone(), w.last_raw.clone(), w.last_error.clone()),
+            _ => return false,
+        };
+
+        let raw = match fs::read_to_string(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("Failed to read {}: {e}", path.display());
+                if prev_err.as_deref() != Some(msg.as_str()) {
+                    if let EngineMode::Live {
+                        config_watcher: Some(w),
+                        ..
+                    } = &mut self.mode
+                    {
+                        w.last_error = Some(msg.clone());
+                    }
+                    self.push_event(None, None, msg);
+                }
+                return false;
+            }
+        };
+
+        if prev_raw == raw {
+            return false;
+        }
+
+        let new_config: KuraConfig = match toml::from_str(&raw) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let msg = format!("Failed to reload {}: {e}", path.display());
+                if prev_err.as_deref() != Some(msg.as_str()) {
+                    if let EngineMode::Live {
+                        config_watcher: Some(w),
+                        ..
+                    } = &mut self.mode
+                    {
+                        w.last_error = Some(msg.clone());
+                    }
+                    self.push_event(None, None, msg);
+                }
+                return false;
+            }
+        };
+
+        let (needs_sync, restart_notes, should_sync_now) = {
+            let EngineMode::Live {
+                config,
+                config_watcher: Some(w),
+                linear,
+                sync_in_flight,
+                sync_pending_after_inflight,
+                ..
+            } = &mut self.mode
+            else {
+                return false;
+            };
+
+            w.last_raw = raw;
+            w.last_error = None;
+
+            if **config == new_config {
+                return false;
+            }
+
+            let old_api_key = config.linear.resolve_api_key();
+            let new_api_key = new_config.linear.resolve_api_key();
+            let api_key_changed = old_api_key != new_api_key;
+            if api_key_changed || (linear.is_none() && new_api_key.is_some()) {
+                *linear = new_api_key
+                    .as_ref()
+                    .and_then(|key| LinearClient::new(key.clone()).ok());
+            }
+
+            let needs_sync = config.repos != new_config.repos
+                || config.linear.label != new_config.linear.label
+                || api_key_changed;
+
+            let mut restart_notes = Vec::new();
+            if config.storage.db_path != new_config.storage.db_path {
+                restart_notes.push("storage.db_path");
+            }
+            if config.storage.socket_path != new_config.storage.socket_path {
+                restart_notes.push("storage.socket_path");
+            }
+            if config.harness != new_config.harness {
+                restart_notes.push("harness");
+            }
+            if config.claude.binary != new_config.claude.binary {
+                restart_notes.push("claude.binary");
+            }
+            if config.grok.binary != new_config.grok.binary {
+                restart_notes.push("grok.binary");
+            }
+
+            **config = new_config.clone();
+
+            let should_sync_now = if needs_sync && linear.is_some() {
+                if *sync_in_flight {
+                    *sync_pending_after_inflight = true;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+
+            (needs_sync, restart_notes, should_sync_now)
+        };
+
+        self.state.repos = new_config.repositories();
+        let note = if restart_notes.is_empty() {
+            String::new()
+        } else {
+            format!(" (restart daemon to apply: {})", restart_notes.join(", "))
+        };
+        let sync_note = if needs_sync { " -> syncing Linear" } else { "" };
+        self.push_event(
+            None,
+            None,
+            format!("Reloaded {}{sync_note}{note}", path.display()),
+        );
+
+        if should_sync_now {
+            let _ = self.trigger_linear_sync();
+        }
+
+        true
     }
 
     fn trigger_linear_sync(&mut self) -> Result<()> {
@@ -242,6 +836,7 @@ impl KuraEngine {
     fn merge_synced_issues(&mut self, fetched: Vec<Issue>) {
         let count = fetched.len();
         for mut incoming in fetched {
+            let incoming_archived = incoming.is_archived();
             if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == incoming.id) {
                 existing.key = incoming.key;
                 existing.title = incoming.title;
@@ -249,21 +844,55 @@ impl KuraEngine {
                 existing.repo_id = incoming.repo_id;
                 existing.kind = incoming.kind;
                 existing.linear_url = incoming.linear_url;
-                // Preserve local agent runtime status when active or awaiting human input
-                if !matches!(
-                    existing.status,
-                    IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
-                ) {
+                // Linear "completed" maps to Archived and always takes precedence so tasks
+                // completed in Linear are archived even if still active/in-review locally.
+                // Otherwise preserve local agent runtime status when active or awaiting human input.
+                if incoming_archived
+                    || !matches!(
+                        existing.status,
+                        IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
+                    )
+                {
                     existing.status = incoming.status;
                 }
                 if existing.branch_name.is_none() {
                     existing.branch_name = incoming.branch_name.take();
                 }
+                let is_parent = existing.is_parent();
+                let issue_id = existing.id.clone();
+                if is_parent {
+                    if incoming_archived {
+                        if let Some(ctx) = self
+                            .state
+                            .parent_contexts
+                            .iter_mut()
+                            .find(|c| c.issue_id == issue_id)
+                        {
+                            ctx.state = ParentState::Completed;
+                        }
+                    } else if self.state.parent_context(&issue_id).is_none() {
+                        self.state.parent_contexts.push(ParentContext {
+                            issue_id,
+                            state: ParentState::Idle,
+                            summary: "Synced from Linear. Press [s] to wake Parent Orchestrator."
+                                .into(),
+                            plan: vec![],
+                            decisions: vec![],
+                            messages: vec![],
+                            wake_count: 0,
+                            total_tokens: 0,
+                            last_woke_reason: None,
+                            last_woke_at: None,
+                            awake_ticks_remaining: 0,
+                        });
+                    }
+                }
             } else {
                 let is_parent = incoming.is_parent();
                 let issue_id = incoming.id.clone();
                 self.state.issues.push(incoming);
-                if is_parent && self.state.parent_context(&issue_id).is_none() {
+                if is_parent && !incoming_archived && self.state.parent_context(&issue_id).is_none()
+                {
                     self.state.parent_contexts.push(ParentContext {
                         issue_id,
                         state: ParentState::Idle,
@@ -271,6 +900,7 @@ impl KuraEngine {
                             .into(),
                         plan: vec![],
                         decisions: vec![],
+                        messages: vec![],
                         wake_count: 0,
                         total_tokens: 0,
                         last_woke_reason: None,
@@ -300,12 +930,20 @@ impl KuraEngine {
     }
 
     fn start_parent_issue(&mut self, issue_id: &IssueId) -> Result<()> {
-        let (key, repo_id, is_parent) = match self.state.issue_by_id(issue_id) {
-            Some(i) => (i.key.clone(), i.repo_id.clone(), i.is_parent()),
+        let (key, repo_id, is_parent, is_archived) = match self.state.issue_by_id(issue_id) {
+            Some(i) => (
+                i.key.clone(),
+                i.repo_id.clone(),
+                i.is_parent(),
+                i.is_archived(),
+            ),
             None => bail!("Issue not found"),
         };
         if !is_parent {
             bail!("Only Linear parent issues can start orchestration");
+        }
+        if is_archived {
+            bail!("{key} is archived");
         }
 
         if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
@@ -324,6 +962,96 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn send_parent_message(&mut self, parent_id: &IssueId, message: String) -> Result<()> {
+        let trimmed = message.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("Message cannot be empty");
+        }
+        let (key, repo_id, is_parent) = match self.state.issue_by_id(parent_id) {
+            Some(i) => (i.key.clone(), i.repo_id.clone(), i.is_parent()),
+            None => bail!("Parent issue not found"),
+        };
+        if !is_parent {
+            bail!("Messages can only be sent to a parent issue");
+        }
+
+        let now = Utc::now();
+        let is_demo = self.is_demo();
+        let was_awake = self
+            .state
+            .parent_context(parent_id)
+            .is_some_and(|c| c.state == ParentState::Awake);
+
+        let created_ctx = if let Some(ctx) = self
+            .state
+            .parent_contexts
+            .iter_mut()
+            .find(|c| &c.issue_id == parent_id)
+        {
+            ctx.messages.push(ParentMessage {
+                sender: ParentMessageSender::Operator,
+                content: trimmed.clone(),
+                timestamp: now,
+                delivered: false,
+            });
+            trim_parent_messages(&mut ctx.messages);
+            false
+        } else {
+            self.state.parent_contexts.push(ParentContext {
+                issue_id: parent_id.clone(),
+                state: ParentState::Idle,
+                summary: "Parent orchestrator evaluating operator message...".into(),
+                plan: vec![],
+                decisions: vec![],
+                messages: vec![ParentMessage {
+                    sender: ParentMessageSender::Operator,
+                    content: trimmed.clone(),
+                    timestamp: now,
+                    delivered: false,
+                }],
+                wake_count: 0,
+                total_tokens: 0,
+                last_woke_reason: None,
+                last_woke_at: None,
+                awake_ticks_remaining: 0,
+            });
+            true
+        };
+
+        let preview = truncate_preview(&trimmed, 80);
+        if was_awake && !is_demo {
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!("Queued message for parent {key} (currently awake): {preview}"),
+            );
+            return Ok(());
+        }
+
+        if let Err(e) = self.wake_parent(parent_id, format!("Operator message: {preview}")) {
+            if created_ctx {
+                self.state
+                    .parent_contexts
+                    .retain(|c| &c.issue_id != parent_id);
+            } else if let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| &c.issue_id == parent_id)
+                && ctx.messages.last().is_some_and(|m| {
+                    m.sender == ParentMessageSender::Operator
+                        && !m.delivered
+                        && m.content == trimmed
+                })
+            {
+                ctx.messages.pop();
+            }
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
     fn wake_parent(&mut self, parent_id: &IssueId, reason: String) -> Result<()> {
         let now = Utc::now();
         let is_demo = self.is_demo();
@@ -332,10 +1060,7 @@ impl KuraEngine {
             None => bail!("Parent issue not found"),
         };
 
-        let prev_state = self
-            .state
-            .parent_context(parent_id)
-            .map(|c| c.state);
+        let prev_state = self.state.parent_context(parent_id).map(|c| c.state);
 
         if let Some(ctx) = self
             .state
@@ -361,6 +1086,7 @@ impl KuraEngine {
                 summary: "Parent orchestrator evaluating plan...".into(),
                 plan: vec![],
                 decisions: vec![],
+                messages: vec![],
                 wake_count: 1,
                 total_tokens: if is_demo { 2_850 } else { 0 },
                 last_woke_reason: Some(reason.clone()),
@@ -369,9 +1095,7 @@ impl KuraEngine {
             });
         }
 
-        if !is_demo
-            && let Err(e) = self.launch_live_parent_session(parent_id, &reason)
-        {
+        if !is_demo && let Err(e) = self.launch_live_parent_session(parent_id, &reason) {
             if let Some(ctx) = self
                 .state
                 .parent_contexts
@@ -414,12 +1138,40 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let settings = match &self.mode {
-            EngineMode::Live { config, .. } => config.agent_settings(),
+        let (settings, socket_path) = match &self.mode {
+            EngineMode::Live { config, .. } => (config.agent_settings(), config.socket_path()),
             EngineMode::Demo => return Ok(()),
         };
         let model = settings.parent_model;
         let permission_mode = settings.permission_mode;
+
+        let mut add_dirs: Vec<String> = Vec::new();
+        for repo in &self.state.repos {
+            if repo.local_path != working_dir
+                && Path::new(&repo.local_path).exists()
+                && !add_dirs.contains(&repo.local_path)
+            {
+                add_dirs.push(repo.local_path.clone());
+            }
+        }
+        for issue in self
+            .state
+            .issues
+            .iter()
+            .filter(|i| &i.id == parent_id || i.parent_id() == Some(parent_id))
+        {
+            if let Some(wt) = self.resolve_issue_worktree_path(issue)
+                && wt.exists()
+            {
+                let wt_str = wt.to_string_lossy().to_string();
+                if wt_str != working_dir && !add_dirs.contains(&wt_str) {
+                    add_dirs.push(wt_str);
+                }
+            }
+        }
+
+        let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kura"));
+        let mcp_config_json = build_parent_mcp_config_json(&exe_path, parent_id, &socket_path);
 
         let spec = AgentLaunchSpec {
             session_id: session_id.clone(),
@@ -429,9 +1181,18 @@ impl KuraEngine {
             working_dir,
             prompt,
             append_system_prompt: Some(
-                "You are kura's stateless Parent Orchestrator. Make concise, concrete decisions, \
-                 dispatch ready sub-issues that can run safely in parallel, and raise an \
-                 attention_request only when human judgment is genuinely required."
+                "You are kura's stateless Parent Orchestrator. \
+                 You have read-only codebase tools (`Read`, `Grep`, `Glob`) across the configured \
+                 repositories and active worktrees, plus `mcp__kura__*` tools to inspect worker \
+                 logs/diffs, control child workers (dispatch, message/wake, pause, resume, request \
+                 changes, discard worktree, create PR, approve), and read/create/update/comment on \
+                 this Linear parent issue and its sub-issues. \
+                 Use your tools when inspecting code, editing Linear issues, or messaging/managing \
+                 child workers improves accuracy. Workers already dispatched or messaged via MCP \
+                 tools do not need to be duplicated in `dispatch_sub_keys`. \
+                 Make concise, concrete decisions, answer operator messages directly in the `reply` \
+                 field (matching the operator's language), and raise an `attention_request` only \
+                 when human judgment is genuinely required."
                     .into(),
             ),
             model: model.clone(),
@@ -439,10 +1200,33 @@ impl KuraEngine {
             one_shot: true,
             json_schema: Some(PARENT_DECISION_SCHEMA.to_string()),
             resume_session_id: None,
+            mcp_config_json: Some(mcp_config_json),
+            builtin_tools: Some("Read,Grep,Glob".into()),
+            allowed_tools: vec![
+                "Read".into(),
+                "Grep".into(),
+                "Glob".into(),
+                "mcp__kura__*".into(),
+            ],
+            add_dirs,
+            permission_prompts: Some("none".into()),
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
             runner.launch(&spec)?;
+        }
+
+        if let Some(ctx) = self
+            .state
+            .parent_contexts
+            .iter_mut()
+            .find(|c| &c.issue_id == parent_id)
+        {
+            for msg in &mut ctx.messages {
+                if msg.sender == ParentMessageSender::Operator {
+                    msg.delivered = true;
+                }
+            }
         }
 
         self.state.sessions.push(AgentSession {
@@ -472,7 +1256,16 @@ impl KuraEngine {
     fn launch_live_worker_session(
         &mut self,
         sub_id: &IssueId,
-        resume_prompt: Option<(SessionId, String, String)>,
+        resume: Option<WorkerResumePrompt>,
+    ) -> Result<()> {
+        self.launch_live_worker_session_with_note(sub_id, resume, None)
+    }
+
+    fn launch_live_worker_session_with_note(
+        &mut self,
+        sub_id: &IssueId,
+        resume: Option<WorkerResumePrompt>,
+        extra_prompt_note: Option<String>,
     ) -> Result<()> {
         let sub = self
             .state
@@ -504,45 +1297,125 @@ impl KuraEngine {
 
         let worker_sys = format!(
             "You are a kura Sub-Issue Worker operating inside an isolated git worktree for {}. \
-             Implement the issue cleanly and verify tests. If you hit an ambiguity, breaking schema \
-             change, or product decision requiring human input, DO NOT guess: output a single JSON \
-             object wrapped between {ATTENTION_START_MARKER} and {ATTENTION_END_MARKER} with fields \
+             Implement the issue cleanly, verify tests, and BEFORE FINISHING commit all your \
+             changes cleanly on your worktree branch with descriptive commit messages. \
+             If you hit an ambiguity, breaking schema change, or product decision requiring human \
+             input, DO NOT guess: output a single JSON object wrapped between \
+             {ATTENTION_START_MARKER} and {ATTENTION_END_MARKER} with fields \
              severity (\"blocker\"|\"approval\"|\"decision\"), title, question, context, options (string[]), \
              and stop immediately so the operator can reply via kura.",
             sub.key
         );
 
         let now = Utc::now();
-        let (session_id, prompt, resume_id, new_session) =
-            if let Some((sid, ext_id, answer)) = resume_prompt {
+        let build_fresh_prompt = |state: &StateSnapshot| {
+            let parent_decisions = state
+                .parent_context(sub.parent_id().unwrap_or(&sub.id))
+                .map(|ctx| {
+                    if ctx.decisions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n\nRecorded Parent Decisions:\n- {}",
+                            ctx.decisions.join("\n- ")
+                        )
+                    }
+                })
+                .unwrap_or_default();
+
+            let extra = extra_prompt_note
+                .as_deref()
+                .map(|note| format!("\n\nOperator Review Feedback:\n{note}"))
+                .unwrap_or_default();
+
+            format!(
+                "Implement Linear {} {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}{extra}",
+                if sub.is_parent() {
+                    "issue"
+                } else {
+                    "sub-issue"
+                },
+                sub.key,
+                sub.title,
+                sub.description,
+                sub.linear_url
+            )
+        };
+
+        let (session_id, prompt, resume_id, new_session) = match resume {
+            Some(WorkerResumePrompt::AttentionAnswer {
+                session_id,
+                external_session_id,
+                answer,
+            }) => {
                 let p = format!(
                     "The operator answered your attention request:\n\n{answer}\n\n\
                      Please continue implementing {} accordingly.",
                     sub.key
                 );
-                (sid, p, Some(ext_id), None)
-            } else {
-                let sid = SessionId(self.next_id("worker"));
-                let parent_decisions = sub
-                    .parent_id()
-                    .and_then(|pid| self.state.parent_context(pid))
-                    .map(|ctx| {
-                        if ctx.decisions.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                "\n\nRecorded Parent Decisions:\n- {}",
-                                ctx.decisions.join("\n- ")
-                            )
-                        }
-                    })
-                    .unwrap_or_default();
-
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ContinueWork {
+                session_id,
+                external_session_id,
+                reason,
+            }) => {
                 let p = format!(
-                    "Implement Linear sub-issue {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}",
-                    sub.key, sub.title, sub.description, sub.linear_url
+                    "{reason}\n\nPlease continue implementing {} from where you left off in this worktree.",
+                    sub.key
                 );
-
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ReviewFeedback {
+                session_id,
+                external_session_id,
+                feedback,
+            }) => {
+                let p = format!(
+                    "The operator reviewed your changes for {} and requested changes:\n\n{feedback}\n\n\
+                     Please address this feedback in the worktree, verify tests, and commit your updates cleanly.",
+                    sub.key
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ResolveConflicts {
+                session_id,
+                external_session_id,
+                base_branch,
+                conflict_files,
+                has_pr,
+            }) => {
+                let p = build_conflict_resolution_prompt(
+                    &sub.key,
+                    &base_branch,
+                    &conflict_files,
+                    has_pr,
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ParentMessage {
+                session_id,
+                external_session_id,
+                message,
+            }) => {
+                let p = format!(
+                    "Message from the Parent Orchestrator regarding {}:\n\n{message}\n\n\
+                     Please act on this in your worktree, verify tests, and commit any updates cleanly.",
+                    sub.key
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::RestartInWorktree { session_id }) => {
+                let p = format!(
+                    "{}\n\nNote: A previous worker session was interrupted before completion. \
+                     Inspect the current git worktree state and continue from where it left off.",
+                    build_fresh_prompt(&self.state)
+                );
+                (session_id, p, None, None)
+            }
+            None => {
+                let sid = SessionId(self.next_id("worker"));
+                let p = build_fresh_prompt(&self.state);
                 let sess = AgentSession {
                     id: sid.clone(),
                     issue_id: sub_id.clone(),
@@ -564,7 +1437,8 @@ impl KuraEngine {
                     }],
                 };
                 (sid, p, None, Some(sess))
-            };
+            }
+        };
 
         let spec = AgentLaunchSpec {
             session_id,
@@ -579,6 +1453,11 @@ impl KuraEngine {
             one_shot: false,
             json_schema: None,
             resume_session_id: resume_id,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -643,46 +1522,1043 @@ impl KuraEngine {
                     out.push_str(&format!("  - {d}\n"));
                 }
             }
+            let delivered_history: Vec<&ParentMessage> =
+                c.messages.iter().filter(|m| m.delivered).collect();
+            if !delivered_history.is_empty() {
+                out.push_str("Recent Conversation History:\n");
+                let start = delivered_history.len().saturating_sub(10);
+                for m in &delivered_history[start..] {
+                    let who = match m.sender {
+                        ParentMessageSender::Operator => "Operator",
+                        ParentMessageSender::Parent => "Parent",
+                    };
+                    out.push_str(&format!("  - {who}: {}\n", m.content));
+                }
+            }
+            let new_messages: Vec<&ParentMessage> = c
+                .messages
+                .iter()
+                .filter(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+                .collect();
+            if !new_messages.is_empty() {
+                out.push_str("New Operator Message(s) (respond directly in `reply`):\n");
+                for m in new_messages {
+                    out.push_str(&format!("  > {}\n", m.content));
+                }
+            }
             out.push('\n');
         }
         out.push_str("Sub-Issues:\n");
+        if subs.is_empty()
+            && let Some(p) = parent
+        {
+            out.push_str(&format!(
+                "(none) This parent has no sub-issues. Implement it directly: dispatch the parent \
+                 key {} itself in `dispatch_sub_keys`. Set `all_done` only after its worker has \
+                 finished (status In Review or Done). Current status: {}\n",
+                p.key,
+                p.status.label()
+            ));
+        }
         for s in subs {
             let repo = self
                 .state
                 .repo_by_id(&s.repo_id)
                 .map(|r| r.name.as_str())
                 .unwrap_or("?");
-            let status_label = if s.status == IssueStatus::InProgress && !self.has_active_worker(&s.id)
-            {
-                "InProgress (no worker)"
-            } else {
-                s.status.label()
-            };
+            let status_label =
+                if s.status == IssueStatus::InProgress && !self.has_active_worker(&s.id) {
+                    "InProgress (no worker)"
+                } else {
+                    s.status.label()
+                };
             out.push_str(&format!(
                 "- {} [{}] ({}) : {}\n",
                 s.key, status_label, repo, s.title
             ));
         }
         out.push_str(
-            "\nReturn JSON matching the schema: update summary/plan, list any dispatchable \
-             (Ready, Backlog, or InProgress without an active worker) sub-issue keys to dispatch \
-             now in `dispatch_sub_keys`, set `all_done` if all sub-issues are completed, and set \
-             `attention_request` only if a human decision is needed.",
+            "\nReturn JSON matching the schema: update summary/plan, record any durable \
+             instructions in `decisions_to_record`, list any dispatchable (Ready, Backlog, or \
+             InProgress without an active worker) sub-issue keys to dispatch now in \
+             `dispatch_sub_keys`, set `all_done` if all sub-issues are completed, write a direct \
+             concise response in `reply` whenever there is a New Operator Message (or null \
+             otherwise), and set `attention_request` only if a human decision is needed.",
         );
         out
     }
 
-    fn toggle_pause_session(&mut self, session_id: &SessionId) -> Result<()> {
+    fn send_worker_message(&mut self, issue_id: &IssueId, message: String) -> Result<()> {
+        let message = message.trim().to_string();
+        if message.is_empty() {
+            bail!("Worker message cannot be empty");
+        }
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!(
+                "Issue {} has sub-issues; message a specific sub-issue worker instead",
+                issue.key
+            );
+        }
+
         let now = Utc::now();
-        let (issue_id, repo_id, old_status) = match self
+
+        // If this worker had a pending human attention request, resolve it as answered by Parent.
+        for att in &mut self.state.attentions {
+            if att.is_pending() && &att.issue_id == issue_id && att.role == SessionRole::SubWorker {
+                att.status = AttentionStatus::Resolved {
+                    answer: format!("[Parent] {message}"),
+                    resolved_at: now,
+                };
+            }
+        }
+
+        if self.is_demo() {
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::InProgress;
+            }
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .rev()
+                .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            {
+                sess.status = SessionStatus::Running;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: format!("Parent message: {}", truncate_preview(&message, 120)),
+                });
+            } else {
+                let sid = SessionId(self.next_id("worker"));
+                self.state.sessions.push(AgentSession {
+                    id: sid,
+                    issue_id: issue_id.clone(),
+                    repo_id: issue.repo_id.clone(),
+                    role: SessionRole::SubWorker,
+                    status: SessionStatus::Running,
+                    backend: AgentBackend::Simulated,
+                    model: "claude-opus-4-6".into(),
+                    external_session_id: None,
+                    worktree_path: None,
+                    progress_pct: 10,
+                    tokens_used: 0,
+                    started_at: now,
+                    updated_at: now,
+                    logs: vec![LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: format!("Parent message: {}", truncate_preview(&message, 120)),
+                    }],
+                });
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!(
+                    "Parent messaged worker {}: {}",
+                    issue.key,
+                    truncate_preview(&message, 80)
+                ),
+            );
+            return Ok(());
+        }
+
+        let latest_worker = self
             .state
             .sessions
             .iter()
-            .find(|s| &s.id == session_id)
-        {
-            Some(s) => (s.issue_id.clone(), s.repo_id.clone(), s.status),
-            None => bail!("Session not found"),
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            .map(|s| (s.id.clone(), s.status, s.external_session_id.clone()));
+
+        match latest_worker {
+            Some((sid, status, ext_id)) => {
+                if status == SessionStatus::Running
+                    && let EngineMode::Live { runner, .. } = &self.mode
+                {
+                    let _ = runner.stop(&sid);
+                }
+
+                match ext_id {
+                    Some(external_session_id) => {
+                        self.launch_live_worker_session(
+                            issue_id,
+                            Some(WorkerResumePrompt::ParentMessage {
+                                session_id: sid.clone(),
+                                external_session_id,
+                                message: message.clone(),
+                            }),
+                        )?;
+                    }
+                    None => {
+                        self.launch_live_worker_session_with_note(
+                            issue_id,
+                            Some(WorkerResumePrompt::RestartInWorktree {
+                                session_id: sid.clone(),
+                            }),
+                            Some(message.clone()),
+                        )?;
+                    }
+                }
+
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                    sess.status = SessionStatus::Running;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: format!("Parent message: {}", truncate_preview(&message, 120)),
+                    });
+                }
+            }
+            None => {
+                self.launch_live_worker_session_with_note(issue_id, None, Some(message.clone()))?;
+            }
+        }
+
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!(
+                "Parent messaged worker {}: {}",
+                issue.key,
+                truncate_preview(&message, 80)
+            ),
+        );
+        Ok(())
+    }
+
+    /// Execute a scoped MCP tool call issued by a Parent Orchestrator via `kura mcp`.
+    /// All reads and mutations are strictly scoped to `parent_issue_id` and its direct sub-issues.
+    pub fn handle_mcp_call(
+        &mut self,
+        parent_issue_id: &IssueId,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let parent = self
+            .state
+            .issue_by_id(parent_issue_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Parent issue `{}` not found", parent_issue_id.0))?;
+        if !parent.is_parent() {
+            bail!("Issue `{}` is not a parent issue", parent.key);
+        }
+
+        let mut mutated = false;
+        let result = match tool {
+            "kura_get_context" => self.mcp_get_context(&parent),
+            "kura_get_worker_logs" => self.mcp_get_worker_logs(&parent, &arguments),
+            "kura_get_issue_diff" => self.mcp_get_issue_diff(&parent, &arguments),
+            "kura_dispatch_worker" => {
+                mutated = true;
+                self.mcp_dispatch_worker(&parent, &arguments)
+            }
+            "kura_message_worker" => {
+                mutated = true;
+                self.mcp_message_worker(&parent, &arguments)
+            }
+            "kura_pause_worker" => {
+                mutated = true;
+                self.mcp_pause_worker(&parent, &arguments)
+            }
+            "kura_resume_worker" => {
+                mutated = true;
+                self.mcp_resume_worker(&parent, &arguments)
+            }
+            "kura_request_changes" => {
+                mutated = true;
+                self.mcp_request_changes(&parent, &arguments)
+            }
+            "kura_discard_worktree" => {
+                mutated = true;
+                self.mcp_discard_worktree(&parent, &arguments)
+            }
+            "kura_create_pr" => {
+                mutated = true;
+                self.mcp_create_pr(&parent, &arguments)
+            }
+            "kura_approve_issue" => {
+                mutated = true;
+                self.mcp_approve_issue(&parent, &arguments)
+            }
+            "kura_linear_get_issue" => self.mcp_linear_get_issue(&parent, &arguments),
+            "kura_linear_create_sub_issue" => {
+                mutated = true;
+                self.mcp_linear_create_sub_issue(&parent, &arguments)
+            }
+            "kura_linear_update_issue" => {
+                mutated = true;
+                self.mcp_linear_update_issue(&parent, &arguments)
+            }
+            "kura_linear_add_comment" => {
+                mutated = true;
+                self.mcp_linear_add_comment(&parent, &arguments)
+            }
+            other => bail!("Unknown MCP tool: {other}"),
+        }?;
+
+        if mutated {
+            self.store.save(&self.state)?;
+        }
+        Ok(result)
+    }
+
+    fn resolve_scoped_issue(
+        &self,
+        parent: &Issue,
+        issue_key: Option<&str>,
+        allow_parent: bool,
+    ) -> Result<Issue> {
+        let key_opt = issue_key.map(str::trim).filter(|s| !s.is_empty());
+        let Some(key) = key_opt else {
+            if allow_parent {
+                return Ok(parent.clone());
+            }
+            bail!("Missing required parameter `issue_key`");
         };
+
+        if parent.key.eq_ignore_ascii_case(key) || parent.id.0 == key {
+            if allow_parent {
+                return Ok(parent.clone());
+            }
+            bail!(
+                "Operation applies to a sub-issue, not parent `{}` (parent has sub-issues)",
+                parent.key
+            );
+        }
+
+        if let Some(sub) = self.state.issues.iter().find(|i| {
+            i.parent_id() == Some(&parent.id) && (i.key.eq_ignore_ascii_case(key) || i.id.0 == key)
+        }) {
+            return Ok(sub.clone());
+        }
+
+        bail!(
+            "Issue `{key}` is not within parent `{}`'s scope (only `{}` and its sub-issues are accessible)",
+            parent.key,
+            parent.key
+        );
+    }
+
+    fn mcp_get_context(&self, parent: &Issue) -> Result<serde_json::Value> {
+        let ctx = self.state.parent_context(&parent.id);
+        let subs: Vec<serde_json::Value> = self
+            .state
+            .sub_issues(&parent.id, None)
+            .into_iter()
+            .map(|sub| {
+                let worker = self.state.latest_worker_session_for_issue(&sub.id);
+                let repo_name = self
+                    .state
+                    .repo_by_id(&sub.repo_id)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("?");
+                serde_json::json!({
+                    "id": sub.id.0,
+                    "key": sub.key,
+                    "title": sub.title,
+                    "description": sub.description,
+                    "status": sub.status.label(),
+                    "repo_id": sub.repo_id.0,
+                    "repo_name": repo_name,
+                    "linear_url": sub.linear_url,
+                    "branch_name": sub.branch_name,
+                    "pr_url": sub.pr_url,
+                    "review_summary": sub.review_summary,
+                    "worker": worker.map(|w| serde_json::json!({
+                        "session_id": w.id.0,
+                        "status": w.status.label(),
+                        "model": w.model,
+                        "worktree_path": w.worktree_path,
+                        "tokens_used": w.tokens_used,
+                        "has_external_session": w.external_session_id.is_some(),
+                        "updated_at": w.updated_at,
+                    })),
+                })
+            })
+            .collect();
+
+        let parent_worker = if subs.is_empty() {
+            self.state
+                .latest_worker_session_for_issue(&parent.id)
+                .map(|w| {
+                    serde_json::json!({
+                        "session_id": w.id.0,
+                        "status": w.status.label(),
+                        "model": w.model,
+                        "worktree_path": w.worktree_path,
+                        "tokens_used": w.tokens_used,
+                        "has_external_session": w.external_session_id.is_some(),
+                        "updated_at": w.updated_at,
+                    })
+                })
+        } else {
+            None
+        };
+
+        let pending_attentions: Vec<serde_json::Value> = self
+            .state
+            .attentions
+            .iter()
+            .filter(|a| {
+                a.is_pending()
+                    && (a.issue_id == parent.id
+                        || self
+                            .state
+                            .issue_by_id(&a.issue_id)
+                            .is_some_and(|i| i.parent_id() == Some(&parent.id)))
+            })
+            .map(|a| {
+                serde_json::json!({
+                    "id": a.id.0,
+                    "issue_key": self.state.issue_by_id(&a.issue_id).map(|i| i.key.as_str()).unwrap_or("?"),
+                    "role": a.role.label(),
+                    "severity": a.severity.label(),
+                    "title": a.title,
+                    "question": a.question,
+                    "context": a.context,
+                    "options": a.options,
+                })
+            })
+            .collect();
+
+        let repos: Vec<serde_json::Value> = match &self.mode {
+            EngineMode::Live { config, .. } => config
+                .repos
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "local_path": r.to_repository().local_path,
+                        "default_branch": r.default_branch,
+                        "linear_team": r.linear_team,
+                        "linear_label": r.linear_label,
+                    })
+                })
+                .collect(),
+            EngineMode::Demo => self
+                .state
+                .repos
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id.0,
+                        "name": r.name,
+                        "local_path": r.local_path,
+                        "default_branch": r.default_branch,
+                        "linear_team": r.linear_team,
+                    })
+                })
+                .collect(),
+        };
+
+        let max_concurrent_workers = match &self.mode {
+            EngineMode::Live { config, .. } => config.claude.max_concurrent_workers,
+            EngineMode::Demo => 3,
+        };
+        let running_workers = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .count();
+
+        Ok(serde_json::json!({
+            "parent": {
+                "id": parent.id.0,
+                "key": parent.key,
+                "title": parent.title,
+                "description": parent.description,
+                "status": parent.status.label(),
+                "repo_id": parent.repo_id.0,
+                "linear_url": parent.linear_url,
+                "branch_name": parent.branch_name,
+                "pr_url": parent.pr_url,
+                "worker": parent_worker,
+            },
+            "parent_context": ctx.map(|c| serde_json::json!({
+                "state": c.state.label(),
+                "summary": c.summary,
+                "plan": c.plan,
+                "decisions": c.decisions,
+                "wake_count": c.wake_count,
+                "total_tokens": c.total_tokens,
+            })),
+            "sub_issues": subs,
+            "pending_attentions": pending_attentions,
+            "repos": repos,
+            "capacity": {
+                "running_workers": running_workers,
+                "max_concurrent_workers": max_concurrent_workers,
+            }
+        }))
+    }
+
+    fn mcp_get_worker_logs(
+        &self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let limit = args
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+
+        let Some(worker) = self.state.latest_worker_session_for_issue(&target.id) else {
+            return Ok(serde_json::json!({
+                "issue_key": target.key,
+                "has_worker": false,
+                "logs": [],
+            }));
+        };
+
+        let start = worker.logs.len().saturating_sub(limit);
+        let logs: Vec<serde_json::Value> = worker.logs[start..]
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "timestamp": l.timestamp,
+                    "level": format!("{:?}", l.level),
+                    "message": l.message,
+                })
+            })
+            .collect();
+
+        Ok(serde_json::json!({
+            "issue_key": target.key,
+            "has_worker": true,
+            "session_id": worker.id.0,
+            "status": worker.status.label(),
+            "model": worker.model,
+            "branch_name": target.branch_name,
+            "worktree_path": worker.worktree_path,
+            "tokens_used": worker.tokens_used,
+            "total_log_count": worker.logs.len(),
+            "logs": logs,
+        }))
+    }
+
+    fn mcp_get_issue_diff(
+        &self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let diff = self.get_issue_diff(&target.id)?;
+        Ok(serde_json::to_value(diff)?)
+    }
+
+    fn mcp_dispatch_worker(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let instructions = args
+            .get("instructions")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if self.has_active_worker(&target.id) {
+            bail!(
+                "Worker for {} is already active; use `kura_message_worker` or `kura_resume_worker` instead",
+                target.key
+            );
+        }
+
+        let max_workers = match &self.mode {
+            EngineMode::Live { config, .. } => config.claude.max_concurrent_workers,
+            EngineMode::Demo => 3,
+        };
+        let running_workers = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .count();
+        if running_workers >= max_workers {
+            bail!(
+                "Worker capacity reached ({running_workers}/{max_workers} running). Pause or wait for a worker before dispatching {}.",
+                target.key
+            );
+        }
+
+        if self.is_demo() {
+            let now = Utc::now();
+            if let Some(i) = self.state.issues.iter_mut().find(|i| i.id == target.id) {
+                i.status = IssueStatus::InProgress;
+            }
+            let sid = SessionId(self.next_id("worker"));
+            self.state.sessions.push(AgentSession {
+                id: sid,
+                issue_id: target.id.clone(),
+                repo_id: target.repo_id.clone(),
+                role: SessionRole::SubWorker,
+                status: SessionStatus::Running,
+                backend: AgentBackend::Simulated,
+                model: "claude-opus-4-6".into(),
+                external_session_id: None,
+                worktree_path: None,
+                progress_pct: 5,
+                tokens_used: 0,
+                started_at: now,
+                updated_at: now,
+                logs: vec![LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Info,
+                    message: format!("Dispatched by Parent Orchestrator for {}", target.key),
+                }],
+            });
+        } else {
+            self.launch_live_worker_session_with_note(&target.id, None, instructions)?;
+        }
+
+        let worker = self.state.latest_worker_session_for_issue(&target.id);
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.map(|w| w.id.0.as_str()),
+            "worktree_path": worker.and_then(|w| w.worktree_path.as_deref()),
+        }))
+    }
+
+    fn mcp_message_worker(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let message = args
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `message`"))?;
+
+        self.send_worker_message(&target.id, message.to_string())?;
+        let worker = self.state.latest_worker_session_for_issue(&target.id);
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.map(|w| w.id.0.as_str()),
+            "status": worker.map(|w| w.status.label()),
+        }))
+    }
+
+    fn mcp_pause_worker(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let Some(worker) = self
+            .state
+            .latest_worker_session_for_issue(&target.id)
+            .cloned()
+        else {
+            bail!("No worker session exists for {}", target.key);
+        };
+        if worker.status != SessionStatus::Running {
+            bail!(
+                "Worker for {} is {} (not Running)",
+                target.key,
+                worker.status.label()
+            );
+        }
+        self.toggle_pause_session(&worker.id)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.id.0,
+            "status": "Paused",
+        }))
+    }
+
+    fn mcp_resume_worker(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let message = args
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(msg) = message {
+            self.send_worker_message(&target.id, msg.to_string())?;
+        } else {
+            let Some(worker) = self
+                .state
+                .latest_worker_session_for_issue(&target.id)
+                .cloned()
+            else {
+                bail!("No worker session exists for {}", target.key);
+            };
+            if worker.status != SessionStatus::Paused {
+                bail!(
+                    "Worker for {} is {} (not Paused; use `kura_message_worker` to wake completed/failed/waiting workers)",
+                    target.key,
+                    worker.status.label()
+                );
+            }
+            self.toggle_pause_session(&worker.id)?;
+        }
+
+        let worker = self.state.latest_worker_session_for_issue(&target.id);
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.map(|w| w.id.0.as_str()),
+            "status": worker.map(|w| w.status.label()),
+        }))
+    }
+
+    fn mcp_request_changes(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let feedback = args
+            .get("feedback")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `feedback`"))?;
+        self.request_changes(&target.id, feedback.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "status": "Running",
+        }))
+    }
+
+    fn mcp_discard_worktree(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let force_stop = args
+            .get("force_stop")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        if force_stop {
+            let active_ids: Vec<SessionId> = self
+                .state
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.issue_id == target.id
+                        && s.role == SessionRole::SubWorker
+                        && matches!(
+                            s.status,
+                            SessionStatus::Running
+                                | SessionStatus::WaitingHuman
+                                | SessionStatus::Paused
+                        )
+                })
+                .map(|s| s.id.clone())
+                .collect();
+            for sid in active_ids {
+                if let EngineMode::Live { runner, .. } = &self.mode {
+                    let _ = runner.stop(&sid);
+                }
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                    sess.status = SessionStatus::Failed;
+                    sess.updated_at = Utc::now();
+                }
+            }
+        }
+
+        self.discard_worktree(&target.id)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "status": "Ready",
+        }))
+    }
+
+    fn mcp_create_pr(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let draft = args
+            .get("draft")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        self.create_pull_request(&target.id, draft)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "draft": draft,
+            "message": "Pull request creation/push initiated",
+        }))
+    }
+
+    fn mcp_approve_issue(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        self.approve_issue(&target.id)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "message": "Issue approval/merge initiated",
+        }))
+    }
+
+    fn linear_client_and_repos(&self) -> Result<(LinearClient, Vec<crate::config::RepoConfig>)> {
+        match &self.mode {
+            EngineMode::Live {
+                linear: Some(client),
+                config,
+                ..
+            } => Ok((client.clone(), config.repos.clone())),
+            EngineMode::Live { linear: None, .. } => {
+                bail!("Linear API key is not configured in kura")
+            }
+            EngineMode::Demo => bail!("Linear API calls are unavailable in demo mode"),
+        }
+    }
+
+    fn mcp_linear_get_issue(
+        &self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, true)?;
+        let (client, _) = self.linear_client_and_repos()?;
+        let detail = client.fetch_issue_detail(&target.id.0)?;
+        Ok(serde_json::to_value(detail)?)
+    }
+
+    fn mcp_linear_create_sub_issue(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let title = args
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `title`"))?
+            .to_string();
+        let description = args
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let priority = args
+            .get("priority")
+            .and_then(serde_json::Value::as_i64)
+            .map(|p| p as i32);
+        let state_name = args
+            .get("state_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let mut labels: Vec<String> = args
+            .get("labels")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (client, repos) = self.linear_client_and_repos()?;
+        if let Some(repo_id) = args
+            .get("repo_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(repo) = repos.iter().find(|r| r.id == repo_id)
+            && let Some(label) = &repo.linear_label
+            && !labels.iter().any(|l| l.eq_ignore_ascii_case(label))
+        {
+            labels.push(label.clone());
+        }
+
+        let input = CreateSubIssueInput {
+            title,
+            description,
+            priority,
+            state_name,
+            labels,
+        };
+        let created = client.create_sub_issue(&parent.id.0, &parent.repo_id, &input, &repos)?;
+
+        if !self.state.issues.iter().any(|i| i.id == created.id) {
+            self.state.issues.push(created.clone());
+        }
+        self.push_event(
+            Some(created.repo_id.clone()),
+            Some(created.key.clone()),
+            format!(
+                "Parent {} created Linear sub-issue {}: {}",
+                parent.key, created.key, created.title
+            ),
+        );
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "id": created.id.0,
+            "key": created.key,
+            "title": created.title,
+            "repo_id": created.repo_id.0,
+            "status": created.status.label(),
+            "linear_url": created.linear_url,
+        }))
+    }
+
+    fn mcp_linear_update_issue(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, true)?;
+
+        let input = UpdateIssueInput {
+            title: args
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            description: args
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            priority: args
+                .get("priority")
+                .and_then(serde_json::Value::as_i64)
+                .map(|p| p as i32),
+            state_name: args
+                .get("state_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            labels: args
+                .get("labels")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                }),
+            add_labels: args
+                .get("add_labels")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+
+        let (client, repos) = self.linear_client_and_repos()?;
+        let updated = client.update_issue(&target.id.0, &input, &repos)?;
+
+        if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == target.id) {
+            existing.title = updated.title.clone();
+            existing.description = updated.description.clone();
+            existing.repo_id = updated.repo_id.clone();
+            if !matches!(
+                existing.status,
+                IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
+            ) || input.state_name.is_some()
+            {
+                existing.status = updated.status;
+            }
+        }
+
+        self.push_event(
+            Some(updated.repo_id.clone()),
+            Some(updated.key.clone()),
+            format!("Parent {} updated Linear issue {}", parent.key, updated.key),
+        );
+
+        Ok(serde_json::to_value(updated)?)
+    }
+
+    fn mcp_linear_add_comment(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, true)?;
+        let body = args
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Comment `body` cannot be empty"))?;
+
+        let (client, _) = self.linear_client_and_repos()?;
+        client.post_comment(&target.id.0, body)?;
+        self.push_event(
+            Some(target.repo_id.clone()),
+            Some(target.key.clone()),
+            format!(
+                "Parent {} commented on Linear {}: {}",
+                parent.key,
+                target.key,
+                truncate_preview(body, 60)
+            ),
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+        }))
+    }
+
+    fn toggle_pause_session(&mut self, session_id: &SessionId) -> Result<()> {
+        let now = Utc::now();
+        let (issue_id, repo_id, role, old_status, ext_id) =
+            match self.state.sessions.iter().find(|s| &s.id == session_id) {
+                Some(s) => (
+                    s.issue_id.clone(),
+                    s.repo_id.clone(),
+                    s.role,
+                    s.status,
+                    s.external_session_id.clone(),
+                ),
+                None => bail!("Session not found"),
+            };
 
         let (new_status, log_msg) = match old_status {
             SessionStatus::Running => {
@@ -691,34 +2567,33 @@ impl KuraEngine {
                 }
                 (SessionStatus::Paused, "Session paused by operator")
             }
-            SessionStatus::Paused => (SessionStatus::Running, "Session resumed by operator"),
+            SessionStatus::Paused => {
+                if !self.is_demo() && role == SessionRole::SubWorker {
+                    let resume = match ext_id {
+                        Some(external_session_id) => WorkerResumePrompt::ContinueWork {
+                            session_id: session_id.clone(),
+                            external_session_id,
+                            reason: "Session resumed after pause/restart.".into(),
+                        },
+                        None => WorkerResumePrompt::RestartInWorktree {
+                            session_id: session_id.clone(),
+                        },
+                    };
+                    self.launch_live_worker_session(&issue_id, Some(resume))?;
+                }
+                (SessionStatus::Running, "Session resumed")
+            }
             _ => return Ok(()),
         };
 
-        let resume_info = self
-            .state
-            .sessions
-            .iter_mut()
-            .find(|s| &s.id == session_id)
-            .map(|sess| {
-                sess.status = new_status;
-                sess.updated_at = now;
-                sess.logs.push(LogEntry {
-                    timestamp: now,
-                    level: LogLevel::Info,
-                    message: log_msg.into(),
-                });
-                (sess.id.clone(), sess.external_session_id.clone())
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.status = new_status;
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: log_msg.into(),
             });
-
-        if !self.is_demo()
-            && new_status == SessionStatus::Running
-            && let Some((sid, Some(ext_id))) = resume_info
-        {
-            let _ = self.launch_live_worker_session(
-                &issue_id,
-                Some((sid, ext_id, "Resumed by operator. Continue your work.".into())),
-            );
         }
 
         let issue_key = self.state.issue_by_id(&issue_id).map(|i| i.key.clone());
@@ -775,7 +2650,11 @@ impl KuraEngine {
                 if let Some(ext_id) = ext_session_id.clone() {
                     self.launch_live_worker_session(
                         &issue_id,
-                        Some((session_id.clone(), ext_id, answer.clone())),
+                        Some(WorkerResumePrompt::AttentionAnswer {
+                            session_id: session_id.clone(),
+                            external_session_id: ext_id,
+                            answer: answer.clone(),
+                        }),
                     )
                 } else {
                     self.launch_live_worker_session(&issue_id, None)
@@ -822,7 +2701,8 @@ impl KuraEngine {
             }
         }
 
-        if is_demo || (role == SessionRole::SubWorker && ext_session_id.is_some() && !escalate_to_parent)
+        if is_demo
+            || (role == SessionRole::SubWorker && ext_session_id.is_some() && !escalate_to_parent)
         {
             if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
                 issue.status = IssueStatus::InProgress;
@@ -860,6 +2740,1161 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn create_pull_request(&mut self, issue_id: &IssueId, draft: bool) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!("Pull requests are created per Sub Issue, not Parent Issue");
+        }
+        if self.has_active_worker(issue_id) {
+            bail!(
+                "Worker for {} is still active; wait for it to finish first",
+                issue.key
+            );
+        }
+
+        if self.is_demo() {
+            let repo_name = self
+                .state
+                .repo_by_id(&issue.repo_id)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "repo".into());
+            let pr_num = 420 + (self.next_seq % 90);
+            self.next_seq += 1;
+            let url = format!("https://github.com/acme/{repo_name}/pull/{pr_num}");
+            let label = if draft { "Draft PR" } else { "PR" };
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.pr_url = Some(url.clone());
+                if i.status == IssueStatus::Ready {
+                    i.status = IssueStatus::InReview;
+                }
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Demo: created {label} for {} -> {url}", issue.key),
+            );
+            return Ok(());
+        }
+
+        let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned() else {
+            bail!("Repository not found for {}", issue.key);
+        };
+        let configured_mode = self.configured_review_mode(&issue.repo_id);
+        if configured_mode == ReviewMode::Local {
+            bail!(
+                "Repository '{}' is configured for local review mode (review_mode = \"local\")",
+                repo.name
+            );
+        }
+        if detect_github_remote(Path::new(&repo.local_path)).is_none() {
+            bail!(
+                "Repository '{}' has no GitHub remote; use local review ([d] Diff / [v] Viewer / [A] Approve)",
+                repo.name
+            );
+        }
+        if !review::is_gh_authenticated() {
+            bail!("GitHub CLI `gh` is not authenticated; run `gh auth login` first");
+        }
+
+        let Some(wt_path) = self
+            .resolve_issue_worktree_path(&issue)
+            .filter(|p| p.exists())
+        else {
+            bail!("No worktree found for {}; run the worker first", issue.key);
+        };
+        let Some(branch_name) = issue.branch_name.clone() else {
+            bail!("No branch recorded for {}", issue.key);
+        };
+
+        // If a PR already exists for this issue, just push the latest commits instead of re-drafting
+        if issue.pr_url.is_some() {
+            ensure_worktree_committed(&wt_path, &issue.key, &issue.title)?;
+            let tx = match &self.mode {
+                EngineMode::Live { review_tx, .. } => review_tx.clone(),
+                EngineMode::Demo => return Ok(()),
+            };
+            let iid = issue.id.clone();
+            let rid = issue.repo_id.clone();
+            let key = issue.key.clone();
+            thread::spawn(move || {
+                let res = push_branch(&wt_path, &branch_name).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(ReviewJobResult::BranchPushed {
+                    issue_id: iid,
+                    repo_id: rid,
+                    issue_key: key,
+                    result: res,
+                });
+            });
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Pushing latest commits to existing PR for {}...", issue.key),
+            );
+            return Ok(());
+        }
+
+        self.launch_parent_pr_draft(&issue, &repo, &wt_path, &branch_name, draft)
+    }
+
+    fn launch_parent_pr_draft(
+        &mut self,
+        issue: &Issue,
+        repo: &Repository,
+        wt_path: &Path,
+        branch_name: &str,
+        draft: bool,
+    ) -> Result<()> {
+        if let EngineMode::Live {
+            pending_pr_drafts, ..
+        } = &self.mode
+            && pending_pr_drafts.values().any(|p| p.issue_id == issue.id)
+        {
+            bail!("Parent agent is already drafting a PR for {}", issue.key);
+        }
+
+        ensure_worktree_committed(wt_path, &issue.key, &issue.title)?;
+        let pr_ctx = collect_pr_draft_context(wt_path, &repo.default_branch)?;
+        if pr_ctx.commits_ahead == 0 {
+            bail!(
+                "No commits ahead of '{}' on branch '{}'; nothing to open a PR for",
+                pr_ctx.base_branch,
+                branch_name
+            );
+        }
+
+        let parent_id = issue
+            .parent_id()
+            .cloned()
+            .unwrap_or_else(|| issue.id.clone());
+        let prompt = self.build_parent_pr_prompt(issue, &parent_id, &pr_ctx, draft);
+
+        let session_id = SessionId(self.next_id("parent-pr"));
+        let now = Utc::now();
+
+        let settings = match &self.mode {
+            EngineMode::Live { config, .. } => config.agent_settings(),
+            EngineMode::Demo => return Ok(()),
+        };
+        let backend = settings.backend;
+        let model = settings.parent_model;
+        let permission_mode = settings.permission_mode;
+
+        let spec = AgentLaunchSpec {
+            session_id: session_id.clone(),
+            issue_id: parent_id.clone(),
+            repo_id: issue.repo_id.clone(),
+            role: SessionRole::ParentOrchestrator,
+            working_dir: wt_path.to_string_lossy().to_string(),
+            prompt,
+            append_system_prompt: Some(
+                "You are kura's Parent Agent drafting a GitHub Pull Request title and description. \
+                 Follow the target repository's conventions (PR template, commit/title style, \
+                 CLAUDE.md / AGENTS.md / CONTRIBUTING.md guidelines). \
+                 Write in clear, concise English by default unless the repository's PR template \
+                 or explicit guidelines mandate another language. \
+                 Base the summary strictly on the actual commits and git diff — never invent \
+                 changes or test runs. Return valid JSON matching the required schema."
+                    .into(),
+            ),
+            model: model.clone(),
+            permission_mode,
+            one_shot: true,
+            json_schema: Some(PR_DRAFT_SCHEMA.to_string()),
+            resume_session_id: None,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: Some("none".into()),
+        };
+
+        if let EngineMode::Live { runner, .. } = &self.mode {
+            runner.launch(&spec)?;
+        }
+
+        if let EngineMode::Live {
+            pending_pr_drafts, ..
+        } = &mut self.mode
+        {
+            pending_pr_drafts.insert(
+                session_id.clone(),
+                PendingPrDraft {
+                    issue_id: issue.id.clone(),
+                    repo_id: issue.repo_id.clone(),
+                    issue_key: issue.key.clone(),
+                    worktree_path: wt_path.to_path_buf(),
+                    default_branch: repo.default_branch.clone(),
+                    branch_name: branch_name.to_string(),
+                    draft,
+                    linear_url: issue.linear_url.clone(),
+                },
+            );
+        }
+
+        let kind = if draft { "Draft PR" } else { "PR" };
+        self.state.sessions.push(AgentSession {
+            id: session_id,
+            issue_id: parent_id,
+            repo_id: issue.repo_id.clone(),
+            role: SessionRole::ParentOrchestrator,
+            status: SessionStatus::Running,
+            backend,
+            model,
+            external_session_id: None,
+            worktree_path: Some(wt_path.to_string_lossy().to_string()),
+            progress_pct: 15,
+            tokens_used: 0,
+            started_at: now,
+            updated_at: now,
+            logs: vec![LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: format!("Parent agent drafting {kind} for {}", issue.key),
+            }],
+        });
+
+        if let Some(sess) = self
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| s.issue_id == issue.id && s.role == SessionRole::SubWorker)
+        {
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: format!("Parent agent drafting {kind} title & body..."),
+            });
+        }
+
+        self.push_event(
+            Some(issue.repo_id.clone()),
+            Some(issue.key.clone()),
+            format!("Parent agent drafting GitHub {kind} for {}...", issue.key),
+        );
+        Ok(())
+    }
+
+    fn build_parent_pr_prompt(
+        &self,
+        issue: &Issue,
+        parent_id: &IssueId,
+        pr_ctx: &PrDraftContext,
+        draft: bool,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Draft a GitHub {} for issue {} ({}).\nLinear URL: {}\n",
+            if draft {
+                "Draft Pull Request"
+            } else {
+                "Pull Request"
+            },
+            issue.key,
+            issue.title,
+            issue.linear_url,
+        ));
+        if !issue.description.trim().is_empty() {
+            out.push_str(&format!(
+                "\nIssue Description:\n{}\n",
+                issue.description.trim()
+            ));
+        }
+
+        if let Some(ctx) = self.state.parent_context(parent_id) {
+            out.push_str("\nParent Orchestrator Context:\n");
+            if !ctx.summary.trim().is_empty() {
+                out.push_str(&format!("Summary: {}\n", ctx.summary.trim()));
+            }
+            if !ctx.decisions.is_empty() {
+                out.push_str("Recorded Decisions:\n");
+                for d in &ctx.decisions {
+                    out.push_str(&format!("- {d}\n"));
+                }
+            }
+        }
+
+        if let Some((path, template)) = &pr_ctx.pr_template {
+            out.push_str(&format!(
+                "\nRepository PR Template ({path}) — follow this template structure:\n```markdown\n{template}\n```\n"
+            ));
+        }
+
+        if !pr_ctx.repo_guidelines.is_empty() {
+            out.push_str(
+                "\nRepository Guidelines (follow any PR / commit / style conventions mentioned):\n",
+            );
+            for (path, content) in &pr_ctx.repo_guidelines {
+                out.push_str(&format!("\n--- {path} ---\n{content}\n"));
+            }
+        }
+
+        if !pr_ctx.recent_base_commits.is_empty() {
+            out.push_str(&format!(
+                "\nRecent commits on `{}` (match this repository's title/prefix style, e.g., Conventional Commits if used):\n",
+                pr_ctx.base_branch
+            ));
+            for subj in &pr_ctx.recent_base_commits {
+                out.push_str(&format!("- {subj}\n"));
+            }
+        }
+
+        if !pr_ctx.branch_commits.is_empty() {
+            out.push_str(&format!(
+                "\nCommits on this PR branch ({} commit(s) ahead of `{}`):\n{}\n",
+                pr_ctx.commits_ahead, pr_ctx.base_branch, pr_ctx.branch_commits
+            ));
+        }
+
+        if !pr_ctx.diff_stat.is_empty() {
+            out.push_str(&format!("\nDiff Stat:\n```\n{}\n```\n", pr_ctx.diff_stat));
+        }
+
+        if !pr_ctx.unified_diff.is_empty() {
+            out.push_str(&format!(
+                "\nGit Diff (`{}...HEAD`{}):\n```diff\n{}\n```\n",
+                pr_ctx.base_branch,
+                if pr_ctx.diff_truncated {
+                    ", truncated"
+                } else {
+                    ""
+                },
+                pr_ctx.unified_diff
+            ));
+        }
+
+        out.push_str(
+            "\nInstructions:\n\
+             - Write both `title` and `body` in English by default, unless the repository's PR template or guidelines explicitly require another language.\n\
+             - Follow the repository's PR title & body conventions (use the PR template if provided above; match Conventional Commits / scope style if recent commits use it).\n\
+             - Summarize the actual code changes and intent clearly (e.g., `## Summary` with concise bullet points and `## Verification` / testing notes based only on what is evident in the commits/diff).\n\
+             - Include the Linear issue link in the body.\n\
+             - Return JSON matching the schema with `title` and `body`.",
+        );
+        out
+    }
+
+    fn handle_live_pr_draft_finished(
+        &mut self,
+        session_id: &SessionId,
+        pending: PendingPrDraft,
+        success: bool,
+        final_text: &str,
+        structured_output: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        let now = Utc::now();
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.status = if success {
+                SessionStatus::Completed
+            } else {
+                SessionStatus::Failed
+            };
+            sess.progress_pct = if success { 100 } else { sess.progress_pct };
+            sess.updated_at = now;
+        }
+
+        if !success {
+            let msg =
+                error.unwrap_or_else(|| "Parent agent exited with error while drafting PR".into());
+            self.record_pr_draft_failure(session_id, &pending, &msg, now);
+            return;
+        }
+
+        let parsed: Option<PrDraftOutput> = structured_output
+            .and_then(|v| serde_json::from_value(v).ok())
+            .or_else(|| serde_json::from_str(final_text.trim()).ok());
+
+        let Some(draft_out) =
+            parsed.filter(|d| !d.title.trim().is_empty() && !d.body.trim().is_empty())
+        else {
+            self.record_pr_draft_failure(
+                session_id,
+                &pending,
+                "Parent agent returned empty or invalid PR draft JSON",
+                now,
+            );
+            return;
+        };
+
+        let title = draft_out.title.trim().to_string();
+        let body = ensure_linear_url_in_body(&draft_out.body, &pending.linear_url);
+
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Success,
+                message: format!("Drafted PR: {title}"),
+            });
+        }
+        if let Some(sess) = self
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| s.issue_id == pending.issue_id && s.role == SessionRole::SubWorker)
+        {
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: format!(
+                    "Parent drafted PR \"{title}\" -> pushing & creating on GitHub..."
+                ),
+            });
+        }
+
+        let tx = match &self.mode {
+            EngineMode::Live { review_tx, .. } => review_tx.clone(),
+            EngineMode::Demo => return,
+        };
+
+        let kind = if pending.draft { "Draft PR" } else { "PR" };
+        self.push_event(
+            Some(pending.repo_id.clone()),
+            Some(pending.issue_key.clone()),
+            format!(
+                "Parent drafted {kind} for {} (\"{}\") -> opening on GitHub...",
+                pending.issue_key,
+                truncate_preview(&title, 60)
+            ),
+        );
+
+        let wt_path = pending.worktree_path;
+        let default_branch = pending.default_branch;
+        let branch_name = pending.branch_name;
+        let issue_id = pending.issue_id;
+        let repo_id = pending.repo_id;
+        let issue_key = pending.issue_key;
+        let is_draft = pending.draft;
+
+        thread::spawn(move || {
+            let res = create_github_pr_with_content(
+                &wt_path,
+                &default_branch,
+                &branch_name,
+                &title,
+                &body,
+                is_draft,
+            )
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(ReviewJobResult::PrCreated {
+                issue_id,
+                repo_id,
+                issue_key,
+                result: res,
+            });
+        });
+    }
+
+    fn record_pr_draft_failure(
+        &mut self,
+        session_id: &SessionId,
+        pending: &PendingPrDraft,
+        msg: &str,
+        now: chrono::DateTime<Utc>,
+    ) {
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Warn,
+                message: format!("PR draft failed: {msg}"),
+            });
+        }
+        if let Some(sess) = self
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| s.issue_id == pending.issue_id && s.role == SessionRole::SubWorker)
+        {
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Warn,
+                message: format!("Parent agent failed to draft PR: {msg}"),
+            });
+        }
+        self.push_event(
+            Some(pending.repo_id.clone()),
+            Some(pending.issue_key.clone()),
+            format!(
+                "Parent agent failed to draft PR for {}: {msg}",
+                pending.issue_key
+            ),
+        );
+    }
+
+    fn request_changes(&mut self, issue_id: &IssueId, feedback: String) -> Result<()> {
+        let feedback = feedback.trim().to_string();
+        if feedback.is_empty() {
+            bail!("Review feedback cannot be empty");
+        }
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!("Request changes applies to a Sub Issue");
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Worker for {} is already active", issue.key);
+        }
+
+        let now = Utc::now();
+        let parent_id = issue.parent_id().cloned();
+
+        if self.is_demo() {
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::InProgress;
+            }
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .rev()
+                .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            {
+                sess.status = SessionStatus::Running;
+                sess.progress_pct = 65;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: format!("Review feedback: {feedback}"),
+                });
+            }
+            if let Some(pid) = parent_id
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| c.issue_id == pid)
+            {
+                ctx.decisions
+                    .push(format!("[{}] Review feedback -> {feedback}", issue.key));
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Requested changes on {} -> worker resumed", issue.key),
+            );
+            return Ok(());
+        }
+
+        let latest_worker = self
+            .state
+            .sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            .map(|s| (s.id.clone(), s.external_session_id.clone()));
+
+        match latest_worker {
+            Some((sid, Some(ext_id))) => {
+                self.launch_live_worker_session(
+                    issue_id,
+                    Some(WorkerResumePrompt::ReviewFeedback {
+                        session_id: sid.clone(),
+                        external_session_id: ext_id,
+                        feedback: feedback.clone(),
+                    }),
+                )?;
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                    sess.status = SessionStatus::Running;
+                    sess.progress_pct = 60;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: format!("Review feedback: {feedback}"),
+                    });
+                }
+            }
+            _ => {
+                self.launch_live_worker_session_with_note(issue_id, None, Some(feedback.clone()))?;
+            }
+        }
+
+        if let Some(pid) = parent_id
+            && let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| c.issue_id == pid)
+        {
+            ctx.decisions
+                .push(format!("[{}] Review feedback -> {feedback}", issue.key));
+        }
+
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("Requested changes on {} -> worker resumed", issue.key),
+        );
+        Ok(())
+    }
+
+    fn resolve_conflicts(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!("Resolve conflicts applies to an individual Sub Issue");
+        }
+        if issue.status == IssueStatus::Done {
+            bail!("{} is already Done", issue.key);
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Worker for {} is already active", issue.key);
+        }
+
+        let now = Utc::now();
+        let parent_id = issue.parent_id().cloned();
+        let repo = self.state.repo_by_id(&issue.repo_id).cloned();
+        let base_branch = repo
+            .as_ref()
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+        let has_pr = issue.pr_url.is_some();
+
+        if self.is_demo() {
+            let conflict_files = issue
+                .review_summary
+                .as_ref()
+                .map(|s| s.conflict_files.clone())
+                .unwrap_or_default();
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::InProgress;
+                if let Some(s) = &mut i.review_summary {
+                    s.conflict_files.clear();
+                }
+            }
+            let detail = if conflict_files.is_empty() {
+                format!("Resolve merge conflicts against `{base_branch}`")
+            } else {
+                format!(
+                    "Resolve merge conflicts against `{base_branch}` ({})",
+                    conflict_files.join(", ")
+                )
+            };
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .rev()
+                .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            {
+                sess.status = SessionStatus::Running;
+                sess.progress_pct = 65;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: detail.clone(),
+                });
+            }
+            if let Some(pid) = parent_id
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| c.issue_id == pid)
+            {
+                ctx.decisions.push(format!("[{}] {detail}", issue.key));
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!(
+                    "Requested conflict resolution on {} against `{base_branch}` -> worker resumed",
+                    issue.key
+                ),
+            );
+            return Ok(());
+        }
+
+        let wt_path = self.resolve_issue_worktree_path(&issue);
+        let conflict_files = if let Some(ref wt) = wt_path
+            && wt.exists()
+        {
+            detect_merge_conflicts(wt, &base_branch, "HEAD")
+        } else if let (Some(repo_ref), Some(branch)) = (&repo, issue.branch_name.as_deref()) {
+            detect_merge_conflicts(Path::new(&repo_ref.local_path), &base_branch, branch)
+        } else {
+            issue
+                .review_summary
+                .as_ref()
+                .map(|s| s.conflict_files.clone())
+                .unwrap_or_default()
+        };
+
+        let log_summary = if conflict_files.is_empty() {
+            format!("Requested conflict resolution against `{base_branch}`")
+        } else {
+            format!(
+                "Requested conflict resolution against `{base_branch}` ({})",
+                conflict_files.join(", ")
+            )
+        };
+
+        let latest_worker = self
+            .state
+            .sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            .map(|s| (s.id.clone(), s.external_session_id.clone()));
+
+        match latest_worker {
+            Some((sid, Some(ext_id))) => {
+                self.launch_live_worker_session(
+                    issue_id,
+                    Some(WorkerResumePrompt::ResolveConflicts {
+                        session_id: sid.clone(),
+                        external_session_id: ext_id,
+                        base_branch: base_branch.clone(),
+                        conflict_files: conflict_files.clone(),
+                        has_pr,
+                    }),
+                )?;
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                    sess.status = SessionStatus::Running;
+                    sess.progress_pct = 65;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: log_summary.clone(),
+                    });
+                }
+            }
+            _ => {
+                let prompt_note = build_conflict_resolution_prompt(
+                    &issue.key,
+                    &base_branch,
+                    &conflict_files,
+                    has_pr,
+                );
+                self.launch_live_worker_session_with_note(issue_id, None, Some(prompt_note))?;
+            }
+        }
+
+        if let Some(pid) = parent_id
+            && let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| c.issue_id == pid)
+        {
+            ctx.decisions.push(format!("[{}] {log_summary}", issue.key));
+        }
+
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("{log_summary} on {} -> worker resumed", issue.key),
+        );
+        Ok(())
+    }
+
+    fn approve_issue(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!("Approve applies to individual Sub Issues");
+        }
+        if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
+            bail!("{} is already {}", issue.key, issue.status.label());
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Worker for {} is still active", issue.key);
+        }
+
+        if self.is_demo() {
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::Done;
+            }
+            if let Some(pid) = issue.parent_id() {
+                self.maybe_complete_parent(pid);
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Approved & merged {} -> Done", issue.key),
+            );
+            return Ok(());
+        }
+
+        let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned() else {
+            bail!("Repository not found for {}", issue.key);
+        };
+        let (strategy, cleanup, review_tx) = match &self.mode {
+            EngineMode::Live {
+                config, review_tx, ..
+            } => (
+                config.review.local_merge_strategy,
+                config.review.cleanup_worktree_on_approve,
+                review_tx.clone(),
+            ),
+            EngineMode::Demo => return Ok(()),
+        };
+
+        let wt_path = self.resolve_issue_worktree_path(&issue);
+
+        // GitHub PR path (async merge via gh)
+        if let Some(pr_url) = issue.pr_url.clone() {
+            let work_dir = wt_path
+                .clone()
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from(&repo.local_path));
+            let issue_id_bg = issue.id.clone();
+            let repo_id_bg = issue.repo_id.clone();
+            let issue_key_bg = issue.key.clone();
+            let wt_str = wt_path.map(|p| p.to_string_lossy().to_string());
+            let branch_bg = issue.branch_name.clone();
+
+            thread::spawn(move || {
+                let res =
+                    merge_github_pr(&work_dir, &pr_url, strategy).map_err(|e| format!("{e:#}"));
+                let _ = review_tx.send(ReviewJobResult::PrMerged {
+                    issue_id: issue_id_bg,
+                    repo_id: repo_id_bg,
+                    issue_key: issue_key_bg,
+                    worktree_path: wt_str,
+                    branch_name: branch_bg,
+                    result: res,
+                });
+            });
+
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Approving & merging GitHub PR for {}...", issue.key),
+            );
+            return Ok(());
+        }
+
+        // Local merge path (synchronous so dirty-repo or conflict errors surface immediately)
+        let Some(branch_name) = issue.branch_name.clone() else {
+            bail!(
+                "No worktree branch found for {} to merge locally",
+                issue.key
+            );
+        };
+        if let Some(ref wt) = wt_path
+            && wt.exists()
+        {
+            ensure_worktree_committed(wt, &issue.key, &issue.title)?;
+        }
+
+        let commit_msg = format!("{}: {}", issue.key, issue.title);
+        if let Err(err) = merge_local_branch(
+            Path::new(&repo.local_path),
+            &repo.default_branch,
+            &branch_name,
+            strategy,
+            &commit_msg,
+        ) {
+            let conflicts = detect_merge_conflicts(
+                Path::new(&repo.local_path),
+                &repo.default_branch,
+                &branch_name,
+            );
+            if !conflicts.is_empty() {
+                if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                    if let Some(summary) = &mut i.review_summary {
+                        summary.conflict_files = conflicts;
+                    } else if let Some(ref wt) = wt_path
+                        && wt.exists()
+                        && let Ok(summary) = collect_review_summary(wt, &repo.default_branch)
+                    {
+                        i.review_summary = Some(summary);
+                    }
+                }
+                let _ = self.store.save(&self.state);
+            }
+            return Err(err);
+        }
+
+        if cleanup {
+            let _ = remove_worktree_and_branch(
+                Path::new(&repo.local_path),
+                wt_path.as_deref(),
+                Some(&branch_name),
+            );
+        }
+
+        if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            i.status = IssueStatus::Done;
+        }
+        if let Some(sess) = self
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+        {
+            sess.updated_at = Utc::now();
+            sess.logs.push(LogEntry {
+                timestamp: Utc::now(),
+                level: LogLevel::Success,
+                message: format!(
+                    "Merged {} into {} ({})",
+                    branch_name,
+                    repo.default_branch,
+                    strategy.label()
+                ),
+            });
+        }
+        if let Some(pid) = issue.parent_id() {
+            self.maybe_complete_parent(pid);
+        }
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!(
+                "Approved {} -> merged into {} ({})",
+                issue.key,
+                repo.default_branch,
+                strategy.label()
+            ),
+        );
+        Ok(())
+    }
+
+    fn discard_worktree(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!("Discard applies to Sub Issues");
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Pause or stop the active worker for {} first", issue.key);
+        }
+
+        if !self.is_demo()
+            && let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned()
+        {
+            let wt_path = self.resolve_issue_worktree_path(&issue);
+            remove_worktree_and_branch(
+                Path::new(&repo.local_path),
+                wt_path.as_deref(),
+                issue.branch_name.as_deref(),
+            )?;
+        }
+
+        if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            i.status = IssueStatus::Ready;
+            i.branch_name = None;
+            i.pr_url = None;
+            i.review_summary = None;
+        }
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("Discarded worktree for {} -> reset to Ready", issue.key),
+        );
+        Ok(())
+    }
+
+    fn maybe_complete_parent(&mut self, parent_id: &IssueId) {
+        let subs: Vec<IssueStatus> = self
+            .state
+            .issues
+            .iter()
+            .filter(|i| i.parent_id() == Some(parent_id))
+            .map(|i| i.status)
+            .collect();
+        if !subs.is_empty()
+            && subs
+                .iter()
+                .all(|s| matches!(s, IssueStatus::Done | IssueStatus::Archived))
+        {
+            if let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id) {
+                parent.status = IssueStatus::Done;
+            }
+            if let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| &c.issue_id == parent_id)
+            {
+                ctx.state = ParentState::Completed;
+            }
+        }
+    }
+
+    fn apply_review_job_result(&mut self, job: ReviewJobResult) {
+        let now = Utc::now();
+        match job {
+            ReviewJobResult::PrCreated {
+                issue_id,
+                repo_id,
+                issue_key,
+                result,
+            } => {
+                match result {
+                    Ok(url) => {
+                        if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                        {
+                            issue.pr_url = Some(url.clone());
+                        }
+                        if let Some(sess) =
+                            self.state.sessions.iter_mut().rev().find(|s| {
+                                s.issue_id == issue_id && s.role == SessionRole::SubWorker
+                            })
+                        {
+                            sess.updated_at = now;
+                            sess.logs.push(LogEntry {
+                                timestamp: now,
+                                level: LogLevel::Success,
+                                message: format!("GitHub PR ready: {url}"),
+                            });
+                        }
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("PR created for {issue_key}: {url}"),
+                        );
+                        // Best-effort comment on Linear issue
+                        if let EngineMode::Live {
+                            linear: Some(client),
+                            ..
+                        } = &self.mode
+                        {
+                            let client = client.clone();
+                            let lin_id = issue_id.0.clone();
+                            let body = format!("Pull request opened by kura: {url}");
+                            thread::spawn(move || {
+                                let _ = client.post_comment(&lin_id, &body);
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(sess) =
+                            self.state.sessions.iter_mut().rev().find(|s| {
+                                s.issue_id == issue_id && s.role == SessionRole::SubWorker
+                            })
+                        {
+                            sess.updated_at = now;
+                            sess.logs.push(LogEntry {
+                                timestamp: now,
+                                level: LogLevel::Warn,
+                                message: format!("PR creation failed: {err}"),
+                            });
+                        }
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("Failed to create PR for {issue_key}: {err}"),
+                        );
+                    }
+                }
+            }
+            ReviewJobResult::BranchPushed {
+                issue_id,
+                repo_id,
+                issue_key,
+                result,
+            } => {
+                match result {
+                    Ok(()) => {
+                        if let Some(sess) =
+                            self.state.sessions.iter_mut().rev().find(|s| {
+                                s.issue_id == issue_id && s.role == SessionRole::SubWorker
+                            })
+                        {
+                            sess.updated_at = now;
+                            sess.logs.push(LogEntry {
+                                timestamp: now,
+                                level: LogLevel::Success,
+                                message: "Pushed updated commits to PR".into(),
+                            });
+                        }
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("Updated PR branch for {issue_key}"),
+                        );
+                    }
+                    Err(err) => {
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("Failed to push updates for {issue_key}: {err}"),
+                        );
+                    }
+                }
+            }
+            ReviewJobResult::PrMerged {
+                issue_id,
+                repo_id,
+                issue_key,
+                worktree_path,
+                branch_name,
+                result,
+            } => match result {
+                Ok(()) => {
+                    let cleanup = match &self.mode {
+                        EngineMode::Live { config, .. } => {
+                            config.review.cleanup_worktree_on_approve
+                        }
+                        EngineMode::Demo => false,
+                    };
+                    if cleanup && let Some(repo) = self.state.repo_by_id(&repo_id).cloned() {
+                        let wt = worktree_path.as_deref().map(Path::new);
+                        let _ = remove_worktree_and_branch(
+                            Path::new(&repo.local_path),
+                            wt,
+                            branch_name.as_deref(),
+                        );
+                    }
+                    let parent_id = self
+                        .state
+                        .issue_by_id(&issue_id)
+                        .and_then(|i| i.parent_id().cloned());
+                    if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
+                        issue.status = IssueStatus::Done;
+                    }
+                    if let Some(pid) = parent_id {
+                        self.maybe_complete_parent(&pid);
+                    }
+                    self.push_event(
+                        Some(repo_id),
+                        Some(issue_key.clone()),
+                        format!("Approved & merged PR for {issue_key} -> Done"),
+                    );
+                }
+                Err(err) => {
+                    if let Some(sess) = self
+                        .state
+                        .sessions
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+                    {
+                        sess.updated_at = now;
+                        sess.logs.push(LogEntry {
+                            timestamp: now,
+                            level: LogLevel::Warn,
+                            message: format!("PR merge failed: {err}"),
+                        });
+                    }
+                    self.push_event(
+                        Some(repo_id),
+                        Some(issue_key.clone()),
+                        format!("Failed to merge PR for {issue_key}: {err}"),
+                    );
+                }
+            },
+        }
+    }
+
     fn tick(&mut self) {
         self.state.tick_count += 1;
         if self.is_demo() {
@@ -890,12 +3925,40 @@ impl KuraEngine {
 
         if let Some(res) = sync_result {
             match res {
-                Ok(issues) => self.merge_synced_issues(issues),
+                Ok(issues) => {
+                    let fetched: Vec<(IssueId, IssueStatus)> =
+                        issues.iter().map(|i| (i.id.clone(), i.status)).collect();
+                    self.merge_synced_issues(issues);
+                    self.absorb_linear_synced_statuses(&fetched);
+                }
                 Err(err) => self.push_event(None, None, format!("Linear sync failed: {err}")),
             }
         }
+        self.drain_linear_status_results();
 
-        // 2) Periodic auto-sync based on config.linear.sync_interval_secs (4 ticks ≈ 1s)
+        // If config changed while a sync was in flight, kick off a fresh sync immediately
+        let run_pending_sync = match &mut self.mode {
+            EngineMode::Live {
+                sync_in_flight: false,
+                sync_pending_after_inflight,
+                linear: Some(_),
+                ..
+            } if *sync_pending_after_inflight => {
+                *sync_pending_after_inflight = false;
+                true
+            }
+            _ => false,
+        };
+        if run_pending_sync {
+            let _ = self.trigger_linear_sync();
+        }
+
+        // 2) Hot-reload config.toml on changes (~1s interval) so updated repos/labels take effect immediately
+        if self.state.tick_count.is_multiple_of(4) {
+            self.reload_config_if_changed();
+        }
+
+        // 3) Periodic auto-sync based on config.linear.sync_interval_secs (4 ticks ≈ 1s)
         let should_auto_sync = match &self.mode {
             EngineMode::Live {
                 config,
@@ -920,6 +3983,21 @@ impl KuraEngine {
 
         for ev in events {
             self.apply_runner_event(ev);
+        }
+
+        // 4) Drain background review/PR jobs
+        let review_jobs = match &self.mode {
+            EngineMode::Live { review_rx, .. } => {
+                let mut jobs = Vec::new();
+                while let Ok(job) = review_rx.try_recv() {
+                    jobs.push(job);
+                }
+                jobs
+            }
+            EngineMode::Demo => Vec::new(),
+        };
+        for job in review_jobs {
+            self.apply_review_job_result(job);
         }
     }
 
@@ -995,6 +4073,22 @@ impl KuraEngine {
                 let Some((issue_id, repo_id, role)) = meta else {
                     return;
                 };
+
+                if let EngineMode::Live {
+                    pending_pr_drafts, ..
+                } = &mut self.mode
+                    && let Some(pending) = pending_pr_drafts.remove(&session_id)
+                {
+                    self.handle_live_pr_draft_finished(
+                        &session_id,
+                        pending,
+                        success,
+                        &final_text,
+                        structured_output,
+                        error,
+                    );
+                    return;
+                }
 
                 match role {
                     SessionRole::ParentOrchestrator => {
@@ -1077,11 +4171,18 @@ impl KuraEngine {
             return;
         }
 
+        let awaiting_reply = self
+            .state
+            .parent_context(parent_id)
+            .and_then(|c| c.messages.iter().rev().find(|m| m.delivered))
+            .is_some_and(|m| m.sender == ParentMessageSender::Operator);
+
         let decision: Option<ParentDecisionOutput> = structured_output
             .and_then(|v| serde_json::from_value(v).ok())
             .or_else(|| serde_json::from_str(final_text.trim()).ok());
 
-        let Some(dec) = decision else {
+        let Some(mut dec) = decision else {
+            let trimmed_text = final_text.trim();
             if let Some(ctx) = self
                 .state
                 .parent_contexts
@@ -1089,17 +4190,60 @@ impl KuraEngine {
                 .find(|c| &c.issue_id == parent_id)
             {
                 ctx.state = ParentState::Sleeping;
-                if !final_text.trim().is_empty() {
-                    ctx.summary = final_text.trim().to_string();
+                if !trimmed_text.is_empty() {
+                    ctx.summary = trimmed_text.to_string();
+                    if awaiting_reply {
+                        insert_parent_reply(&mut ctx.messages, trimmed_text.to_string(), now);
+                    }
                 }
             }
-            self.push_event(
-                Some(repo_id.clone()),
-                Some(parent_key),
-                "Parent finished wake and returned to sleep (0 tok/s)".into(),
-            );
+            if awaiting_reply && !trimmed_text.is_empty() {
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(parent_key.clone()),
+                    format!(
+                        "Parent {parent_key} replied: {}",
+                        truncate_preview(trimmed_text, 80)
+                    ),
+                );
+            } else {
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(parent_key.clone()),
+                    "Parent finished wake and returned to sleep (0 tok/s)".into(),
+                );
+            }
+            self.wake_if_queued_operator_messages(parent_id);
             return;
         };
+
+        // A parent without sub-issues is implemented by its own worker; "all sub-issues done"
+        // is vacuously true for it, so require the worker to have finished first.
+        if dec.all_done
+            && !self.state.has_sub_issues(parent_id)
+            && !self.state.issue_by_id(parent_id).is_some_and(|p| {
+                matches!(
+                    p.status,
+                    IssueStatus::InReview | IssueStatus::Done | IssueStatus::Archived
+                )
+            })
+        {
+            dec.all_done = false;
+        }
+
+        let reply_text = dec
+            .reply
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if awaiting_reply && !dec.summary.trim().is_empty() {
+                    Some(dec.summary.trim().to_string())
+                } else {
+                    None
+                }
+            });
 
         if let Some(ctx) = self
             .state
@@ -1114,6 +4258,9 @@ impl KuraEngine {
                     ctx.decisions.push(d);
                 }
             }
+            if let Some(ref reply) = reply_text {
+                insert_parent_reply(&mut ctx.messages, reply.clone(), now);
+            }
             ctx.state = if dec.all_done {
                 ParentState::Completed
             } else if dec.attention_request.is_some() {
@@ -1121,6 +4268,24 @@ impl KuraEngine {
             } else {
                 ParentState::Sleeping
             };
+        }
+
+        if let Some(ref reply) = reply_text {
+            if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: format!("Reply: {}", truncate_preview(reply, 120)),
+                });
+            }
+            self.push_event(
+                Some(repo_id.clone()),
+                Some(parent_key.clone()),
+                format!(
+                    "Parent {parent_key} replied: {}",
+                    truncate_preview(reply, 80)
+                ),
+            );
         }
 
         if dec.all_done
@@ -1151,6 +4316,8 @@ impl KuraEngine {
             .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
             .count();
         let mut slots = max_workers.saturating_sub(active_workers);
+        let has_sub_issues = self.state.has_sub_issues(parent_id);
+        let mut dispatched_any = false;
 
         for raw_sub_key in dec.dispatch_sub_keys {
             let sub_key = raw_sub_key.trim().to_string();
@@ -1171,7 +4338,9 @@ impl KuraEngine {
                 .issues
                 .iter()
                 .find(|i| {
-                    i.parent_id() == Some(parent_id) && i.key.eq_ignore_ascii_case(&sub_key)
+                    let in_scope =
+                        i.parent_id() == Some(parent_id) || (!has_sub_issues && &i.id == parent_id);
+                    in_scope && i.key.eq_ignore_ascii_case(&sub_key)
                 })
                 .map(|i| (i.id.clone(), i.repo_id.clone(), i.status));
 
@@ -1255,7 +4424,16 @@ impl KuraEngine {
                 );
             } else {
                 slots -= 1;
+                dispatched_any = true;
             }
+        }
+
+        if dispatched_any
+            && !dec.all_done
+            && let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id)
+            && matches!(parent.status, IssueStatus::Ready | IssueStatus::Backlog)
+        {
+            parent.status = IssueStatus::InProgress;
         }
 
         self.push_event(
@@ -1263,6 +4441,24 @@ impl KuraEngine {
             Some(parent_key),
             "Parent finished decision & returned to sleep (0 tok/s)".into(),
         );
+
+        self.wake_if_queued_operator_messages(parent_id);
+    }
+
+    fn wake_if_queued_operator_messages(&mut self, parent_id: &IssueId) {
+        let queued_preview = self
+            .state
+            .parent_context(parent_id)
+            .and_then(|c| {
+                c.messages
+                    .iter()
+                    .find(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+            })
+            .map(|m| truncate_preview(&m.content, 80));
+
+        if let Some(preview) = queued_preview {
+            let _ = self.wake_parent(parent_id, format!("Queued operator message: {preview}"));
+        }
     }
 
     fn handle_live_worker_finished(
@@ -1305,31 +4501,158 @@ impl KuraEngine {
         }
 
         if success {
+            let worktree_path = self
+                .state
+                .sessions
+                .iter()
+                .find(|s| &s.id == session_id)
+                .and_then(|s| s.worktree_path.clone());
+            let issue_snapshot = self.state.issue_by_id(issue_id).cloned();
+            let repo_snapshot = self.state.repo_by_id(repo_id).cloned();
+
+            let mut auto_commit_note: Option<(LogLevel, String)> = None;
+            let mut summary: Option<ReviewSummary> = None;
+
+            if let (Some(wt_str), Some(issue), Some(repo)) =
+                (&worktree_path, &issue_snapshot, &repo_snapshot)
+            {
+                let wt = Path::new(wt_str);
+                if wt.exists() {
+                    match ensure_worktree_committed(wt, &issue.key, &issue.title) {
+                        Ok(true) => {
+                            auto_commit_note = Some((
+                                LogLevel::Info,
+                                "Auto-committed uncommitted worktree changes for review".into(),
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            auto_commit_note = Some((
+                                LogLevel::Warn,
+                                format!("Could not auto-commit worktree changes: {e:#}"),
+                            ));
+                        }
+                    }
+                    if let Ok(s) = collect_review_summary(wt, &repo.default_branch) {
+                        summary = Some(s);
+                    }
+                }
+            }
+
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::Completed;
                 sess.progress_pct = 100;
                 sess.updated_at = now;
+                if let Some((lvl, msg)) = auto_commit_note {
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: lvl,
+                        message: msg,
+                    });
+                }
                 sess.logs.push(LogEntry {
                     timestamp: now,
                     level: LogLevel::Success,
-                    message: "Worker session completed cleanly".into(),
+                    message: "Worker session completed cleanly — ready for review".into(),
                 });
             }
             if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 issue.status = IssueStatus::InReview;
+                if summary.is_some() {
+                    issue.review_summary = summary.clone();
+                }
             }
+
+            // Handle automatic push (if PR already exists) or automatic PR creation (if configured)
+            if let (Some(wt_str), Some(issue), Some(repo)) =
+                (worktree_path, issue_snapshot, repo_snapshot)
+            {
+                let wt_path = PathBuf::from(&wt_str);
+                let configured_mode = self.configured_review_mode(repo_id);
+                let (pr_creation, review_tx) = match &self.mode {
+                    EngineMode::Live {
+                        config, review_tx, ..
+                    } => (config.review.pr_creation, Some(review_tx.clone())),
+                    EngineMode::Demo => (PrCreationMode::Manual, None),
+                };
+
+                if let (Some(tx), Some(branch_name)) = (review_tx, issue.branch_name.clone()) {
+                    if issue.pr_url.is_some() && wt_path.exists() {
+                        let iid = issue.id.clone();
+                        let rid = issue.repo_id.clone();
+                        let key = issue.key.clone();
+                        thread::spawn(move || {
+                            let res =
+                                push_branch(&wt_path, &branch_name).map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(ReviewJobResult::BranchPushed {
+                                issue_id: iid,
+                                repo_id: rid,
+                                issue_key: key,
+                                result: res,
+                            });
+                        });
+                    } else if matches!(
+                        pr_creation,
+                        PrCreationMode::AutoDraft | PrCreationMode::Auto
+                    ) && wt_path.exists()
+                        && summary.as_ref().is_some_and(|s| s.commits_ahead > 0)
+                        && resolve_effective_review_mode(
+                            Path::new(&repo.local_path),
+                            configured_mode,
+                        ) == EffectiveReviewMode::GithubPr
+                    {
+                        let draft = pr_creation == PrCreationMode::AutoDraft;
+                        if let Err(e) = self.launch_parent_pr_draft(
+                            &issue,
+                            &repo,
+                            &wt_path,
+                            &branch_name,
+                            draft,
+                        ) {
+                            self.push_event(
+                                Some(issue.repo_id.clone()),
+                                Some(issue.key.clone()),
+                                format!("Failed to start parent PR draft for {}: {e:#}", issue.key),
+                            );
+                        }
+                    }
+                }
+            }
+
             self.push_event(
                 Some(repo_id.clone()),
                 Some(issue_key.clone()),
-                format!("Worker completed {issue_key} -> waking Parent Orchestrator"),
+                format!("Worker completed {issue_key} (In Review) -> waking Parent Orchestrator"),
             );
-            if let Some(pid) = parent_id {
-                let _ = self.wake_parent(
-                    &pid,
-                    format!("Sub-issue {issue_key} completed -> evaluate next steps"),
-                );
+            match parent_id {
+                Some(pid) => {
+                    let _ = self.wake_parent(
+                        &pid,
+                        format!("Sub-issue {issue_key} completed -> evaluate next steps"),
+                    );
+                }
+                // The worker implemented a parent without sub-issues: nothing left to schedule.
+                None => {
+                    if let Some(ctx) = self
+                        .state
+                        .parent_contexts
+                        .iter_mut()
+                        .find(|c| &c.issue_id == issue_id)
+                    {
+                        ctx.state = ParentState::Completed;
+                    }
+                }
             }
         } else {
+            // Pausing kills the process; its failed exit is expected, not a worker failure.
+            if self
+                .state
+                .sessions
+                .iter()
+                .any(|s| &s.id == session_id && s.status == SessionStatus::Paused)
+            {
+                return;
+            }
             let err_msg = error.unwrap_or_else(|| "Worker process exited with error".into());
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::Failed;
@@ -1512,22 +4835,23 @@ impl KuraEngine {
         }
 
         for (sub_id, repo_id, key, parent_id) in completed_subs {
-            let repo_name = self
-                .state
-                .repo_by_id(&repo_id)
-                .map(|r| r.name.clone())
-                .unwrap_or_else(|| "repo".into());
-            let pr_num = 420 + (self.next_seq % 90);
-            self.next_seq += 1;
-
             if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == sub_id) {
-                issue.status = IssueStatus::Done;
-                issue.pr_url = Some(format!("https://github.com/acme/{repo_name}/pull/{pr_num}"));
+                issue.status = IssueStatus::InReview;
+                issue.review_summary = Some(ReviewSummary {
+                    base_branch: "main".into(),
+                    commits_ahead: 1,
+                    files_changed: 2,
+                    insertions: 84,
+                    deletions: 12,
+                    has_uncommitted_changes: false,
+                    commit_subjects: vec![format!("f1c0a21 {}: {}", issue.key, issue.title)],
+                    conflict_files: vec![],
+                });
             }
             self.push_event(
                 Some(repo_id),
                 Some(key.clone()),
-                format!("Worker completed {key} (PR #{pr_num})"),
+                format!("Worker completed {key} -> ready for review"),
             );
 
             if let Some(pid) = parent_id {
@@ -1546,10 +4870,7 @@ impl KuraEngine {
             .issue_by_id(parent_id)
             .map(|i| i.key.clone())
             .unwrap_or_default();
-        let parent_repo = self
-            .state
-            .issue_by_id(parent_id)
-            .map(|i| i.repo_id.clone());
+        let parent_repo = self.state.issue_by_id(parent_id).map(|i| i.repo_id.clone());
 
         let running_subs = self
             .state
@@ -1557,11 +4878,26 @@ impl KuraEngine {
             .iter()
             .filter(|i| {
                 i.parent_id() == Some(parent_id)
-                    && matches!(i.status, IssueStatus::InProgress | IssueStatus::WaitingHuman)
+                    && matches!(
+                        i.status,
+                        IssueStatus::InProgress | IssueStatus::WaitingHuman
+                    )
             })
             .count();
 
-        let next_ready_sub: Option<(IssueId, String, RepoId)> = if running_subs < 2 {
+        let has_sub_issues = self.state.has_sub_issues(parent_id);
+        let next_ready_sub: Option<(IssueId, String, RepoId)> = if !has_sub_issues {
+            // A parent without sub-issues is implemented by its own worker.
+            self.state
+                .issue_by_id(parent_id)
+                .filter(|p| p.status == IssueStatus::InProgress)
+                .filter(|_| {
+                    self.state
+                        .latest_worker_session_for_issue(parent_id)
+                        .is_none()
+                })
+                .map(|i| (i.id.clone(), i.key.clone(), i.repo_id.clone()))
+        } else if running_subs < 2 {
             self.state
                 .issues
                 .iter()
@@ -1606,7 +4942,9 @@ impl KuraEngine {
                     LogEntry {
                         timestamp: now,
                         level: LogLevel::Info,
-                        message: format!("親エージェント ({parent_key}) からディスパッチされました"),
+                        message: format!(
+                            "親エージェント ({parent_key}) からディスパッチされました"
+                        ),
                     },
                     LogEntry {
                         timestamp: now,
@@ -1639,7 +4977,7 @@ impl KuraEngine {
             .enumerate()
             .map(|(idx, sub)| {
                 let mark = match sub.status {
-                    IssueStatus::Done | IssueStatus::InReview => "[x]",
+                    IssueStatus::Done | IssueStatus::InReview | IssueStatus::Archived => "[x]",
                     IssueStatus::InProgress => "[~]",
                     IssueStatus::WaitingHuman => "[!]",
                     _ => "[ ]",
@@ -1648,13 +4986,50 @@ impl KuraEngine {
             })
             .collect();
 
+        let mut replied_to_operator = false;
         if let Some(ctx) = self
             .state
             .parent_contexts
             .iter_mut()
             .find(|c| &c.issue_id == parent_id)
         {
+            let undelivered: Vec<String> = ctx
+                .messages
+                .iter_mut()
+                .filter(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+                .map(|m| {
+                    m.delivered = true;
+                    m.content.clone()
+                })
+                .collect();
+
             ctx.plan = updated_plan;
+            if !undelivered.is_empty() {
+                replied_to_operator = true;
+                let joined = undelivered.join(" / ");
+                let decision_note = format!("[Operator] {}", truncate_preview(&joined, 100));
+                if !ctx.decisions.contains(&decision_note) {
+                    ctx.decisions.push(decision_note);
+                }
+                let reply = if let Some(ref dk) = dispatched_key {
+                    format!(
+                        "メッセージ「{}」を了解しました。引き継ぎメモへ反映し、{dk} を新規ディスパッチしてスリープします ({done}/{total} 完了)。",
+                        truncate_preview(&joined, 60)
+                    )
+                } else if all_done {
+                    format!(
+                        "メッセージ「{}」を確認しました。全 {total} 件の Sub Issue が完了済みです。",
+                        truncate_preview(&joined, 60)
+                    )
+                } else {
+                    format!(
+                        "メッセージ「{}」を了解しました。方針を引き継ぎメモに反映し、稼働中 Sub Issue の進捗 ({done}/{total} 完了) を監視します。",
+                        truncate_preview(&joined, 60)
+                    )
+                };
+                insert_parent_reply(&mut ctx.messages, reply, now);
+            }
+
             if all_done {
                 ctx.state = ParentState::Completed;
                 ctx.summary = format!(
@@ -1674,6 +5049,14 @@ impl KuraEngine {
             }
         }
 
+        if replied_to_operator {
+            self.push_event(
+                parent_repo.clone(),
+                Some(parent_key.clone()),
+                format!("Parent {parent_key} replied to operator message"),
+            );
+        }
+
         if all_done {
             if let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id) {
                 parent.status = IssueStatus::InReview;
@@ -1690,6 +5073,91 @@ impl KuraEngine {
                 format!("Parent {parent_key} returned to sleep (0 tok/s)"),
             );
         }
+    }
+}
+
+const MAX_PARENT_MESSAGES: usize = 50;
+
+fn status_baseline(state: &StateSnapshot) -> HashMap<IssueId, IssueStatus> {
+    state
+        .issues
+        .iter()
+        .map(|i| (i.id.clone(), i.status))
+        .collect()
+}
+
+fn trim_parent_messages(messages: &mut Vec<ParentMessage>) {
+    if messages.len() > MAX_PARENT_MESSAGES {
+        let drop_n = messages.len() - MAX_PARENT_MESSAGES;
+        messages.drain(0..drop_n);
+    }
+}
+
+fn insert_parent_reply(
+    messages: &mut Vec<ParentMessage>,
+    content: String,
+    timestamp: chrono::DateTime<Utc>,
+) {
+    let reply = ParentMessage {
+        sender: ParentMessageSender::Parent,
+        content,
+        timestamp,
+        delivered: true,
+    };
+    if let Some(pos) = messages
+        .iter()
+        .position(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+    {
+        messages.insert(pos, reply);
+    } else {
+        messages.push(reply);
+    }
+    trim_parent_messages(messages);
+}
+
+fn build_conflict_resolution_prompt(
+    issue_key: &str,
+    base_branch: &str,
+    conflict_files: &[String],
+    has_pr: bool,
+) -> String {
+    let files_section = if conflict_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nDetected conflicting file(s):\n- {}",
+            conflict_files.join("\n- ")
+        )
+    };
+
+    let git_instructions = if has_pr {
+        format!(
+            "1. Fetch the latest base branch (`git fetch origin {base_branch}`) and merge it into your current worktree branch (`git merge origin/{base_branch}`). Do NOT rebase or force-push published PR history."
+        )
+    } else {
+        format!(
+            "1. Merge the latest local `{base_branch}` into your current worktree branch (`git merge {base_branch}`)."
+        )
+    };
+
+    format!(
+        "Merging your branch for {issue_key} into `{base_branch}` hit merge conflicts.{files_section}\n\n\
+         Please resolve all conflicts cleanly inside this worktree:\n\
+         {git_instructions}\n\
+         2. Resolve every conflict carefully so both the latest `{base_branch}` changes and your {issue_key} changes are preserved correctly.\n\
+         3. Run the project's build/tests to confirm everything compiles and passes.\n\
+         4. Commit the resolved merge cleanly with no remaining conflict markers or uncommitted files."
+    )
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let one_line = s.replace('\n', " ");
+    let mut chars = one_line.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
     }
 }
 
@@ -1808,6 +5276,7 @@ mod tests {
             claude: Default::default(),
             grok: Default::default(),
             storage: Default::default(),
+            review: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -1815,6 +5284,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "ENG".into(),
                 linear_label: None,
+                review_mode: None,
             }],
         };
 
@@ -1834,6 +5304,7 @@ mod tests {
                     linear_url: "https://linear.app/test/ENG-1".into(),
                     branch_name: None,
                     pr_url: None,
+                    review_summary: None,
                 }],
                 ..Default::default()
             })
@@ -1935,6 +5406,7 @@ mod tests {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
             },
+            review: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -1942,6 +5414,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "ENG".into(),
                 linear_label: None,
+                review_mode: None,
             }],
         };
 
@@ -1963,6 +5436,7 @@ mod tests {
                         linear_url: "https://linear.app/test/ENG-1".into(),
                         branch_name: None,
                         pr_url: None,
+                        review_summary: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -1977,6 +5451,7 @@ mod tests {
                         linear_url: "https://linear.app/test/ENG-2".into(),
                         branch_name: None,
                         pr_url: None,
+                        review_summary: None,
                     },
                 ],
                 ..Default::default()
@@ -2015,7 +5490,12 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(engine.state().pending_attention_for_issue(&sub_id).is_some());
+        assert!(
+            engine
+                .state()
+                .pending_attention_for_issue(&sub_id)
+                .is_some()
+        );
         assert_eq!(
             engine.state().issue_by_id(&sub_id).unwrap().status,
             IssueStatus::WaitingHuman
@@ -2044,7 +5524,12 @@ mod tests {
             })
             .unwrap();
 
-        assert!(engine.state().pending_attention_for_issue(&sub_id).is_none());
+        assert!(
+            engine
+                .state()
+                .pending_attention_for_issue(&sub_id)
+                .is_none()
+        );
         assert_eq!(
             engine.state().issue_by_id(&sub_id).unwrap().status,
             IssueStatus::InProgress
@@ -2054,5 +5539,2443 @@ mod tests {
         assert!(latest.worktree_path.is_some());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn send_parent_message_in_demo_wakes_and_replies() {
+        let mut engine = KuraEngine::with_demo_data();
+        let parent_id = IssueId("issue-core-100".into());
+        let initial_len = engine
+            .state()
+            .parent_context(&parent_id)
+            .unwrap()
+            .messages
+            .len();
+
+        // Rejects empty messages and sub-issues
+        assert!(
+            engine
+                .dispatch(Command::SendParentMessage {
+                    issue_id: parent_id.clone(),
+                    message: "   ".into(),
+                })
+                .is_err()
+        );
+        assert!(
+            engine
+                .dispatch(Command::SendParentMessage {
+                    issue_id: IssueId("issue-core-101".into()),
+                    message: "hello".into(),
+                })
+                .is_err()
+        );
+
+        engine
+            .dispatch(Command::SendParentMessage {
+                issue_id: parent_id.clone(),
+                message: "テストを優先して進めてください".into(),
+            })
+            .unwrap();
+
+        let ctx = engine.state().parent_context(&parent_id).unwrap();
+        assert_eq!(ctx.state, ParentState::Awake);
+        assert_eq!(ctx.messages.len(), initial_len + 1);
+        assert_eq!(
+            ctx.messages.last().unwrap().sender,
+            ParentMessageSender::Operator
+        );
+        assert!(!ctx.messages.last().unwrap().delivered);
+
+        for _ in 0..6 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+
+        let ctx = engine.state().parent_context(&parent_id).unwrap();
+        assert_eq!(ctx.state, ParentState::Sleeping);
+        assert_eq!(ctx.messages.len(), initial_len + 2);
+        assert!(ctx.messages[initial_len].delivered);
+        assert_eq!(
+            ctx.messages.last().unwrap().sender,
+            ParentMessageSender::Parent
+        );
+        assert!(
+            ctx.messages
+                .last()
+                .unwrap()
+                .content
+                .contains("テストを優先して進めてください")
+        );
+    }
+
+    #[test]
+    fn send_parent_message_live_queues_when_awake_and_delivers_in_followup_wake() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct SharedRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+        }
+        impl AgentRunner for SharedRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let cfg = KuraConfig {
+            harness: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: Default::default(),
+            review: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: ".".into(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-1".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![Issue {
+                    id: parent_id.clone(),
+                    key: "ENG-1".into(),
+                    title: "Parent task".into(),
+                    description: "Desc".into(),
+                    repo_id: RepoId("repo-1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/test/ENG-1".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let runner = SharedRunner {
+            launched: Arc::clone(&launched),
+            events: Arc::clone(&events),
+        };
+
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // 1) First message wakes parent immediately
+        engine
+            .dispatch(Command::SendParentMessage {
+                issue_id: parent_id.clone(),
+                message: "最初の指示: REST API を優先".into(),
+            })
+            .unwrap();
+
+        let first_session_id = {
+            let calls = launched.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].prompt.contains("最初の指示: REST API を優先"));
+            calls[0].session_id.clone()
+        };
+
+        // 2) Second message while still Awake is queued without launching a concurrent wake
+        engine
+            .dispatch(Command::SendParentMessage {
+                issue_id: parent_id.clone(),
+                message: "追加の指示: OpenAPI スキーマも更新して".into(),
+            })
+            .unwrap();
+        assert_eq!(launched.lock().unwrap().len(), 1);
+
+        // 3) First run finishes with a reply -> automatically triggers follow-up wake for queued message
+        events.lock().unwrap().push(RunnerEvent::Finished {
+            session_id: first_session_id,
+            success: true,
+            final_text: String::new(),
+            structured_output: Some(serde_json::json!({
+                "summary": "REST API を優先する計画に更新しました",
+                "plan": ["[ ] 1. REST API"],
+                "decisions_to_record": ["REST API を優先"],
+                "dispatch_sub_keys": [],
+                "all_done": false,
+                "reply": "了解しました。REST API を優先して進めます。",
+                "attention_request": null
+            })),
+            error: None,
+        });
+        engine.dispatch(Command::Tick).unwrap();
+
+        let second_session_id = {
+            let calls = launched.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(
+                calls[1]
+                    .prompt
+                    .contains("追加の指示: OpenAPI スキーマも更新して")
+            );
+            assert!(
+                calls[1]
+                    .prompt
+                    .contains("了解しました。REST API を優先して進めます。")
+            );
+            calls[1].session_id.clone()
+        };
+
+        // 4) Second run finishes with reply -> parent returns to Sleeping and messages are in chronological order
+        events.lock().unwrap().push(RunnerEvent::Finished {
+            session_id: second_session_id,
+            success: true,
+            final_text: String::new(),
+            structured_output: Some(serde_json::json!({
+                "summary": "REST API と OpenAPI スキーマ更新を計画に反映",
+                "plan": ["[ ] 1. REST API", "[ ] 2. OpenAPI schema"],
+                "decisions_to_record": ["OpenAPI スキーマも同時更新"],
+                "dispatch_sub_keys": [],
+                "all_done": false,
+                "reply": "承知しました。OpenAPI スキーマ更新も計画に追加しました。",
+                "attention_request": null
+            })),
+            error: None,
+        });
+        engine.dispatch(Command::Tick).unwrap();
+
+        let ctx = engine.state().parent_context(&parent_id).unwrap();
+        assert_eq!(ctx.state, ParentState::Sleeping);
+        assert_eq!(ctx.messages.len(), 4);
+        assert_eq!(ctx.messages[0].sender, ParentMessageSender::Operator);
+        assert_eq!(ctx.messages[1].sender, ParentMessageSender::Parent);
+        assert_eq!(
+            ctx.messages[1].content,
+            "了解しました。REST API を優先して進めます。"
+        );
+        assert_eq!(ctx.messages[2].sender, ParentMessageSender::Operator);
+        assert_eq!(ctx.messages[3].sender, ParentMessageSender::Parent);
+        assert_eq!(
+            ctx.messages[3].content,
+            "承知しました。OpenAPI スキーマ更新も計画に追加しました。"
+        );
+    }
+
+    #[test]
+    fn shutdown_and_resume_worker_uses_claude_resume_and_handles_missing_external_id() {
+        use std::fs;
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct RecordingRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+        }
+        impl AgentRunner for RecordingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-resume-worker-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "init\n").unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+            &["add", "README.md"][..],
+            &["commit", "-m", "Initial commit"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let cfg = KuraConfig {
+            harness: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            review: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let parent_id = IssueId("lin-parent-1".into());
+        let sub1_id = IssueId("lin-sub-1".into());
+        let sub2_id = IssueId("lin-sub-2".into());
+        let s1_id = SessionId("worker-1".into());
+        let s2_id = SessionId("worker-2".into());
+        let now = Utc::now();
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "Parent".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                    Issue {
+                        id: sub1_id.clone(),
+                        key: "ENG-2".into(),
+                        title: "Sub with ext id".into(),
+                        description: "Sub1".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                    Issue {
+                        id: sub2_id.clone(),
+                        key: "ENG-3".into(),
+                        title: "Sub without ext id".into(),
+                        description: "Sub2".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-3".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                ],
+                sessions: vec![
+                    AgentSession {
+                        id: s1_id.clone(),
+                        issue_id: sub1_id.clone(),
+                        repo_id: RepoId("repo-1".into()),
+                        role: SessionRole::SubWorker,
+                        status: SessionStatus::Running,
+                        backend: AgentBackend::ClaudeCode,
+                        model: "opus".into(),
+                        external_session_id: Some("claude-ext-123".into()),
+                        worktree_path: None,
+                        progress_pct: 40,
+                        tokens_used: 1000,
+                        started_at: now,
+                        updated_at: now,
+                        logs: vec![],
+                    },
+                    AgentSession {
+                        id: s2_id.clone(),
+                        issue_id: sub2_id.clone(),
+                        repo_id: RepoId("repo-1".into()),
+                        role: SessionRole::SubWorker,
+                        status: SessionStatus::Running,
+                        backend: AgentBackend::ClaudeCode,
+                        model: "opus".into(),
+                        external_session_id: None,
+                        worktree_path: None,
+                        progress_pct: 5,
+                        tokens_used: 0,
+                        started_at: now,
+                        updated_at: now,
+                        logs: vec![],
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let runner = RecordingRunner {
+            launched: Arc::clone(&launched),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // On startup, previously Running sessions are safely marked Paused
+        assert_eq!(
+            engine
+                .state()
+                .sessions
+                .iter()
+                .find(|s| s.id == s1_id)
+                .unwrap()
+                .status,
+            SessionStatus::Paused
+        );
+        assert_eq!(
+            engine
+                .state()
+                .sessions
+                .iter()
+                .find(|s| s.id == s2_id)
+                .unwrap()
+                .status,
+            SessionStatus::Paused
+        );
+
+        // Resuming s1 uses --resume with its external_session_id
+        engine
+            .dispatch(Command::TogglePauseSession {
+                session_id: s1_id.clone(),
+            })
+            .unwrap();
+        // Resuming s2 (no external_session_id yet) restarts cleanly in the same worktree & session ID
+        engine
+            .dispatch(Command::TogglePauseSession {
+                session_id: s2_id.clone(),
+            })
+            .unwrap();
+
+        let specs = launched.lock().unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].session_id, s1_id);
+        assert_eq!(
+            specs[0].resume_session_id.as_deref(),
+            Some("claude-ext-123")
+        );
+        assert!(
+            specs[0]
+                .prompt
+                .contains("Session resumed after pause/restart")
+        );
+        assert_eq!(specs[1].session_id, s2_id);
+        assert_eq!(specs[1].resume_session_id, None);
+        assert!(specs[1].prompt.contains("ENG-3"));
+
+        // No duplicate sessions created
+        assert_eq!(engine.state().sessions.len(), 2);
+        assert!(
+            engine
+                .state()
+                .sessions
+                .iter()
+                .all(|s| s.status == SessionStatus::Running)
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_review_lifecycle_auto_commits_diffs_requests_changes_and_approves_locally() {
+        use std::fs;
+        use std::process::Command as ProcessCommand;
+        use std::sync::Mutex;
+
+        struct ScriptedWorkerRunner {
+            launched: Mutex<Vec<AgentLaunchSpec>>,
+            events: Mutex<Vec<RunnerEvent>>,
+            worker_runs: Mutex<usize>,
+        }
+        impl AgentRunner for ScriptedWorkerRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                if spec.one_shot {
+                    let runs = *self.worker_runs.lock().unwrap();
+                    let dispatch = if runs == 0 {
+                        vec!["ENG-2".to_string()]
+                    } else {
+                        vec![]
+                    };
+                    self.events.lock().unwrap().push(RunnerEvent::Finished {
+                        session_id: spec.session_id.clone(),
+                        success: true,
+                        final_text: String::new(),
+                        structured_output: Some(serde_json::json!({
+                            "summary": "Orchestrated ENG-2",
+                            "plan": ["[ ] 1. ENG-2"],
+                            "decisions_to_record": [],
+                            "dispatch_sub_keys": dispatch,
+                            "all_done": runs > 0,
+                            "attention_request": null
+                        })),
+                        error: None,
+                    });
+                } else {
+                    let mut count = self.worker_runs.lock().unwrap();
+                    *count += 1;
+                    let run_no = *count;
+                    // Simulate worker editing a file inside the worktree without committing
+                    let wt = Path::new(&spec.working_dir);
+                    if run_no == 1 {
+                        fs::write(
+                            wt.join("hello.rs"),
+                            "pub fn hi() -> &'static str { \"hi\" }\n",
+                        )
+                        .unwrap();
+                    } else {
+                        fs::write(
+                            wt.join("hello.rs"),
+                            "pub fn hi() -> &'static str { \"hello world\" }\n",
+                        )
+                        .unwrap();
+                    }
+                    self.events.lock().unwrap().push(RunnerEvent::SessionBound {
+                        session_id: spec.session_id.clone(),
+                        external_session_id: "claude-ext-1".into(),
+                    });
+                    self.events.lock().unwrap().push(RunnerEvent::Finished {
+                        session_id: spec.session_id.clone(),
+                        success: true,
+                        final_text: "Implemented".into(),
+                        structured_output: None,
+                        error: None,
+                    });
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-engine-review-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        fs::write(repo.join("README.md"), "init\n").unwrap();
+        for args in [&["add", "README.md"][..], &["commit", "-m", "Init"][..]] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let cfg = KuraConfig {
+            harness: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            review: crate::config::ReviewConfig::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-1".into());
+        let sub_id = IssueId("lin-sub-2".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "Parent".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                    Issue {
+                        id: sub_id.clone(),
+                        key: "ENG-2".into(),
+                        title: "Add hello helper".into(),
+                        description: "Add hi()".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let runner = ScriptedWorkerRunner {
+            launched: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
+            worker_runs: Mutex::new(0),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // 1) Start parent -> dispatches ENG-2 -> worker runs & completes cleanly
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        let sub = engine.state().issue_by_id(&sub_id).unwrap();
+        assert_eq!(sub.status, IssueStatus::InReview);
+        let summary = sub
+            .review_summary
+            .as_ref()
+            .expect("review summary populated");
+        assert_eq!(summary.commits_ahead, 1);
+        assert_eq!(summary.files_changed, 1);
+
+        let diff = engine.get_issue_diff(&sub_id).unwrap();
+        assert!(diff.unified_diff.contains("\"hi\""));
+        assert!(!diff.github_pr_available);
+
+        // 2) Creating PR on a repo without GitHub remote returns an actionable error
+        let pr_err = engine
+            .dispatch(Command::CreatePullRequest {
+                issue_id: sub_id.clone(),
+                draft: true,
+            })
+            .unwrap_err();
+        assert!(format!("{pr_err:#}").contains("no GitHub remote"));
+
+        // 3) Request changes -> resumes worker via --resume -> finishes with updated file
+        engine
+            .dispatch(Command::RequestChanges {
+                issue_id: sub_id.clone(),
+                feedback: "Return 'hello world' instead of 'hi'".into(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        let diff2 = engine.get_issue_diff(&sub_id).unwrap();
+        assert!(diff2.unified_diff.contains("\"hello world\""));
+        assert_eq!(diff2.commits.len(), 2);
+
+        // 4) Approve locally -> merges into main, cleans up worktree, marks sub & parent Done
+        let wt_before = diff2.worktree_path.clone().unwrap();
+        engine
+            .dispatch(Command::ApproveIssue {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine.state().issue_by_id(&sub_id).unwrap().status,
+            IssueStatus::Done
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&parent_id).unwrap().status,
+            IssueStatus::Done
+        );
+        assert!(repo.join("hello.rs").exists());
+        assert!(
+            fs::read_to_string(repo.join("hello.rs"))
+                .unwrap()
+                .contains("hello world")
+        );
+        assert!(!Path::new(&wt_before).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_conflicts_resumes_worker_and_unblocks_local_approve() {
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        type RecordedLaunch = (SessionRole, Option<String>, String);
+
+        struct ConflictResolvingRunner {
+            prompts: Arc<Mutex<Vec<RecordedLaunch>>>,
+            events: Mutex<Vec<RunnerEvent>>,
+            worker_runs: Mutex<usize>,
+        }
+
+        impl AgentRunner for ConflictResolvingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.prompts.lock().unwrap().push((
+                    spec.role,
+                    spec.resume_session_id.clone(),
+                    spec.prompt.clone(),
+                ));
+                let mut evs = self.events.lock().unwrap();
+                match spec.role {
+                    SessionRole::ParentOrchestrator => {
+                        let runs = *self.worker_runs.lock().unwrap();
+                        let dispatch = if runs == 0 {
+                            vec!["ENG-2".to_string()]
+                        } else {
+                            vec![]
+                        };
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: String::new(),
+                            structured_output: Some(serde_json::json!({
+                                "summary": "Dispatch ENG-2",
+                                "plan": ["Implement ENG-2"],
+                                "decisions_to_record": [],
+                                "dispatch_sub_keys": dispatch,
+                                "all_done": false,
+                                "attention_request": null
+                            })),
+                            error: None,
+                        });
+                    }
+                    SessionRole::SubWorker => {
+                        let mut runs = self.worker_runs.lock().unwrap();
+                        *runs += 1;
+                        let wt = Path::new(&spec.working_dir);
+                        if *runs == 1 {
+                            fs::write(wt.join("shared.txt"), "worker line\n").unwrap();
+                            for args in [
+                                &["add", "shared.txt"][..],
+                                &["commit", "-m", "ENG-2: worker edit"][..],
+                            ] {
+                                let out = ProcessCommand::new("git")
+                                    .current_dir(wt)
+                                    .args(args)
+                                    .output()
+                                    .unwrap();
+                                assert!(out.status.success());
+                            }
+                        } else {
+                            // Worker resolves merge conflict with main and commits cleanly
+                            let _ = ProcessCommand::new("git")
+                                .current_dir(wt)
+                                .args(["merge", "main"])
+                                .output()
+                                .unwrap();
+                            fs::write(wt.join("shared.txt"), "main line\nworker line\n").unwrap();
+                            for args in [
+                                &["add", "shared.txt"][..],
+                                &["commit", "-m", "Merge main and resolve shared.txt"][..],
+                            ] {
+                                let out = ProcessCommand::new("git")
+                                    .current_dir(wt)
+                                    .args(args)
+                                    .output()
+                                    .unwrap();
+                                assert!(out.status.success());
+                            }
+                        }
+                        evs.push(RunnerEvent::SessionBound {
+                            session_id: spec.session_id.clone(),
+                            external_session_id: "ext-worker-cf".into(),
+                        });
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: "done".into(),
+                            structured_output: None,
+                            error: None,
+                        });
+                    }
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-engine-conflict-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        fs::write(repo.join("shared.txt"), "initial\n").unwrap();
+        for args in [&["add", "shared.txt"][..], &["commit", "-m", "Init"][..]] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let cfg = KuraConfig {
+            harness: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            review: crate::config::ReviewConfig::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-cf".into());
+        let sub_id = IssueId("lin-sub-cf".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "Parent".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                    Issue {
+                        id: sub_id.clone(),
+                        key: "ENG-2".into(),
+                        title: "Edit shared.txt".into(),
+                        description: "Update shared.txt".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let runner = ConflictResolvingRunner {
+            prompts: prompts.clone(),
+            events: Mutex::new(Vec::new()),
+            worker_runs: Mutex::new(0),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // 1) Start parent -> worker edits shared.txt -> InReview
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        assert_eq!(
+            engine.state().issue_by_id(&sub_id).unwrap().status,
+            IssueStatus::InReview
+        );
+
+        // 2) Conflicting commit lands on main
+        fs::write(repo.join("shared.txt"), "main line\n").unwrap();
+        for args in [
+            &["add", "shared.txt"][..],
+            &["commit", "-m", "Main edit to shared.txt"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        // 3) Approve fails with clear conflict message and records conflict_files on issue
+        let err = engine
+            .dispatch(Command::ApproveIssue {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Merge conflict in shared.txt"));
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&sub_id)
+                .unwrap()
+                .review_summary
+                .as_ref()
+                .unwrap()
+                .conflict_files,
+            vec!["shared.txt".to_string()]
+        );
+        let diff_before = engine.get_issue_diff(&sub_id).unwrap();
+        assert_eq!(diff_before.conflict_files, vec!["shared.txt".to_string()]);
+
+        // 4) Request conflict resolution -> worker resumes with conflict prompt & resolves
+        engine
+            .dispatch(Command::ResolveConflicts {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        let recorded = prompts.lock().unwrap();
+        let (_, resume_id, conflict_prompt) = recorded
+            .iter()
+            .rev()
+            .find(|(role, _, _)| *role == SessionRole::SubWorker)
+            .expect("worker launch recorded");
+        assert_eq!(resume_id.as_deref(), Some("ext-worker-cf"));
+        assert!(conflict_prompt.contains("shared.txt"));
+        assert!(conflict_prompt.contains("git merge main"));
+        drop(recorded);
+
+        let diff_after = engine.get_issue_diff(&sub_id).unwrap();
+        assert!(diff_after.conflict_files.is_empty());
+
+        // 5) Approve now succeeds cleanly and merges resolved content into main
+        engine
+            .dispatch(Command::ApproveIssue {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            engine.state().issue_by_id(&sub_id).unwrap().status,
+            IssueStatus::Done
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("shared.txt")).unwrap(),
+            "main line\nworker line\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    mod childless_parent {
+        use super::*;
+        use std::fs;
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct SharedRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+            parent_output: Arc<Mutex<serde_json::Value>>,
+        }
+        impl AgentRunner for SharedRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                if spec.one_shot {
+                    self.events.lock().unwrap().push(RunnerEvent::Finished {
+                        session_id: spec.session_id.clone(),
+                        success: true,
+                        final_text: String::new(),
+                        structured_output: Some(self.parent_output.lock().unwrap().clone()),
+                        error: None,
+                    });
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        fn decision(dispatch: &[&str], all_done: bool) -> serde_json::Value {
+            serde_json::json!({
+                "summary": "s",
+                "plan": [],
+                "decisions_to_record": ["Implement directly"],
+                "dispatch_sub_keys": dispatch,
+                "all_done": all_done,
+                "attention_request": null
+            })
+        }
+
+        fn setup(
+            output: serde_json::Value,
+        ) -> (KuraEngine, SharedRunner, IssueId, std::path::PathBuf) {
+            let base = std::env::temp_dir().join(format!(
+                "kura-engine-childless-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let repo = base.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            fs::write(repo.join("README.md"), "hello\n").unwrap();
+            for args in [
+                &["init"][..],
+                &["config", "user.email", "test@kura.dev"][..],
+                &["config", "user.name", "Kura Test"][..],
+                &["add", "README.md"][..],
+                &["commit", "-m", "Initial commit"][..],
+            ] {
+                let out = ProcessCommand::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+            }
+
+            let cfg = KuraConfig {
+                harness: Default::default(),
+                grok: Default::default(),
+                linear: crate::config::LinearConfig {
+                    api_key: None,
+                    api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                    label: None,
+                    sync_interval_secs: 0,
+                },
+                claude: Default::default(),
+                review: Default::default(),
+                storage: crate::config::StorageConfig {
+                    worktree_root: base.join("worktrees").to_string_lossy().to_string(),
+                    ..Default::default()
+                },
+                repos: vec![crate::config::RepoConfig {
+                    id: "repo-1".into(),
+                    name: "demo-repo".into(),
+                    path: repo.to_string_lossy().to_string(),
+                    default_branch: "HEAD".into(),
+                    linear_team: "ENG".into(),
+                    linear_label: None,
+                    review_mode: None,
+                }],
+            };
+            let mut store = SqliteStore::open_in_memory().unwrap();
+            let parent_id = IssueId("lin-parent-1".into());
+            store
+                .save(&StateSnapshot {
+                    repos: cfg.repositories(),
+                    issues: vec![Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "Small task".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+            let runner = SharedRunner::default();
+            *runner.parent_output.lock().unwrap() = output;
+            let engine =
+                KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner.clone()))
+                    .unwrap();
+            (engine, runner, parent_id, base)
+        }
+
+        #[test]
+        fn parent_without_sub_issues_dispatches_worker_on_itself_and_completes() {
+            let (mut engine, runner, parent_id, base) = setup(decision(&["ENG-1"], false));
+
+            engine
+                .dispatch(Command::StartParentIssue {
+                    issue_id: parent_id.clone(),
+                })
+                .unwrap();
+            engine.dispatch(Command::Tick).unwrap();
+
+            let parent_prompt = runner.launched.lock().unwrap()[0].prompt.clone();
+            assert!(parent_prompt.contains("no sub-issues"));
+            let worker = runner
+                .launched
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.role == SessionRole::SubWorker)
+                .cloned()
+                .expect("worker launched on parent issue");
+            assert_eq!(worker.issue_id, parent_id);
+            assert!(worker.prompt.contains("Implement directly"));
+
+            runner.events.lock().unwrap().push(RunnerEvent::Finished {
+                session_id: worker.session_id.clone(),
+                success: true,
+                final_text: "done".into(),
+                structured_output: None,
+                error: None,
+            });
+            engine.dispatch(Command::Tick).unwrap();
+
+            assert_eq!(
+                engine.state().issue_by_id(&parent_id).unwrap().status,
+                IssueStatus::InReview
+            );
+            assert_eq!(
+                engine.state().parent_context(&parent_id).unwrap().state,
+                ParentState::Completed
+            );
+            assert_eq!(runner.launched.lock().unwrap().len(), 2);
+
+            engine
+                .dispatch(Command::ApproveIssue {
+                    issue_id: parent_id.clone(),
+                })
+                .unwrap();
+            assert_eq!(
+                engine.state().issue_by_id(&parent_id).unwrap().status,
+                IssueStatus::Done
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn all_done_is_ignored_before_childless_parent_is_implemented() {
+            let (mut engine, _runner, parent_id, base) = setup(decision(&[], true));
+
+            engine
+                .dispatch(Command::StartParentIssue {
+                    issue_id: parent_id.clone(),
+                })
+                .unwrap();
+            engine.dispatch(Command::Tick).unwrap();
+
+            assert_eq!(
+                engine.state().issue_by_id(&parent_id).unwrap().status,
+                IssueStatus::InProgress
+            );
+            assert_eq!(
+                engine.state().parent_context(&parent_id).unwrap().state,
+                ParentState::Sleeping
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn parent_agent_drafts_pr_with_repo_conventions_in_english() {
+        use std::fs;
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct CaptureRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+        }
+        impl AgentRunner for CaptureRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                self.events.lock().unwrap().push(RunnerEvent::Finished {
+                    session_id: spec.session_id.clone(),
+                    success: true,
+                    final_text: String::new(),
+                    structured_output: Some(serde_json::json!({
+                        "title": "feat(auth): add token refresh helper",
+                        "body": "## Summary\n- Add `refresh_token()` helper\n\n## Test Plan\n- `cargo test`"
+                    })),
+                    error: None,
+                });
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-parent-pr-draft-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(repo.join(".github")).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        fs::write(
+            repo.join(".github/pull_request_template.md"),
+            "## Summary\n\n## Test Plan\n",
+        )
+        .unwrap();
+        fs::write(repo.join("CLAUDE.md"), "Follow Conventional Commits.\n").unwrap();
+        for args in [
+            &["add", "-A"][..],
+            &["commit", "-m", "chore: initial repo setup"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let (wt, branch) = ensure_worktree(&repo, "main", &wt_root, "demo-repo", "ENG-2").unwrap();
+        fs::write(
+            wt.join("auth.rs"),
+            "pub fn refresh_token() -> bool { true }\n",
+        )
+        .unwrap();
+        ensure_worktree_committed(&wt, "ENG-2", "トークン更新ヘルパーを追加").unwrap();
+
+        let cfg = KuraConfig {
+            harness: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            review: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let parent_id = IssueId("lin-parent-1".into());
+        let sub_id = IssueId("lin-sub-2".into());
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "認証改善".into(),
+                        description: "親タスク".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                    Issue {
+                        id: sub_id.clone(),
+                        key: "ENG-2".into(),
+                        title: "トークン更新ヘルパーを追加".into(),
+                        description: "auth.rs に refresh_token を追加する".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InReview,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: Some(branch.clone()),
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                ],
+                parent_contexts: vec![ParentContext {
+                    issue_id: parent_id.clone(),
+                    state: ParentState::Sleeping,
+                    summary: "Auth overhaul in progress".into(),
+                    plan: vec![],
+                    decisions: vec!["Use stateless JWT refresh".into()],
+                    messages: vec![],
+                    wake_count: 1,
+                    total_tokens: 0,
+                    last_woke_reason: None,
+                    last_woke_at: None,
+                    awake_ticks_remaining: 0,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let runner = CaptureRunner {
+            launched: Arc::clone(&launched),
+            events: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        let issue_snap = engine.state().issue_by_id(&sub_id).unwrap().clone();
+        let repo_snap = engine
+            .state()
+            .repo_by_id(&RepoId("repo-1".into()))
+            .unwrap()
+            .clone();
+
+        engine
+            .launch_parent_pr_draft(&issue_snap, &repo_snap, &wt, &branch, true)
+            .unwrap();
+
+        // Rejects duplicate concurrent PR draft for the same issue
+        assert!(
+            engine
+                .launch_parent_pr_draft(&issue_snap, &repo_snap, &wt, &branch, true)
+                .is_err()
+        );
+
+        let specs = launched.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].role, SessionRole::ParentOrchestrator);
+        assert!(specs[0].one_shot);
+        assert_eq!(specs[0].json_schema.as_deref(), Some(PR_DRAFT_SCHEMA));
+        assert!(specs[0].prompt.contains("## Test Plan"));
+        assert!(specs[0].prompt.contains("Follow Conventional Commits."));
+        assert!(specs[0].prompt.contains("Use stateless JWT refresh"));
+        assert!(specs[0].prompt.contains("pub fn refresh_token()"));
+        assert!(specs[0].prompt.contains("English by default"));
+        drop(specs);
+
+        // Drain parent-pr Finished event -> parses PR draft and logs drafted title
+        engine.dispatch(Command::Tick).unwrap();
+        let pr_sess = engine
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.id.0.starts_with("parent-pr-"))
+            .expect("parent-pr session recorded");
+        assert_eq!(pr_sess.status, SessionStatus::Completed);
+        assert!(
+            pr_sess
+                .logs
+                .iter()
+                .any(|l| l.message.contains("feat(auth): add token refresh helper"))
+        );
+        // Does not disturb parent orchestration state
+        assert_eq!(
+            engine.state().parent_context(&parent_id).unwrap().state,
+            ParentState::Sleeping
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pausing_running_worker_ignores_exit_of_killed_process() {
+        use std::sync::{Arc, Mutex};
+
+        // Mirrors `ClaudeCodeRunner`: killing the child makes its reader thread
+        // report a failed exit.
+        struct KillingRunner {
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+        }
+        impl AgentRunner for KillingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, session_id: &SessionId) -> Result<()> {
+                self.events.lock().unwrap().push(RunnerEvent::Finished {
+                    session_id: session_id.clone(),
+                    success: false,
+                    final_text: String::new(),
+                    structured_output: None,
+                    error: Some("Claude Code process exited with non-zero status".into()),
+                });
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let cfg = KuraConfig {
+            harness: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: Default::default(),
+            review: Default::default(),
+            repos: vec![],
+        };
+        let runner = KillingRunner {
+            events: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut engine = KuraEngine::live_with_backends(
+            cfg,
+            Box::new(SqliteStore::open_in_memory().unwrap()),
+            Box::new(runner),
+        )
+        .unwrap();
+
+        let now = Utc::now();
+        let sub_id = IssueId("lin-sub-1".into());
+        let sid = SessionId("worker-1".into());
+        engine.state.issues.push(Issue {
+            id: sub_id.clone(),
+            key: "ENG-2".into(),
+            title: "Sub".into(),
+            description: "Sub".into(),
+            repo_id: RepoId("repo-1".into()),
+            kind: IssueKind::Sub {
+                parent_id: IssueId("lin-parent-1".into()),
+            },
+            status: IssueStatus::InProgress,
+            linear_url: "https://linear.app/test/ENG-2".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+        });
+        engine.state.sessions.push(AgentSession {
+            id: sid.clone(),
+            issue_id: sub_id.clone(),
+            repo_id: RepoId("repo-1".into()),
+            role: SessionRole::SubWorker,
+            status: SessionStatus::Running,
+            backend: AgentBackend::ClaudeCode,
+            model: "opus".into(),
+            external_session_id: Some("claude-ext-123".into()),
+            worktree_path: None,
+            progress_pct: 40,
+            tokens_used: 0,
+            started_at: now,
+            updated_at: now,
+            logs: vec![],
+        });
+
+        engine
+            .dispatch(Command::TogglePauseSession {
+                session_id: sid.clone(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        let sess = engine
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .unwrap();
+        assert_eq!(sess.status, SessionStatus::Paused);
+        assert!(engine.state().pending_attentions(None).is_empty());
+        assert_eq!(
+            engine.state().issue_by_id(&sub_id).unwrap().status,
+            IssueStatus::InProgress
+        );
+    }
+
+    #[test]
+    fn config_hot_reload_updates_repos_and_recovers_from_invalid_toml() {
+        struct NoopRunner;
+        impl AgentRunner for NoopRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-config-reload-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("config.toml");
+
+        let initial_toml = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+label = "kura"
+sync_interval_secs = 0
+
+[[repos]]
+id = "repo-1"
+name = "repo-one"
+path = "."
+default_branch = "main"
+linear_team = "ENG"
+"#;
+        fs::write(&cfg_path, initial_toml).unwrap();
+        let initial_cfg = KuraConfig::load(&cfg_path).unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut engine = KuraEngine::live_with_backends_and_config_path(
+            initial_cfg,
+            Some((cfg_path.clone(), initial_toml.to_string())),
+            Box::new(store),
+            Box::new(NoopRunner),
+        )
+        .unwrap();
+
+        assert_eq!(engine.state().repos.len(), 1);
+        assert_eq!(engine.config_path(), Some(cfg_path.as_path()));
+
+        // Edit config.toml to add a second repo and drop label filter
+        let updated_toml = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[[repos]]
+id = "repo-1"
+name = "repo-one"
+path = "."
+default_branch = "main"
+linear_team = "ENG"
+
+[[repos]]
+id = "repo-2"
+name = "repo-two"
+path = "."
+default_branch = "main"
+linear_team = "OPS"
+"#;
+        fs::write(&cfg_path, updated_toml).unwrap();
+
+        for _ in 0..4 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+
+        assert_eq!(engine.state().repos.len(), 2);
+        assert_eq!(engine.state().repos[1].linear_team, "OPS");
+        assert!(
+            engine
+                .state()
+                .events
+                .iter()
+                .any(|e| e.message.contains("Reloaded") && e.message.contains("syncing Linear"))
+        );
+
+        // Temporarily broken TOML preserves previous config and logs error only once
+        fs::write(&cfg_path, "this is not valid toml = [").unwrap();
+        for _ in 0..8 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+        assert_eq!(engine.state().repos.len(), 2);
+        let err_count = engine
+            .state()
+            .events
+            .iter()
+            .filter(|e| e.message.contains("Failed to reload"))
+            .count();
+        assert_eq!(err_count, 1);
+
+        // Fixing TOML resumes hot-reload cleanly
+        let third_toml = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[[repos]]
+id = "repo-3"
+name = "repo-three"
+path = "."
+default_branch = "main"
+linear_team = "CORE"
+"#;
+        fs::write(&cfg_path, third_toml).unwrap();
+        for _ in 0..4 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+        assert_eq!(engine.state().repos.len(), 1);
+        assert_eq!(engine.state().repos[0].id, RepoId("repo-3".into()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn linear_push_test_engine() -> (KuraEngine, mpsc::Receiver<StatusPushJob>) {
+        struct NoopRunner;
+        impl AgentRunner for NoopRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[[repos]]
+id = "repo-1"
+name = "repo-one"
+path = "."
+default_branch = "main"
+linear_team = "ENG"
+"#,
+        )
+        .unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(NoopRunner)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        if let EngineMode::Live { linear, .. } = &mut engine.mode {
+            *linear = Some(LinearClient::new("test-key".into()).unwrap());
+        }
+        engine.linear_status.pusher.as_mut().unwrap().jobs = tx;
+        (engine, rx)
+    }
+
+    fn linear_test_issue(id: &str, status: IssueStatus) -> Issue {
+        Issue {
+            id: IssueId(id.into()),
+            key: id.to_uppercase(),
+            title: id.into(),
+            description: String::new(),
+            repo_id: RepoId("repo-1".into()),
+            kind: IssueKind::Parent,
+            status,
+            linear_url: String::new(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+        }
+    }
+
+    #[test]
+    fn kura_status_transitions_are_pushed_to_linear_in_order() {
+        let (mut engine, rx) = linear_push_test_engine();
+        let id = IssueId("eng-1".into());
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Ready));
+        engine.dispatch(Command::Tick).unwrap();
+        assert!(rx.try_recv().is_err(), "baseline must not push");
+
+        for status in [
+            IssueStatus::InProgress,
+            IssueStatus::WaitingHuman,
+            IssueStatus::InReview,
+            IssueStatus::Done,
+        ] {
+            engine
+                .state
+                .issues
+                .iter_mut()
+                .find(|i| i.id == id)
+                .unwrap()
+                .status = status;
+            engine.dispatch(Command::Tick).unwrap();
+        }
+
+        let pushed: Vec<IssueStatus> = rx.try_iter().map(|j| j.desired).collect();
+        assert_eq!(
+            pushed,
+            vec![
+                IssueStatus::InProgress,
+                IssueStatus::InReview,
+                IssueStatus::Done
+            ]
+        );
+    }
+
+    #[test]
+    fn linear_sync_changes_are_not_pushed_back() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Ready));
+        engine.dispatch(Command::Tick).unwrap();
+
+        let sync_tx = match &engine.mode {
+            EngineMode::Live { sync_tx, .. } => sync_tx.clone(),
+            _ => unreachable!(),
+        };
+        sync_tx
+            .send(Ok(vec![
+                linear_test_issue("eng-1", IssueStatus::Done),
+                linear_test_issue("eng-2", IssueStatus::InProgress),
+            ]))
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&IssueId("eng-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::Done
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "sync-originated changes must not push"
+        );
+    }
+
+    #[test]
+    fn kura_changes_made_during_sync_merge_are_still_pushed() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Ready));
+        engine.dispatch(Command::Tick).unwrap();
+
+        // 同期の取り込み中に kura 側が開始した（自動開始など）場合を模す
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-2", IssueStatus::InProgress));
+        engine.state.issues[0].status = IssueStatus::InProgress;
+        engine.absorb_linear_synced_statuses(&[
+            (IssueId("eng-1".into()), IssueStatus::Ready),
+            (IssueId("eng-2".into()), IssueStatus::Ready),
+        ]);
+        engine.dispatch(Command::Tick).unwrap();
+
+        let mut pushed: Vec<String> = rx.try_iter().map(|j| j.issue_id).collect();
+        pushed.sort();
+        assert_eq!(pushed, vec!["eng-1".to_string(), "eng-2".to_string()]);
+    }
+
+    #[test]
+    fn parent_launch_spec_enables_mcp_and_readonly_codebase_tools() {
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+        }
+        impl AgentRunner for CaptureRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-parent-mcp-spec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+
+        let cfg = KuraConfig {
+            harness: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: crate::config::ClaudeConfig::default(),
+            storage: crate::config::StorageConfig {
+                db_path: ":memory:".into(),
+                worktree_root: base.join("wt").to_string_lossy().to_string(),
+                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
+                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
+            },
+            review: crate::config::ReviewConfig::default(),
+            repos: vec![
+                crate::config::RepoConfig {
+                    id: "a".into(),
+                    name: "repo-a".into(),
+                    path: repo_a.to_string_lossy().to_string(),
+                    default_branch: "main".into(),
+                    linear_team: "ENG".into(),
+                    linear_label: Some("repo:a".into()),
+                    review_mode: None,
+                },
+                crate::config::RepoConfig {
+                    id: "b".into(),
+                    name: "repo-b".into(),
+                    path: repo_b.to_string_lossy().to_string(),
+                    default_branch: "main".into(),
+                    linear_team: "ENG".into(),
+                    linear_label: Some("repo:b".into()),
+                    review_mode: None,
+                },
+            ],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let initial = StateSnapshot {
+            repos: cfg.repositories(),
+            issues: vec![Issue {
+                id: IssueId("p-mcp".into()),
+                key: "ENG-50".into(),
+                title: "Parent MCP test".into(),
+                description: "Desc".into(),
+                repo_id: RepoId("a".into()),
+                kind: IssueKind::Parent,
+                status: IssueStatus::Ready,
+                linear_url: "https://linear.app/x/ENG-50".into(),
+                branch_name: None,
+                pr_url: None,
+                review_summary: None,
+            }],
+            ..Default::default()
+        };
+        store.save(&initial).unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = KuraEngine::live_with_backends(
+            cfg,
+            Box::new(store),
+            Box::new(CaptureRunner {
+                launched: Arc::clone(&launched),
+            }),
+        )
+        .unwrap();
+
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: IssueId("p-mcp".into()),
+            })
+            .unwrap();
+
+        let specs = launched.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        let spec = &specs[0];
+        assert!(spec.one_shot);
+        assert_eq!(spec.builtin_tools.as_deref(), Some("Read,Grep,Glob"));
+        assert_eq!(spec.permission_prompts.as_deref(), Some("none"));
+        assert!(spec.allowed_tools.iter().any(|t| t == "mcp__kura__*"));
+        assert!(spec.allowed_tools.iter().any(|t| t == "Read"));
+        assert!(
+            spec.add_dirs
+                .iter()
+                .any(|d| d == &repo_b.to_string_lossy().to_string())
+        );
+
+        let mcp_json: serde_json::Value =
+            serde_json::from_str(spec.mcp_config_json.as_deref().unwrap()).unwrap();
+        let args = mcp_json["mcpServers"]["kura"]["args"].as_array().unwrap();
+        assert_eq!(args[0], "mcp");
+        assert_eq!(args[1], "--parent-issue");
+        assert_eq!(args[2], "p-mcp");
+        assert_eq!(args[3], "--socket");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_enforces_scope_and_messages_wakes_child_workers() {
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        struct TrackingRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            stopped: Arc<Mutex<Vec<SessionId>>>,
+        }
+        impl AgentRunner for TrackingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, session_id: &SessionId) -> Result<()> {
+                self.stopped.lock().unwrap().push(session_id.clone());
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-mcp-worker-ctrl-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_dir = base.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                ProcessCommand::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let cfg = KuraConfig {
+            harness: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: crate::config::ClaudeConfig::default(),
+            storage: crate::config::StorageConfig {
+                db_path: ":memory:".into(),
+                worktree_root: base.join("wt").to_string_lossy().to_string(),
+                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
+                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
+            },
+            review: crate::config::ReviewConfig::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "r1".into(),
+                name: "repo".into(),
+                path: repo_dir.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let now = Utc::now();
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let initial = StateSnapshot {
+            repos: cfg.repositories(),
+            issues: vec![
+                Issue {
+                    id: IssueId("p-1".into()),
+                    key: "ENG-10".into(),
+                    title: "Parent 1".into(),
+                    description: "".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::InProgress,
+                    linear_url: "https://linear.app/x/ENG-10".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                },
+                Issue {
+                    id: IssueId("s-1".into()),
+                    key: "ENG-11".into(),
+                    title: "Sub 1".into(),
+                    description: "Build feature".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Sub {
+                        parent_id: IssueId("p-1".into()),
+                    },
+                    status: IssueStatus::WaitingHuman,
+                    linear_url: "https://linear.app/x/ENG-11".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                },
+                Issue {
+                    id: IssueId("p-2".into()),
+                    key: "ENG-20".into(),
+                    title: "Other Parent".into(),
+                    description: "".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/x/ENG-20".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                },
+                Issue {
+                    id: IssueId("s-2".into()),
+                    key: "ENG-21".into(),
+                    title: "Other Sub".into(),
+                    description: "".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Sub {
+                        parent_id: IssueId("p-2".into()),
+                    },
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/x/ENG-21".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                },
+            ],
+            sessions: vec![AgentSession {
+                id: SessionId("w-1".into()),
+                issue_id: IssueId("s-1".into()),
+                repo_id: RepoId("r1".into()),
+                role: SessionRole::SubWorker,
+                status: SessionStatus::WaitingHuman,
+                backend: AgentBackend::ClaudeCode,
+                model: "opus".into(),
+                external_session_id: Some("ext-worker-1".into()),
+                worktree_path: None,
+                progress_pct: 50,
+                tokens_used: 1200,
+                started_at: now,
+                updated_at: now,
+                logs: vec![LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Info,
+                    message: "Waiting for decision".into(),
+                }],
+            }],
+            attentions: vec![AttentionRequest {
+                id: AttentionId("att-w1".into()),
+                issue_id: IssueId("s-1".into()),
+                session_id: SessionId("w-1".into()),
+                repo_id: RepoId("r1".into()),
+                role: SessionRole::SubWorker,
+                severity: AttentionSeverity::Decision,
+                title: "Choice".into(),
+                question: "A or B?".into(),
+                context: "".into(),
+                options: vec!["A".into(), "B".into()],
+                created_at: now,
+                status: AttentionStatus::Pending,
+            }],
+            ..Default::default()
+        };
+        store.save(&initial).unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = KuraEngine::live_with_backends(
+            cfg,
+            Box::new(store),
+            Box::new(TrackingRunner {
+                launched: Arc::clone(&launched),
+                stopped: Arc::clone(&stopped),
+            }),
+        )
+        .unwrap();
+
+        // Scope enforcement: p-1 cannot touch p-2 or s-2
+        assert!(
+            engine
+                .handle_mcp_call(
+                    &IssueId("p-1".into()),
+                    "kura_dispatch_worker",
+                    serde_json::json!({ "issue_key": "ENG-21" }),
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .handle_mcp_call(
+                    &IssueId("p-1".into()),
+                    "kura_get_worker_logs",
+                    serde_json::json!({ "issue_key": "ENG-20" }),
+                )
+                .is_err()
+        );
+
+        // Messaging a WaitingHuman worker wakes it via --resume and resolves its pending attention
+        let msg_res = engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_message_worker",
+                serde_json::json!({ "issue_key": "ENG-11", "message": "Use option A" }),
+            )
+            .unwrap();
+        assert_eq!(msg_res["ok"], true);
+        assert_eq!(msg_res["status"], "Running");
+        assert!(
+            !engine
+                .state()
+                .attentions
+                .iter()
+                .find(|a| a.id == AttentionId("att-w1".into()))
+                .unwrap()
+                .is_pending()
+        );
+        {
+            let specs = launched.lock().unwrap();
+            assert_eq!(specs.len(), 1);
+            assert_eq!(specs[0].resume_session_id.as_deref(), Some("ext-worker-1"));
+            assert!(specs[0].prompt.contains("Use option A"));
+        }
+
+        // Messaging a Running worker stops the old process and resumes with the new message
+        engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_message_worker",
+                serde_json::json!({ "issue_key": "ENG-11", "message": "Also add a unit test" }),
+            )
+            .unwrap();
+        assert_eq!(stopped.lock().unwrap().len(), 1);
+        assert_eq!(launched.lock().unwrap().len(), 2);
+
+        // Pause & inspect logs
+        engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_pause_worker",
+                serde_json::json!({ "issue_key": "ENG-11" }),
+            )
+            .unwrap();
+        let logs = engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_get_worker_logs",
+                serde_json::json!({ "issue_key": "ENG-11", "limit": 10 }),
+            )
+            .unwrap();
+        assert_eq!(logs["status"], "Paused");
+        assert!(logs["logs"].as_array().unwrap().len() >= 3);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn linear_sync_archives_completed_issues_and_reopens_cleanly() {
+        let mut engine = KuraEngine::with_demo_data();
+        let parent_id = IssueId("issue-core-100".into());
+        let sub_review_id = IssueId("issue-core-101".into());
+        let sub_waiting_id = IssueId("issue-core-102".into());
+        let new_archived_parent_id = IssueId("issue-core-999".into());
+
+        // Preconditions from demo data
+        assert_eq!(
+            engine.state().issue_by_id(&parent_id).unwrap().status,
+            IssueStatus::InProgress
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&sub_review_id).unwrap().status,
+            IssueStatus::InReview
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&sub_waiting_id).unwrap().status,
+            IssueStatus::WaitingHuman
+        );
+
+        let make_issue = |id: &IssueId, key: &str, kind: IssueKind, status: IssueStatus| Issue {
+            id: id.clone(),
+            key: key.into(),
+            title: format!("Title {key}"),
+            description: String::new(),
+            repo_id: RepoId("repo-api".into()),
+            kind,
+            status,
+            linear_url: format!("https://linear.app/acme/issue/{key}"),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+        };
+
+        // 1) Syncing Archived overrides local InProgress / InReview / WaitingHuman
+        engine.merge_synced_issues(vec![
+            make_issue(
+                &parent_id,
+                "CORE-100",
+                IssueKind::Parent,
+                IssueStatus::Archived,
+            ),
+            make_issue(
+                &sub_review_id,
+                "CORE-101",
+                IssueKind::Sub {
+                    parent_id: parent_id.clone(),
+                },
+                IssueStatus::Archived,
+            ),
+            make_issue(
+                &sub_waiting_id,
+                "CORE-102",
+                IssueKind::Sub {
+                    parent_id: parent_id.clone(),
+                },
+                IssueStatus::Archived,
+            ),
+            make_issue(
+                &new_archived_parent_id,
+                "CORE-999",
+                IssueKind::Parent,
+                IssueStatus::Archived,
+            ),
+        ]);
+
+        assert_eq!(
+            engine.state().issue_by_id(&parent_id).unwrap().status,
+            IssueStatus::Archived
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&sub_review_id).unwrap().status,
+            IssueStatus::Archived
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&sub_waiting_id).unwrap().status,
+            IssueStatus::Archived
+        );
+        assert_eq!(
+            engine.state().parent_context(&parent_id).unwrap().state,
+            ParentState::Completed
+        );
+        assert!(
+            engine
+                .state()
+                .parent_context(&new_archived_parent_id)
+                .is_none()
+        );
+        assert!(
+            engine
+                .dispatch(Command::StartParentIssue {
+                    issue_id: new_archived_parent_id.clone(),
+                })
+                .is_err()
+        );
+
+        // Archived parent and its sub-issues are excluded from visible lists and pending attentions
+        assert!(
+            engine
+                .state()
+                .visible_parent_issues(None)
+                .iter()
+                .all(|i| i.id != parent_id && i.id != new_archived_parent_id)
+        );
+        assert!(
+            engine
+                .state()
+                .visible_sub_issues(&parent_id, None)
+                .is_empty()
+        );
+        assert!(
+            engine
+                .state()
+                .pending_attention_for_issue(&sub_waiting_id)
+                .is_none()
+        );
+
+        // 2) Reopening an archived parent in Linear restores it and creates a ParentContext
+        engine.merge_synced_issues(vec![make_issue(
+            &new_archived_parent_id,
+            "CORE-999",
+            IssueKind::Parent,
+            IssueStatus::Ready,
+        )]);
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&new_archived_parent_id)
+                .unwrap()
+                .status,
+            IssueStatus::Ready
+        );
+        assert!(
+            engine
+                .state()
+                .parent_context(&new_archived_parent_id)
+                .is_some()
+        );
+        assert!(
+            engine
+                .state()
+                .visible_parent_issues(None)
+                .iter()
+                .any(|i| i.id == new_archived_parent_id)
+        );
     }
 }

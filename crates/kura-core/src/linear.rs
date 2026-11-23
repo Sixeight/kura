@@ -2,8 +2,8 @@ use crate::config::{KuraConfig, RepoConfig};
 use crate::model::{Issue, IssueId, IssueKind, IssueStatus, RepoId};
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 const LINEAR_GRAPHQL_URL: &str = "https://api.linear.app/graphql";
@@ -95,6 +95,84 @@ mutation KuraAddComment($issueId: String!, $body: String!) {
 }
 "#;
 
+const ISSUE_DETAIL_QUERY: &str = r#"
+query KuraIssueDetail($id: String!) {
+  issue(id: $id) {
+    id
+    identifier
+    title
+    description
+    url
+    priority
+    branchName
+    state { id name type }
+    assignee { id name email }
+    labels { nodes { id name } }
+    comments(last: 20) {
+      nodes {
+        id
+        body
+        createdAt
+        user { name }
+      }
+    }
+    team {
+      id
+      key
+      name
+      states(first: 50) {
+        nodes { id name type }
+      }
+      labels(first: 100) {
+        nodes { id name }
+      }
+    }
+  }
+  issueLabels(first: 100) {
+    nodes { id name }
+  }
+}
+"#;
+
+const ISSUE_CREATE_MUTATION: &str = r#"
+mutation KuraCreateSubIssue($input: IssueCreateInput!) {
+  issueCreate(input: $input) {
+    success
+    issue {
+      id
+      identifier
+      title
+      description
+      url
+      branchName
+      team { key }
+      state { name type }
+      labels { nodes { name } }
+    }
+  }
+}
+"#;
+
+const ISSUE_UPDATE_MUTATION: &str = r#"
+mutation KuraUpdateIssue($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) {
+    success
+    issue {
+      id
+      identifier
+      title
+      description
+      url
+      branchName
+      priority
+      team { key }
+      state { name type }
+      labels { nodes { name } }
+    }
+  }
+}
+"#;
+
 const DIAGNOSE_QUERY: &str = r#"
 query KuraDiagnose {
   viewer {
@@ -138,6 +216,82 @@ pub struct DiagnoseIssue {
     pub labels: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinearComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinearWorkflowState {
+    pub id: String,
+    pub name: String,
+    pub state_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinearLabel {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinearIssueDetail {
+    pub id: String,
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub url: String,
+    pub priority: i32,
+    pub branch_name: Option<String>,
+    pub state_name: String,
+    pub state_type: String,
+    pub assignee: Option<String>,
+    pub labels: Vec<String>,
+    pub comments: Vec<LinearComment>,
+    pub team_id: String,
+    pub team_key: String,
+    pub team_name: String,
+    pub available_states: Vec<LinearWorkflowState>,
+    pub available_labels: Vec<LinearLabel>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateSubIssueInput {
+    pub title: String,
+    pub description: Option<String>,
+    pub priority: Option<i32>,
+    pub state_name: Option<String>,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateIssueInput {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub priority: Option<i32>,
+    pub state_name: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub add_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinearUpdatedIssue {
+    pub id: String,
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub url: String,
+    pub priority: i32,
+    pub state_name: String,
+    pub status: IssueStatus,
+    pub labels: Vec<String>,
+    pub repo_id: RepoId,
+    pub branch_name: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct LinearClient {
     api_key: String,
@@ -146,9 +300,7 @@ pub struct LinearClient {
 
 impl LinearClient {
     pub fn new(api_key: String) -> Result<Self> {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()?;
+        let http = Client::builder().timeout(Duration::from_secs(20)).build()?;
         Ok(Self { api_key, http })
     }
 
@@ -157,11 +309,8 @@ impl LinearClient {
             bail!("No repositories configured in config.toml");
         }
 
-        let mut team_keys: Vec<String> = config
-            .repos
-            .iter()
-            .map(|r| r.linear_team.clone())
-            .collect();
+        let mut team_keys: Vec<String> =
+            config.repos.iter().map(|r| r.linear_team.clone()).collect();
         team_keys.sort();
         team_keys.dedup();
 
@@ -231,18 +380,223 @@ impl LinearClient {
             }
         });
 
+        let data: Value = self.execute_graphql(&payload, "Linear commentCreate")?;
+        let success = data
+            .get("commentCreate")
+            .and_then(|c| c.get("success"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !success {
+            bail!("Linear commentCreate returned success=false");
+        }
+        Ok(())
+    }
+
+    pub fn fetch_issue_detail(&self, issue_id: &str) -> Result<LinearIssueDetail> {
+        let payload = json!({
+            "query": ISSUE_DETAIL_QUERY,
+            "variables": { "id": issue_id }
+        });
+        let data: Value = self.execute_graphql(&payload, "Linear issue detail")?;
+        parse_issue_detail_response(&data)
+    }
+
+    pub fn create_sub_issue(
+        &self,
+        parent_issue_id: &str,
+        parent_repo_id: &RepoId,
+        input: &CreateSubIssueInput,
+        repos: &[RepoConfig],
+    ) -> Result<Issue> {
+        let title = input.title.trim();
+        if title.is_empty() {
+            bail!("Sub-issue title cannot be empty");
+        }
+
+        let parent_detail = self.fetch_issue_detail(parent_issue_id)?;
+
+        let mut gql_input = Map::new();
+        gql_input.insert("parentId".into(), json!(parent_issue_id));
+        gql_input.insert("teamId".into(), json!(parent_detail.team_id));
+        gql_input.insert("title".into(), json!(title));
+        if let Some(desc) = &input.description {
+            gql_input.insert("description".into(), json!(desc));
+        }
+        if let Some(priority) = input.priority {
+            if !(0..=4).contains(&priority) {
+                bail!("Linear priority must be between 0 (none) and 4 (low)");
+            }
+            gql_input.insert("priority".into(), json!(priority));
+        }
+        if let Some(state_name) = input
+            .state_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let state_id = resolve_state_id(&parent_detail.available_states, state_name)?;
+            gql_input.insert("stateId".into(), json!(state_id));
+        }
+        if !input.labels.is_empty() {
+            let label_ids = resolve_label_ids(&parent_detail.available_labels, &input.labels)?;
+            gql_input.insert("labelIds".into(), json!(label_ids));
+        }
+
+        let payload = json!({
+            "query": ISSUE_CREATE_MUTATION,
+            "variables": { "input": Value::Object(gql_input) }
+        });
+        let data: Value = self.execute_graphql(&payload, "Linear issueCreate")?;
+        parse_created_sub_issue(
+            &data,
+            parent_issue_id,
+            &parent_detail.team_key,
+            parent_repo_id,
+            repos,
+        )
+    }
+
+    pub fn update_issue(
+        &self,
+        issue_id: &str,
+        input: &UpdateIssueInput,
+        repos: &[RepoConfig],
+    ) -> Result<LinearUpdatedIssue> {
+        let needs_metadata =
+            input.state_name.is_some() || input.labels.is_some() || !input.add_labels.is_empty();
+        let detail = if needs_metadata {
+            Some(self.fetch_issue_detail(issue_id)?)
+        } else {
+            None
+        };
+
+        let mut gql_input = Map::new();
+        if let Some(title) = &input.title {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                bail!("Issue title cannot be empty");
+            }
+            gql_input.insert("title".into(), json!(trimmed));
+        }
+        if let Some(desc) = &input.description {
+            gql_input.insert("description".into(), json!(desc));
+        }
+        if let Some(priority) = input.priority {
+            if !(0..=4).contains(&priority) {
+                bail!("Linear priority must be between 0 (none) and 4 (low)");
+            }
+            gql_input.insert("priority".into(), json!(priority));
+        }
+        if let Some(state_name) = input
+            .state_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let states = &detail
+                .as_ref()
+                .expect("detail fetched when state_name is set")
+                .available_states;
+            let state_id = resolve_state_id(states, state_name)?;
+            gql_input.insert("stateId".into(), json!(state_id));
+        }
+        if let Some(labels) = &input.labels {
+            let avail = &detail
+                .as_ref()
+                .expect("detail fetched when labels is set")
+                .available_labels;
+            let label_ids = resolve_label_ids(avail, labels)?;
+            gql_input.insert("labelIds".into(), json!(label_ids));
+        } else if !input.add_labels.is_empty() {
+            let avail = &detail
+                .as_ref()
+                .expect("detail fetched when add_labels is non-empty")
+                .available_labels;
+            let label_ids = resolve_label_ids(avail, &input.add_labels)?;
+            gql_input.insert("addedLabelIds".into(), json!(label_ids));
+        }
+
+        if gql_input.is_empty() {
+            bail!("No fields provided to update");
+        }
+
+        let payload = json!({
+            "query": ISSUE_UPDATE_MUTATION,
+            "variables": {
+                "id": issue_id,
+                "input": Value::Object(gql_input),
+            }
+        });
+        let data: Value = self.execute_graphql(&payload, "Linear issueUpdate")?;
+        parse_updated_issue(&data, repos)
+    }
+
+    fn execute_graphql(&self, payload: &Value, op_name: &str) -> Result<Value> {
+        let resp = self
+            .http
+            .post(LINEAR_GRAPHQL_URL)
+            .header("Authorization", &self.api_key)
+            .json(payload)
+            .send()
+            .with_context(|| format!("Failed to call {op_name}"))?;
+
+        let status = resp.status();
+        let body: Value = resp
+            .json()
+            .with_context(|| format!("Failed to decode {op_name} response"))?;
+
+        if !status.is_success() {
+            bail!("{op_name} failed with HTTP {status}");
+        }
+        if let Some(errors) = body.get("errors").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("{op_name} GraphQL error: {msg}");
+        }
+        body.get("data")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .with_context(|| format!("{op_name} returned no data"))
+    }
+
+    /// GraphQL を 1 回呼び、`data` を返す。HTTP エラーと GraphQL `errors` は Err にする。
+    pub(crate) fn graphql(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let payload = json!({ "query": query, "variables": variables });
         let resp = self
             .http
             .post(LINEAR_GRAPHQL_URL)
             .header("Authorization", &self.api_key)
             .json(&payload)
             .send()
-            .context("Failed to post comment to Linear")?;
-
-        if !resp.status().is_success() {
-            bail!("Linear commentCreate failed with HTTP {}", resp.status());
+            .context("Failed to call Linear GraphQL API")?;
+        let status = resp.status();
+        let body: RawGraphQlResponse = resp
+            .json()
+            .context("Failed to decode Linear GraphQL response")?;
+        if !status.is_success() {
+            bail!("Linear API returned HTTP {status}");
         }
-        Ok(())
+        if let Some(errors) = body.errors
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .into_iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("Linear GraphQL error: {msg}");
+        }
+        body.data
+            .context("Linear GraphQL response contained no data")
     }
 
     pub fn diagnose(&self) -> Result<LinearDiagnosis> {
@@ -365,6 +719,12 @@ struct GraphQlResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawGraphQlResponse {
+    data: Option<serde_json::Value>,
+    errors: Option<Vec<GraphQlError>>,
+}
+
+#[derive(Debug, Deserialize)]
 struct GraphQlError {
     message: String,
 }
@@ -452,6 +812,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
             linear_url: parent.url,
             branch_name: parent.branch_name.filter(|s| !s.is_empty()),
             pr_url: None,
+            review_summary: None,
         });
 
         for child in parent.children.nodes {
@@ -478,6 +839,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
                 linear_url: child.url,
                 branch_name: child.branch_name.filter(|s| !s.is_empty()),
                 pr_url: None,
+                review_summary: None,
             });
         }
     }
@@ -517,13 +879,426 @@ fn resolve_repo_id(team_key: &str, labels: &[String], repos: &[RepoConfig]) -> R
 }
 
 fn map_linear_state(state_type: &str) -> IssueStatus {
-    match state_type {
-        "backlog" | "triage" => IssueStatus::Backlog,
-        "unstarted" => IssueStatus::Ready,
-        "started" => IssueStatus::InProgress,
-        "completed" => IssueStatus::Done,
-        _ => IssueStatus::Ready,
+    crate::linear_status::classify_linear_state(state_type, "")
+}
+
+fn resolve_state_id(states: &[LinearWorkflowState], name_or_type: &str) -> Result<String> {
+    if let Some(st) = states
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name_or_type))
+    {
+        return Ok(st.id.clone());
     }
+    if let Some(st) = states
+        .iter()
+        .find(|s| s.state_type.eq_ignore_ascii_case(name_or_type))
+    {
+        return Ok(st.id.clone());
+    }
+    let valid: Vec<&str> = states.iter().map(|s| s.name.as_str()).collect();
+    bail!(
+        "Unknown Linear workflow state `{name_or_type}`. Available states: {}",
+        valid.join(", ")
+    );
+}
+
+fn resolve_label_ids(available: &[LinearLabel], requested: &[String]) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for raw in requested {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(found) = available
+            .iter()
+            .find(|l| l.name.eq_ignore_ascii_case(trimmed))
+        else {
+            let valid: Vec<&str> = available.iter().map(|l| l.name.as_str()).collect();
+            bail!(
+                "Unknown Linear label `{trimmed}`. Available labels: {}",
+                valid.join(", ")
+            );
+        };
+        if !ids.contains(&found.id) {
+            ids.push(found.id.clone());
+        }
+    }
+    Ok(ids)
+}
+
+fn parse_issue_detail_response(data: &Value) -> Result<LinearIssueDetail> {
+    let issue = data
+        .get("issue")
+        .filter(|v| !v.is_null())
+        .context("Linear issue not found")?;
+
+    let id = issue
+        .get("id")
+        .and_then(Value::as_str)
+        .context("Missing issue.id")?
+        .to_string();
+    let key = issue
+        .get("identifier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let title = issue
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let description = issue
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let url = issue
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let priority = issue.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let branch_name = issue
+        .get("branchName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let state_name = issue
+        .get("state")
+        .and_then(|s| s.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state_type = issue
+        .get("state")
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let assignee = issue
+        .get("assignee")
+        .filter(|v| !v.is_null())
+        .and_then(|a| {
+            let name = a.get("name").and_then(Value::as_str)?;
+            let email = a.get("email").and_then(Value::as_str);
+            Some(match email {
+                Some(e) if !e.is_empty() => format!("{name} <{e}>"),
+                _ => name.to_string(),
+            })
+        });
+
+    let labels = issue
+        .get("labels")
+        .and_then(|l| l.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| n.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let comments = issue
+        .get("comments")
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|n| LinearComment {
+                    id: n
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    author: n
+                        .get("user")
+                        .and_then(|u| u.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Unknown")
+                        .to_string(),
+                    body: n
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    created_at: n
+                        .get("createdAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let team = issue.get("team").context("Missing issue.team")?;
+    let team_id = team
+        .get("id")
+        .and_then(Value::as_str)
+        .context("Missing team.id")?
+        .to_string();
+    let team_key = team
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let team_name = team
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let available_states = team
+        .get("states")
+        .and_then(|s| s.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| {
+                    Some(LinearWorkflowState {
+                        id: n.get("id")?.as_str()?.to_string(),
+                        name: n.get("name")?.as_str()?.to_string(),
+                        state_type: n.get("type")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut available_labels: Vec<LinearLabel> = Vec::new();
+    for arr in [
+        team.get("labels")
+            .and_then(|l| l.get("nodes"))
+            .and_then(Value::as_array),
+        data.get("issueLabels")
+            .and_then(|l| l.get("nodes"))
+            .and_then(Value::as_array),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for n in arr {
+            if let (Some(lid), Some(lname)) = (
+                n.get("id").and_then(Value::as_str),
+                n.get("name").and_then(Value::as_str),
+            ) && !available_labels.iter().any(|l| l.id == lid)
+            {
+                available_labels.push(LinearLabel {
+                    id: lid.to_string(),
+                    name: lname.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(LinearIssueDetail {
+        id,
+        key,
+        title,
+        description,
+        url,
+        priority,
+        branch_name,
+        state_name,
+        state_type,
+        assignee,
+        labels,
+        comments,
+        team_id,
+        team_key,
+        team_name,
+        available_states,
+        available_labels,
+    })
+}
+
+fn parse_created_sub_issue(
+    data: &Value,
+    parent_issue_id: &str,
+    parent_team_key: &str,
+    parent_repo_id: &RepoId,
+    repos: &[RepoConfig],
+) -> Result<Issue> {
+    let created = data
+        .get("issueCreate")
+        .context("Missing issueCreate in Linear response")?;
+    if !created
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        bail!("Linear issueCreate returned success=false");
+    }
+    let node = created
+        .get("issue")
+        .filter(|v| !v.is_null())
+        .context("Linear issueCreate returned no issue")?;
+
+    let id = node
+        .get("id")
+        .and_then(Value::as_str)
+        .context("Missing created issue id")?
+        .to_string();
+    let key = node
+        .get("identifier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let title = node
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let description = node
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let url = node
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let branch_name = node
+        .get("branchName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let team_key = node
+        .get("team")
+        .and_then(|t| t.get("key"))
+        .and_then(Value::as_str)
+        .unwrap_or(parent_team_key);
+    let state_type = node
+        .get("state")
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("unstarted");
+    let labels: Vec<String> = node
+        .get("labels")
+        .and_then(|l| l.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| n.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let repo_id = find_repo_by_label(&labels, repos).unwrap_or_else(|| {
+        if team_key.eq_ignore_ascii_case(parent_team_key) {
+            parent_repo_id.clone()
+        } else {
+            resolve_repo_id(team_key, &labels, repos)
+        }
+    });
+
+    Ok(Issue {
+        id: IssueId(id),
+        key,
+        title,
+        description,
+        repo_id,
+        kind: IssueKind::Sub {
+            parent_id: IssueId(parent_issue_id.to_string()),
+        },
+        status: map_linear_state(state_type),
+        linear_url: url,
+        branch_name,
+        pr_url: None,
+        review_summary: None,
+    })
+}
+
+fn parse_updated_issue(data: &Value, repos: &[RepoConfig]) -> Result<LinearUpdatedIssue> {
+    let updated = data
+        .get("issueUpdate")
+        .context("Missing issueUpdate in Linear response")?;
+    if !updated
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        bail!("Linear issueUpdate returned success=false");
+    }
+    let node = updated
+        .get("issue")
+        .filter(|v| !v.is_null())
+        .context("Linear issueUpdate returned no issue")?;
+
+    let id = node
+        .get("id")
+        .and_then(Value::as_str)
+        .context("Missing updated issue id")?
+        .to_string();
+    let key = node
+        .get("identifier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let title = node
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let description = node
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let url = node
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let priority = node.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let branch_name = node
+        .get("branchName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let team_key = node
+        .get("team")
+        .and_then(|t| t.get("key"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let state_name = node
+        .get("state")
+        .and_then(|s| s.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state_type = node
+        .get("state")
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("unstarted");
+    let labels: Vec<String> = node
+        .get("labels")
+        .and_then(|l| l.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| n.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let repo_id = resolve_repo_id(team_key, &labels, repos);
+
+    Ok(LinearUpdatedIssue {
+        id,
+        key,
+        title,
+        description,
+        url,
+        priority,
+        state_name,
+        status: map_linear_state(state_type),
+        labels,
+        repo_id,
+        branch_name,
+    })
 }
 
 #[cfg(test)]
@@ -540,6 +1315,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "CORE".into(),
                 linear_label: Some("repo:api".into()),
+                review_mode: None,
             },
             RepoConfig {
                 id: "web".into(),
@@ -548,6 +1324,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "CORE".into(),
                 linear_label: Some("repo:web".into()),
+                review_mode: None,
             },
         ];
 
@@ -601,6 +1378,136 @@ mod tests {
         assert_eq!(issues[0].repo_id, RepoId("api".into()));
         assert_eq!(issues[1].repo_id, RepoId("api".into()));
         assert_eq!(issues[2].repo_id, RepoId("web".into()));
-        assert_eq!(issues[2].status, IssueStatus::Done);
+        assert_eq!(issues[2].status, IssueStatus::Archived);
+    }
+
+    #[test]
+    fn parses_issue_detail_created_and_updated_linear_responses() {
+        let detail_json: Value = serde_json::from_str(
+            r#"{
+              "issue": {
+                "id": "p-1",
+                "identifier": "CORE-100",
+                "title": "SSO Login",
+                "description": "Implement OIDC",
+                "url": "https://linear.app/x/CORE-100",
+                "priority": 2,
+                "branchName": "feat/sso",
+                "state": { "id": "st-2", "name": "In Progress", "type": "started" },
+                "assignee": { "id": "u-1", "name": "Alice", "email": "alice@example.com" },
+                "labels": { "nodes": [{ "id": "l-1", "name": "kura" }] },
+                "comments": {
+                  "nodes": [{
+                    "id": "cm-1",
+                    "body": "Please use PKCE",
+                    "createdAt": "2026-11-23T08:00:00Z",
+                    "user": { "name": "Bob" }
+                  }]
+                },
+                "team": {
+                  "id": "team-1",
+                  "key": "CORE",
+                  "name": "Core",
+                  "states": {
+                    "nodes": [
+                      { "id": "st-1", "name": "Todo", "type": "unstarted" },
+                      { "id": "st-2", "name": "In Progress", "type": "started" }
+                    ]
+                  },
+                  "labels": {
+                    "nodes": [{ "id": "l-1", "name": "kura" }, { "id": "l-2", "name": "repo:api" }]
+                  }
+                }
+              },
+              "issueLabels": {
+                "nodes": [{ "id": "l-1", "name": "kura" }, { "id": "l-3", "name": "backend" }]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let detail = parse_issue_detail_response(&detail_json).unwrap();
+        assert_eq!(detail.key, "CORE-100");
+        assert_eq!(detail.priority, 2);
+        assert_eq!(
+            detail.assignee.as_deref(),
+            Some("Alice <alice@example.com>")
+        );
+        assert_eq!(detail.comments.len(), 1);
+        assert_eq!(detail.comments[0].author, "Bob");
+        assert_eq!(detail.available_labels.len(), 3);
+        assert_eq!(
+            resolve_state_id(&detail.available_states, "todo").unwrap(),
+            "st-1"
+        );
+        assert_eq!(
+            resolve_label_ids(
+                &detail.available_labels,
+                &["repo:api".into(), "BACKEND".into()]
+            )
+            .unwrap(),
+            vec!["l-2", "l-3"]
+        );
+        assert!(resolve_state_id(&detail.available_states, "nonexistent").is_err());
+
+        let repos = vec![RepoConfig {
+            id: "api".into(),
+            name: "api-server".into(),
+            path: "/tmp/api".into(),
+            default_branch: "main".into(),
+            linear_team: "CORE".into(),
+            linear_label: Some("repo:api".into()),
+            review_mode: None,
+        }];
+        let created_json: Value = serde_json::from_str(
+            r#"{
+              "issueCreate": {
+                "success": true,
+                "issue": {
+                  "id": "sub-99",
+                  "identifier": "CORE-199",
+                  "title": "Add PKCE verifier",
+                  "description": "Details",
+                  "url": "https://linear.app/x/CORE-199",
+                  "branchName": null,
+                  "team": { "key": "CORE" },
+                  "state": { "name": "Todo", "type": "unstarted" },
+                  "labels": { "nodes": [{ "name": "repo:api" }] }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let created =
+            parse_created_sub_issue(&created_json, "p-1", "CORE", &RepoId("api".into()), &repos)
+                .unwrap();
+        assert_eq!(created.key, "CORE-199");
+        assert_eq!(created.parent_id(), Some(&IssueId("p-1".into())));
+        assert_eq!(created.repo_id, RepoId("api".into()));
+
+        let updated_json: Value = serde_json::from_str(
+            r#"{
+              "issueUpdate": {
+                "success": true,
+                "issue": {
+                  "id": "sub-99",
+                  "identifier": "CORE-199",
+                  "title": "Add PKCE verifier (v2)",
+                  "description": "Updated",
+                  "url": "https://linear.app/x/CORE-199",
+                  "branchName": null,
+                  "priority": 1,
+                  "team": { "key": "CORE" },
+                  "state": { "name": "Done", "type": "completed" },
+                  "labels": { "nodes": [{ "name": "repo:api" }] }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let updated = parse_updated_issue(&updated_json, &repos).unwrap();
+        assert_eq!(updated.title, "Add PKCE verifier (v2)");
+        assert_eq!(updated.priority, 1);
+        assert_eq!(updated.status, IssueStatus::Archived);
     }
 }

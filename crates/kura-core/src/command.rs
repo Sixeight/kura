@@ -11,6 +11,10 @@ pub enum Command {
     StartParentIssue { issue_id: IssueId },
     /// 親エージェントを明示的に短命起動して進捗確認・次手判断させる
     WakeParent { issue_id: IssueId, reason: String },
+    /// 親 Issue の管理エージェントへメッセージを送信し、短命起動して応答・反映させる
+    SendParentMessage { issue_id: IssueId, message: String },
+    /// Sub Issue の Worker エージェントへメッセージ・追加指示を送信する（停止・完了・一時停止中なら再開する）
+    SendWorkerMessage { issue_id: IssueId, message: String },
     /// 実行中セッションの一時停止 / 再開をトグルする
     TogglePauseSession { session_id: SessionId },
     /// 人間の判断待ちリクエストに回答し、対象エージェントを再開させる
@@ -18,6 +22,16 @@ pub enum Command {
         attention_id: AttentionId,
         answer: String,
     },
+    /// 完了した Sub Issue の GitHub PR を作成（または最新コミットを push）する
+    CreatePullRequest { issue_id: IssueId, draft: bool },
+    /// レビュー中の Sub Issue に修正フィードバックを送り、Worker を再開する
+    RequestChanges { issue_id: IssueId, feedback: String },
+    /// ベースブランチとのマージコンフリクト解消を Worker に依頼して再開する
+    ResolveConflicts { issue_id: IssueId },
+    /// レビュー済みの Sub Issue を承認・マージし、worktree をクリーンアップして完了にする
+    ApproveIssue { issue_id: IssueId },
+    /// Sub Issue の worktree / ブランチを破棄して Ready に戻す
+    DiscardWorktree { issue_id: IssueId },
     /// バックグラウンドイベントを処理し、デモモードでは 1 ステップ進める
     Tick,
 }

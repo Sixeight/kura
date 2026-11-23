@@ -1,6 +1,6 @@
 use crate::app::App;
 use crate::ui::spinner_char;
-use kura_core::SessionStatus;
+use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -24,8 +24,8 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     let meta = [
         ("!", "Needs Human", Color::Yellow),
-        ("●", "Running", Color::Cyan),
         ("○", "Queued", Color::Reset),
+        ("●", "Running", Color::Cyan),
         ("✓", "Done / Review", Color::Green),
     ];
 
@@ -113,15 +113,33 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 .repo_by_id(&issue.repo_id)
                 .map(|r| r.name.as_str())
                 .unwrap_or("?");
-            let sess = state.latest_session_for_issue(&issue.id);
-            let progress_badge = match sess {
-                Some(s) if s.status == SessionStatus::Running => {
-                    format!("  {} {}%", spinner_char(state.tick_count), s.progress_pct)
+            let sess = state.latest_worker_session_for_issue(&issue.id);
+            let progress_badge = if issue.status == IssueStatus::Done {
+                "  done".into()
+            } else if issue.status == IssueStatus::InReview {
+                if issue.pr_url.is_some() {
+                    "  PR".into()
+                } else if let Some(s) = &issue.review_summary {
+                    format!("  +{} -{}", s.insertions, s.deletions)
+                } else {
+                    "  review".into()
                 }
-                Some(s) if s.status == SessionStatus::Paused => "  paused".into(),
-                Some(s) if s.status == SessionStatus::WaitingHuman => "  waiting".into(),
-                Some(s) if s.status == SessionStatus::Completed => "  PR".into(),
-                _ => String::new(),
+            } else {
+                match sess {
+                    Some(s) if s.status == SessionStatus::Running => {
+                        format!("  {} {}%", spinner_char(state.tick_count), s.progress_pct)
+                    }
+                    Some(s) if s.status == SessionStatus::Paused => "  paused".into(),
+                    Some(s) if s.status == SessionStatus::WaitingHuman => "  waiting".into(),
+                    _ if issue.is_parent()
+                        && state
+                            .parent_context(&issue.id)
+                            .is_some_and(|c| c.state == ParentState::Awake) =>
+                    {
+                        format!("  {}", spinner_char(state.tick_count))
+                    }
+                    _ => String::new(),
+                }
             };
 
             let parent_key = issue
@@ -130,14 +148,13 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|p| p.key.as_str())
                 .unwrap_or("-");
 
-            let card_border_color = if is_selected {
-                *color
-            } else {
-                Color::DarkGray
-            };
+            let card_border_color = if is_selected { *color } else { Color::DarkGray };
 
             let pointer = if is_selected {
-                Span::styled("❯ ", Style::default().fg(*color).add_modifier(Modifier::BOLD))
+                Span::styled(
+                    "❯ ",
+                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                )
             } else {
                 Span::raw("  ")
             };
@@ -148,7 +165,10 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                     format!("{}  ", issue.key),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(progress_badge.trim_start().to_string(), Style::default().fg(*color)),
+                Span::styled(
+                    progress_badge.trim_start().to_string(),
+                    Style::default().fg(*color),
+                ),
             ]);
 
             let line2 = Line::from(vec![
@@ -182,5 +202,57 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
             frame.render_widget(card, card_area);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ViewMode;
+    use kura_core::{IssueStatus, KuraEngine};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn board_columns_order_is_needs_human_queued_running_done() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(ViewMode::Board);
+
+        let cols = app.board_columns();
+        let state = app.state();
+
+        for id in &cols[0] {
+            let status = state.issue_by_id(id).unwrap().status;
+            assert!(matches!(
+                status,
+                IssueStatus::WaitingHuman | IssueStatus::Failed
+            ));
+        }
+        for id in &cols[1] {
+            let status = state.issue_by_id(id).unwrap().status;
+            assert!(matches!(status, IssueStatus::Ready | IssueStatus::Backlog));
+        }
+        for id in &cols[2] {
+            let status = state.issue_by_id(id).unwrap().status;
+            assert_eq!(status, IssueStatus::InProgress);
+        }
+        for id in &cols[3] {
+            let status = state.issue_by_id(id).unwrap().status;
+            assert!(matches!(status, IssueStatus::Done | IssueStatus::InReview));
+        }
+
+        let backend = TestBackend::new(140, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app, f.area())).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let header_row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+        let pos_needs_human = header_row.find("Needs Human").unwrap();
+        let pos_queued = header_row.find("Queued").unwrap();
+        let pos_running = header_row.find("Running").unwrap();
+        let pos_done = header_row.find("Done / Review").unwrap();
+        assert!(pos_needs_human < pos_queued);
+        assert!(pos_queued < pos_running);
+        assert!(pos_running < pos_done);
     }
 }

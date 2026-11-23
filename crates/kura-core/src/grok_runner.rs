@@ -5,6 +5,11 @@ use std::process::Command;
 ///
 /// `streaming-messages-json` emits the same wire format as Claude Code's `stream-json`,
 /// so the output is parsed by the shared stream reader.
+///
+/// The Claude-only fields `mcp_config_json`, `builtin_tools`, `allowed_tools`,
+/// `permission_prompts`, and `add_dirs` are not passed: Grok has no per-run MCP config flag,
+/// names its tools differently, and fails the whole run on `--add-dir` when a session may
+/// only work in its cwd.
 pub fn grok_build_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
     let mut cmd = Command::new(binary);
     cmd.current_dir(&spec.working_dir)
@@ -55,6 +60,11 @@ mod tests {
             one_shot: false,
             json_schema: None,
             resume_session_id: None,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
         }
     }
 
@@ -115,6 +125,28 @@ mod tests {
                 .any(|w| w == ["--json-schema", r#"{"type":"object"}"#])
         );
         assert!(!a.contains(&"bypassPermissions".to_string()));
+    }
+
+    #[test]
+    fn claude_only_parent_fields_are_not_passed() {
+        let mut s = spec();
+        s.one_shot = true;
+        s.mcp_config_json = Some(r#"{"mcpServers":{}}"#.into());
+        s.builtin_tools = Some("Read,Grep,Glob".into());
+        s.allowed_tools = vec!["mcp__kura__*".into()];
+        s.permission_prompts = Some("none".into());
+        s.add_dirs = vec!["/tmp/other-repo".into()];
+        let a = args(&grok_build_command("grok", &s));
+        for flag in [
+            "--mcp-config",
+            "--tools",
+            "--allowedTools",
+            "--allow",
+            "--permission-prompts",
+            "--add-dir",
+        ] {
+            assert!(!a.contains(&flag.to_string()), "{flag} in {a:?}");
+        }
     }
 
     #[test]

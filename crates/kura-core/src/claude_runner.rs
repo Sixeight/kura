@@ -24,6 +24,7 @@ pub const PARENT_DECISION_SCHEMA: &str = r#"{
     "decisions_to_record": { "type": "array", "items": { "type": "string" } },
     "dispatch_sub_keys": { "type": "array", "items": { "type": "string" } },
     "all_done": { "type": "boolean" },
+    "reply": { "type": ["string", "null"] },
     "attention_request": {
       "type": ["object", "null"],
       "additionalProperties": false,
@@ -47,6 +48,8 @@ pub struct ParentDecisionOutput {
     pub dispatch_sub_keys: Vec<String>,
     pub all_done: bool,
     #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
     pub attention_request: Option<AttentionPayload>,
 }
 
@@ -57,6 +60,23 @@ pub struct AttentionPayload {
     pub question: String,
     pub context: String,
     pub options: Vec<String>,
+}
+
+/// JSON Schema enforced on one-shot Parent Agent PR drafting runs (`--json-schema`).
+pub const PR_DRAFT_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "body"],
+  "properties": {
+    "title": { "type": "string" },
+    "body": { "type": "string" }
+  }
+}"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrDraftOutput {
+    pub title: String,
+    pub body: String,
 }
 
 /// Runs a CLI whose stdout is Claude Code `stream-json`: Claude Code itself, or Grok Build.
@@ -117,6 +137,28 @@ fn claude_code_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
         }
     } else {
         cmd.arg("--permission-mode").arg(&spec.permission_mode);
+    }
+
+    if let Some(tools) = &spec.builtin_tools {
+        cmd.arg("--tools").arg(tools);
+    }
+
+    if let Some(mcp_json) = &spec.mcp_config_json {
+        cmd.arg("--mcp-config")
+            .arg(mcp_json)
+            .arg("--strict-mcp-config");
+    }
+
+    if !spec.allowed_tools.is_empty() {
+        cmd.arg("--allowedTools").arg(spec.allowed_tools.join(","));
+    }
+
+    if let Some(prompts) = &spec.permission_prompts {
+        cmd.arg("--permission-prompts").arg(prompts);
+    }
+
+    for dir in &spec.add_dirs {
+        cmd.arg("--add-dir").arg(dir);
     }
 
     if let Some(sys) = &spec.append_system_prompt {
@@ -374,24 +416,31 @@ pub fn extract_attention_payload(text: &str) -> Option<AttentionPayload> {
 }
 
 fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
+    let display_name = name.strip_prefix("mcp__kura__").unwrap_or(name);
     let Some(obj) = input.and_then(Value::as_object) else {
-        return name.to_string();
+        return display_name.to_string();
     };
+    if let Some(issue_key) = obj.get("issue_key").and_then(Value::as_str) {
+        return format!("{display_name} ({issue_key})");
+    }
+    if let Some(title) = obj.get("title").and_then(Value::as_str) {
+        return format!("{display_name}: {}", truncate_line(title, 70));
+    }
     // Grok Build names the path argument `path`
     if let Some(path) = obj
         .get("file_path")
         .or_else(|| obj.get("path"))
         .and_then(Value::as_str)
     {
-        return format!("{name} {path}");
+        return format!("{display_name} {path}");
     }
     if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
-        return format!("{name}: {}", truncate_line(cmd, 90));
+        return format!("{display_name}: {}", truncate_line(cmd, 90));
     }
     if let Some(pattern) = obj.get("pattern").and_then(Value::as_str) {
-        return format!("{name} `{pattern}`");
+        return format!("{display_name} `{pattern}`");
     }
-    name.to_string()
+    display_name.to_string()
 }
 
 fn truncate_line(s: &str, max_chars: usize) -> String {
@@ -467,6 +516,11 @@ mod tests {
             one_shot: false,
             json_schema: None,
             resume_session_id: None,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
         };
         let output_format = |backend| {
             let cmd = build_command(backend, "bin", &spec);

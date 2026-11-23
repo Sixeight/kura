@@ -3,7 +3,7 @@ mod inbox_view;
 mod modal;
 mod tree_view;
 
-use crate::app::{App, ViewMode};
+use crate::app::{ActiveModal, App, ViewMode};
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
@@ -59,8 +59,17 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if app.show_help {
         modal::render_help_modal(frame);
-    } else if let Some(att_modal) = &app.modal {
-        modal::render_attention_modal(frame, app, att_modal);
+    } else if let Some(active_modal) = &app.modal {
+        match active_modal {
+            ActiveModal::Attention(att_modal) => {
+                modal::render_attention_modal(frame, app, att_modal);
+            }
+            ActiveModal::ParentMessage(msg_modal) => {
+                modal::render_parent_message_modal(frame, app, msg_modal);
+            }
+        }
+    } else if let Some(rev_modal) = &app.review_modal {
+        modal::render_review_modal(frame, app, rev_modal);
     }
 }
 
@@ -70,12 +79,12 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let awake_parents = state
         .parent_contexts
         .iter()
-        .filter(|c| c.state == ParentState::Awake)
+        .filter(|c| c.state == ParentState::Awake && !state.is_issue_id_archived(&c.issue_id))
         .count();
     let sleeping_parents = state
         .parent_contexts
         .iter()
-        .filter(|c| c.state == ParentState::Sleeping)
+        .filter(|c| c.state == ParentState::Sleeping && !state.is_issue_id_archived(&c.issue_id))
         .count();
     let running_workers = state
         .sessions
@@ -86,7 +95,10 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     // Right: compact telemetry using pure ASCII separators for guaranteed 1-cell width
     let mut right = vec![
         Span::styled("repo ", Style::default().fg(Color::DarkGray)),
-        Span::styled(app.active_repo_filter_label(), Style::default().fg(Color::Cyan)),
+        Span::styled(
+            app.active_repo_filter_label(),
+            Style::default().fg(Color::Cyan),
+        ),
         Span::styled("  |  ", Style::default().fg(Color::DarkGray)),
         Span::styled("parent ", Style::default().fg(Color::DarkGray)),
     ];
@@ -106,11 +118,16 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
-    right.push(Span::styled("workers ", Style::default().fg(Color::DarkGray)));
+    right.push(Span::styled(
+        "workers ",
+        Style::default().fg(Color::DarkGray),
+    ));
     right.push(Span::styled(
         format!("{running_workers}"),
         if running_workers > 0 {
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::DarkGray)
         },
@@ -133,6 +150,13 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             "  |  daemon disconnected",
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
+    } else if app.backend.is_outdated_daemon() {
+        right.push(Span::styled(
+            "  |  daemon outdated",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
     } else if app.backend.is_syncing() {
         right.push(Span::styled(
             "  |  syncing...",
@@ -150,7 +174,12 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 
     // Left: clean wordmark + understated view switcher
     let mut left = vec![
-        Span::styled("kura", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "kura",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::raw("    "),
     ];
 
@@ -198,13 +227,14 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         ViewMode::Tree => &[
             ("1-3", "view"),
             ("j/k", "move"),
-            ("space", "fold"),
             ("h/l", "tab"),
-            ("r", "repo"),
-            ("R", "sync"),
-            ("⏎", "answer / start"),
+            ("d", "diff"),
+            ("v", "viewer"),
+            ("P", "PR"),
+            ("C", "changes"),
+            ("A", "approve"),
+            ("c", "msg"),
             ("s", "start"),
-            ("w", "wake"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -212,6 +242,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("1-3", "view"),
             ("j/k", "select"),
             ("⏎", "resolve"),
+            ("c", "msg"),
             ("r", "repo"),
             ("R", "sync"),
             ("?", "help"),
@@ -221,10 +252,11 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("1-3", "view"),
             ("h/l", "column"),
             ("j/k", "card"),
-            ("⏎", "resolve"),
-            ("p", "pause"),
-            ("r", "repo"),
-            ("R", "sync"),
+            ("v", "viewer"),
+            ("P", "PR"),
+            ("A", "approve"),
+            ("C", "changes"),
+            ("c", "msg"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -235,7 +267,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         if idx > 0 {
             spans.push(Span::raw("   "));
         }
-        spans.push(Span::styled(*k, Style::default().add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(
+            *k,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(*label, Style::default().fg(Color::DarkGray)));
     }
@@ -249,7 +284,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let right_status = if app.pending_g_ttl > 0 {
-        Span::styled(format!("g-  |  {mode_tag}"), Style::default().fg(Color::Cyan))
+        Span::styled(
+            format!("g-  |  {mode_tag}"),
+            Style::default().fg(Color::Cyan),
+        )
     } else {
         Span::styled(mode_tag, Style::default().fg(Color::DarkGray))
     };
@@ -276,7 +314,7 @@ pub fn status_color(status: IssueStatus) -> Color {
         IssueStatus::Done | IssueStatus::InReview => Color::Green,
         IssueStatus::Failed => Color::Red,
         IssueStatus::Ready => Color::Reset,
-        IssueStatus::Backlog => Color::DarkGray,
+        IssueStatus::Backlog | IssueStatus::Archived => Color::DarkGray,
     }
 }
 
@@ -332,10 +370,79 @@ mod tests {
         }
 
         app.set_view(ViewMode::Tree);
-        for tab in [DetailTab::Overview, DetailTab::Logs, DetailTab::ParentMemo] {
+        for tab in [
+            DetailTab::Overview,
+            DetailTab::Logs,
+            DetailTab::ParentMemo,
+            DetailTab::Diff,
+        ] {
             app.detail_tab = tab;
+            app.ensure_diff_loaded();
             terminal.draw(|f| render(f, &app)).unwrap();
         }
+
+        // Select CORE-101 (Sub Issue InReview) and test Diff tab & review modals
+        app.move_down();
+        app.detail_tab = DetailTab::Diff;
+        app.ensure_diff_loaded();
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.open_create_pr_modal();
+        assert!(app.review_modal.is_some());
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.open_approve_modal();
+        assert!(matches!(
+            app.review_modal,
+            Some(crate::app::ReviewModal::Approve {
+                warn_no_pr_on_github: false,
+                selected_option: 0,
+                ..
+            })
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        // Select CORE-102 (no PR yet) -> Approve modal warns & defaults safely to Cancel (index 2)
+        app.move_down();
+        app.open_approve_modal();
+        assert!(matches!(
+            app.review_modal,
+            Some(crate::app::ReviewModal::Approve {
+                warn_no_pr_on_github: true,
+                selected_option: 2,
+                ..
+            })
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        app.move_up();
+
+        app.open_request_changes_modal();
+        assert!(app.review_modal.is_some());
+        terminal.draw(|f| render(f, &app)).unwrap();
+        app.review_modal = None;
+
+        app.open_resolve_conflicts_modal();
+        assert!(matches!(
+            app.review_modal,
+            Some(crate::app::ReviewModal::ResolveConflicts {
+                selected_option: 0,
+                ..
+            })
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        // Confirming option 0 dispatches ResolveConflicts and resumes the demo worker
+        app.handle_review_modal_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(app.review_modal.is_none());
+        assert_eq!(
+            app.state()
+                .issue_by_id(&issue_id_by_key(&app, "CORE-101"))
+                .unwrap()
+                .status,
+            kura_core::IssueStatus::InProgress
+        );
 
         app.set_view(ViewMode::Inbox);
         app.open_attention_for_selection();
@@ -343,8 +450,219 @@ mod tests {
         terminal.draw(|f| render(f, &app)).unwrap();
 
         app.modal = None;
+        app.set_view(ViewMode::Tree);
+        app.open_parent_message_modal();
+        assert!(matches!(app.modal, Some(ActiveModal::ParentMessage(_))));
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.modal = None;
         app.show_help = true;
         terminal.draw(|f| render(f, &app)).unwrap();
+    }
+
+    fn screen_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let area = buf.area;
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn issue_id_by_key(app: &App, key: &str) -> kura_core::IssueId {
+        app.state()
+            .issues
+            .iter()
+            .find(|i| i.key == key)
+            .map(|i| i.id.clone())
+            .unwrap()
+    }
+
+    fn wait_for_worker(app: &mut App, issue_id: &kura_core::IssueId) {
+        for _ in 0..30 {
+            if app
+                .state()
+                .sessions
+                .iter()
+                .any(|s| &s.issue_id == issue_id && s.role == kura_core::SessionRole::SubWorker)
+            {
+                return;
+            }
+            app.on_tick();
+        }
+        panic!("no worker session was dispatched for the issue");
+    }
+
+    #[test]
+    fn board_shows_parent_without_sub_issues_and_starts_it() {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let childless = issue_id_by_key(&app, "CLI-50");
+        app.set_view(ViewMode::Board);
+
+        let cols = app.board_columns();
+        for key in ["CORE-100", "CORE-120", "CLI-42"] {
+            let id = issue_id_by_key(&app, key);
+            assert!(
+                cols.iter().flatten().all(|c| c != &id),
+                "{key} has sub-issues"
+            );
+        }
+        app.board_col = 1;
+        app.board_row = cols[1]
+            .iter()
+            .position(|id| id == &childless)
+            .expect("Ready parent without sub-issues is Queued");
+        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(screen_text(&terminal).contains("CLI-50"));
+
+        app.open_attention_for_selection();
+        assert_eq!(
+            app.state().issue_by_id(&childless).unwrap().status,
+            kura_core::IssueStatus::InProgress
+        );
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let starting_spinner = spinner_char(app.state().tick_count);
+        assert!(
+            screen_text(&terminal)
+                .lines()
+                .any(|l| l.contains("CLI-50") && l.contains(starting_spinner)),
+            "Board card should show spinner while parent orchestrator is awake"
+        );
+        wait_for_worker(&mut app, &childless);
+        assert!(app.board_columns()[2].contains(&childless));
+    }
+
+    #[test]
+    fn tree_detail_of_parent_without_sub_issues_shows_its_worker() {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let childless = issue_id_by_key(&app, "CLI-50");
+        app.set_view(ViewMode::Tree);
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == &childless)
+            .unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let before_start = screen_text(&terminal);
+        assert!(!before_start.contains("(0/0)"));
+        assert!(!before_start.contains("Queued — waiting"));
+        let childless_row = before_start
+            .lines()
+            .find(|l| l.contains("▎") && l.contains("CLI-50"))
+            .unwrap();
+        assert!(!childless_row.contains("▾"));
+        assert!(!childless_row.contains("(Ready)"));
+        assert!(childless_row.contains(IssueStatus::Ready.icon()));
+
+        app.start_selected_parent();
+        wait_for_worker(&mut app, &childless);
+        assert_eq!(
+            app.state().parent_context(&childless).unwrap().state,
+            ParentState::Sleeping
+        );
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let running_screen = screen_text(&terminal);
+        assert!(running_screen.contains("Recent Logs"));
+        let expected_spinner = spinner_char(app.state().tick_count);
+        let worker_pct = app
+            .state()
+            .latest_worker_session_for_issue(&childless)
+            .unwrap()
+            .progress_pct;
+        let running_row = running_screen
+            .lines()
+            .find(|l| l.contains("▎") && l.contains("CLI-50"))
+            .expect("childless parent row should be rendered");
+        assert!(
+            running_row.contains(expected_spinner)
+                && running_row.contains(&format!("{worker_pct}%"))
+                && !running_row.contains("(Running)"),
+            "childless parent row should render like a Sub Issue while worker is active: {running_row}"
+        );
+
+        app.toggle_pause_selected_session();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let paused_row = screen_text(&terminal)
+            .lines()
+            .find(|l| l.contains("▎") && l.contains("CLI-50"))
+            .unwrap()
+            .to_string();
+        assert!(
+            paused_row.contains(IssueStatus::InProgress.icon()) && paused_row.contains("paused"),
+            "paused childless parent row should show status icon and paused badge: {paused_row}"
+        );
+        app.toggle_pause_selected_session();
+
+        app.detail_tab = DetailTab::Logs;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let logs = screen_text(&terminal);
+        assert!(!logs.contains("Sub-Issue Event Stream"));
+        assert!(logs.contains("git worktree add"));
+
+        app.detail_tab = DetailTab::Diff;
+        app.ensure_diff_loaded();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(!screen_text(&terminal).contains("Select a Sub Issue"));
+    }
+
+    #[test]
+    fn text_input_modals_position_hardware_cursor_accurately_for_ime() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::backend::Backend;
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+
+        // 1) ParentMessageModal: empty input -> hardware cursor at prompt end
+        app.set_view(ViewMode::Tree);
+        app.open_parent_message_modal();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let empty_pos = terminal.backend_mut().get_cursor_position().unwrap();
+
+        // Insert 2 Japanese wide chars ("進捗", display width = 4) + 1 ASCII char ('a', width = 1)
+        for ch in ['進', '捗', 'a'] {
+            app.handle_modal_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let typed_pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(typed_pos.y, empty_pos.y);
+        assert_eq!(typed_pos.x, empty_pos.x + 5);
+
+        // Move left across 'a' (-1) and '捗' (-2)
+        app.handle_modal_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_modal_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let moved_pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(moved_pos.y, empty_pos.y);
+        assert_eq!(moved_pos.x, empty_pos.x + 2);
+
+        // Long CJK text exceeding input width still keeps cursor strictly inside terminal width
+        app.handle_paste(&"日本語テスト入力".repeat(12));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let long_pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(long_pos.y, empty_pos.y);
+        assert!(long_pos.x < 120);
+
+        // 2) AttentionModal in custom_mode also sets hardware cursor accurately
+        app.modal = None;
+        app.set_view(ViewMode::Inbox);
+        app.open_attention_for_selection();
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let att_empty = terminal.backend_mut().get_cursor_position().unwrap();
+
+        app.handle_paste("承認します");
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let att_typed = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(att_typed.y, att_empty.y);
+        assert_eq!(att_typed.x, att_empty.x + 10);
     }
 
     #[test]
@@ -380,5 +698,127 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn archived_issues_are_hidden_from_tree_board_and_inbox() {
+        let mut snapshot = kura_core::seed::demo_snapshot();
+        // Archive parent CORE-120 (which has sub-issues CORE-121 with pending attention & CORE-122 running)
+        // and archive sub-issue CORE-101 under active parent CORE-100.
+        for issue in &mut snapshot.issues {
+            if issue.key == "CORE-120" || issue.key == "CORE-101" {
+                issue.status = IssueStatus::Archived;
+            }
+        }
+        let repos = snapshot
+            .repos
+            .iter()
+            .map(|r| kura_core::config::RepoConfig {
+                id: r.id.0.clone(),
+                name: r.name.clone(),
+                path: r.local_path.clone(),
+                default_branch: r.default_branch.clone(),
+                linear_team: r.linear_team.clone(),
+                linear_label: None,
+                review_mode: None,
+            })
+            .collect();
+        let cfg = kura_core::KuraConfig {
+            harness: Default::default(),
+            grok: Default::default(),
+            linear: kura_core::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            review: Default::default(),
+            storage: Default::default(),
+            repos,
+        };
+        let store = kura_core::InMemoryStore::new(snapshot);
+        let runner = kura_core::ClaudeCodeRunner::new("claude");
+        let engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+        let mut app = App::new(engine);
+
+        // Tree rows must hide archived parent CORE-120, its sub-issues CORE-121/122, and archived sub CORE-101
+        let tree_keys: Vec<String> = app
+            .tree_rows()
+            .iter()
+            .map(|r| app.state().issue_by_id(r.issue_id()).unwrap().key.clone())
+            .collect();
+        assert!(tree_keys.iter().any(|k| k == "CORE-100"));
+        assert!(tree_keys.iter().any(|k| k == "CORE-102"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-101"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-120"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-121"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-122"));
+
+        // Archived sub-issue CORE-101 still counts toward parent CORE-100's progress
+        let p1_id = issue_id_by_key(&app, "CORE-100");
+        assert_eq!(app.state().parent_progress(&p1_id), (1, 4));
+
+        // Board columns must hide archived issues and children of archived parents
+        let board_keys: Vec<String> = app
+            .board_columns()
+            .into_iter()
+            .flatten()
+            .map(|id| app.state().issue_by_id(&id).unwrap().key.clone())
+            .collect();
+        assert!(!board_keys.iter().any(|k| k == "CORE-101"));
+        assert!(!board_keys.iter().any(|k| k == "CORE-120"));
+        assert!(!board_keys.iter().any(|k| k == "CORE-121"));
+        assert!(!board_keys.iter().any(|k| k == "CORE-122"));
+
+        // Inbox pending attentions must hide attentions belonging to archived parent's sub-issues
+        let pending_keys: Vec<String> = app
+            .state()
+            .pending_attentions(None)
+            .iter()
+            .map(|a| app.state().issue_by_id(&a.issue_id).unwrap().key.clone())
+            .collect();
+        assert!(pending_keys.iter().any(|k| k == "CORE-102"));
+        assert!(!pending_keys.iter().any(|k| k == "CORE-121"));
+
+        // Render all views to ensure no panic; Tree and Board must not render archived keys at all.
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        for view in [ViewMode::Tree, ViewMode::Board] {
+            app.set_view(view);
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = screen_text(&terminal);
+            assert!(
+                !text.contains("CORE-120"),
+                "view={view:?} should not render archived parent CORE-120"
+            );
+            assert!(
+                !text.contains("CORE-121"),
+                "view={view:?} should not render sub-issue CORE-121 of archived parent"
+            );
+            assert!(
+                !text.contains("CORE-122"),
+                "view={view:?} should not render sub-issue CORE-122 of archived parent"
+            );
+        }
+
+        // Inbox renders without panic and hides archived issues from Attention Inbox & Sessions table
+        app.set_view(ViewMode::Inbox);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let inbox_text = screen_text(&terminal);
+        assert!(
+            !inbox_text.contains("Attention Inbox (2)"),
+            "archived parent's pending attention must not be counted in Inbox"
+        );
+        assert!(inbox_text.contains("Attention Inbox (1)"));
+        assert!(
+            !inbox_text.contains("CORE-122    api-server"),
+            "archived parent's worker session must not appear in Inbox Sessions table"
+        );
+        assert!(
+            !inbox_text.contains("CORE-101    api-server"),
+            "archived sub-issue's worker session must not appear in Inbox Sessions table"
+        );
+        assert!(inbox_text.contains("CORE-102    api-server"));
     }
 }
