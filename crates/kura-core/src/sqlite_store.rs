@@ -156,6 +156,21 @@ impl SqliteStore {
                 error TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS knowledge_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL,
+                interval_secs INTEGER NOT NULL,
+                min_entries INTEGER NOT NULL,
+                state_json TEXT NOT NULL,
+                consolidation_count INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                last_consolidated_at TEXT,
+                next_consolidation_at TEXT,
+                latest_summary TEXT,
+                last_error TEXT,
+                pending_inbox_count INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS inbox_priorities (
                 target_kind TEXT NOT NULL,
                 target_id TEXT NOT NULL,
@@ -647,6 +662,50 @@ impl StateStore for SqliteStore {
             }
         }
 
+        let mut knowledge = KnowledgeContext::default();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT enabled, interval_secs, min_entries, state_json, consolidation_count,
+                        total_tokens, last_consolidated_at, next_consolidation_at, latest_summary,
+                        last_error, pending_inbox_count
+                 FROM knowledge_state WHERE id = 1",
+            )?;
+            let mut rows = stmt.query([])?;
+            if let Some(row) = rows.next()? {
+                let enabled: i64 = row.get(0)?;
+                let interval_secs: u64 = row.get(1)?;
+                let min_entries: usize = row.get(2)?;
+                let state_json: String = row.get(3)?;
+                let consolidation_count: u32 = row.get(4)?;
+                let total_tokens: u64 = row.get(5)?;
+                let last_consolidated_at: Option<String> = row.get(6)?;
+                let next_consolidation_at: Option<String> = row.get(7)?;
+                let latest_summary: Option<String> = row.get(8)?;
+                let last_error: Option<String> = row.get(9)?;
+                let pending_inbox_count: usize = row.get(10)?;
+
+                knowledge = KnowledgeContext {
+                    enabled: enabled != 0,
+                    interval_secs,
+                    min_entries,
+                    state: serde_json::from_str(&state_json)?,
+                    consolidation_count,
+                    total_tokens,
+                    last_consolidated_at: last_consolidated_at
+                        .as_deref()
+                        .map(parse_ts)
+                        .transpose()?,
+                    next_consolidation_at: next_consolidation_at
+                        .as_deref()
+                        .map(parse_ts)
+                        .transpose()?,
+                    latest_summary,
+                    last_error,
+                    pending_inbox_count,
+                };
+            }
+        }
+
         let mut inbox_priorities = Vec::new();
         {
             let mut stmt = conn.prepare(
@@ -740,6 +799,7 @@ impl StateStore for SqliteStore {
             tick_count: 0,
             worker_settings: Default::default(),
             heartbeat,
+            knowledge,
             inbox_priorities,
             pr_poll_states,
             pending_pr_feedback_attentions,
@@ -980,6 +1040,31 @@ impl StateStore for SqliteStore {
                 ])?;
             }
         }
+
+        tx.execute("DELETE FROM knowledge_state", [])?;
+        tx.execute(
+            "INSERT INTO knowledge_state (
+                id, enabled, interval_secs, min_entries, state_json, consolidation_count,
+                total_tokens, last_consolidated_at, next_consolidation_at, latest_summary,
+                last_error, pending_inbox_count
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                i64::from(state.knowledge.enabled),
+                state.knowledge.interval_secs as i64,
+                state.knowledge.min_entries as i64,
+                serde_json::to_string(&state.knowledge.state)?,
+                state.knowledge.consolidation_count,
+                state.knowledge.total_tokens as i64,
+                state.knowledge.last_consolidated_at.map(|t| t.to_rfc3339()),
+                state
+                    .knowledge
+                    .next_consolidation_at
+                    .map(|t| t.to_rfc3339()),
+                state.knowledge.latest_summary,
+                state.knowledge.last_error,
+                state.knowledge.pending_inbox_count as i64,
+            ],
+        )?;
 
         tx.execute("DELETE FROM inbox_priorities", [])?;
         {
@@ -1268,6 +1353,7 @@ mod tests {
 
         assert_eq!(loaded.repos.len(), 1);
         assert_eq!(loaded.heartbeat, HeartbeatContext::default());
+        assert_eq!(loaded.knowledge, KnowledgeContext::default());
         assert!(loaded.inbox_priorities.is_empty());
         assert!(loaded.pr_poll_states.is_empty());
         assert!(loaded.pending_pr_feedback_attentions.is_empty());
@@ -1300,5 +1386,32 @@ mod tests {
             loaded.pending_pr_feedback_attentions,
             snapshot.pending_pr_feedback_attentions
         );
+    }
+
+    #[test]
+    fn sqlite_store_round_trips_knowledge_context() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let snapshot = StateSnapshot {
+            knowledge: KnowledgeContext {
+                enabled: false,
+                interval_secs: 3600,
+                min_entries: 5,
+                state: KnowledgeState::Error,
+                consolidation_count: 4,
+                total_tokens: 9_800,
+                last_consolidated_at: Some(now - chrono::Duration::hours(2)),
+                next_consolidation_at: Some(now + chrono::Duration::hours(1)),
+                latest_summary: Some("Merged 5 inbox entries into global.md".into()),
+                last_error: Some("Temporary timeout".into()),
+                pending_inbox_count: 2,
+            },
+            ..Default::default()
+        };
+
+        store.save(&snapshot).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert_eq!(loaded.knowledge, snapshot.knowledge);
     }
 }

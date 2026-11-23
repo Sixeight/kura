@@ -194,7 +194,8 @@ impl App {
                 }
                 SessionRole::ParentOrchestrator
                 | SessionRole::Reviewer
-                | SessionRole::Supervisor => {
+                | SessionRole::Supervisor
+                | SessionRole::Knowledge => {
                     entry.parent_tokens = entry.parent_tokens.saturating_add(tok);
                     entry.parent_sessions += 1;
                 }

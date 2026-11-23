@@ -92,7 +92,7 @@ impl KuraEngine {
     /// Returns true when there are no active parents/workers/reviews and no pending Inbox items.
     pub(super) fn is_system_idle_for_heartbeat(&self) -> bool {
         let has_active_session = self.state.sessions.iter().any(|s| {
-            s.role != SessionRole::Supervisor
+            !matches!(s.role, SessionRole::Supervisor | SessionRole::Knowledge)
                 && matches!(
                     s.status,
                     SessionStatus::Queued
