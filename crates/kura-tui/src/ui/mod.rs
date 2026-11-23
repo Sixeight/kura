@@ -554,9 +554,11 @@ mod tests {
         assert!(!before_start.contains("Queued — waiting"));
         let childless_row = before_start
             .lines()
-            .find(|l| l.contains("(Ready)"))
+            .find(|l| l.contains("▎") && l.contains("CLI-50"))
             .unwrap();
         assert!(!childless_row.contains("▾"));
+        assert!(!childless_row.contains("(Ready)"));
+        assert!(childless_row.contains(IssueStatus::Ready.icon()));
 
         app.start_selected_parent();
         wait_for_worker(&mut app, &childless);
@@ -568,14 +570,34 @@ mod tests {
         let running_screen = screen_text(&terminal);
         assert!(running_screen.contains("Recent Logs"));
         let expected_spinner = spinner_char(app.state().tick_count);
+        let worker_pct = app
+            .state()
+            .latest_worker_session_for_issue(&childless)
+            .unwrap()
+            .progress_pct;
         let running_row = running_screen
             .lines()
-            .find(|l| l.contains("CLI-50") && l.contains("(Running)"))
-            .expect("childless parent row should show Running");
+            .find(|l| l.contains("▎") && l.contains("CLI-50"))
+            .expect("childless parent row should be rendered");
         assert!(
-            running_row.contains(expected_spinner),
-            "childless parent row should show running spinner while worker is active: {running_row}"
+            running_row.contains(expected_spinner)
+                && running_row.contains(&format!("{worker_pct}%"))
+                && !running_row.contains("(Running)"),
+            "childless parent row should render like a Sub Issue while worker is active: {running_row}"
         );
+
+        app.toggle_pause_selected_session();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let paused_row = screen_text(&terminal)
+            .lines()
+            .find(|l| l.contains("▎") && l.contains("CLI-50"))
+            .unwrap()
+            .to_string();
+        assert!(
+            paused_row.contains(IssueStatus::InProgress.icon()) && paused_row.contains("paused"),
+            "paused childless parent row should show status icon and paused badge: {paused_row}"
+        );
+        app.toggle_pause_selected_session();
 
         app.detail_tab = DetailTab::Logs;
         terminal.draw(|f| render(f, &app)).unwrap();
