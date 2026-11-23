@@ -1,4 +1,7 @@
 use crate::backend::KuraBackend;
+use crate::notification::{
+    Notification, NotificationTracker, expire_notifications, push_notifications,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
@@ -307,6 +310,8 @@ pub struct App {
     /// `claude.binary` from config, used to attach to worker sessions interactively.
     pub claude_binary: String,
     pub toast: Option<(String, u8)>,
+    pub notifications: Vec<Notification>,
+    notification_tracker: NotificationTracker,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
 }
@@ -349,6 +354,8 @@ impl App {
             pending_viewer: None,
             claude_binary: "claude".into(),
             toast: None,
+            notifications: Vec::new(),
+            notification_tracker: NotificationTracker::default(),
             pending_g_ttl: 0,
             should_quit: false,
         }
@@ -488,7 +495,10 @@ impl App {
                 *ttl -= 1;
             }
         }
+        expire_notifications(&mut self.notifications);
         self.backend.poll_tick();
+        let new = self.notification_tracker.observe(self.backend.state());
+        push_notifications(&mut self.notifications, new);
         self.clamp_selections();
     }
 

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 mod app;
 mod backend;
+mod notification;
 mod ui;
 
 use app::App;
