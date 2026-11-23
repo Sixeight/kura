@@ -1,4 +1,7 @@
-use super::{default_auto_review, default_cleanup_worktree, default_max_auto_fix_rounds};
+use super::{
+    default_auto_review, default_cleanup_worktree, default_max_auto_fix_rounds,
+    default_pr_poll_interval_secs, default_rui_enabled,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +89,15 @@ pub struct ReviewConfig {
     /// Optional external command for GitHub PR review (e.g. `rui {pr_url}`).
     /// Placeholders: `{pr_url}`, `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`.
     pub pr_viewer_command: Option<String>,
+    /// Enable integration with a running `rui` instance via its `control.sock`.
+    #[serde(default = "default_rui_enabled")]
+    pub rui_enabled: bool,
+    /// Optional explicit path to `rui`'s `control.sock` (supports `~`; auto-detected when omitted).
+    #[serde(default)]
+    pub rui_socket_path: Option<String>,
+    /// Interval in seconds for polling GitHub PR status and review feedback (`0` disables polling).
+    #[serde(default = "default_pr_poll_interval_secs")]
+    pub pr_poll_interval_secs: u64,
 }
 
 impl Default for ReviewConfig {
@@ -99,6 +111,9 @@ impl Default for ReviewConfig {
             max_auto_fix_rounds: default_max_auto_fix_rounds(),
             viewer_command: None,
             pr_viewer_command: None,
+            rui_enabled: default_rui_enabled(),
+            rui_socket_path: None,
+            pr_poll_interval_secs: default_pr_poll_interval_secs(),
         }
     }
 }
