@@ -502,6 +502,14 @@ mod tests {
             app.state().issue_by_id(&childless).unwrap().status,
             kura_core::IssueStatus::InProgress
         );
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let starting_spinner = spinner_char(app.state().tick_count);
+        assert!(
+            screen_text(&terminal)
+                .lines()
+                .any(|l| l.contains("CLI-50") && l.contains(starting_spinner)),
+            "Board card should show spinner while parent orchestrator is awake"
+        );
         wait_for_worker(&mut app, &childless);
         assert!(app.board_columns()[2].contains(&childless));
     }
@@ -529,8 +537,22 @@ mod tests {
 
         app.start_selected_parent();
         wait_for_worker(&mut app, &childless);
+        assert_eq!(
+            app.state().parent_context(&childless).unwrap().state,
+            ParentState::Sleeping
+        );
         terminal.draw(|f| render(f, &app)).unwrap();
-        assert!(screen_text(&terminal).contains("Recent Logs"));
+        let running_screen = screen_text(&terminal);
+        assert!(running_screen.contains("Recent Logs"));
+        let expected_spinner = spinner_char(app.state().tick_count);
+        let running_row = running_screen
+            .lines()
+            .find(|l| l.contains("CLI-50") && l.contains("(Running)"))
+            .expect("childless parent row should show Running");
+        assert!(
+            running_row.contains(expected_spinner),
+            "childless parent row should show running spinner while worker is active: {running_row}"
+        );
 
         app.detail_tab = DetailTab::Logs;
         terminal.draw(|f| render(f, &app)).unwrap();
