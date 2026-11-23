@@ -423,6 +423,7 @@ impl KuraEngine {
                 }
             }
             Command::StartParentIssue { issue_id } => self.start_parent_issue(&issue_id)?,
+            Command::StartSubIssue { issue_id } => self.start_sub_issue(&issue_id)?,
             Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
             Command::SendParentMessage { issue_id, message } => {
                 self.send_parent_message(&issue_id, message)?
@@ -1153,6 +1154,107 @@ impl KuraEngine {
             Some(repo_id),
             Some(key.clone()),
             format!("Parent {key} started -> waking Parent Orchestrator (one-shot)"),
+        );
+        Ok(())
+    }
+
+    fn start_sub_issue(&mut self, issue_id: &IssueId) -> Result<()> {
+        let (key, repo_id, parent_id, prev_sub_status, is_archived) =
+            match self.state.issue_by_id(issue_id) {
+                Some(i) => (
+                    i.key.clone(),
+                    i.repo_id.clone(),
+                    i.parent_id().cloned(),
+                    i.status,
+                    i.is_archived(),
+                ),
+                None => bail!("Issue not found"),
+            };
+        let Some(parent_id) = parent_id else {
+            bail!("Issue {key} is not a sub-issue");
+        };
+        if is_archived {
+            bail!("{key} is archived");
+        }
+        let has_active_or_queued_worker = self.state.sessions.iter().any(|s| {
+            &s.issue_id == issue_id
+                && s.role == SessionRole::SubWorker
+                && matches!(
+                    s.status,
+                    SessionStatus::Queued
+                        | SessionStatus::Running
+                        | SessionStatus::WaitingHuman
+                        | SessionStatus::Paused
+                )
+        });
+        if has_active_or_queued_worker {
+            bail!("{key} already has an active or queued worker");
+        }
+        if !matches!(
+            prev_sub_status,
+            IssueStatus::Backlog | IssueStatus::Ready | IssueStatus::InProgress
+        ) {
+            bail!("{key} is {} and cannot be started", prev_sub_status.label());
+        }
+
+        let (parent_key, prev_parent_status, parent_archived) =
+            match self.state.issue_by_id(&parent_id) {
+                Some(p) => (p.key.clone(), p.status, p.is_archived()),
+                None => bail!("Parent issue not found"),
+            };
+        if parent_archived {
+            bail!("Parent issue {parent_key} is archived");
+        }
+
+        if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            issue.status = IssueStatus::InProgress;
+        }
+        let parent_promoted = matches!(
+            prev_parent_status,
+            IssueStatus::Ready | IssueStatus::Backlog
+        );
+        if parent_promoted
+            && let Some(parent) = self.state.issues.iter_mut().find(|i| i.id == parent_id)
+        {
+            parent.status = IssueStatus::InProgress;
+        }
+
+        let parent_awake = self
+            .state
+            .parent_context(&parent_id)
+            .is_some_and(|c| c.state == ParentState::Awake);
+        if parent_awake && !self.is_demo() {
+            if !self.parents_to_rewake.contains(&parent_id) {
+                self.parents_to_rewake.push(parent_id);
+            }
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!(
+                    "Sub-issue {key} started -> queued parent {parent_key} wake (currently awake)"
+                ),
+            );
+            return Ok(());
+        }
+
+        if let Err(e) = self.wake_parent(&parent_id, format!("Operator started sub-issue {key}")) {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                issue.status = prev_sub_status;
+            }
+            if parent_promoted
+                && let Some(parent) = self.state.issues.iter_mut().find(|i| i.id == parent_id)
+            {
+                parent.status = prev_parent_status;
+            }
+            return Err(e);
+        }
+
+        self.push_event(
+            Some(repo_id),
+            Some(key.clone()),
+            format!(
+                "Sub-issue {key} started -> waking Parent Orchestrator {parent_key} (one-shot)"
+            ),
         );
         Ok(())
     }
@@ -4981,7 +5083,7 @@ impl KuraEngine {
         if self.parents_to_rewake.len() != before {
             let _ = self.wake_parent(
                 parent_id,
-                "Sub-issue moved to In Progress in Linear while the parent was awake".into(),
+                "Sub-issue moved to In Progress while the parent was awake".into(),
             );
             return;
         }
@@ -5440,6 +5542,16 @@ impl KuraEngine {
                         .is_none()
                 })
                 .map(|i| (i.id.clone(), i.key.clone(), i.repo_id.clone()))
+        } else if let Some(in_prog) = self.state.issues.iter().find(|i| {
+            i.parent_id() == Some(parent_id)
+                && i.status == IssueStatus::InProgress
+                && !self.has_active_worker(&i.id)
+        }) {
+            Some((
+                in_prog.id.clone(),
+                in_prog.key.clone(),
+                in_prog.repo_id.clone(),
+            ))
         } else if running_subs < 2 {
             self.state
                 .issues
@@ -9822,5 +9934,169 @@ linear_team = "ENG"
         engine.dispatch(Command::Tick).unwrap();
         assert_eq!(launched_keys(&launched), vec!["s-2"]);
         assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Running));
+    }
+
+    #[test]
+    fn start_sub_issue_moves_sub_to_in_progress_and_wakes_sleeping_parent() {
+        let fx = worker_queue_fixture("start-sub-sleeping");
+        let mut initial = fx.initial.clone();
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-1")
+            .unwrap()
+            .status = IssueStatus::Ready;
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-2")
+            .unwrap()
+            .status = IssueStatus::Done;
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        // Done sub-issue cannot be started
+        let err = engine
+            .dispatch(Command::StartSubIssue {
+                issue_id: IssueId("s-2".into()),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot be started"), "err: {err}");
+
+        // Ready sub-issue moves to InProgress and wakes sleeping parent
+        engine
+            .dispatch(Command::StartSubIssue {
+                issue_id: IssueId("s-1".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("s-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+        let ctx = engine.state.parent_context(&IssueId("p-1".into())).unwrap();
+        assert_eq!(ctx.state, ParentState::Awake);
+        assert!(
+            ctx.last_woke_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ENG-11")
+        );
+        assert_eq!(launched_keys(&launched), vec!["p-1"]);
+    }
+
+    #[test]
+    fn start_sub_issue_queues_rewake_when_parent_is_already_awake() {
+        let fx = worker_queue_fixture("start-sub-awake");
+        let mut initial = fx.initial.clone();
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-1")
+            .unwrap()
+            .status = IssueStatus::Backlog;
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+        engine.state.parent_contexts.push(ParentContext {
+            issue_id: IssueId("p-1".into()),
+            state: ParentState::Awake,
+            summary: String::new(),
+            plan: vec![],
+            decisions: vec![],
+            messages: vec![],
+            wake_count: 1,
+            total_tokens: 0,
+            last_woke_reason: None,
+            last_woke_at: None,
+            awake_ticks_remaining: 0,
+        });
+
+        engine
+            .dispatch(Command::StartSubIssue {
+                issue_id: IssueId("s-1".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("s-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+        assert!(launched_keys(&launched).is_empty());
+        assert!(engine.parents_to_rewake.contains(&IssueId("p-1".into())));
+
+        // When the in-flight parent finishes, it immediately re-wakes
+        engine.handle_live_parent_finished(
+            &SessionId("parent-run".into()),
+            &IssueId("p-1".into()),
+            &RepoId("r1".into()),
+            true,
+            "",
+            Some(serde_json::json!({
+                "summary": "Done with first turn",
+                "plan": [],
+                "decisions_to_record": [],
+                "dispatch_sub_keys": [],
+                "all_done": false,
+                "attention_request": null
+            })),
+            None,
+        );
+        assert_eq!(launched_keys(&launched), vec!["p-1"]);
+    }
+
+    #[test]
+    fn start_sub_issue_promotes_ready_parent_to_in_progress() {
+        let fx = worker_queue_fixture("start-sub-promote-parent");
+        let mut initial = fx.initial.clone();
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "p-1")
+            .unwrap()
+            .status = IssueStatus::Ready;
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-1")
+            .unwrap()
+            .status = IssueStatus::Ready;
+        initial.parent_contexts.clear();
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        engine
+            .dispatch(Command::StartSubIssue {
+                issue_id: IssueId("s-1".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("p-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("s-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+        assert_eq!(launched_keys(&launched), vec!["p-1"]);
     }
 }

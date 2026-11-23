@@ -314,7 +314,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `b` | Show / hide `Backlog` issues in Tree / Board (a `Backlog` parent stays while it has a non-`Backlog` Sub Issue) |
 | `T` | Move the selected `Backlog` issue to `Ready` and its Linear state to Todo |
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
-| `s` | Start orchestration for the selected Linear Parent Issue |
+| `s` | Start the selected issue (Parent Issue or Sub Issue: moves to In Progress and wakes the parent) |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |

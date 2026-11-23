@@ -6,7 +6,8 @@ use crate::ui::{
     spinner_char, status_color, sticky_scroll,
 };
 use kura_core::{
-    Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState, SessionStatus,
+    Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState, SessionRole,
+    SessionStatus,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -529,6 +530,30 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     {
         lines.push(Line::from(Span::styled(
             "→ Press s or Enter to start Parent Orchestrator",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if !issue.is_parent()
+        && !issue.is_archived()
+        && matches!(
+            issue.status,
+            IssueStatus::Ready | IssueStatus::Backlog | IssueStatus::InProgress
+        )
+        && !state.sessions.iter().any(|s| {
+            s.issue_id == issue.id
+                && s.role == SessionRole::SubWorker
+                && matches!(
+                    s.status,
+                    SessionStatus::Queued
+                        | SessionStatus::Running
+                        | SessionStatus::WaitingHuman
+                        | SessionStatus::Paused
+                )
+        })
+    {
+        lines.push(Line::from(Span::styled(
+            "→ Press s to start Sub Issue (moves to In Progress & wakes parent)",
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),

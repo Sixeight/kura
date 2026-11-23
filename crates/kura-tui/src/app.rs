@@ -667,12 +667,34 @@ impl App {
             actions.message_parent = true;
             let parent_status = state.issue_by_id(&parent_id).map(|i| i.status);
             let parent_state = state.parent_context(&parent_id).map(|c| c.state);
-            let can_start = matches!(
+            let can_start_parent = matches!(
                 parent_status,
                 Some(IssueStatus::Ready | IssueStatus::Backlog)
             ) || matches!(parent_state, Some(ParentState::Idle) | None);
-            actions.start_parent = can_start;
-            actions.wake_parent = !can_start
+            let has_active_or_queued_worker = state.sessions.iter().any(|s| {
+                s.issue_id == issue_id
+                    && s.role == SessionRole::SubWorker
+                    && matches!(
+                        s.status,
+                        SessionStatus::Queued
+                            | SessionStatus::Running
+                            | SessionStatus::WaitingHuman
+                            | SessionStatus::Paused
+                    )
+            });
+            let can_start_sub = !issue.is_parent()
+                && !issue.is_archived()
+                && !has_active_or_queued_worker
+                && matches!(
+                    issue.status,
+                    IssueStatus::Ready | IssueStatus::Backlog | IssueStatus::InProgress
+                );
+            actions.start_parent = if issue.is_parent() {
+                can_start_parent
+            } else {
+                can_start_sub
+            };
+            actions.wake_parent = !can_start_parent
                 && matches!(
                     parent_state,
                     Some(ParentState::Sleeping | ParentState::WaitingHuman)
@@ -1552,11 +1574,75 @@ impl App {
     }
 
     pub fn start_selected_parent(&mut self) {
-        let Some(parent_id) = self.selected_parent_id() else {
-            self.set_toast("Select a parent issue to start");
+        let Some(issue_id) = self.selected_issue_id() else {
+            self.set_toast("Select an issue to start");
             return;
         };
-        let status = self.state().issue_by_id(&parent_id).map(|i| i.status);
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            self.set_toast("Select an issue to start");
+            return;
+        };
+
+        if !issue.is_parent() {
+            if issue.is_archived() {
+                self.set_toast(format!("{} is archived", issue.key));
+                return;
+            }
+            let has_active_or_queued_worker = self.state().sessions.iter().any(|s| {
+                s.issue_id == issue_id
+                    && s.role == SessionRole::SubWorker
+                    && matches!(
+                        s.status,
+                        SessionStatus::Queued
+                            | SessionStatus::Running
+                            | SessionStatus::WaitingHuman
+                            | SessionStatus::Paused
+                    )
+            });
+            if has_active_or_queued_worker {
+                self.set_toast(format!(
+                    "{} already has an active or queued worker",
+                    issue.key
+                ));
+                return;
+            }
+            if !matches!(
+                issue.status,
+                IssueStatus::Ready | IssueStatus::Backlog | IssueStatus::InProgress
+            ) {
+                self.set_toast(format!(
+                    "{} is {} and cannot be started",
+                    issue.key,
+                    issue.status.label()
+                ));
+                return;
+            }
+            let parent_awake = issue.parent_id().is_some_and(|pid| {
+                self.state()
+                    .parent_context(pid)
+                    .is_some_and(|c| c.state == ParentState::Awake)
+            });
+            let key = issue.key.clone();
+            let is_demo = self.backend.is_demo();
+            match self.backend.dispatch(Command::StartSubIssue { issue_id }) {
+                Ok(()) => {
+                    if parent_awake && !is_demo {
+                        self.set_toast(format!(
+                            "Started {key} — queued parent wake (currently awake)"
+                        ));
+                    } else {
+                        self.set_toast(format!(
+                            "Started {key} — waking Parent Orchestrator (one-shot)"
+                        ));
+                    }
+                }
+                Err(e) => self.set_toast(format!("Error: {e}")),
+            }
+            return;
+        }
+
+        let parent_id = issue_id;
+        let status = Some(issue.status);
         let parent_state = self.state().parent_context(&parent_id).map(|c| c.state);
         let can_start = matches!(status, Some(IssueStatus::Ready | IssueStatus::Backlog))
             || matches!(parent_state, Some(kura_core::ParentState::Idle) | None);

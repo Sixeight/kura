@@ -821,7 +821,7 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("A", "Approve & merge Sub Issue (PR or local)"),
         ("Enter / a", "Resolve decision (or start Ready parent)"),
         ("T", "Move Backlog issue to Todo"),
-        ("s", "Start selected Linear parent issue"),
+        ("s", "Start selected issue (parent or sub-issue)"),
         ("w", "Wake parent orchestrator (one-shot)"),
         ("c", "Message parent orchestrator agent"),
         ("p", "Pause / resume selected worker"),

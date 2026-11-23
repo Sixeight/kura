@@ -822,6 +822,7 @@ mod tests {
             review: Default::default(),
             sandbox: Default::default(),
             storage: Default::default(),
+            ui: Default::default(),
             repos,
         };
         let store = kura_core::InMemoryStore::new(snapshot);
@@ -1064,6 +1065,34 @@ mod tests {
         let footer = footer_line(&screen);
         assert!(footer.contains("s start"), "footer: {footer}");
         assert!(!footer.contains("approve"), "footer: {footer}");
+
+        // 2b) Ready sub-issue under an already-started parent also shows `s start` and starts it
+        if let Some(ready_sub_id) = app
+            .state()
+            .issues
+            .iter()
+            .find(|i| !i.is_parent() && i.status == IssueStatus::Ready)
+            .map(|i| i.id.clone())
+        {
+            app.tree_idx = app
+                .tree_rows()
+                .iter()
+                .position(|r| r.issue_id() == &ready_sub_id)
+                .unwrap();
+            let sub_actions = app.available_actions();
+            assert!(sub_actions.start_parent);
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let screen = screen_text(&terminal);
+            let footer = footer_line(&screen);
+            assert!(footer.contains("s start"), "footer: {footer}");
+            assert!(screen.contains("Press s to start Sub Issue"));
+
+            app.start_selected_parent();
+            assert_eq!(
+                app.state().issue_by_id(&ready_sub_id).unwrap().status,
+                IssueStatus::InProgress
+            );
+        }
 
         // 3) CORE-101 (InReview, PR exists, no conflicts) -> Approve available, Create PR & Conflicts hidden
         let core101 = issue_id_by_key(&app, "CORE-101");
