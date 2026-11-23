@@ -119,6 +119,7 @@ impl SettingsFieldKind {
 pub enum SettingsFieldId {
     Harness,
     MaxConcurrentWorkers,
+    AgentLanguage,
 
     LinearApiKeyEnv,
     LinearLabel,
@@ -162,6 +163,7 @@ pub enum SettingsFieldId {
     ReviewPrViewerCommand,
 
     UiShowBacklog,
+    UiLanguage,
 
     SandboxBackend,
     SandboxBinary,
@@ -271,6 +273,7 @@ impl SettingsState {
             SettingsSection::General => {
                 self.draft.harness != self.saved.harness
                     || self.draft.max_concurrent_workers != self.saved.max_concurrent_workers
+                    || self.draft.agent_language != self.saved.agent_language
             }
             SettingsSection::Linear => self.draft.linear != self.saved.linear,
             SettingsSection::Claude => self.draft.claude != self.saved.claude,
@@ -581,6 +584,17 @@ impl SettingsState {
                 };
                 self.draft.review.local_merge_strategy = OPTIONS[next];
             }
+            SettingsFieldId::UiLanguage => {
+                const OPTIONS: [&str; 2] = ["en", "ja"];
+                let current = self.draft.ui.resolved_language().code();
+                let idx = OPTIONS.iter().position(|c| *c == current).unwrap_or(0);
+                let next = if forward {
+                    (idx + 1) % OPTIONS.len()
+                } else {
+                    (idx + OPTIONS.len() - 1) % OPTIONS.len()
+                };
+                self.draft.ui.language = OPTIONS[next].to_string();
+            }
             SettingsFieldId::SandboxBackend => {
                 const OPTIONS: [SandboxBackendKind; 3] = [
                     SandboxBackendKind::None,
@@ -636,7 +650,7 @@ impl SettingsState {
                     value_display: d.harness.label().into(),
                     edit_seed: d.harness.label().into(),
                     modified: d.harness != s.harness,
-                    restart_required: true,
+                    restart_required: false,
                 },
                 SettingsField {
                     id: SettingsFieldId::MaxConcurrentWorkers,
@@ -653,6 +667,22 @@ impl SettingsState {
                         .map(|n| n.to_string())
                         .unwrap_or_default(),
                     modified: d.max_concurrent_workers != s.max_concurrent_workers,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::AgentLanguage,
+                    key: "agent_language".into(),
+                    group: None,
+                    description: "Language for agent messages & reports (e.g. \"ja\", \"en\"); empty inherits [ui].language.",
+                    kind: SettingsFieldKind::OptionalText,
+                    value_display: d
+                        .agent_language
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("inherit ({})", d.ui.language)),
+                    edit_seed: d.agent_language.clone().unwrap_or_default(),
+                    modified: d.agent_language != s.agent_language,
                     restart_required: false,
                 },
             ],
@@ -1071,17 +1101,34 @@ impl SettingsState {
                     restart_required: false,
                 },
             ],
-            SettingsSection::Ui => vec![SettingsField {
-                id: SettingsFieldId::UiShowBacklog,
-                key: "show_backlog".into(),
-                group: None,
-                description: "Show Backlog issues in Tree and Board on startup (toggle anytime with `b`).",
-                kind: SettingsFieldKind::Bool,
-                value_display: display_bool(d.ui.show_backlog),
-                edit_seed: String::new(),
-                modified: d.ui.show_backlog != s.ui.show_backlog,
-                restart_required: false,
-            }],
+            SettingsSection::Ui => vec![
+                SettingsField {
+                    id: SettingsFieldId::UiShowBacklog,
+                    key: "show_backlog".into(),
+                    group: None,
+                    description: "Show Backlog issues in Tree and Board on startup (toggle anytime with `b`).",
+                    kind: SettingsFieldKind::Bool,
+                    value_display: display_bool(d.ui.show_backlog),
+                    edit_seed: String::new(),
+                    modified: d.ui.show_backlog != s.ui.show_backlog,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::UiLanguage,
+                    key: "language".into(),
+                    group: None,
+                    description: "Display language for the TUI (en, ja). Also used as the fallback for agent_language.",
+                    kind: SettingsFieldKind::Enum,
+                    value_display: format!(
+                        "{} ({})",
+                        d.ui.resolved_language().code(),
+                        d.ui.resolved_language().display_name()
+                    ),
+                    edit_seed: d.ui.language.clone(),
+                    modified: d.ui.language != s.ui.language,
+                    restart_required: false,
+                },
+            ],
             SettingsSection::Sandbox => vec![
                 SettingsField {
                     id: SettingsFieldId::SandboxBackend,
@@ -1370,6 +1417,9 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
                 cfg.max_concurrent_workers = Some(n);
             }
         }
+        SettingsFieldId::AgentLanguage => {
+            cfg.agent_language = parse_optional_string(raw);
+        }
         SettingsFieldId::LinearApiKeyEnv => {
             if trimmed.is_empty() {
                 return Err("Environment variable name cannot be empty".to_string());
@@ -1579,6 +1629,7 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         | SettingsFieldId::ReviewLocalMergeStrategy
         | SettingsFieldId::ReviewCleanupWorktree
         | SettingsFieldId::UiShowBacklog
+        | SettingsFieldId::UiLanguage
         | SettingsFieldId::SandboxBackend
         | SettingsFieldId::RepoReviewMode(_) => {}
     }
@@ -1606,11 +1657,11 @@ mod tests {
         let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
         assert!(!state.is_dirty());
 
-        // Cycle harness from ClaudeCode -> Antigravity
+        // Cycle harness from ClaudeCode -> Antigravity (hot-reloaded without daemon restart)
         state.activate_selected();
         assert_eq!(state.draft.harness, AgentBackend::Antigravity);
         assert!(state.is_dirty());
-        assert_eq!(state.restart_required_changes(), vec!["harness"]);
+        assert!(state.restart_required_changes().is_empty());
 
         // Edit max_concurrent_workers with invalid then valid value
         state.move_down();
@@ -1630,7 +1681,7 @@ mod tests {
         // Save to disk & verify reload matches
         let outcome = state.save_to_disk().unwrap();
         assert!(outcome.persisted_to_disk);
-        assert_eq!(outcome.restart_notes, vec!["harness"]);
+        assert!(outcome.restart_notes.is_empty());
         assert!(!state.is_dirty());
 
         let reloaded = KuraConfig::load(&cfg_path).unwrap();

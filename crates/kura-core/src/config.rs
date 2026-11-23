@@ -1,4 +1,4 @@
-use crate::model::{AgentBackend, RepoId, Repository};
+use crate::model::{AgentBackend, HarnessWorkerDefaults, RepoId, Repository};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -13,6 +13,10 @@ pub struct KuraConfig {
     /// Takes precedence over the legacy `[claude].max_concurrent_workers` if both are set.
     #[serde(default)]
     pub max_concurrent_workers: Option<usize>,
+    /// Language for agent messages, reports, and attention requests (e.g. `"ja"`, `"en"`, `"Japanese"`).
+    /// Defaults to `[ui] language` when unset or blank.
+    #[serde(default)]
+    pub agent_language: Option<String>,
     #[serde(default)]
     pub linear: LinearConfig,
     #[serde(default)]
@@ -35,18 +39,74 @@ pub struct KuraConfig {
     pub repos: Vec<RepoConfig>,
 }
 
+/// Supported display and agent languages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    #[serde(alias = "english", alias = "en-US", alias = "en_US")]
+    En,
+    #[serde(alias = "japanese", alias = "jp", alias = "ja-JP", alias = "ja_JP")]
+    Ja,
+}
+
+impl Language {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Ja => "ja",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Ja => "日本語",
+        }
+    }
+}
+
+impl std::fmt::Display for Language {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::str::FromStr for Language {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "en" | "english" | "en-us" | "en_us" => Ok(Self::En),
+            "ja" | "jp" | "japanese" | "ja-jp" | "ja_jp" => Ok(Self::Ja),
+            other => anyhow::bail!("Unsupported language `{other}` (expected \"en\" or \"ja\")"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiConfig {
     /// Show Backlog issues in Tree and Board on startup (toggle anytime with `b`).
     #[serde(default = "default_show_backlog")]
     pub show_backlog: bool,
+    /// Display language for the UI (e.g. `"en"`, `"ja"`). Also used as the default for `agent_language`.
+    #[serde(default = "default_ui_language")]
+    pub language: String,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             show_backlog: default_show_backlog(),
+            language: default_ui_language(),
         }
+    }
+}
+
+impl UiConfig {
+    /// Resolve the configured UI language string into a supported TUI `Language` (default: `En`).
+    pub fn resolved_language(&self) -> Language {
+        self.language.parse().unwrap_or(Language::En)
     }
 }
 
@@ -346,6 +406,9 @@ pub struct AntigravityConfig {
     /// Empty uses the CLI's default model.
     #[serde(default = "default_antigravity_worker_model")]
     pub worker_model: String,
+    /// Optional effort level passed to `--effort` for Sub Workers (e.g. "low", "medium", "high", "xhigh", "max").
+    #[serde(default)]
+    pub worker_effort: Option<String>,
     /// Passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`); empty uses the CLI default.
     #[serde(default)]
     pub mode: String,
@@ -363,6 +426,7 @@ impl Default for AntigravityConfig {
             binary: default_antigravity_bin(),
             parent_model: default_antigravity_parent_model(),
             worker_model: default_antigravity_worker_model(),
+            worker_effort: None,
             mode: String::new(),
             dangerously_skip_permissions: false,
             sandbox_profile: None,
@@ -380,6 +444,9 @@ pub struct CodexConfig {
     /// Empty uses the model from `~/.codex/config.toml`.
     #[serde(default = "default_codex_worker_model")]
     pub worker_model: String,
+    /// Optional reasoning effort passed as `-c model_reasoning_effort="..."` for Sub Workers.
+    #[serde(default)]
+    pub worker_effort: Option<String>,
     /// Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`).
     /// Parents always run `read-only`.
     #[serde(default = "default_codex_sandbox")]
@@ -395,6 +462,7 @@ impl Default for CodexConfig {
             binary: default_codex_bin(),
             parent_model: default_codex_parent_model(),
             worker_model: default_codex_worker_model(),
+            worker_effort: None,
             sandbox: default_codex_sandbox(),
             sandbox_profile: None,
         }
@@ -409,6 +477,9 @@ pub struct GrokConfig {
     pub parent_model: String,
     #[serde(default = "default_grok_worker_model")]
     pub worker_model: String,
+    /// Optional reasoning effort passed to `--effort` for Sub Workers.
+    #[serde(default)]
+    pub worker_effort: Option<String>,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     /// nono profile for this harness; overrides `[sandbox] profile`.
@@ -422,6 +493,7 @@ impl Default for GrokConfig {
             binary: default_grok_bin(),
             parent_model: default_grok_parent_model(),
             worker_model: default_grok_worker_model(),
+            worker_effort: None,
             permission_mode: default_permission_mode(),
             sandbox_profile: None,
         }
@@ -525,14 +597,33 @@ impl KuraConfig {
             .unwrap_or_else(default_max_workers)
     }
 
+    /// Configured UI language, falling back to `"en"` when blank.
+    pub fn effective_ui_language(&self) -> &str {
+        let trimmed = self.ui.language.trim();
+        if trimmed.is_empty() { "en" } else { trimmed }
+    }
+
+    /// Effective language for agent prompts: `agent_language` when set and non-blank, otherwise `[ui] language`.
+    pub fn effective_agent_language(&self) -> &str {
+        self.agent_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.effective_ui_language())
+    }
+
     pub fn agent_settings(&self) -> AgentSettings {
-        match self.harness {
+        self.agent_settings_for(self.harness)
+    }
+
+    pub fn agent_settings_for(&self, harness: AgentBackend) -> AgentSettings {
+        match harness {
             AgentBackend::Antigravity => AgentSettings {
                 backend: AgentBackend::Antigravity,
                 parent_model: self.antigravity.parent_model.clone(),
                 worker_model: self.antigravity.worker_model.clone(),
                 parent_effort: None,
-                worker_effort: None,
+                worker_effort: normalize_effort(&self.antigravity.worker_effort),
                 permission_mode: self.antigravity.mode.clone(),
             },
             AgentBackend::Codex => AgentSettings {
@@ -540,7 +631,7 @@ impl KuraConfig {
                 parent_model: self.codex.parent_model.clone(),
                 worker_model: self.codex.worker_model.clone(),
                 parent_effort: None,
-                worker_effort: None,
+                worker_effort: normalize_effort(&self.codex.worker_effort),
                 permission_mode: self.codex.sandbox.clone(),
             },
             AgentBackend::GrokBuild => AgentSettings {
@@ -548,7 +639,7 @@ impl KuraConfig {
                 parent_model: self.grok.parent_model.clone(),
                 worker_model: self.grok.worker_model.clone(),
                 parent_effort: None,
-                worker_effort: None,
+                worker_effort: normalize_effort(&self.grok.worker_effort),
                 permission_mode: self.grok.permission_mode.clone(),
             },
             AgentBackend::ClaudeCode | AgentBackend::Simulated => AgentSettings {
@@ -562,9 +653,28 @@ impl KuraConfig {
         }
     }
 
+    pub fn worker_defaults(&self) -> Vec<HarnessWorkerDefaults> {
+        AgentBackend::LIVE_HARNESSES
+            .into_iter()
+            .map(|harness| {
+                let s = self.agent_settings_for(harness);
+                HarnessWorkerDefaults {
+                    harness,
+                    model: s.worker_model,
+                    effort: s.worker_effort,
+                }
+            })
+            .collect()
+    }
+
     /// `[sandbox]` with the current harness's `sandbox_profile`, if set, as the profile.
     pub fn harness_sandbox(&self) -> SandboxConfig {
-        let harness_profile = match self.harness {
+        self.harness_sandbox_for(self.harness)
+    }
+
+    /// `[sandbox]` with `harness`'s `sandbox_profile`, if set, as the profile.
+    pub fn harness_sandbox_for(&self, harness: AgentBackend) -> SandboxConfig {
+        let harness_profile = match harness {
             AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.sandbox_profile,
             AgentBackend::Antigravity => &self.antigravity.sandbox_profile,
             AgentBackend::Codex => &self.codex.sandbox_profile,
@@ -612,9 +722,6 @@ impl KuraConfig {
         }
         if self.claude.binary != new_config.claude.binary {
             restart_notes.push("claude.binary");
-        }
-        if self.harness != new_config.harness {
-            restart_notes.push("harness");
         }
         if self.antigravity.binary != new_config.antigravity.binary
             || self.antigravity.dangerously_skip_permissions
@@ -732,6 +839,14 @@ impl KuraConfig {
             doc.remove("max_concurrent_workers");
         }
 
+        let agent_lang_changed =
+            existing_cfg.is_none_or(|c| c.agent_language != self.agent_language);
+        if let Some(lang) = self.agent_language.as_deref() {
+            doc["agent_language"] = value(lang);
+        } else if agent_lang_changed {
+            doc.remove("agent_language");
+        }
+
         // [linear]
         if doc.contains_key("linear") || self.linear != LinearConfig::default() {
             let t = ensure_table(doc, "linear");
@@ -837,6 +952,9 @@ impl KuraConfig {
         if doc.contains_key("ui") || self.ui != UiConfig::default() {
             let t = ensure_table(doc, "ui");
             t["show_backlog"] = value(self.ui.show_backlog);
+            if t.contains_key("language") || self.ui.language != default_ui_language() {
+                t["language"] = value(self.ui.language.as_str());
+            }
         }
 
         // [sandbox]
@@ -902,6 +1020,8 @@ impl KuraConfig {
 # harness = "codex"
 # Maximum number of Sub Workers running concurrently across all repositories
 max_concurrent_workers = 3
+# Language for agent messages, reports, and attention requests (defaults to `[ui] language`)
+# agent_language = "ja"
 
 [linear]
 # Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
@@ -966,6 +1086,8 @@ cleanup_worktree_on_approve = true
 [ui]
 # Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
 show_backlog = true
+# UI display language: "en" (default) | "ja" (also used as the default for `agent_language`)
+language = "en"
 
 [sandbox]
 # Wrap the agent CLI in a sandbox tool: "none" | "nono" | "safehouse" (macOS only)
@@ -1104,6 +1226,40 @@ fn default_cleanup_worktree() -> bool {
 
 fn default_show_backlog() -> bool {
     true
+}
+
+fn default_ui_language() -> String {
+    "en".into()
+}
+
+/// Formats a configured language code or name (e.g. `"ja"`, `"zh-TW"`, `"日本語"`)
+/// into a clear label for LLM system prompts.
+pub fn format_language_for_prompt(lang: &str) -> String {
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        return "English".into();
+    }
+    let (base, has_subtag) = match trimmed.split_once(['-', '_']) {
+        Some((b, _)) => (b, true),
+        None => (trimmed, false),
+    };
+    let known_name = match base.to_ascii_lowercase().as_str() {
+        "en" => Some("English"),
+        "ja" => Some("Japanese"),
+        "zh" => Some("Chinese"),
+        "ko" => Some("Korean"),
+        "fr" => Some("French"),
+        "de" => Some("German"),
+        "es" => Some("Spanish"),
+        "pt" => Some("Portuguese"),
+        "it" => Some("Italian"),
+        _ => None,
+    };
+    match (known_name, has_subtag) {
+        (Some(name), false) => name.into(),
+        (Some(name), true) => format!("{name} ({trimmed})"),
+        (None, _) => trimmed.into(),
+    }
 }
 
 #[cfg(test)]
@@ -1259,6 +1415,11 @@ worker_model = "gpt-6.2-sol"
         assert_eq!(parsed.claude.max_concurrent_workers, None);
         assert_eq!(parsed.max_concurrent_workers(), 3);
         assert!(parsed.ui.show_backlog);
+        assert_eq!(parsed.ui.language, "en");
+        assert_eq!(parsed.agent_language, None);
+        assert_eq!(parsed.effective_agent_language(), "en");
+        let agent_lang_pos = content.find("# agent_language =").unwrap();
+        assert!(agent_lang_pos < first_section_pos);
         assert!(content.contains(r#"# assignee = "me""#));
         assert!(parsed.linear.assignee.is_empty());
     }
@@ -1363,6 +1524,116 @@ show_backlog = false
         )
         .unwrap();
         assert!(!hidden.ui.show_backlog);
+    }
+
+    #[test]
+    fn ui_language_defaults_to_en_and_parses_ja_and_aliases() {
+        let default_cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.ui.resolved_language(), Language::En);
+        assert_eq!(default_cfg.ui.resolved_language().code(), "en");
+        assert_eq!(default_cfg.ui.resolved_language().display_name(), "English");
+
+        let empty_section: KuraConfig = toml::from_str("[ui]\n").unwrap();
+        assert_eq!(empty_section.ui.resolved_language(), Language::En);
+
+        for raw in ["ja", "japanese", "jp", "ja-JP", "ja_JP"] {
+            let parsed: KuraConfig = toml::from_str(&format!("[ui]\nlanguage = \"{raw}\"\n"))
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(parsed.ui.resolved_language(), Language::Ja, "raw={raw}");
+            assert_eq!(parsed.ui.resolved_language().code(), "ja");
+            assert_eq!(parsed.ui.resolved_language().display_name(), "日本語");
+        }
+
+        for raw in ["en", "english", "en-US", "en_US"] {
+            let parsed: KuraConfig = toml::from_str(&format!("[ui]\nlanguage = \"{raw}\"\n"))
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(parsed.ui.resolved_language(), Language::En, "raw={raw}");
+        }
+
+        // Unknown UI language tags gracefully fall back to English for TUI while staying valid for agent_language.
+        let other: KuraConfig = toml::from_str("[ui]\nlanguage = \"fr\"\n").unwrap();
+        assert_eq!(other.ui.resolved_language(), Language::En);
+
+        assert_eq!("ja".parse::<Language>().unwrap(), Language::Ja);
+        assert_eq!("JA".parse::<Language>().unwrap(), Language::Ja);
+        assert_eq!("en".parse::<Language>().unwrap(), Language::En);
+        assert!("fr".parse::<Language>().is_err());
+    }
+
+    #[test]
+    fn agent_language_defaults_to_ui_language_and_can_be_overridden() {
+        let default_cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.ui.language, "en");
+        assert_eq!(default_cfg.agent_language, None);
+        assert_eq!(default_cfg.effective_ui_language(), "en");
+        assert_eq!(default_cfg.effective_agent_language(), "en");
+
+        let follows_ui: KuraConfig = toml::from_str(
+            r#"
+[ui]
+language = "ja"
+"#,
+        )
+        .unwrap();
+        assert_eq!(follows_ui.effective_ui_language(), "ja");
+        assert_eq!(follows_ui.effective_agent_language(), "ja");
+
+        let override_ja: KuraConfig = toml::from_str(
+            r#"
+agent_language = "ja"
+
+[ui]
+language = "en"
+"#,
+        )
+        .unwrap();
+        assert_eq!(override_ja.effective_ui_language(), "en");
+        assert_eq!(override_ja.effective_agent_language(), "ja");
+
+        let override_en: KuraConfig = toml::from_str(
+            r#"
+agent_language = "en"
+
+[ui]
+language = "ja"
+"#,
+        )
+        .unwrap();
+        assert_eq!(override_en.effective_ui_language(), "ja");
+        assert_eq!(override_en.effective_agent_language(), "en");
+
+        let blank_override: KuraConfig = toml::from_str(
+            r#"
+agent_language = "   "
+
+[ui]
+language = "ja"
+"#,
+        )
+        .unwrap();
+        assert_eq!(blank_override.effective_agent_language(), "ja");
+
+        let blank_ui: KuraConfig = toml::from_str(
+            r#"
+[ui]
+language = "   "
+"#,
+        )
+        .unwrap();
+        assert_eq!(blank_ui.effective_ui_language(), "en");
+        assert_eq!(blank_ui.effective_agent_language(), "en");
+    }
+
+    #[test]
+    fn format_language_for_prompt_maps_codes_and_preserves_custom_values() {
+        assert_eq!(format_language_for_prompt("en"), "English");
+        assert_eq!(format_language_for_prompt("ja"), "Japanese");
+        assert_eq!(format_language_for_prompt("JA"), "Japanese");
+        assert_eq!(format_language_for_prompt("ja-JP"), "Japanese (ja-JP)");
+        assert_eq!(format_language_for_prompt("zh-TW"), "Chinese (zh-TW)");
+        assert_eq!(format_language_for_prompt("Japanese"), "Japanese");
+        assert_eq!(format_language_for_prompt("日本語"), "日本語");
+        assert_eq!(format_language_for_prompt("  "), "English");
     }
 
     #[test]
@@ -1490,10 +1761,10 @@ linear_team = "ENG"
         assert!(base.restart_required_changes(&hot).is_empty());
 
         let mut needs_restart = base.clone();
-        needs_restart.harness = AgentBackend::Codex;
+        needs_restart.claude.binary = "/custom/claude".into();
         needs_restart.storage.socket_path = "/tmp/other.sock".into();
         let notes = base.restart_required_changes(&needs_restart);
-        assert!(notes.contains(&"harness"));
+        assert!(notes.contains(&"claude.binary"));
         assert!(notes.contains(&"storage.socket_path"));
     }
 }

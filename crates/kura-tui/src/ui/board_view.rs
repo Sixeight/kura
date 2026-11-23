@@ -24,11 +24,12 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         ])
         .split(area);
 
+    let t = app.t();
     let meta = [
-        ("!", "Needs Human", Color::Yellow),
-        ("○", "Queued", Color::Reset),
-        ("●", "Running", Color::Cyan),
-        ("✓", "Done / Review", Color::Green),
+        ("!", t.board_col_needs_human(), Color::Yellow),
+        ("○", t.board_col_queued(), Color::Reset),
+        ("●", t.board_col_running(), Color::Cyan),
+        ("✓", t.board_col_done_review(), Color::Green),
     ];
 
     const CARD_HEIGHT: u16 = 5;
@@ -82,7 +83,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         if issues.is_empty() {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    "  Empty",
+                    t.board_empty(),
                     Style::default().fg(Color::DarkGray),
                 )),
                 col_inner,
@@ -137,10 +138,10 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             let sess = state.latest_worker_session_for_issue(&issue.id);
             let has_conflicts = !app.conflicts_for_issue(&issue.id).is_empty();
             let (progress_badge, badge_color) = if issue.status == IssueStatus::Done {
-                ("  done".into(), *color)
+                (t.board_badge_done().into(), *color)
             } else if issue.status == IssueStatus::InReview {
                 if has_conflicts {
-                    ("  ! conflict".into(), Color::Red)
+                    (t.board_badge_conflict().into(), Color::Red)
                 } else if let Some(pr) = &issue.pr_url {
                     let pr_label = format_pr_label(pr);
                     app.link_map
@@ -149,15 +150,17 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 } else if let Some(s) = &issue.review_summary {
                     (format!("  +{} -{}", s.insertions, s.deletions), *color)
                 } else {
-                    ("  review".into(), *color)
+                    (t.board_badge_review().into(), *color)
                 }
             } else {
                 let text = match sess {
                     Some(s) if s.status == SessionStatus::Running => {
                         format!("  {} {}%", spinner_char(state.tick_count), s.progress_pct)
                     }
-                    Some(s) if s.status == SessionStatus::Paused => "  paused".into(),
-                    Some(s) if s.status == SessionStatus::WaitingHuman => "  waiting".into(),
+                    Some(s) if s.status == SessionStatus::Paused => t.board_badge_paused().into(),
+                    Some(s) if s.status == SessionStatus::WaitingHuman => {
+                        t.board_badge_waiting().into()
+                    }
                     _ if issue.is_parent()
                         && state
                             .parent_context(&issue.id)

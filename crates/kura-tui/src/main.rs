@@ -10,9 +10,10 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
-    ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot, UiConfig,
-    diagnose_repo_review, run_daemon_from_config_path, run_mcp_server, spawn_detached_daemon,
+    AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine,
+    Language, ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
+    StateSnapshot, UiConfig, diagnose_repo_review, run_daemon_from_config_path, run_mcp_server,
+    spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 mod app;
 mod backend;
 mod hyperlink;
+mod i18n;
 mod mouse;
 mod notification;
 mod rex_pane;
@@ -47,6 +49,10 @@ struct Cli {
     /// Run with built-in demo dataset instead of live Linear + Claude Code
     #[arg(long)]
     demo: bool,
+
+    /// Override UI display language ("en" or "ja")
+    #[arg(long, env = "KURA_LANG")]
+    lang: Option<Language>,
 
     #[command(subcommand)]
     command: Option<CliCommand>,
@@ -76,6 +82,11 @@ enum CliCommand {
         #[arg(required = true, num_args = 1..)]
         message: Vec<String>,
     },
+    /// Inspect or switch Sub Worker harness, model, and effort at runtime (without editing config.toml)
+    Worker {
+        #[command(subcommand)]
+        action: Option<WorkerAction>,
+    },
     /// Run the stdio MCP server for Parent Orchestrator tool calls (used internally by kura)
     Mcp {
         /// Linear Parent Issue ID this MCP server is scoped to
@@ -103,6 +114,26 @@ enum DaemonAction {
     Status,
     /// Run the daemon in the foreground (used internally by auto-spawn or systemd)
     Run,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerAction {
+    /// Show the effective Sub Worker harness, model, and effort
+    Status,
+    /// Override Sub Worker harness, model, and/or effort without modifying config.toml
+    Set {
+        /// Agent harness: claude-code, antigravity, codex, or grok-build
+        #[arg(long)]
+        harness: Option<String>,
+        /// Worker model name (use "" or "default" for the CLI default)
+        #[arg(long)]
+        model: Option<String>,
+        /// Worker effort level (e.g. low, medium, high, xhigh, max; "" or "default" to clear)
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Reset Sub Worker overrides back to config.toml defaults
+    Reset,
 }
 
 fn main() -> Result<()> {
@@ -137,6 +168,9 @@ fn main() -> Result<()> {
             CliCommand::Message { issue_key, message } => {
                 return handle_message_command(&config_path, &issue_key, &message.join(" "));
             }
+            CliCommand::Worker { action } => {
+                return handle_worker_command(&config_path, action.unwrap_or(WorkerAction::Status));
+            }
             CliCommand::Mcp {
                 parent_issue,
                 socket,
@@ -156,7 +190,7 @@ fn main() -> Result<()> {
         backend,
         review_config,
         repo_review_modes,
-        ui_config,
+        mut ui_config,
         agent_binaries,
         active_config_path,
         loaded_config,
@@ -197,6 +231,9 @@ fn main() -> Result<()> {
         );
         return Ok(());
     };
+    if let Some(lang) = cli.lang {
+        ui_config.language = lang.code().to_string();
+    }
 
     let attached_pid = backend.daemon_pid();
 
@@ -222,9 +259,7 @@ fn main() -> Result<()> {
     app.agent_binaries = agent_binaries;
     app.set_config_context(active_config_path, loaded_config);
     if app.backend.is_outdated_daemon() {
-        app.set_toast(
-            "Outdated daemon with active workers — run `kura daemon restart --force` to upgrade & auto-resume",
-        );
+        app.set_toast(app.t().toast_outdated_daemon());
     }
 
     let run_result = run_loop(&mut terminal, &mut app);
@@ -374,6 +409,12 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                             "  warning:         outdated daemon (current binary expects v{IPC_PROTOCOL_VERSION}; run `kura daemon restart`)"
                         );
                     }
+                    let ws = &status.state.worker_settings;
+                    println!(
+                        "  worker:          {} ({})",
+                        ws.compact_label(),
+                        if ws.overridden { "override" } else { "config" }
+                    );
                     println!("  issues synced:   {}", status.state.issues.len());
                     println!("  running workers: {workers}");
                     println!("  needs human:     {pending}");
@@ -586,6 +627,126 @@ fn handle_message_command(config_path: &Path, issue_key: &str, message: &str) ->
         );
     }
     Ok(())
+}
+
+fn handle_worker_command(config_path: &Path, action: WorkerAction) -> Result<()> {
+    if !config_path.exists() {
+        eprintln!(
+            "Config file not found at {}. Run `kura init` first.",
+            config_path.display()
+        );
+        return Ok(());
+    }
+    let cfg = KuraConfig::load(config_path)?;
+    let socket_path = cfg.socket_path();
+    let client = IpcClient::new(&socket_path);
+    let status = client.fetch_status().with_context(|| {
+        format!(
+            "kura daemon is not running (socket {}). Start it with `kura` or `kura daemon start`.",
+            socket_path.display()
+        )
+    })?;
+
+    match action {
+        WorkerAction::Status => {
+            let ws = &status.state.worker_settings;
+            println!("worker harness: {}", ws.harness.label());
+            println!("worker model:   {}", ws.display_model());
+            println!(
+                "worker effort:  {}",
+                ws.display_effort().unwrap_or("default")
+            );
+            println!(
+                "source:         {}",
+                if ws.overridden {
+                    "runtime override (config.toml unchanged)"
+                } else {
+                    "config.toml"
+                }
+            );
+            Ok(())
+        }
+        WorkerAction::Reset => {
+            client.dispatch(Command::ResetWorkerConfig)?;
+            let updated = client.fetch_status()?;
+            println!(
+                "Reset worker settings to config defaults: {}",
+                updated.state.worker_settings.compact_label()
+            );
+            Ok(())
+        }
+        WorkerAction::Set {
+            harness,
+            model,
+            effort,
+        } => {
+            if harness.is_none() && model.is_none() && effort.is_none() {
+                anyhow::bail!(
+                    "Specify at least one of --harness, --model, or --effort (or run `kura worker reset`)."
+                );
+            }
+            let current = &status.state.worker_settings;
+            let target_harness = match harness {
+                Some(raw) => AgentBackend::parse_harness_name(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unknown harness `{raw}`. Expected one of: claude-code, antigravity, codex, grok-build."
+                    )
+                })?,
+                None => current.harness,
+            };
+            let harness_changed = target_harness != current.harness;
+            let defaults = current.default_for(target_harness);
+
+            let target_model = match model {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.eq_ignore_ascii_case("default") {
+                        String::new()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                None if harness_changed => defaults.map(|d| d.model.clone()).unwrap_or_default(),
+                None => current.model.clone(),
+            };
+
+            let target_effort = match effort {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("default")
+                        || trimmed.eq_ignore_ascii_case("none")
+                    {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                None if harness_changed => defaults.and_then(|d| d.effort.clone()),
+                None => current.effort.clone(),
+            };
+
+            client.dispatch(Command::SetWorkerConfig {
+                harness: target_harness,
+                model: target_model,
+                effort: target_effort,
+            })?;
+            let updated = client.fetch_status()?;
+            let ws = &updated.state.worker_settings;
+            if ws.overridden {
+                println!(
+                    "Updated worker settings (runtime override): {}",
+                    ws.compact_label()
+                );
+            } else {
+                println!(
+                    "Worker settings match config defaults: {}",
+                    ws.compact_label()
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 fn restore_terminal() -> Result<()> {
@@ -928,9 +1089,10 @@ fn run_external_viewer(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
+        let t = app.t();
         match spawn_res {
-            Ok(_) => app.set_toast(format!("Opened {}", launch.label)),
-            Err(e) => app.set_toast(format!("Failed to open {}: {e}", launch.label)),
+            Ok(_) => app.set_toast(t.toast_opened(&launch.label)),
+            Err(e) => app.set_toast(t.toast_failed_to_open(&launch.label, e)),
         }
         return Ok(false);
     }
@@ -939,7 +1101,8 @@ fn run_external_viewer(
         && let Some(rex_session_id) = rex_pane::current_session_id()
         && let Ok(block_id) = rex_pane::open_floating_pane(&rex_session_id, &launch)
     {
-        let msg = format!("Opened {} in Rex floating pane", launch.label);
+        let t = app.t();
+        let msg = t.toast_opened_in_rex(&launch.label);
         if let Some(worker_session_id) = launch.resume_session_on_exit {
             if let Some(block_id) = block_id {
                 let tx = app.attach_resume_sender();
@@ -947,9 +1110,9 @@ fn run_external_viewer(
                 rex_pane::spawn_wait_for_block(rex_session_id, block_id, move || {
                     let _ = tx.send((worker_session_id, label));
                 });
-                app.set_toast(format!("{msg} — worker will auto-resume when closed"));
+                app.set_toast(format!("{msg} — {}", t.attach_rex_auto_resume_note()));
             } else {
-                app.set_toast(format!("{msg} — worker stays Paused, press p to resume it"));
+                app.set_toast(format!("{msg} — {}", t.attach_exit_note_paused()));
             }
         } else {
             match launch.exit_note {
@@ -981,16 +1144,17 @@ fn run_external_viewer(
     terminal.clear()?;
     app.invalidate_diff_cache();
 
+    let t = app.t();
     let msg = match status {
-        Ok(s) if s.success() => format!("Closed {}", launch.label),
-        Ok(s) => format!(
-            "{} exited with status {}",
-            launch.label,
-            s.code()
+        Ok(s) if s.success() => t.toast_closed(&launch.label),
+        Ok(s) => {
+            let code = s
+                .code()
                 .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".into())
-        ),
-        Err(e) => format!("Failed to launch {}: {e}", launch.label),
+                .unwrap_or_else(|| "signal".into());
+            t.toast_exited_with_status(&launch.label, &code)
+        }
+        Err(e) => t.toast_failed_to_launch(&launch.label, e),
     };
     let note = if let Some(worker_session_id) = launch.resume_session_on_exit {
         match app.resume_session_if_paused(&worker_session_id) {
@@ -1217,6 +1381,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             }
         }
         KeyCode::Char('w') if app.view != app::ViewMode::Settings => app.wake_selected_parent(),
+        KeyCode::Char('W') if app.view != app::ViewMode::Settings => {
+            app.open_worker_config_modal()
+        }
         KeyCode::Char('c') if app.view != app::ViewMode::Settings => {
             app.open_parent_message_modal()
         }
@@ -1230,6 +1397,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             } else {
                 app.open_attention_for_selection();
             }
+        }
+        KeyCode::Char('x') if app.view != app::ViewMode::Settings => {
+            app.dismiss_attention_for_selection()
         }
         KeyCode::Enter => {
             if app.view == app::ViewMode::Settings {
@@ -1863,5 +2033,42 @@ mod tests {
             h2.join().unwrap();
         }
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn cli_lang_flag_parses_en_and_ja() {
+        let ja = Cli::try_parse_from(["kura", "--demo", "--lang", "ja"]).unwrap();
+        assert!(ja.demo);
+        assert_eq!(ja.lang, Some(Language::Ja));
+
+        let en = Cli::try_parse_from(["kura", "--lang", "en"]).unwrap();
+        assert_eq!(en.lang, Some(Language::En));
+
+        assert!(Cli::try_parse_from(["kura", "--lang", "fr"]).is_err());
+    }
+
+    #[test]
+    fn x_dismisses_pending_attention_in_inbox_and_in_attention_modal() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(app::ViewMode::Inbox);
+        let initial_att_count = app.state().pending_attentions(None).len();
+        assert!(initial_att_count >= 2);
+
+        // Pressing `x` directly in Inbox dismisses the selected pending attention
+        handle_key(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(
+            app.state().pending_attentions(None).len(),
+            initial_att_count - 1
+        );
+
+        // Opening AttentionModal and pressing `x` dismisses it and closes the modal
+        handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(app::ActiveModal::Attention(_))));
+        handle_key(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert_eq!(
+            app.state().pending_attentions(None).len(),
+            initial_att_count - 2
+        );
     }
 }

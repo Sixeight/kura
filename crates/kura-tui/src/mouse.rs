@@ -61,6 +61,15 @@ impl HitMap {
         self.regions.borrow_mut().push((area, target));
     }
 
+    #[cfg(test)]
+    pub fn rect_for(&self, target: MouseTarget) -> Option<Rect> {
+        self.regions
+            .borrow()
+            .iter()
+            .find(|(_, t)| *t == target)
+            .map(|(r, _)| *r)
+    }
+
     /// Innermost (most recently drawn) target at the position that satisfies `accept`.
     fn find(&self, column: u16, row: u16, accept: fn(MouseTarget) -> bool) -> Option<MouseTarget> {
         let pos = Position::new(column, row);
