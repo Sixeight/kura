@@ -3421,6 +3421,15 @@ impl KuraEngine {
                 }
             }
         } else {
+            // Pausing kills the process; its failed exit is expected, not a worker failure.
+            if self
+                .state
+                .sessions
+                .iter()
+                .any(|s| &s.id == session_id && s.status == SessionStatus::Paused)
+            {
+                return;
+            }
             let err_msg = error.unwrap_or_else(|| "Claude Code worker exited with error".into());
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::Failed;
@@ -5766,6 +5775,111 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pausing_running_worker_ignores_exit_of_killed_process() {
+        use std::sync::{Arc, Mutex};
+
+        // Mirrors `ClaudeCodeRunner`: killing the child makes its reader thread
+        // report a failed exit.
+        struct KillingRunner {
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+        }
+        impl AgentRunner for KillingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, session_id: &SessionId) -> Result<()> {
+                self.events.lock().unwrap().push(RunnerEvent::Finished {
+                    session_id: session_id.clone(),
+                    success: false,
+                    final_text: String::new(),
+                    structured_output: None,
+                    error: Some("Claude Code process exited with non-zero status".into()),
+                });
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let cfg = KuraConfig {
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: Default::default(),
+            review: Default::default(),
+            repos: vec![],
+        };
+        let runner = KillingRunner {
+            events: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut engine = KuraEngine::live_with_backends(
+            cfg,
+            Box::new(SqliteStore::open_in_memory().unwrap()),
+            Box::new(runner),
+        )
+        .unwrap();
+
+        let now = Utc::now();
+        let sub_id = IssueId("lin-sub-1".into());
+        let sid = SessionId("worker-1".into());
+        engine.state.issues.push(Issue {
+            id: sub_id.clone(),
+            key: "ENG-2".into(),
+            title: "Sub".into(),
+            description: "Sub".into(),
+            repo_id: RepoId("repo-1".into()),
+            kind: IssueKind::Sub {
+                parent_id: IssueId("lin-parent-1".into()),
+            },
+            status: IssueStatus::InProgress,
+            linear_url: "https://linear.app/test/ENG-2".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+        });
+        engine.state.sessions.push(AgentSession {
+            id: sid.clone(),
+            issue_id: sub_id.clone(),
+            repo_id: RepoId("repo-1".into()),
+            role: SessionRole::SubWorker,
+            status: SessionStatus::Running,
+            backend: AgentBackend::ClaudeCode,
+            model: "opus".into(),
+            external_session_id: Some("claude-ext-123".into()),
+            worktree_path: None,
+            progress_pct: 40,
+            tokens_used: 0,
+            started_at: now,
+            updated_at: now,
+            logs: vec![],
+        });
+
+        engine
+            .dispatch(Command::TogglePauseSession {
+                session_id: sid.clone(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        let sess = engine.state().sessions.iter().find(|s| s.id == sid).unwrap();
+        assert_eq!(sess.status, SessionStatus::Paused);
+        assert!(engine.state().pending_attentions(None).is_empty());
+        assert_eq!(
+            engine.state().issue_by_id(&sub_id).unwrap().status,
+            IssueStatus::InProgress
+        );
     }
 
     #[test]
