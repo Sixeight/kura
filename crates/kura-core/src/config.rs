@@ -96,8 +96,8 @@ pub struct AntigravityConfig {
     /// Empty means the CLI's default model.
     #[serde(default)]
     pub worker_model: String,
-    /// Passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`); empty omits the flag.
-    #[serde(default = "default_antigravity_mode")]
+    /// Passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`); empty uses the CLI default.
+    #[serde(default)]
     pub mode: String,
     /// Passes `--dangerously-skip-permissions` to Sub Workers so headless runs can execute commands.
     #[serde(default)]
@@ -110,7 +110,7 @@ impl Default for AntigravityConfig {
             binary: default_antigravity_bin(),
             parent_model: String::new(),
             worker_model: String::new(),
-            mode: default_antigravity_mode(),
+            mode: String::new(),
             dangerously_skip_permissions: false,
         }
     }
@@ -266,7 +266,7 @@ max_concurrent_workers = 3
 # [antigravity]
 # binary = "antigravity"
 # worker_model = "gemini-4-neon-high"
-# mode = "accept-edits"
+# mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
 # dangerously_skip_permissions = false
 
 [storage]
@@ -332,10 +332,6 @@ fn default_antigravity_bin() -> String {
     "antigravity".into()
 }
 
-fn default_antigravity_mode() -> String {
-    "accept-edits".into()
-}
-
 fn default_db_path() -> String {
     "~/.local/share/kura/kura.db".into()
 }
@@ -363,6 +359,8 @@ mod tests {
 
     #[test]
     fn harness_defaults_to_claude_code() {
+        let explicit: KuraConfig = toml::from_str(r#"harness = "claude-code""#).unwrap();
+        assert_eq!(explicit.harness, AgentBackend::ClaudeCode);
         let cfg: KuraConfig = toml::from_str("").unwrap();
         assert_eq!(cfg.harness, AgentBackend::ClaudeCode);
         let s = cfg.agent_settings();
@@ -391,7 +389,8 @@ dangerously_skip_permissions = true
         assert_eq!(s.backend, AgentBackend::Antigravity);
         assert_eq!(s.parent_model, "");
         assert_eq!(s.worker_model, "gemini-4-neon-high");
-        assert_eq!(s.permission_mode, "accept-edits");
+        // Headless `accept-edits` denies shell commands, so the default leaves the CLI's own mode.
+        assert_eq!(s.permission_mode, "");
     }
 
     #[test]

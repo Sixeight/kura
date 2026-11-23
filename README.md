@@ -144,7 +144,7 @@ linear_label = "repo:web"
 
 ### `harness`
 
-Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"antigravity"` (uses `[antigravity]`).
+Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"antigravity"` (uses `[antigravity]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code.
 
 ### `[antigravity]`
 
@@ -153,8 +153,10 @@ Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`
 | `binary` | `"antigravity"` | Path or command name for the Antigravity CLI. |
 | `parent_model` | `""` | Model passed to `--model` for parent wakes. Empty uses the CLI default (see `antigravity models`). |
 | `worker_model` | `""` | Model passed to `--model` for Sub Workers. Empty uses the CLI default. |
-| `mode` | `"accept-edits"` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty omits the flag. |
-| `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Headless Antigravity auto-denies tools that need a prompt (e.g. shell commands under `accept-edits`), so workers cannot run tests unless this is set or the commands are allowed in Antigravity's `settings.json`. |
+| `mode` | `""` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty uses the CLI default. Headless `accept-edits` auto-denies shell commands, so workers cannot run tests under it. |
+| `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Use it only when the CLI default mode still denies commands your workers need; allowing them in Antigravity's `settings.json` is narrower. |
+
+`max_concurrent_workers` is read from `[claude]` for every harness. Parent wakes run with `--settings` deny rules for file writes and shell commands (Antigravity has no `--restricted`).
 
 ### `[storage]`
 

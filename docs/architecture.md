@@ -124,7 +124,7 @@ antigravity -p "<kura instructions>\n\n<prompt>" \
 ```
 
 - Antigravity has no `--append-system-prompt`, so kura's instructions are prepended to the prompt.
-- Antigravity has no `--restricted`; parent runs pass `--settings` deny rules for file writes and shell commands instead.
+- Antigravity has no `--restricted`; parent runs pass `--settings` deny rules for file writes and shell commands instead. Only `write_file`, `edit_file`, and `run_command` were verified blocked; MCP, browser, subagent, and scheduling tools are not covered.
 - `conversation_id` (from `init` / `result`) becomes `external_session_id`; `step_update` text deltas and tool steps become `LogEntry` items; `result.response`, `result.structured_output`, and `result.usage.total_tokens` feed the same `RunnerEvent`s as Claude Code.
 - Headless mode cannot prompt for permissions: a denied tool still exits 0 with `status: SUCCESS`. kura logs `denied_actions` as a warning and treats a run with denied actions and an empty response as failed.
 
