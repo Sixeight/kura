@@ -46,48 +46,128 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 let (done, total) = state.parent_progress(id);
                 let repos = state.parent_repo_names(id).join("+");
                 let parent_ctx = state.parent_context(id);
+                let has_att = state.pending_attention_for_issue(id).is_some();
 
-                let (p_glyph, p_color) = match parent_ctx {
-                    Some(ctx) => {
-                        let g = match ctx.state {
-                            ParentState::Awake => spinner_char(state.tick_count),
-                            ParentState::Sleeping => "◦",
-                            ParentState::Idle => "·",
-                            ParentState::WaitingHuman => "!",
-                            ParentState::Completed => "✓",
-                        };
-                        (g, parent_state_color(ctx.state))
-                    }
-                    None => ("·", Color::DarkGray),
-                };
-
-                let is_collapsed = app.collapsed_parents.contains(id);
-                let fold_glyph = if is_collapsed { "▸ " } else { "▾ " };
                 let pointer = if is_selected {
-                    Span::styled("▎ ", Style::default().fg(Color::Cyan))
+                    let color = if has_att { Color::Yellow } else { Color::Cyan };
+                    Span::styled("▎ ", Style::default().fg(color))
                 } else {
                     Span::raw("  ")
                 };
 
-                let line = Line::from(vec![
-                    pointer,
-                    Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
-                    Span::styled(
-                        format!("{:<9} ", issue.key),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("({done}/{total})  "),
+                if total == 0 {
+                    // A parent without sub-issues is implemented by its own worker;
+                    // render its status icon and progress indicator like a Sub Issue.
+                    let sess = state.latest_worker_session_for_issue(id);
+                    let (p_glyph, p_color) =
+                        if parent_ctx.is_some_and(|ctx| ctx.state == ParentState::Awake) {
+                            (
+                                spinner_char(state.tick_count),
+                                parent_state_color(ParentState::Awake),
+                            )
+                        } else if sess.is_some_and(|s| s.status == SessionStatus::Running) {
+                            (
+                                spinner_char(state.tick_count),
+                                status_color(IssueStatus::InProgress),
+                            )
+                        } else {
+                            (issue.status.icon(), status_color(issue.status))
+                        };
+
+                    let mut spans = vec![
+                        pointer,
+                        Span::raw("  "),
+                        Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
+                        Span::styled(
+                            format!("{:<9} ", issue.key),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+
+                    if has_att {
+                        spans.push(Span::styled(
+                            "human  ",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else if let Some(s) = sess {
+                        match s.status {
+                            SessionStatus::Running => {
+                                spans.push(Span::styled(
+                                    format!("{:>2}%  ", s.progress_pct),
+                                    Style::default().fg(Color::Cyan),
+                                ));
+                            }
+                            SessionStatus::Paused => {
+                                spans.push(Span::styled(
+                                    "paused  ",
+                                    Style::default().fg(Color::Magenta),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let title_style = if !is_selected && issue.status == IssueStatus::Done {
+                        Style::default().add_modifier(Modifier::DIM)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    spans.push(Span::styled(issue.title.clone(), title_style));
+                    spans.push(Span::styled(
+                        format!("  [{repos}]"),
                         Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::styled(
-                        issue.title.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
-                ]);
-                items.push(ListItem::new(line));
+                    ));
+                    items.push(ListItem::new(Line::from(spans)));
+                } else {
+                    let (p_glyph, p_color) = match parent_ctx.map(|ctx| ctx.state) {
+                        Some(ParentState::Awake) => (
+                            spinner_char(state.tick_count),
+                            parent_state_color(ParentState::Awake),
+                        ),
+                        Some(parent_state) => {
+                            let g = match parent_state {
+                                ParentState::Sleeping => "◦",
+                                ParentState::Idle => "·",
+                                ParentState::WaitingHuman => "!",
+                                ParentState::Completed => "✓",
+                                ParentState::Awake => unreachable!(),
+                            };
+                            (g, parent_state_color(parent_state))
+                        }
+                        None => ("·", Color::DarkGray),
+                    };
+
+                    let visible_subs = state.visible_sub_issues(id, app.repo_filter.as_ref()).len();
+                    let fold_glyph = if visible_subs == 0 {
+                        "  "
+                    } else if app.collapsed_parents.contains(id) {
+                        "▸ "
+                    } else {
+                        "▾ "
+                    };
+
+                    let line = Line::from(vec![
+                        pointer,
+                        Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
+                        Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
+                        Span::styled(
+                            format!("{:<9} ", issue.key),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("({done}/{total})  "),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            issue.title.clone(),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
+                    ]);
+                    items.push(ListItem::new(line));
+                }
             }
             TreeRow::Sub(id) => {
                 if is_selected {
@@ -124,10 +204,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
                 let mut spans = vec![
                     pointer,
-                    Span::styled(
-                        format!("  {branch} "),
-                        Style::default().fg(Color::DarkGray),
-                    ),
+                    Span::styled(format!("  {branch} "), Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         format!("{status_icon} "),
                         Style::default().fg(status_color(issue.status)),
@@ -267,6 +344,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         DetailTab::Overview => render_overview_tab(frame, app, issue, chunks[2]),
         DetailTab::Logs => render_logs_tab(frame, app, issue, chunks[2]),
         DetailTab::ParentMemo => render_parent_memo_tab(frame, app, issue, chunks[2]),
+        DetailTab::Diff => render_diff_tab(frame, app, issue, chunks[2]),
     }
 }
 
@@ -275,6 +353,7 @@ fn build_detail_tab_title(active: DetailTab) -> Line<'static> {
         (DetailTab::Overview, "o", "Overview"),
         (DetailTab::Logs, "L", "Logs"),
         (DetailTab::ParentMemo, "m", "Parent Memo"),
+        (DetailTab::Diff, "d", "Diff"),
     ];
 
     let mut spans = vec![Span::raw(" ")];
@@ -416,6 +495,73 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             ),
         ]));
         lines.push(Line::from(""));
+    } else if !state.has_sub_issues(&issue.id) && issue.status == IssueStatus::InReview {
+        let conflicts = issue
+            .review_summary
+            .as_ref()
+            .map(|s| s.conflict_files.as_slice())
+            .unwrap_or(&[]);
+        let accent = if conflicts.is_empty() {
+            Color::Green
+        } else {
+            Color::Red
+        };
+        let mut header = vec![
+            Span::styled("│ ", Style::default().fg(accent)),
+            Span::styled(
+                if conflicts.is_empty() {
+                    "◈ READY FOR REVIEW"
+                } else {
+                    "! MERGE CONFLICT"
+                },
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if let Some(summary) = &issue.review_summary {
+            header.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            header.push(Span::raw(format!(
+                "{} commit(s) · {} file(s)  ",
+                summary.commits_ahead, summary.files_changed
+            )));
+            header.push(Span::styled(
+                format!("+{}", summary.insertions),
+                Style::default().fg(Color::Green),
+            ));
+            header.push(Span::raw(" "));
+            header.push(Span::styled(
+                format!("-{}", summary.deletions),
+                Style::default().fg(Color::Red),
+            ));
+        }
+        lines.push(Line::from(header));
+        if !conflicts.is_empty() {
+            let preview = if conflicts.len() <= 3 {
+                conflicts.join(", ")
+            } else {
+                format!(
+                    "{} (+{} more)",
+                    conflicts[..3].join(", "),
+                    conflicts.len() - 3
+                )
+            };
+            lines.push(Line::from(vec![
+                Span::styled("│ ", Style::default().fg(Color::Red)),
+                Span::styled(
+                    format!("Conflicting files: {preview}  —  press [M] to ask worker to resolve"),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]));
+        }
+        let actions = if issue.pr_url.is_some() {
+            "d Diff  ·  v Viewer  ·  C Changes  ·  M Conflicts  ·  A Approve & merge"
+        } else {
+            "d Diff  ·  v Viewer  ·  P Create PR  ·  C Changes  ·  M Conflicts  ·  A Approve"
+        };
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(accent)),
+            Span::styled(actions, Style::default().fg(Color::Cyan)),
+        ]));
+        lines.push(Line::from(""));
     }
 
     lines.push(Line::from(Span::styled(
@@ -425,116 +571,127 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     lines.push(Line::from(issue.description.clone()));
     lines.push(Line::from(""));
 
-    if issue.is_parent() {
-        if let Some(ctx) = state.parent_context(&issue.id) {
+    if issue.is_parent()
+        && let Some(ctx) = state.parent_context(&issue.id)
+    {
+        lines.push(Line::from(Span::styled(
+            "Parent Orchestrator",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled(
+                ctx.state.label(),
+                Style::default()
+                    .fg(parent_state_color(ctx.state))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{} wakes", ctx.wake_count)),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{} tok total", ctx.total_tokens)),
+        ]));
+        if let Some(reason) = &ctx.last_woke_reason {
+            lines.push(Line::from(vec![
+                Span::styled("Last wake  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(reason.clone()),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Latest Summary",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(ctx.summary.clone()));
+        if let Some(last_msg) = ctx.messages.last() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Latest Message  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "(press c to chat with parent)",
+                    Style::default().add_modifier(Modifier::DIM),
+                ),
+            ]));
+            let sender_color = match last_msg.sender {
+                ParentMessageSender::Operator => Color::Cyan,
+                ParentMessageSender::Parent => Color::Magenta,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", last_msg.sender.label()),
+                    Style::default()
+                        .fg(sender_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(last_msg.content.clone()),
+            ]));
+        } else {
+            lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Parent Orchestrator",
+                "Press c to send a message to the Parent Orchestrator",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
+
+    // Sub-issues run their own workers; a parent without sub-issues is implemented by one.
+    if !state.has_sub_issues(&issue.id) {
+        if let Some(sess) = state.latest_worker_session_for_issue(&issue.id) {
+            let s_color = session_status_color(sess.status);
+            let (filled, track) = progress_bar(sess.progress_pct, 16);
+
+            lines.push(Line::from(Span::styled(
+                "Worker Session",
                 Style::default().fg(Color::DarkGray),
             )));
             lines.push(Line::from(vec![
                 Span::styled(
-                    ctx.state.label(),
-                    Style::default()
-                        .fg(parent_state_color(ctx.state))
-                        .add_modifier(Modifier::BOLD),
+                    sess.status.label(),
+                    Style::default().fg(s_color).add_modifier(Modifier::BOLD),
                 ),
+                Span::raw("   "),
+                Span::styled(filled, Style::default().fg(s_color)),
+                Span::styled(track, Style::default().fg(Color::DarkGray)),
+                Span::raw(format!(" {:>3}%", sess.progress_pct)),
                 Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{} wakes", ctx.wake_count)),
-                Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{} tok total", ctx.total_tokens)),
+                Span::raw(format!("{}k tok", sess.tokens_used / 1000)),
             ]));
-            if let Some(reason) = &ctx.last_woke_reason {
+            lines.push(Line::from(vec![
+                Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
+                Span::raw(format!("{} ({})", sess.model, sess.backend.label())),
+            ]));
+            if let Some(wt) = &sess.worktree_path {
                 lines.push(Line::from(vec![
-                    Span::styled("Last wake  ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(reason.clone()),
+                    Span::styled("Worktree  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(wt.clone(), Style::default().fg(Color::Green)),
                 ]));
             }
             lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Recent Logs  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "(press L for full stream)",
+                    Style::default().add_modifier(Modifier::DIM),
+                ),
+            ]));
+            for entry in sess.logs.iter().rev().take(4).rev() {
+                lines.push(format_log_line(entry));
+            }
+        } else {
+            let waiting = if issue.is_parent() {
+                "Not dispatched — the Parent Orchestrator dispatches a worker for this issue."
+            } else {
+                "Queued — waiting for the parent orchestrator to dispatch once dependencies clear."
+            };
             lines.push(Line::from(Span::styled(
-                "Latest Summary",
+                "Worker Session",
                 Style::default().fg(Color::DarkGray),
             )));
-            lines.push(Line::from(ctx.summary.clone()));
-            if let Some(last_msg) = ctx.messages.last() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(vec![
-                    Span::styled("Latest Message  ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        "(press c to chat with parent)",
-                        Style::default().add_modifier(Modifier::DIM),
-                    ),
-                ]));
-                let sender_color = match last_msg.sender {
-                    ParentMessageSender::Operator => Color::Cyan,
-                    ParentMessageSender::Parent => Color::Magenta,
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{}: ", last_msg.sender.label()),
-                        Style::default()
-                            .fg(sender_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(last_msg.content.clone()),
-                ]));
-            } else {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "Press c to send a message to the Parent Orchestrator",
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
+            lines.push(Line::from(Span::styled(
+                waiting,
+                Style::default().fg(Color::DarkGray),
+            )));
         }
-    } else if let Some(sess) = state.latest_session_for_issue(&issue.id) {
-        let s_color = session_status_color(sess.status);
-        let (filled, track) = progress_bar(sess.progress_pct, 16);
-
-        lines.push(Line::from(Span::styled(
-            "Worker Session",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled(
-                sess.status.label(),
-                Style::default().fg(s_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(filled, Style::default().fg(s_color)),
-            Span::styled(track, Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(" {:>3}%", sess.progress_pct)),
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{}k tok", sess.tokens_used / 1000)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{} ({})", sess.model, sess.backend.label())),
-        ]));
-        if let Some(wt) = &sess.worktree_path {
-            lines.push(Line::from(vec![
-                Span::styled("Worktree  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(wt.clone(), Style::default().fg(Color::Green)),
-            ]));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("Recent Logs  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "(press L for full stream)",
-                Style::default().add_modifier(Modifier::DIM),
-            ),
-        ]));
-        for entry in sess.logs.iter().rev().take(4).rev() {
-            lines.push(format_log_line(entry));
-        }
-    } else {
-        lines.push(Line::from(Span::styled(
-            "Worker Session",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(Span::styled(
-            "Queued — waiting for the parent orchestrator to dispatch once dependencies clear.",
-            Style::default().fg(Color::DarkGray),
-        )));
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
@@ -544,14 +701,21 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     let state = app.state();
     let mut lines: Vec<Line> = Vec::new();
 
-    if issue.is_parent() {
+    let worker_session = state.latest_worker_session_for_issue(&issue.id);
+    let has_sub_issues = state.has_sub_issues(&issue.id);
+    if has_sub_issues || (issue.is_parent() && worker_session.is_none()) {
         let sub_ids: Vec<_> = state
             .sub_issues(&issue.id, None)
             .into_iter()
             .map(|s| s.id.clone())
             .collect();
+        let stream_title = if has_sub_issues {
+            "Related Sub-Issue Event Stream"
+        } else {
+            "Event Stream"
+        };
         lines.push(Line::from(Span::styled(
-            "Related Sub-Issue Event Stream",
+            stream_title,
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(""));
@@ -576,7 +740,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                 ]));
             }
         }
-    } else if let Some(sess) = state.latest_session_for_issue(&issue.id) {
+    } else if let Some(sess) = worker_session {
         lines.push(Line::from(vec![
             Span::styled("Session ", Style::default().fg(Color::DarkGray)),
             Span::styled(
@@ -745,6 +909,257 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let mut lines: Vec<Line> = Vec::new();
+
+    if app.state().has_sub_issues(&issue.id) {
+        lines.push(Line::from(Span::styled(
+            "Select a Sub Issue to inspect its git diff, open an external viewer, create a PR, or approve.",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
+
+    let Some(diff) = app.cached_diff.as_ref().filter(|d| d.issue_id == issue.id) else {
+        if let Some((_, err)) = app.diff_error.as_ref().filter(|(id, _)| id == &issue.id) {
+            lines.push(Line::from(Span::styled(
+                format!("Failed to load diff: {err}"),
+                Style::default().fg(Color::Red),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Tip: if an older kura daemon is running, restart it with `kura daemon stop && kura`.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Loading diff...",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    };
+
+    if app.diff_daemon_fallback {
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                "Older daemon detected — reading diff locally. Restart daemon (`kura daemon stop && kura`) for PR/Approve/Changes commands.",
+                Style::default().fg(Color::Yellow),
+            ),
+        ]));
+        lines.push(Line::from(""));
+    }
+
+    // Review action header
+    let mut meta = vec![
+        Span::styled(
+            diff.branch_name.as_deref().unwrap_or("(no branch)"),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" → {}", diff.base_branch),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+        Span::raw(format!("{} commit(s)  ", diff.commits.len())),
+        Span::styled(
+            format!("+{}", diff.total_insertions),
+            Style::default().fg(Color::Green),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("-{}", diff.total_deletions),
+            Style::default().fg(Color::Red),
+        ),
+    ];
+    if diff.has_uncommitted_changes {
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled(
+            "uncommitted",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if diff.pr_url.is_some() {
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled("GitHub PR", Style::default().fg(Color::Cyan)));
+    } else if diff.github_pr_available {
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled(
+            "GitHub ready (P to create PR)",
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled(
+            "Local review",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    lines.push(Line::from(meta));
+
+    lines.push(Line::from(vec![
+        Span::styled("v", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" viewer   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("P", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" create PR   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("C", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" changes   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("M", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" conflicts   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("A", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" approve   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("J/K", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" scroll", Style::default().fg(Color::DarkGray)),
+    ]));
+    if !diff.conflict_files.is_empty() {
+        let preview = if diff.conflict_files.len() <= 3 {
+            diff.conflict_files.join(", ")
+        } else {
+            format!(
+                "{} (+{} more)",
+                diff.conflict_files[..3].join(", "),
+                diff.conflict_files.len() - 3
+            )
+        };
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Red)),
+            Span::styled(
+                format!("! Merge conflict with `{}`: {preview}", diff.base_branch),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Red)),
+            Span::styled(
+                "Press [M] to ask the worker to merge base & resolve conflicts.",
+                Style::default().fg(Color::Yellow),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+
+    if diff.worktree_path.is_none() && diff.commits.is_empty() && diff.files.is_empty() {
+        let msg = if issue.status == IssueStatus::Done {
+            "Worktree cleaned up after approval."
+        } else {
+            "No worktree diff available yet."
+        };
+        lines.push(Line::from(Span::styled(
+            msg,
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
+
+    if !diff.commits.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Commits",
+            Style::default().fg(Color::DarkGray),
+        )));
+        for c in &diff.commits {
+            lines.push(Line::from(vec![
+                Span::styled("  · ", Style::default().fg(Color::Cyan)),
+                Span::raw(c.clone()),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if !diff.files.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("Changed Files ({})", diff.files.len()),
+            Style::default().fg(Color::DarkGray),
+        )));
+        for f in &diff.files {
+            let st_color = match f.status.as_str() {
+                "A" => Color::Green,
+                "D" => Color::Red,
+                _ => Color::Yellow,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} ", f.status),
+                    Style::default().fg(st_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!("{}  ", f.path)),
+                Span::styled(
+                    format!("+{}", f.insertions),
+                    Style::default().fg(Color::Green),
+                ),
+                Span::raw(" "),
+                Span::styled(format!("-{}", f.deletions), Style::default().fg(Color::Red)),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if !diff.unified_diff.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Diff",
+            Style::default().fg(Color::DarkGray),
+        )));
+        for raw_line in diff.unified_diff.lines() {
+            let styled = if raw_line.starts_with("diff --git") {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else if raw_line.starts_with("@@") {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().fg(Color::Magenta),
+                ))
+            } else if raw_line.starts_with("+++") || raw_line.starts_with("---") {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ))
+            } else if raw_line.starts_with('+') {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().fg(Color::Green),
+                ))
+            } else if raw_line.starts_with('-') {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().fg(Color::Red),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().add_modifier(Modifier::DIM),
+                ))
+            };
+            lines.push(styled);
+        }
+        if diff.truncated {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "… diff truncated — press [v] to inspect full diff in external viewer",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((app.diff_scroll, 0)),
+        area,
+    );
 }
 
 fn format_log_line(entry: &kura_core::LogEntry) -> Line<'static> {

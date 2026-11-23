@@ -57,6 +57,11 @@ pub fn build_args(spec: &AgentLaunchSpec, schema_path: Option<&Path>) -> Vec<Str
     if let Some(path) = schema_path {
         args.extend(["--output-schema".into(), path.to_string_lossy().to_string()]);
     }
+    if let Some(mcp) = &spec.mcp_config_json {
+        for override_arg in mcp_config_overrides(mcp) {
+            args.extend(["-c".into(), override_arg]);
+        }
+    }
     args.push("--".into());
     if let Some(thread_id) = &spec.resume_session_id {
         args.push(thread_id.clone());
@@ -66,6 +71,34 @@ pub fn build_args(spec: &AgentLaunchSpec, schema_path: Option<&Path>) -> Vec<Str
         None => spec.prompt.clone(),
     });
     args
+}
+
+/// Turns a Claude Code `--mcp-config` JSON (`{"mcpServers":{name:{command,args}}}`) into
+/// Codex `mcp_servers.<name>.*` overrides. JSON strings and string arrays are valid TOML values.
+fn mcp_config_overrides(mcp_config_json: &str) -> Vec<String> {
+    let Ok(config) = serde_json::from_str::<Value>(mcp_config_json) else {
+        return Vec::new();
+    };
+    let Some(servers) = config.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut overrides = Vec::new();
+    for (name, server) in servers {
+        let key = if name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            name.clone()
+        } else {
+            Value::String(name.clone()).to_string()
+        };
+        for field in ["command", "args"] {
+            if let Some(value) = server.get(field) {
+                overrides.push(format!("mcp_servers.{key}.{field}={value}"));
+            }
+        }
+    }
+    overrides
 }
 
 /// Codex's structured output requires every object property to be listed in `required`;
@@ -426,6 +459,11 @@ mod tests {
             one_shot,
             json_schema: one_shot.then(|| PARENT_DECISION_SCHEMA.to_string()),
             resume_session_id: resume.map(str::to_string),
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
         }
     }
 
@@ -474,6 +512,25 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--output-schema", "/tmp/schema.json"])
         );
+    }
+
+    #[test]
+    fn parent_mcp_servers_become_codex_config_overrides() {
+        let mut s = spec(true, None);
+        s.mcp_config_json = Some(
+            r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp","--parent-issue","lin-1"]}}}"#
+                .into(),
+        );
+        let args = build_args(&s, None);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", r#"mcp_servers.kura.command="/usr/bin/kura""#])
+        );
+        assert!(args.windows(2).any(|w| w
+            == [
+                "-c",
+                r#"mcp_servers.kura.args=["mcp","--parent-issue","lin-1"]"#
+            ]));
     }
 
     #[test]

@@ -20,6 +20,21 @@ pub struct AgentLaunchSpec {
     pub json_schema: Option<String>,
     /// 既存 Claude Code セッションを `--resume` で再開する場合の外部セッション ID
     pub resume_session_id: Option<String>,
+    /// `--mcp-config` (+ `--strict-mcp-config`) へ渡す MCP 設定 JSON
+    #[serde(default)]
+    pub mcp_config_json: Option<String>,
+    /// `--tools` で許可する組み込みツール一覧（例: "Read,Grep,Glob"）
+    #[serde(default)]
+    pub builtin_tools: Option<String>,
+    /// `--allowedTools` で自動許可するツールパターン一覧（例: ["Read", "Grep", "Glob", "mcp__kura__*"]）
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// `--add-dir` で追加アクセスを許可するディレクトリ（マルチリポジトリや worktree の参照用）
+    #[serde(default)]
+    pub add_dirs: Vec<String>,
+    /// `--permission-prompts` の指定（例: "none"）
+    #[serde(default)]
+    pub permission_prompts: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

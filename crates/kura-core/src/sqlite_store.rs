@@ -59,6 +59,7 @@ impl SqliteStore {
                 linear_url TEXT NOT NULL,
                 branch_name TEXT,
                 pr_url TEXT,
+                review_json TEXT,
                 sort_order INTEGER NOT NULL
             );
 
@@ -128,6 +129,16 @@ impl SqliteStore {
             "#,
         )?;
 
+        // Backwards-compatible migration for existing DBs created before review_json existed
+        let has_review_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(issues)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            cols.filter_map(Result::ok).any(|c| c == "review_json")
+        };
+        if !has_review_col {
+            conn.execute("ALTER TABLE issues ADD COLUMN review_json TEXT", [])?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -161,7 +172,7 @@ impl StateStore for SqliteStore {
         {
             let mut stmt = conn.prepare(
                 "SELECT id, issue_key, title, description, repo_id, parent_id,
-                        status_json, linear_url, branch_name, pr_url
+                        status_json, linear_url, branch_name, pr_url, review_json
                  FROM issues ORDER BY sort_order ASC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -178,6 +189,7 @@ impl StateStore for SqliteStore {
                     row.get::<_, String>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
                 ))
             })?;
             for r in rows {
@@ -192,12 +204,17 @@ impl StateStore for SqliteStore {
                     linear_url,
                     branch_name,
                     pr_url,
+                    review_json,
                 ) = r?;
                 let kind = match parent_id {
                     Some(pid) => IssueKind::Sub {
                         parent_id: IssueId(pid),
                     },
                     None => IssueKind::Parent,
+                };
+                let review_summary = match review_json {
+                    Some(raw) => serde_json::from_str(&raw).ok(),
+                    None => None,
                 };
                 issues.push(Issue {
                     id: IssueId(id),
@@ -210,6 +227,7 @@ impl StateStore for SqliteStore {
                     linear_url,
                     branch_name,
                     pr_url,
+                    review_summary,
                 });
             }
         }
@@ -479,11 +497,16 @@ impl StateStore for SqliteStore {
             let mut stmt = tx.prepare(
                 "INSERT INTO issues (
                     id, issue_key, title, description, repo_id, parent_id,
-                    status_json, linear_url, branch_name, pr_url, sort_order
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    status_json, linear_url, branch_name, pr_url, review_json, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
             for (idx, issue) in state.issues.iter().enumerate() {
                 let parent_id = issue.parent_id().map(|p| p.0.as_str());
+                let review_json = issue
+                    .review_summary
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
                 stmt.execute(params![
                     issue.id.0,
                     issue.key,
@@ -495,6 +518,7 @@ impl StateStore for SqliteStore {
                     issue.linear_url,
                     issue.branch_name,
                     issue.pr_url,
+                    review_json,
                     idx as i64,
                 ])?;
             }

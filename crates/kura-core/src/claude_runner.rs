@@ -61,6 +61,23 @@ pub struct AttentionPayload {
     pub options: Vec<String>,
 }
 
+/// JSON Schema enforced on one-shot Parent Agent PR drafting runs (`--json-schema`).
+pub const PR_DRAFT_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "body"],
+  "properties": {
+    "title": { "type": "string" },
+    "body": { "type": "string" }
+  }
+}"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrDraftOutput {
+    pub title: String,
+    pub body: String,
+}
+
 /// Real Claude Code CLI runner (`claude -p ... --output-format stream-json --verbose`).
 /// Manages spawned child processes and streams structured events back via mpsc.
 pub struct ClaudeCodeRunner {
@@ -103,6 +120,28 @@ impl AgentRunner for ClaudeCodeRunner {
             cmd.arg("--permission-mode").arg(&spec.permission_mode);
         }
 
+        if let Some(tools) = &spec.builtin_tools {
+            cmd.arg("--tools").arg(tools);
+        }
+
+        if let Some(mcp_json) = &spec.mcp_config_json {
+            cmd.arg("--mcp-config")
+                .arg(mcp_json)
+                .arg("--strict-mcp-config");
+        }
+
+        if !spec.allowed_tools.is_empty() {
+            cmd.arg("--allowedTools").arg(spec.allowed_tools.join(","));
+        }
+
+        if let Some(prompts) = &spec.permission_prompts {
+            cmd.arg("--permission-prompts").arg(prompts);
+        }
+
+        for dir in &spec.add_dirs {
+            cmd.arg("--add-dir").arg(dir);
+        }
+
         if let Some(sys) = &spec.append_system_prompt {
             cmd.arg("--append-system-prompt").arg(sys);
         }
@@ -116,10 +155,7 @@ impl AgentRunner for ClaudeCodeRunner {
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to spawn `{}` in {}",
-                self.binary, spec.working_dir
-            )
+            format!("Failed to spawn `{}` in {}", self.binary, spec.working_dir)
         })?;
 
         let pid = child.id();
@@ -354,19 +390,26 @@ pub fn extract_attention_payload(text: &str) -> Option<AttentionPayload> {
 }
 
 fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
+    let display_name = name.strip_prefix("mcp__kura__").unwrap_or(name);
     let Some(obj) = input.and_then(Value::as_object) else {
-        return name.to_string();
+        return display_name.to_string();
     };
+    if let Some(issue_key) = obj.get("issue_key").and_then(Value::as_str) {
+        return format!("{display_name} ({issue_key})");
+    }
+    if let Some(title) = obj.get("title").and_then(Value::as_str) {
+        return format!("{display_name}: {}", truncate_line(title, 70));
+    }
     if let Some(path) = obj.get("file_path").and_then(Value::as_str) {
-        return format!("{name} {path}");
+        return format!("{display_name} {path}");
     }
     if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
-        return format!("{name}: {}", truncate_line(cmd, 90));
+        return format!("{display_name}: {}", truncate_line(cmd, 90));
     }
     if let Some(pattern) = obj.get("pattern").and_then(Value::as_str) {
-        return format!("{name} `{pattern}`");
+        return format!("{display_name} `{pattern}`");
     }
-    name.to_string()
+    display_name.to_string()
 }
 
 pub(crate) fn truncate_line(s: &str, max_chars: usize) -> String {
@@ -415,7 +458,10 @@ mod tests {
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            RunnerEvent::Tokens { tokens_used: 1500, .. }
+            RunnerEvent::Tokens {
+                tokens_used: 1500,
+                ..
+            }
         )));
 
         let att = extract_attention_payload(&final_text).unwrap();

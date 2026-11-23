@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KuraConfig {
     /// Agent CLI that runs parent and worker sessions (`"claude-code"` or `"codex"`).
     #[serde(default)]
@@ -18,10 +18,96 @@ pub struct KuraConfig {
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
+    pub review: ReviewConfig,
+    #[serde(default)]
     pub repos: Vec<RepoConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    /// Use GitHub PR if the repo has a GitHub remote and `gh` is authenticated, otherwise local review.
+    #[default]
+    Auto,
+    /// Always use GitHub Pull Requests.
+    GithubPr,
+    /// Always use local review (diff + merge into default_branch).
+    Local,
+}
+
+impl ReviewMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::GithubPr => "github_pr",
+            Self::Local => "local",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrCreationMode {
+    /// Safe default: user manually triggers PR creation from TUI (`P`).
+    #[default]
+    Manual,
+    /// Automatically push and open a Draft PR when a Sub Worker finishes cleanly.
+    AutoDraft,
+    /// Automatically push and open a Ready PR when a Sub Worker finishes cleanly.
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalMergeStrategy {
+    #[default]
+    Merge,
+    Squash,
+    FfOnly,
+}
+
+impl LocalMergeStrategy {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::FfOnly => "ff_only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewConfig {
+    #[serde(default)]
+    pub mode: ReviewMode,
+    #[serde(default)]
+    pub pr_creation: PrCreationMode,
+    #[serde(default)]
+    pub local_merge_strategy: LocalMergeStrategy,
+    #[serde(default = "default_cleanup_worktree")]
+    pub cleanup_worktree_on_approve: bool,
+    /// Optional external command for local review (e.g. `rui --local`, `lazygit`).
+    /// Placeholders: `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`.
+    pub viewer_command: Option<String>,
+    /// Optional external command for GitHub PR review (e.g. `rui {pr_url}`).
+    /// Placeholders: `{pr_url}`, `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`.
+    pub pr_viewer_command: Option<String>,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            mode: ReviewMode::default(),
+            pr_creation: PrCreationMode::default(),
+            local_merge_strategy: LocalMergeStrategy::default(),
+            cleanup_worktree_on_approve: default_cleanup_worktree(),
+            viewer_command: None,
+            pr_viewer_command: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinearConfig {
     /// Linear API key directly (optional; prefer `api_key_env`)
     pub api_key: Option<String>,
@@ -60,7 +146,7 @@ impl LinearConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeConfig {
     #[serde(default = "default_claude_bin")]
     pub binary: String,
@@ -86,7 +172,7 @@ impl Default for ClaudeConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexConfig {
     #[serde(default = "default_codex_bin")]
     pub binary: String,
@@ -122,7 +208,7 @@ pub struct AgentSettings {
     pub permission_mode: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     #[serde(default = "default_db_path")]
     pub db_path: String,
@@ -145,7 +231,7 @@ impl Default for StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub id: String,
     pub name: String,
@@ -155,9 +241,16 @@ pub struct RepoConfig {
     pub linear_team: String,
     /// Optional Linear label (e.g. "repo:api") to route sub-issues to this repository
     pub linear_label: Option<String>,
+    /// Optional per-repository review mode override ("auto" | "github_pr" | "local")
+    #[serde(default)]
+    pub review_mode: Option<ReviewMode>,
 }
 
 impl RepoConfig {
+    pub fn effective_review_mode(&self, global: ReviewMode) -> ReviewMode {
+        self.review_mode.unwrap_or(global)
+    }
+
     pub fn to_repository(&self) -> Repository {
         Repository {
             id: RepoId(self.id.clone()),
@@ -212,6 +305,10 @@ impl KuraConfig {
 
     pub fn socket_path(&self) -> PathBuf {
         expand_tilde(&self.storage.socket_path)
+    }
+
+    pub fn default_socket_path() -> PathBuf {
+        expand_tilde(&default_socket_path())
     }
 
     pub fn daemon_log_path(&self) -> PathBuf {
@@ -270,6 +367,18 @@ max_concurrent_workers = 3
 db_path = "~/.local/share/kura/kura.db"
 worktree_root = "~/.local/share/kura/worktrees"
 
+[review]
+# "auto" (GitHub PR if origin is GitHub & gh is authenticated, else local) | "github_pr" | "local"
+mode = "auto"
+# "manual" (default, press P in TUI) | "auto_draft" | "auto"
+pr_creation = "manual"
+# Local approve strategy: "merge" | "squash" | "ff_only"
+local_merge_strategy = "merge"
+cleanup_worktree_on_approve = true
+# Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
+# viewer_command = "rui --local"       # or "lazygit", "git diff {{base}}...HEAD | delta"
+# pr_viewer_command = "rui {{pr_url}}"
+
 # Add one [[repos]] block per local repository managed by kura.
 # Sub-issues are routed by `linear_label` first, then `linear_team`.
 [[repos]]
@@ -279,6 +388,7 @@ path = "{detected_path}"
 default_branch = "main"
 linear_team = "ENG"
 # linear_label = "repo:{detected_id}"
+# review_mode = "auto"
 "#
         );
 
@@ -351,6 +461,10 @@ fn default_daemon_log_path() -> String {
 
 fn default_branch() -> String {
     "main".into()
+}
+
+fn default_cleanup_worktree() -> bool {
+    true
 }
 
 #[cfg(test)]

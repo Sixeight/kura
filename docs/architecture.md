@@ -16,7 +16,10 @@ kura/
 │  │     ├─ store.rs        # StateStore trait + InMemoryStore
 │  │     ├─ sqlite_store.rs # SQLite (WAL) implementation of StateStore
 │  │     ├─ linear.rs       # Linear GraphQL client & multi-repo routing
+│  │     ├─ linear_status.rs# kura ↔ Linear status mapping & ordered status push (In Progress / In Review / Done)
+│  │     ├─ mcp.rs          # Stdio JSON-RPC 2.0 MCP server bridging Parent tool calls to daemon IPC
 │  │     ├─ worktree.rs     # Isolated git worktree manager
+│  │     ├─ review.rs       # Git diff/commit/merge helpers, GitHub PR (gh) integration & auto-detection
 │  │     ├─ runner.rs       # AgentRunner trait & RunnerEvent stream
 │  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume)
 │  │     ├─ codex_runner.rs # Codex CLI runner (exec --json, --output-schema, exec resume)
@@ -44,8 +47,13 @@ kura/
   - `SendParentMessage { issue_id, message }`
   - `TogglePauseSession { session_id }`
   - `ResolveAttention { attention_id, answer }`
-  - `Tick` (run every 250ms inside the daemon to drain Linear sync & Claude runner events)
-- **Core → UI**: `IpcRequest::GetStatus` → `IpcResponse::Status { state: StateSnapshot, is_syncing, pid }`
+  - `CreatePullRequest { issue_id, draft }`
+  - `RequestChanges { issue_id, feedback }`
+  - `ApproveIssue { issue_id }`
+  - `DiscardWorktree { issue_id }`
+  - `Tick` (run every 250ms inside the daemon to drain Linear sync, review jobs & Claude runner events)
+- **Core → Linear status**: after every `dispatch`, kura compares each issue's status with the previous dispatch. A kura-side change to `InProgress`, `InReview`, or `Done` is pushed to Linear in order on one background thread. Before writing, it reads the issue's current Linear state and skips the write if it already maps to the same status. Status changes that come from a Linear sync are never written back.
+- **Core → UI**: `IpcRequest::GetStatus` → `IpcResponse::Status { state: StateSnapshot, is_syncing, pid }`, and `IpcRequest::GetIssueDiff { issue_id }` → `IpcResponse::IssueDiff(IssueDiff)` (fetched on demand for the TUI Diff tab)
 
 In live mode, `kura` spawns `kura daemon run` in a detached POSIX session (`setsid`) with stdio redirected to `~/.local/share/kura/daemon.log`. Closing the TUI (`q`) or closing the terminal window only disconnects the UI client while the daemon and all Claude Code child processes keep running. Future UIs (Web UI, CLI scripts) can connect to the same `kura.sock` simultaneously.
 
@@ -63,6 +71,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent
    - Operator manually wakes the parent (`w`)
+   - A GitHub Pull Request is requested (`P` or `pr_creation = "auto_draft" | "auto"`), where a one-shot parent run (`PR_DRAFT_SCHEMA`) inspects the worktree commits, git diff, PR template, repo guidelines, and recent commit style to author the PR title & body in English following the repository's conventions before `kura-core` pushes and calls `gh pr create`
    - Operator sends a message to the parent (`c` in TUI or `kura message <KEY> <MSG>`)
 3. On wake, `ClaudeCodeRunner` executes:
    ```bash
@@ -71,13 +80,24 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
      --verbose \
      --model <parent_model> \
      --restricted \
+     --tools "Read,Grep,Glob" \
+     --mcp-config '{"mcpServers":{"kura":{"command":"<kura>","args":["mcp","--parent-issue","<id>","--socket","<kura.sock>"]}}}' \
+     --strict-mcp-config \
+     --allowedTools "Read,Grep,Glob,mcp__kura__*" \
+     --permission-prompts none \
+     --add-dir <other_repos_and_worktrees> \
      --json-schema '<PARENT_DECISION_SCHEMA>'
    ```
+   This gives the parent read-only codebase visibility (`Read`, `Grep`, `Glob`) across configured repositories and active worktrees, plus scoped `mcp__kura__*` tools (bridged over `kura.sock` via `IpcRequest::McpCall`) to:
+   - Inspect context, worker logs, and git diffs (`kura_get_context`, `kura_get_worker_logs`, `kura_get_issue_diff`)
+   - Control child workers (`kura_dispatch_worker`, `kura_message_worker`, `kura_pause_worker`, `kura_resume_worker`, `kura_request_changes`, `kura_discard_worktree`, `kura_create_pr`, `kura_approve_issue`)
+   - Read and edit this Linear parent issue and its sub-issues (`kura_linear_get_issue`, `kura_linear_create_sub_issue`, `kura_linear_update_issue`, `kura_linear_add_comment`)
+   All MCP operations are strictly scoped inside `KuraEngine` to the bound `parent_issue_id` and its direct sub-issues.
 4. The parent returns a validated JSON object (`ParentDecisionOutput`):
    - `summary`: Updated concise handoff summary
    - `plan`: Ordered checklist of steps
    - `decisions_to_record`: Durable decisions appended to `ParentContext.decisions`
-   - `dispatch_sub_keys`: Ready Sub Issue keys to launch now (capped by `max_concurrent_workers`)
+   - `dispatch_sub_keys`: Ready Sub Issue keys to launch now (capped by `max_concurrent_workers`). A parent with no Sub Issues dispatches its own key; its worker's clean exit marks the parent `Completed` without another wake, and `all_done` is ignored until that worker has finished
    - `all_done`: Whether all Sub Issues are complete
    - `reply`: Optional direct reply to an operator message (stored in `ParentContext.messages`)
    - `attention_request`: Optional human decision request
@@ -122,10 +142,12 @@ codex exec [resume] --json --skip-git-repo-check \
   [-m <codex.*_model>] \
   -c sandbox_mode="<read-only | codex.sandbox>" \
   [--output-schema <tmp file>]                 # parent only
+  [-c mcp_servers.kura.command=... -c mcp_servers.kura.args=[...]]  # parent only
   -- [<external_session_id>] "<kura instructions>\n\n<prompt>"
 ```
 
 - Codex has no `--append-system-prompt`, so kura's instructions are prepended to the prompt.
+- The parent's kura MCP server (`--mcp-config` for Claude Code) is passed as `mcp_servers.<name>.command` / `args` overrides. Codex has no `--tools` / `--allowedTools`; the read-only sandbox stands in for the `Read`, `Grep`, `Glob` restriction, and `add_dirs` is not needed because the read-only sandbox can read every path.
 - Parents run with `sandbox_mode = "read-only"` in place of `--restricted`; this blocks file writes and network for shell commands. Whether it also blocks MCP tools from the user's Codex config is unverified. `codex exec resume` has no `--sandbox`, so the sandbox is always set with `-c`.
 - Codex requires every schema property to be in `required`, so `PARENT_DECISION_SCHEMA` is rewritten that way (optional fields stay nullable) and written to a temp file for `--output-schema`. The last `agent_message` is parsed as the structured output.
 - `thread.started.thread_id` becomes `external_session_id`; `command_execution`, `file_change`, and `mcp_tool_call` items become tool `LogEntry` items; all `agent_message` texts are joined into `final_text` so an attention marker in any message is found; `turn.completed.usage` is cumulative per thread, so `CodexRunner` remembers each session's last `input_tokens + output_tokens` and reports only the increase (`cached_input_tokens` is part of `input_tokens`). The totals live in memory, so the first resume after a daemon restart counts the earlier turns again.

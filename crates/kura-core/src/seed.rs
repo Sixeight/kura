@@ -51,6 +51,9 @@ pub fn demo_snapshot() -> StateSnapshot {
     let p3_s1 = IssueId("issue-cli-43".into());
     let p3_s2 = IssueId("issue-cli-44".into());
 
+    // Parent 4: no sub-issues; its own worker implements it
+    let p4 = IssueId("issue-cli-50".into());
+
     let issues = vec![
         // --- Parent 1 ---
         Issue {
@@ -64,6 +67,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             linear_url: "https://linear.app/acme/issue/CORE-100".into(),
             branch_name: None,
             pr_url: None,
+            review_summary: None,
         },
         Issue {
             id: p1_s1.clone(),
@@ -72,10 +76,23 @@ pub fn demo_snapshot() -> StateSnapshot {
             description: "api-server に OIDC IdP メタデータ取得と JWKS キャッシュ・署名検証を実装する。".into(),
             repo_id: repo_api.clone(),
             kind: IssueKind::Sub { parent_id: p1.clone() },
-            status: IssueStatus::Done,
+            status: IssueStatus::InReview,
             linear_url: "https://linear.app/acme/issue/CORE-101".into(),
-            branch_name: Some("feat/core-101-oidc-jwks".into()),
+            branch_name: Some("kura/core-101".into()),
             pr_url: Some("https://github.com/acme/api-server/pull/412".into()),
+            review_summary: Some(ReviewSummary {
+                base_branch: "main".into(),
+                commits_ahead: 2,
+                files_changed: 3,
+                insertions: 214,
+                deletions: 18,
+                has_uncommitted_changes: false,
+                commit_subjects: vec![
+                    "a3f1c2e CORE-101: Add OIDC discovery & JWKS verifier".into(),
+                    "9d84b10 CORE-101: Add unit tests for kid rotation & TTL cache".into(),
+                ],
+                conflict_files: vec![],
+            }),
         },
         Issue {
             id: p1_s2.clone(),
@@ -86,8 +103,9 @@ pub fn demo_snapshot() -> StateSnapshot {
             kind: IssueKind::Sub { parent_id: p1.clone() },
             status: IssueStatus::WaitingHuman,
             linear_url: "https://linear.app/acme/issue/CORE-102".into(),
-            branch_name: Some("feat/core-102-sso-callback".into()),
+            branch_name: Some("kura/core-102".into()),
             pr_url: None,
+            review_summary: None,
         },
         Issue {
             id: p1_s3.clone(),
@@ -98,8 +116,9 @@ pub fn demo_snapshot() -> StateSnapshot {
             kind: IssueKind::Sub { parent_id: p1.clone() },
             status: IssueStatus::InProgress,
             linear_url: "https://linear.app/acme/issue/CORE-103".into(),
-            branch_name: Some("feat/core-103-sso-ui".into()),
+            branch_name: Some("kura/core-103".into()),
             pr_url: None,
+            review_summary: None,
         },
         Issue {
             id: p1_s4.clone(),
@@ -112,6 +131,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             linear_url: "https://linear.app/acme/issue/CORE-104".into(),
             branch_name: None,
             pr_url: None,
+            review_summary: None,
         },
         // --- Parent 2 ---
         Issue {
@@ -125,6 +145,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             linear_url: "https://linear.app/acme/issue/CORE-120".into(),
             branch_name: None,
             pr_url: None,
+            review_summary: None,
         },
         Issue {
             id: p2_s1.clone(),
@@ -135,8 +156,9 @@ pub fn demo_snapshot() -> StateSnapshot {
             kind: IssueKind::Sub { parent_id: p2.clone() },
             status: IssueStatus::WaitingHuman,
             linear_url: "https://linear.app/acme/issue/CORE-121".into(),
-            branch_name: Some("feat/core-121-webhook-migration".into()),
+            branch_name: Some("kura/core-121".into()),
             pr_url: None,
+            review_summary: None,
         },
         Issue {
             id: p2_s2.clone(),
@@ -147,8 +169,9 @@ pub fn demo_snapshot() -> StateSnapshot {
             kind: IssueKind::Sub { parent_id: p2.clone() },
             status: IssueStatus::InProgress,
             linear_url: "https://linear.app/acme/issue/CORE-122".into(),
-            branch_name: Some("feat/core-122-retry-idempotency".into()),
+            branch_name: Some("kura/core-122".into()),
             pr_url: None,
+            review_summary: None,
         },
         // --- Parent 3 (Idle / Ready to launch!) ---
         Issue {
@@ -162,6 +185,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             linear_url: "https://linear.app/acme/issue/CLI-42".into(),
             branch_name: None,
             pr_url: None,
+            review_summary: None,
         },
         Issue {
             id: p3_s1.clone(),
@@ -174,6 +198,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             linear_url: "https://linear.app/acme/issue/CLI-43".into(),
             branch_name: None,
             pr_url: None,
+            review_summary: None,
         },
         Issue {
             id: p3_s2.clone(),
@@ -186,6 +211,21 @@ pub fn demo_snapshot() -> StateSnapshot {
             linear_url: "https://linear.app/acme/issue/CLI-44".into(),
             branch_name: None,
             pr_url: None,
+            review_summary: None,
+        },
+        // --- Parent 4 (no sub-issues) ---
+        Issue {
+            id: p4.clone(),
+            key: "CLI-50".into(),
+            title: "README に kura.toml の設定例を追記する".into(),
+            description: "Sub Issue を持たない小さなタスク。[s] キーで開始すると、この Issue 自体をワーカーが実装する。".into(),
+            repo_id: repo_cli.clone(),
+            kind: IssueKind::Parent,
+            status: IssueStatus::Ready,
+            linear_url: "https://linear.app/acme/issue/CLI-50".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
         },
     ];
 
@@ -332,7 +372,8 @@ pub fn demo_snapshot() -> StateSnapshot {
                 LogEntry {
                     timestamp: now - Duration::minutes(2),
                     level: LogLevel::Warn,
-                    message: "既存メールアカウントとの自動リンク仕様が未定義のため判断待ちを起票".into(),
+                    message: "既存メールアカウントとの自動リンク仕様が未定義のため判断待ちを起票"
+                        .into(),
                 },
             ],
         },
@@ -359,7 +400,8 @@ pub fn demo_snapshot() -> StateSnapshot {
                 LogEntry {
                     timestamp: now - Duration::minutes(5),
                     level: LogLevel::Tool,
-                    message: "Edit src/pages/LoginPage.tsx (組織ドメイン入力と SSO ボタン追加)".into(),
+                    message: "Edit src/pages/LoginPage.tsx (組織ドメイン入力と SSO ボタン追加)"
+                        .into(),
                 },
                 LogEntry {
                     timestamp: now - Duration::seconds(30),
@@ -391,7 +433,9 @@ pub fn demo_snapshot() -> StateSnapshot {
                 LogEntry {
                     timestamp: now - Duration::minutes(3),
                     level: LogLevel::Warn,
-                    message: "既存 invoices テーブルに NOT NULL 制約を貼る手順について承認待ちを起票".into(),
+                    message:
+                        "既存 invoices テーブルに NOT NULL 制約を貼る手順について承認待ちを起票"
+                            .into(),
                 },
             ],
         },
@@ -413,7 +457,8 @@ pub fn demo_snapshot() -> StateSnapshot {
                 LogEntry {
                     timestamp: now - Duration::minutes(7),
                     level: LogLevel::Tool,
-                    message: "Edit src/workers/stripe_webhook.rs (SELECT FOR UPDATE SKIP LOCKED)".into(),
+                    message: "Edit src/workers/stripe_webhook.rs (SELECT FOR UPDATE SKIP LOCKED)"
+                        .into(),
                 },
                 LogEntry {
                     timestamp: now - Duration::seconds(25),
@@ -468,13 +513,15 @@ pub fn demo_snapshot() -> StateSnapshot {
             timestamp: now - Duration::minutes(9),
             repo_id: Some(repo_api.clone()),
             issue_key: Some("CORE-120".into()),
-            message: "親エージェント短命起動 (4,820 tok) → CORE-121, CORE-122 を開始してスリープ".into(),
+            message: "親エージェント短命起動 (4,820 tok) → CORE-121, CORE-122 を開始してスリープ"
+                .into(),
         },
         SystemEvent {
             timestamp: now - Duration::minutes(4),
             repo_id: Some(repo_api.clone()),
             issue_key: Some("CORE-100".into()),
-            message: "CORE-101 完了を検知 → 親エージェント起動 (3,190 tok) → 進捗更新してスリープ".into(),
+            message: "CORE-101 完了を検知 → 親エージェント起動 (3,190 tok) → 進捗更新してスリープ"
+                .into(),
         },
         SystemEvent {
             timestamp: now - Duration::minutes(3),

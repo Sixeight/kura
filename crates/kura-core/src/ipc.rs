@@ -1,5 +1,5 @@
 use crate::command::Command;
-use crate::model::StateSnapshot;
+use crate::model::{IssueDiff, IssueId, StateSnapshot};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -9,12 +9,21 @@ use std::time::Duration;
 
 /// Bumped whenever `Command` / `IpcRequest` / `IpcResponse` gains breaking or new variants
 /// so a newly built CLI/TUI can detect an older resident daemon.
-pub const IPC_PROTOCOL_VERSION: u32 = 2;
+pub const IPC_PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     GetStatus,
+    GetIssueDiff {
+        issue_id: IssueId,
+    },
     Dispatch(Command),
+    McpCall {
+        parent_issue_id: IssueId,
+        tool: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+    },
     Shutdown,
 }
 
@@ -26,7 +35,11 @@ pub enum IpcResponse {
         pid: u32,
         #[serde(default)]
         protocol_version: u32,
+        #[serde(default)]
+        config_path: Option<String>,
     },
+    IssueDiff(Box<IssueDiff>),
+    McpResult(serde_json::Value),
     Ok,
     Error(String),
 }
@@ -37,6 +50,7 @@ pub struct DaemonStatus {
     pub is_syncing: bool,
     pub pid: u32,
     pub protocol_version: u32,
+    pub config_path: Option<String>,
 }
 
 /// Thin IPC client connecting UI layers (TUI, CLI, future Web UI) to the resident `kura` daemon.
@@ -67,13 +81,25 @@ impl IpcClient {
                 is_syncing,
                 pid,
                 protocol_version,
+                config_path,
             } => Ok(DaemonStatus {
                 state: *state,
                 is_syncing,
                 pid,
                 protocol_version,
+                config_path,
             }),
             IpcResponse::Error(msg) => bail!("Daemon error: {msg}"),
+            other => bail!("Unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub fn fetch_issue_diff(&self, issue_id: &IssueId) -> Result<IssueDiff> {
+        match self.send(&IpcRequest::GetIssueDiff {
+            issue_id: issue_id.clone(),
+        })? {
+            IpcResponse::IssueDiff(diff) => Ok(*diff),
+            IpcResponse::Error(msg) => bail!("{msg}"),
             other => bail!("Unexpected daemon response: {other:?}"),
         }
     }
@@ -93,6 +119,26 @@ impl IpcClient {
         }
     }
 
+    pub fn mcp_call(
+        &self,
+        parent_issue_id: &IssueId,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        match self.send_with_timeout(
+            &IpcRequest::McpCall {
+                parent_issue_id: parent_issue_id.clone(),
+                tool: tool.to_string(),
+                arguments,
+            },
+            Duration::from_secs(30),
+        )? {
+            IpcResponse::McpResult(val) => Ok(val),
+            IpcResponse::Error(msg) => bail!("{msg}"),
+            other => bail!("Unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub fn shutdown(&self) -> Result<()> {
         match self.send(&IpcRequest::Shutdown)? {
             IpcResponse::Ok => Ok(()),
@@ -102,14 +148,18 @@ impl IpcClient {
     }
 
     fn send(&self, req: &IpcRequest) -> Result<IpcResponse> {
+        self.send_with_timeout(req, Duration::from_secs(5))
+    }
+
+    fn send_with_timeout(&self, req: &IpcRequest, timeout: Duration) -> Result<IpcResponse> {
         let mut stream = UnixStream::connect(&self.socket_path).with_context(|| {
             format!(
                 "Failed to connect to kura daemon socket at {}",
                 self.socket_path.display()
             )
         })?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
 
         let mut encoded = serde_json::to_string(req)?;
         encoded.push('\n');

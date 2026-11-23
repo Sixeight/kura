@@ -1,19 +1,26 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState,
-    SessionId, SessionRole, SessionStatus, StateSnapshot, run_daemon, spawn_detached_daemon,
+    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
+    ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
+    diagnose_repo_review, run_daemon_from_config_path, run_mcp_server, spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::collections::HashMap;
 use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 mod app;
@@ -61,6 +68,15 @@ enum CliCommand {
         /// Message text to send to the Parent Orchestrator
         #[arg(required = true, num_args = 1..)]
         message: Vec<String>,
+    },
+    /// Run the stdio MCP server for Parent Orchestrator tool calls (used internally by kura)
+    Mcp {
+        /// Linear Parent Issue ID this MCP server is scoped to
+        #[arg(long)]
+        parent_issue: String,
+        /// Path to the kura daemon Unix socket (defaults to config storage.socket_path)
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
 }
 
@@ -114,14 +130,42 @@ fn main() -> Result<()> {
             CliCommand::Message { issue_key, message } => {
                 return handle_message_command(&config_path, &issue_key, &message.join(" "));
             }
+            CliCommand::Mcp {
+                parent_issue,
+                socket,
+            } => {
+                let socket_path = match socket {
+                    Some(p) => p,
+                    None => KuraConfig::load(&config_path)
+                        .map(|c| c.socket_path())
+                        .unwrap_or_else(|_| KuraConfig::default_socket_path()),
+                };
+                return run_mcp_server(IssueId(parent_issue), &socket_path);
+            }
         }
     }
 
-    let backend = if cli.demo {
-        KuraBackend::local(KuraEngine::with_demo_data())
+    let (backend, review_config, repo_review_modes, claude_binary) = if cli.demo {
+        (
+            KuraBackend::local(KuraEngine::with_demo_data()),
+            ReviewConfig::default(),
+            HashMap::new(),
+            "claude".to_string(),
+        )
     } else if config_path.exists() {
         let cfg = KuraConfig::load(&config_path)?;
-        connect_or_spawn_daemon(&config_path, &cfg)?
+        let review_cfg = cfg.review.clone();
+        let repo_modes: HashMap<RepoId, ReviewMode> = cfg
+            .repos
+            .iter()
+            .filter_map(|r| r.review_mode.map(|m| (RepoId(r.id.clone()), m)))
+            .collect();
+        (
+            connect_or_spawn_daemon(&config_path, &cfg)?,
+            review_cfg,
+            repo_modes,
+            cfg.claude.binary.clone(),
+        )
     } else {
         eprintln!(
             "No config file found at {}.\n\
@@ -141,11 +185,12 @@ fn main() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend)?;
 
-    let mut app = App::with_backend(backend);
+    let mut app = App::with_backend_and_config(backend, review_config, repo_review_modes);
+    app.claude_binary = claude_binary;
     if app.backend.is_outdated_daemon() {
         app.set_toast(
             "Outdated daemon with active workers — run `kura daemon restart --force` to upgrade & auto-resume",
@@ -172,7 +217,14 @@ fn connect_or_spawn_daemon(config_path: &Path, cfg: &KuraConfig) -> Result<KuraB
     let client = IpcClient::new(&socket_path);
     match client.fetch_status() {
         Ok(status) => {
-            if status.protocol_version != IPC_PROTOCOL_VERSION {
+            let config_mismatch = status.config_path.as_deref().is_some_and(|daemon_cfg| {
+                let expected = std::fs::canonicalize(config_path)
+                    .unwrap_or_else(|_| config_path.to_path_buf());
+                let actual =
+                    std::fs::canonicalize(daemon_cfg).unwrap_or_else(|_| PathBuf::from(daemon_cfg));
+                expected != actual
+            });
+            if status.protocol_version != IPC_PROTOCOL_VERSION || config_mismatch {
                 let running_sessions = status
                     .state
                     .sessions
@@ -183,12 +235,7 @@ fn connect_or_spawn_daemon(config_path: &Path, cfg: &KuraConfig) -> Result<KuraB
                     let _ = stop_daemon_and_wait(&client, &socket_path);
                     let exe =
                         std::env::current_exe().context("Failed to determine kura binary path")?;
-                    spawn_detached_daemon(
-                        &exe,
-                        config_path,
-                        &socket_path,
-                        &cfg.daemon_log_path(),
-                    )?;
+                    spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
                 }
             }
         }
@@ -222,7 +269,7 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
     let client = IpcClient::new(&socket_path);
 
     match action {
-        DaemonAction::Run => run_daemon(cfg, &socket_path),
+        DaemonAction::Run => run_daemon_from_config_path(config_path, &socket_path),
         DaemonAction::Start => {
             if let Ok(status) = client.fetch_status() {
                 println!(
@@ -233,7 +280,8 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                 return Ok(());
             }
             let exe = std::env::current_exe().context("Failed to determine kura binary path")?;
-            let pid = spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
+            let pid =
+                spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
             println!(
                 "Started kura daemon (pid {pid}, socket {}).",
                 socket_path.display()
@@ -286,6 +334,9 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                     let pending = status.state.pending_attentions(None).len();
                     println!("kura daemon: running (pid {})", status.pid);
                     println!("  socket:          {}", socket_path.display());
+                    if let Some(daemon_cfg) = &status.config_path {
+                        println!("  config:          {daemon_cfg}");
+                    }
                     println!("  protocol:        v{}", status.protocol_version);
                     if status.protocol_version != IPC_PROTOCOL_VERSION {
                         println!(
@@ -335,8 +386,7 @@ impl ActiveSessions {
         }
 
         for ctx in &state.parent_contexts {
-            if ctx.state == ParentState::Awake
-                && !parents.iter().any(|(id, _)| id == &ctx.issue_id)
+            if ctx.state == ParentState::Awake && !parents.iter().any(|(id, _)| id == &ctx.issue_id)
             {
                 let key = state
                     .issue_by_id(&ctx.issue_id)
@@ -508,7 +558,7 @@ fn handle_message_command(config_path: &Path, issue_key: &str, message: &str) ->
 
 fn restore_terminal() -> Result<()> {
     disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
+    execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen)?;
     Ok(())
 }
 
@@ -523,29 +573,64 @@ fn run_doctor(config_path: &Path) -> Result<()> {
     println!("  Configured teams: {:?}", teams);
     println!(
         "  Configured parent label filter: {}",
-        cfg.linear.label.as_deref().unwrap_or("(none — all parent issues)")
+        cfg.linear
+            .label
+            .as_deref()
+            .unwrap_or("(none — all parent issues)")
     );
 
-    println!("\nRepositories:");
-    for repo in cfg.repositories() {
+    println!("\nRepositories & Review Modes:");
+    println!(
+        "  Review defaults: mode={}, pr_creation={:?}, local_merge={}, viewer={}, pr_viewer={}",
+        cfg.review.mode.label(),
+        cfg.review.pr_creation,
+        cfg.review.local_merge_strategy.label(),
+        cfg.review
+            .viewer_command
+            .as_deref()
+            .unwrap_or("(default: git diff | $PAGER)"),
+        cfg.review
+            .pr_viewer_command
+            .as_deref()
+            .unwrap_or("(default: gh pr view --web)")
+    );
+    for (repo, repo_cfg) in cfg.repositories().iter().zip(cfg.repos.iter()) {
         let path = Path::new(&repo.local_path);
+        let configured_mode = repo_cfg.effective_review_mode(cfg.review.mode);
         if !path.exists() {
-            println!("  [ERR] {} -> path does not exist: {}", repo.name, repo.local_path);
-        } else if kura_core::git_commit_exists(path, &repo.default_branch) {
             println!(
-                "  [OK]  {} -> {} (branch: {})",
-                repo.name, repo.local_path, repo.default_branch
-            );
-        } else if kura_core::git_commit_exists(path, "HEAD") {
-            println!(
-                "  [OK]  {} -> {} (default_branch '{}' not found, will fall back to HEAD)",
-                repo.name, repo.local_path, repo.default_branch
-            );
-        } else {
-            println!(
-                "  [ERR] {} -> {} has no git commits yet (HEAD is unborn; run `git add -A && git commit -m \"Initial commit\"` so kura can create worktrees)",
+                "  [ERR] {} -> path does not exist: {}",
                 repo.name, repo.local_path
             );
+        } else {
+            let diag = diagnose_repo_review(path, configured_mode);
+            let review_info = match &diag.github_remote {
+                Some(url) => format!(
+                    "review={} (github remote ok, gh_auth={}, remote={url})",
+                    diag.effective.label(),
+                    diag.gh_authenticated
+                ),
+                None => format!(
+                    "review={} (no GitHub remote -> local diff/merge)",
+                    diag.effective.label()
+                ),
+            };
+            if kura_core::git_commit_exists(path, &repo.default_branch) {
+                println!(
+                    "  [OK]  {} -> {} (branch: {}) | {}",
+                    repo.name, repo.local_path, repo.default_branch, review_info
+                );
+            } else if kura_core::git_commit_exists(path, "HEAD") {
+                println!(
+                    "  [OK]  {} -> {} (default_branch '{}' not found, will fall back to HEAD) | {}",
+                    repo.name, repo.local_path, repo.default_branch, review_info
+                );
+            } else {
+                println!(
+                    "  [ERR] {} -> {} has no git commits yet (HEAD is unborn; run `git add -A && git commit -m \"Initial commit\"` so kura can create worktrees)",
+                    repo.name, repo.local_path
+                );
+            }
         }
     }
 
@@ -590,9 +675,76 @@ fn run_doctor(config_path: &Path) -> Result<()> {
 
     let matched = client.fetch_issues(&cfg)?;
     println!(
-        "\nCurrent config matches {} issue(s) (parents + subs).",
+        "\nCurrent config matches {} issue(s) (parents + subs):",
         matched.len()
     );
+    for issue in &matched {
+        let repo_name = cfg
+            .repos
+            .iter()
+            .find(|r| r.id == issue.repo_id.0)
+            .map(|r| r.name.as_str())
+            .unwrap_or(issue.repo_id.0.as_str());
+        let prefix = if issue.is_parent() {
+            "  -"
+        } else {
+            "    └─"
+        };
+        println!(
+            "{prefix} {:<10} [{} | {}] {}",
+            issue.key,
+            issue.status.label(),
+            repo_name,
+            issue.title
+        );
+    }
+
+    let socket_path = cfg.socket_path();
+    let ipc = IpcClient::new(&socket_path);
+    if let Ok(status) = ipc.fetch_status() {
+        println!(
+            "\nRunning Daemon: pid {} (protocol v{}, synced {} issue(s))",
+            status.pid,
+            status.protocol_version,
+            status.state.issues.len()
+        );
+        if let Some(daemon_cfg) = &status.config_path {
+            println!("  daemon config:   {daemon_cfg}");
+            let expected =
+                std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+            let actual =
+                std::fs::canonicalize(daemon_cfg).unwrap_or_else(|_| PathBuf::from(daemon_cfg));
+            if expected != actual {
+                println!(
+                    "  [WARN] Daemon is watching {} instead of {}.",
+                    actual.display(),
+                    expected.display()
+                );
+            }
+        }
+        if status.protocol_version != IPC_PROTOCOL_VERSION {
+            println!(
+                "  [WARN] Outdated daemon (v{}, current binary expects v{IPC_PROTOCOL_VERSION}). Run `kura daemon restart` (or `--force` if workers are active) so config changes reload automatically.",
+                status.protocol_version
+            );
+        } else {
+            let daemon_keys: std::collections::HashSet<&str> =
+                status.state.issues.iter().map(|i| i.key.as_str()).collect();
+            let missing: Vec<&str> = matched
+                .iter()
+                .map(|i| i.key.as_str())
+                .filter(|k| !daemon_keys.contains(k))
+                .collect();
+            if !missing.is_empty() {
+                println!(
+                    "  [WARN] {} matched issue(s) not yet in daemon state: {}",
+                    missing.len(),
+                    missing.join(", ")
+                );
+                println!("         Press [R] in TUI to sync now, or run `kura daemon restart`.");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -601,16 +753,41 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     let mut last_tick = Instant::now();
 
     loop {
-        terminal.draw(|frame| ui::render(frame, app))?;
+        app.ensure_diff_loaded();
+        // Wrap draw + hardware cursor placement in synchronized output (DEC mode 2026)
+        // so background spinner redraws never flicker or shift the IME preedit anchor.
+        let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
+        let draw_res = terminal.draw(|frame| ui::render(frame, app)).map(|_| ());
+        let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+        draw_res?;
+
+        if let Some(launch) = app.pending_viewer.take() {
+            run_external_viewer(terminal, app, launch)?;
+            continue;
+        }
 
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
-        if event::poll(timeout)?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            handle_key(app, key);
-            if app.should_quit {
-                break;
+        if event::poll(timeout)? {
+            // Drain all immediately-queued events (e.g. multi-character IME commits)
+            // before redrawing so committed text renders cleanly in a single frame.
+            loop {
+                match event::read()? {
+                    Event::Key(key)
+                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                    {
+                        handle_key(app, key);
+                        if app.should_quit {
+                            return Ok(());
+                        }
+                    }
+                    Event::Paste(text) => {
+                        app.handle_paste(&text);
+                    }
+                    _ => {}
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
             }
         }
 
@@ -619,7 +796,59 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
             last_tick = Instant::now();
         }
     }
+}
 
+fn run_external_viewer(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    launch: app::ExternalViewerLaunch,
+) -> Result<()> {
+    if !launch.interactive {
+        let spawn_res = ProcessCommand::new(&launch.program)
+            .args(&launch.args)
+            .current_dir(&launch.working_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawn_res {
+            Ok(_) => app.set_toast(format!("Opened {}", launch.label)),
+            Err(e) => app.set_toast(format!("Failed to open {}: {e}", launch.label)),
+        }
+        return Ok(());
+    }
+
+    restore_terminal()?;
+    terminal.show_cursor()?;
+
+    let status = ProcessCommand::new(&launch.program)
+        .args(&launch.args)
+        .current_dir(&launch.working_dir)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    terminal.clear()?;
+    app.invalidate_diff_cache();
+
+    let msg = match status {
+        Ok(s) if s.success() => format!("Closed {}", launch.label),
+        Ok(s) => format!(
+            "{} exited with status {}",
+            launch.label,
+            s.code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into())
+        ),
+        Err(e) => format!("Failed to launch {}: {e}", launch.label),
+    };
+    match launch.exit_note {
+        Some(note) => app.set_toast(format!("{msg} — {note}")),
+        None => app.set_toast(msg),
+    }
     Ok(())
 }
 
@@ -640,6 +869,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     if app.modal.is_some() {
         app.pending_g_ttl = 0;
         app.handle_modal_key(key);
+        return;
+    }
+
+    if app.review_modal.is_some() {
+        app.pending_g_ttl = 0;
+        app.handle_review_modal_key(key);
         return;
     }
 
@@ -688,13 +923,34 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('{') => app.move_prev_parent(),
         KeyCode::Char('h') | KeyCode::Left => app.move_left(),
         KeyCode::Char('l') | KeyCode::Right => app.move_right(),
-        KeyCode::Char('o') => app.detail_tab = app::DetailTab::Overview,
-        KeyCode::Char('L') => app.detail_tab = app::DetailTab::Logs,
-        KeyCode::Char('m') => app.detail_tab = app::DetailTab::ParentMemo,
+        KeyCode::Char('o') => {
+            app.diff_scroll = 0;
+            app.detail_tab = app::DetailTab::Overview;
+        }
+        KeyCode::Char('L') => {
+            app.diff_scroll = 0;
+            app.detail_tab = app::DetailTab::Logs;
+        }
+        KeyCode::Char('m') => {
+            app.diff_scroll = 0;
+            app.detail_tab = app::DetailTab::ParentMemo;
+        }
+        KeyCode::Char('d') => {
+            app.diff_scroll = 0;
+            app.detail_tab = app::DetailTab::Diff;
+        }
+        KeyCode::Char('J') => app.scroll_diff_down(),
+        KeyCode::Char('K') => app.scroll_diff_up(),
+        KeyCode::Char('v') => app.open_external_viewer(),
+        KeyCode::Char('P') => app.open_create_pr_modal(),
+        KeyCode::Char('A') => app.open_approve_modal(),
+        KeyCode::Char('C') => app.open_request_changes_modal(),
+        KeyCode::Char('M') => app.open_resolve_conflicts_modal(),
         KeyCode::Char('s') => app.start_selected_parent(),
         KeyCode::Char('w') => app.wake_selected_parent(),
         KeyCode::Char('c') => app.open_parent_message_modal(),
         KeyCode::Char('p') => app.toggle_pause_selected_session(),
+        KeyCode::Char('t') => app.attach_selected_worker(),
         KeyCode::Char('a') | KeyCode::Enter => app.open_attention_for_selection(),
         _ => {}
     }
@@ -724,7 +980,10 @@ mod tests {
 
         handle_key(&mut app, press(KeyCode::Char('}'), KeyModifiers::SHIFT));
         assert!(app.tree_idx > 0);
-        assert!(matches!(app.tree_rows()[app.tree_idx], app::TreeRow::Parent(_)));
+        assert!(matches!(
+            app.tree_rows()[app.tree_idx],
+            app::TreeRow::Parent(_)
+        ));
 
         handle_key(&mut app, press(KeyCode::Char('{'), KeyModifiers::SHIFT));
         assert_eq!(app.tree_idx, 0);
@@ -752,7 +1011,10 @@ mod tests {
             .len();
 
         handle_key(&mut app, press(KeyCode::Char('c'), KeyModifiers::NONE));
-        assert!(matches!(app.modal, Some(app::ActiveModal::ParentMessage(_))));
+        assert!(matches!(
+            app.modal,
+            Some(app::ActiveModal::ParentMessage(_))
+        ));
 
         for ch in "進捗教えて！".chars() {
             handle_key(&mut app, press(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -775,10 +1037,20 @@ mod tests {
         // Modal stays open so operator can watch live reply, input cleared
         match &app.modal {
             Some(app::ActiveModal::ParentMessage(m)) => {
-                assert!(m.input.is_empty());
-                assert_eq!(m.cursor, 0);
+                assert!(m.input.value.is_empty());
+                assert_eq!(m.input.cursor, 0);
             }
             _ => panic!("Expected ParentMessage modal to stay open"),
+        }
+
+        // Verify bracketed paste / multi-char IME paste inserts cleanly with newlines normalized
+        app.handle_paste("日本語\nペースト");
+        match &app.modal {
+            Some(app::ActiveModal::ParentMessage(m)) => {
+                assert_eq!(m.input.value, "日本語 ペースト");
+                assert_eq!(m.input.cursor, 8);
+            }
+            _ => panic!("Expected ParentMessage modal"),
         }
 
         let ctx = app.state().parent_context(&parent_id).unwrap();
@@ -797,6 +1069,29 @@ mod tests {
 
         handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn t_key_on_running_worker_in_demo_only_explains_attach() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let idx = app
+            .tree_rows()
+            .iter()
+            .position(|row| match row {
+                app::TreeRow::Sub(id) => app
+                    .state()
+                    .latest_worker_session_for_issue(id)
+                    .is_some_and(|s| s.status == SessionStatus::Running),
+                _ => false,
+            })
+            .expect("demo data has a running worker");
+        app.tree_idx = idx;
+
+        handle_key(&mut app, press(KeyCode::Char('t'), KeyModifiers::NONE));
+
+        assert!(app.pending_viewer.is_none());
+        let (toast, _) = app.toast.clone().unwrap();
+        assert!(toast.contains("--resume"), "{toast}");
     }
 
     #[test]
@@ -836,7 +1131,10 @@ mod tests {
         let err_msg = refused.err().expect("expected refusal").to_string();
         assert!(err_msg.contains("Refusing to restart"));
         assert!(err_msg.contains("--force"));
-        assert!(client.ping(), "daemon should still be running after refusal");
+        assert!(
+            client.ping(),
+            "daemon should still be running after refusal"
+        );
 
         // 2) With --force: stops old daemon, spawns new daemon, and auto-resumes interrupted workers
         let h2_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
