@@ -128,7 +128,11 @@ impl AgentRunner for ClaudeCodeRunner {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect(),
         };
-        let ctx = sandbox_context(Path::new(&spec.working_dir), &self.sandbox_config);
+        let ctx = sandbox_context(
+            Path::new(&spec.working_dir),
+            Path::new(&spec.repo_dir),
+            &self.sandbox_config,
+        );
         let wrapped = self.sandbox.wrap(inner, &ctx);
 
         let mut cmd = Command::new(&wrapped.program);

@@ -743,7 +743,7 @@ impl KuraEngine {
             .unwrap_or_else(|| ".".into());
 
         let working_dir = if Path::new(&repo_path).exists() {
-            repo_path
+            repo_path.clone()
         } else {
             ".".into()
         };
@@ -764,6 +764,7 @@ impl KuraEngine {
             issue_id: parent_id.clone(),
             repo_id: parent.repo_id.clone(),
             role: SessionRole::ParentOrchestrator,
+            repo_dir: working_dir.clone(),
             working_dir,
             prompt,
             append_system_prompt: Some(
@@ -988,6 +989,7 @@ impl KuraEngine {
             repo_id: sub.repo_id.clone(),
             role: SessionRole::SubWorker,
             working_dir: wt_str,
+            repo_dir: repo.local_path.clone(),
             prompt,
             append_system_prompt: Some(worker_sys),
             model,

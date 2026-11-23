@@ -128,12 +128,13 @@ pub fn build_sandbox(cfg: &SandboxConfig) -> Box<dyn SandboxBackend> {
     }
 }
 
-/// Build the sandbox context for an agent working in `working_dir`.
-/// Adds the configured `allow_dirs` and, for a linked git worktree, the shared git dir:
-/// read-only as a whole, read-write only for the parts a commit writes. `hooks/` and `config`
-/// stay read-only so the agent cannot plant code that git run outside the sandbox would execute.
-pub fn sandbox_context(working_dir: &Path, cfg: &SandboxConfig) -> SandboxContext {
-    let (mut writable_dirs, readable_dirs) = match linked_worktree_git_dirs(working_dir) {
+/// Build the sandbox context for an agent working in `working_dir` of the repository at
+/// `repo_dir`. Adds the configured `allow_dirs` and, for a linked git worktree, the shared git
+/// dir: read-only as a whole, read-write only for the parts a commit writes. `hooks/` and
+/// `config` stay read-only so the agent cannot plant code that git run outside the sandbox
+/// would execute.
+pub fn sandbox_context(working_dir: &Path, repo_dir: &Path, cfg: &SandboxConfig) -> SandboxContext {
+    let (mut writable_dirs, readable_dirs) = match linked_worktree_git_dirs(working_dir, repo_dir) {
         Some(dirs) => (dirs.writable, vec![dirs.common]),
         None => (Vec::new(), Vec::new()),
     };
@@ -156,14 +157,19 @@ struct LinkedWorktreeGitDirs {
 }
 
 /// `None` unless `working_dir` is a linked worktree whose shared git dir lives outside it.
-fn linked_worktree_git_dirs(working_dir: &Path) -> Option<LinkedWorktreeGitDirs> {
-    let git_dir = git_rev_parse_path(working_dir, "--git-dir")?;
-    let common = git_rev_parse_path(working_dir, "--git-common-dir")?;
+/// The shared git dir comes from `repo_dir` because the worktree's own `.git` file is
+/// agent-writable; the worktree's git dir is granted only if it sits under `<common>/worktrees/`.
+fn linked_worktree_git_dirs(working_dir: &Path, repo_dir: &Path) -> Option<LinkedWorktreeGitDirs> {
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    if canonical(&common).starts_with(canonical(working_dir)) {
+    let common = git_rev_parse_path(repo_dir, "--git-common-dir")?;
+    let canonical_common = canonical(&common);
+    if canonical_common.starts_with(canonical(working_dir)) {
         return None;
     }
-    let writable = std::iter::once(git_dir)
+    let worktree_git_dir = git_rev_parse_path(working_dir, "--git-dir")
+        .filter(|d| canonical(d).parent() == Some(canonical_common.join("worktrees").as_path()));
+    let writable = worktree_git_dir
+        .into_iter()
         .chain(["objects", "refs", "logs"].map(|d| common.join(d)))
         .filter(|d| d.is_dir())
         .collect();
@@ -321,7 +327,7 @@ mod tests {
             allow_dirs: vec!["/tmp/extra".into()],
             ..SandboxConfig::default()
         };
-        let c = sandbox_context(&wt, &cfg);
+        let c = sandbox_context(&wt, &repo, &cfg);
         let common = repo.join(".git").canonicalize().unwrap();
         assert_eq!(c.working_dir, wt);
         // Only what a commit writes; `hooks/` and `config` stay out of reach so the agent
@@ -343,9 +349,27 @@ mod tests {
         assert_eq!(c.readable_dirs[0].canonicalize().unwrap(), common);
 
         // The main checkout's .git is inside its working dir, so nothing extra is added.
-        let main_ctx = sandbox_context(&repo, &SandboxConfig::default());
+        let main_ctx = sandbox_context(&repo, &repo, &SandboxConfig::default());
         assert!(main_ctx.writable_dirs.is_empty());
         assert!(main_ctx.readable_dirs.is_empty());
+
+        // An agent can rewrite the worktree's `.git` file to point at the shared git dir.
+        // That must not make the shared git dir (with `hooks/` and `config`) writable.
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", common.to_string_lossy()),
+        )
+        .unwrap();
+        let tampered = sandbox_context(&wt, &repo, &SandboxConfig::default());
+        assert!(
+            tampered
+                .writable_dirs
+                .iter()
+                .all(|d| d.canonicalize().unwrap_or(d.clone()) != common),
+            "shared git dir became writable: {:?}",
+            tampered.writable_dirs
+        );
+        assert_eq!(tampered.readable_dirs[0].canonicalize().unwrap(), common);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
