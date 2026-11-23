@@ -68,6 +68,7 @@ Commands:
   doctor    Diagnose Linear connectivity, team keys, labels, and matching issues
   daemon    Manage the background daemon (start | stop | restart | status | run)
   message   Send a message to a Parent Issue's management agent (alias: msg)
+  worker    Inspect or switch Sub Worker harness, model, and effort at runtime (status | set | reset)
 
 Options:
   -c, --config <PATH>   Path to config.toml [env: KURA_CONFIG]
@@ -316,6 +317,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
 | `s` | Start the selected issue (Parent Issue or Sub Issue: moves to In Progress and wakes the parent) |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
+| `W` | Open Worker Settings modal to switch worker harness, model, and effort at runtime without modifying `config.toml` |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
 | `t` | Attach to the selected worker's interactive agent session (`claude --resume`, `codex resume`, `antigravity --conversation`, or `grok --resume` in its worktree). Opens in a floating pane when running inside Rex. A running worker is paused first; press `p` after exiting to hand it back |

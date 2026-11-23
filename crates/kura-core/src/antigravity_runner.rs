@@ -101,6 +101,12 @@ pub fn build_args(
     if !spec.model.is_empty() {
         args.extend(["--model".into(), spec.model.clone()]);
     }
+    if let Some(effort) = &spec.effort {
+        let trimmed = effort.trim();
+        if !trimmed.is_empty() {
+            args.extend(["--effort".into(), trimmed.to_string()]);
+        }
+    }
     let mut settings = if spec.one_shot {
         parent_settings(spec)
     } else {
@@ -599,6 +605,14 @@ mod tests {
                 "accept-edits",
             ]
         );
+    }
+
+    #[test]
+    fn effort_flag_is_passed_when_set() {
+        let mut s = spec();
+        s.effort = Some("high".into());
+        let args = build_args(&s, false, false);
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
     }
 
     #[test]

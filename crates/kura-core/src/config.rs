@@ -1,10 +1,10 @@
-use crate::model::{AgentBackend, RepoId, Repository};
+use crate::model::{AgentBackend, HarnessWorkerDefaults, RepoId, Repository};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KuraConfig {
     /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
     #[serde(default)]
@@ -260,6 +260,9 @@ pub struct AntigravityConfig {
     /// Empty uses the CLI's default model.
     #[serde(default = "default_antigravity_worker_model")]
     pub worker_model: String,
+    /// Optional effort level passed to `--effort` for Sub Workers (e.g. "low", "medium", "high", "xhigh", "max").
+    #[serde(default)]
+    pub worker_effort: Option<String>,
     /// Passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`); empty uses the CLI default.
     #[serde(default)]
     pub mode: String,
@@ -277,6 +280,7 @@ impl Default for AntigravityConfig {
             binary: default_antigravity_bin(),
             parent_model: default_antigravity_parent_model(),
             worker_model: default_antigravity_worker_model(),
+            worker_effort: None,
             mode: String::new(),
             dangerously_skip_permissions: false,
             sandbox_profile: None,
@@ -294,6 +298,9 @@ pub struct CodexConfig {
     /// Empty uses the model from `~/.codex/config.toml`.
     #[serde(default = "default_codex_worker_model")]
     pub worker_model: String,
+    /// Optional reasoning effort passed as `-c model_reasoning_effort="..."` for Sub Workers.
+    #[serde(default)]
+    pub worker_effort: Option<String>,
     /// Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`).
     /// Parents always run `read-only`.
     #[serde(default = "default_codex_sandbox")]
@@ -309,6 +316,7 @@ impl Default for CodexConfig {
             binary: default_codex_bin(),
             parent_model: default_codex_parent_model(),
             worker_model: default_codex_worker_model(),
+            worker_effort: None,
             sandbox: default_codex_sandbox(),
             sandbox_profile: None,
         }
@@ -323,6 +331,9 @@ pub struct GrokConfig {
     pub parent_model: String,
     #[serde(default = "default_grok_worker_model")]
     pub worker_model: String,
+    /// Optional reasoning effort passed to `--effort` for Sub Workers.
+    #[serde(default)]
+    pub worker_effort: Option<String>,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     /// nono profile for this harness; overrides `[sandbox] profile`.
@@ -336,6 +347,7 @@ impl Default for GrokConfig {
             binary: default_grok_bin(),
             parent_model: default_grok_parent_model(),
             worker_model: default_grok_worker_model(),
+            worker_effort: None,
             permission_mode: default_permission_mode(),
             sandbox_profile: None,
         }
@@ -440,13 +452,17 @@ impl KuraConfig {
     }
 
     pub fn agent_settings(&self) -> AgentSettings {
-        match self.harness {
+        self.agent_settings_for(self.harness)
+    }
+
+    pub fn agent_settings_for(&self, harness: AgentBackend) -> AgentSettings {
+        match harness {
             AgentBackend::Antigravity => AgentSettings {
                 backend: AgentBackend::Antigravity,
                 parent_model: self.antigravity.parent_model.clone(),
                 worker_model: self.antigravity.worker_model.clone(),
                 parent_effort: None,
-                worker_effort: None,
+                worker_effort: normalize_effort(&self.antigravity.worker_effort),
                 permission_mode: self.antigravity.mode.clone(),
             },
             AgentBackend::Codex => AgentSettings {
@@ -454,7 +470,7 @@ impl KuraConfig {
                 parent_model: self.codex.parent_model.clone(),
                 worker_model: self.codex.worker_model.clone(),
                 parent_effort: None,
-                worker_effort: None,
+                worker_effort: normalize_effort(&self.codex.worker_effort),
                 permission_mode: self.codex.sandbox.clone(),
             },
             AgentBackend::GrokBuild => AgentSettings {
@@ -462,7 +478,7 @@ impl KuraConfig {
                 parent_model: self.grok.parent_model.clone(),
                 worker_model: self.grok.worker_model.clone(),
                 parent_effort: None,
-                worker_effort: None,
+                worker_effort: normalize_effort(&self.grok.worker_effort),
                 permission_mode: self.grok.permission_mode.clone(),
             },
             AgentBackend::ClaudeCode | AgentBackend::Simulated => AgentSettings {
@@ -476,9 +492,28 @@ impl KuraConfig {
         }
     }
 
+    pub fn worker_defaults(&self) -> Vec<HarnessWorkerDefaults> {
+        AgentBackend::LIVE_HARNESSES
+            .into_iter()
+            .map(|harness| {
+                let s = self.agent_settings_for(harness);
+                HarnessWorkerDefaults {
+                    harness,
+                    model: s.worker_model,
+                    effort: s.worker_effort,
+                }
+            })
+            .collect()
+    }
+
     /// `[sandbox]` with the current harness's `sandbox_profile`, if set, as the profile.
     pub fn harness_sandbox(&self) -> SandboxConfig {
-        let harness_profile = match self.harness {
+        self.harness_sandbox_for(self.harness)
+    }
+
+    /// `[sandbox]` with `harness`'s `sandbox_profile`, if set, as the profile.
+    pub fn harness_sandbox_for(&self, harness: AgentBackend) -> SandboxConfig {
+        let harness_profile = match harness {
             AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.sandbox_profile,
             AgentBackend::Antigravity => &self.antigravity.sandbox_profile,
             AgentBackend::Codex => &self.codex.sandbox_profile,
