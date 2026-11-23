@@ -40,6 +40,7 @@ kura/
   - `SyncLinear`
   - `StartParentIssue { issue_id }`
   - `WakeParent { issue_id, reason }`
+  - `SendParentMessage { issue_id, message }`
   - `TogglePauseSession { session_id }`
   - `ResolveAttention { attention_id, answer }`
   - `Tick` (run every 250ms inside the daemon to drain Linear sync & Claude runner events)
@@ -61,6 +62,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent
    - Operator manually wakes the parent (`w`)
+   - Operator sends a message to the parent (`c` in TUI or `kura message <KEY> <MSG>`)
 3. On wake, `ClaudeCodeRunner` executes:
    ```bash
    claude -p "<compact handoff prompt>" \
@@ -76,6 +78,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    - `decisions_to_record`: Durable decisions appended to `ParentContext.decisions`
    - `dispatch_sub_keys`: Ready Sub Issue keys to launch now (capped by `max_concurrent_workers`)
    - `all_done`: Whether all Sub Issues are complete
+   - `reply`: Optional direct reply to an operator message (stored in `ParentContext.messages`)
    - `attention_request`: Optional human decision request
 5. `KuraEngine` applies the decision, persists `ParentContext` to SQLite, spawns any requested Sub Workers, and transitions the parent back to `ParentState::Sleeping`.
 
@@ -118,6 +121,7 @@ When the operator resolves an `AttentionRequest`:
 - `repositories` — Configured local repositories synced from `config.toml`
 - `issues` — Cached Linear Parent & Sub Issues, repo routing, local status, branch/PR links
 - `parent_contexts` — Stateless parent handoff memos (`summary`, `plan_json`, `decisions_json`, wake count, cumulative tokens)
+- `parent_messages` — Operator ↔ Parent Orchestrator message history and delivery status
 - `sessions` — Parent & Worker sessions including `external_session_id`, `worktree_path`, tokens, and `logs_json`
 - `attention_requests` — Pending and resolved human decisions/approvals
 - `system_events` — Orchestrator activity log

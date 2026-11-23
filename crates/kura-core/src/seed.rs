@@ -204,6 +204,20 @@ pub fn demo_snapshot() -> StateSnapshot {
                 "JWKS キャッシュ TTL は 15 分 + kid ミス時強制リフレッシュを採用 (CORE-101)".into(),
                 "api-server と web-console の worktree を分離して並列実行".into(),
             ],
+            messages: vec![
+                ParentMessage {
+                    sender: ParentMessageSender::Operator,
+                    content: "CORE-104 の E2E テストは CORE-102 と CORE-103 の完了後に進めてください".into(),
+                    timestamp: now - Duration::minutes(6),
+                    delivered: true,
+                },
+                ParentMessage {
+                    sender: ParentMessageSender::Parent,
+                    content: "了解しました。CORE-102 と CORE-103 が両方完了したタイミングで CORE-104 をディスパッチします。".into(),
+                    timestamp: now - Duration::minutes(5),
+                    delivered: true,
+                },
+            ],
             wake_count: 3,
             total_tokens: 18_420,
             last_woke_reason: Some("CORE-101 完了イベントを受信 → CORE-102/103 を起動してスリープ".into()),
@@ -221,6 +235,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             decisions: vec![
                 "冪等キーは Stripe event.id を SHA-256 せずそのまま VARCHAR(128) PK とする".into(),
             ],
+            messages: vec![],
             wake_count: 2,
             total_tokens: 11_250,
             last_woke_reason: Some("親 Issue 開始時の計画生成 → Sub 2 件を起動してスリープ".into()),
@@ -236,6 +251,7 @@ pub fn demo_snapshot() -> StateSnapshot {
                 "[ ] 2. CLI-44: init サブコマンド実装".into(),
             ],
             decisions: vec![],
+            messages: vec![],
             wake_count: 0,
             total_tokens: 0,
             last_woke_reason: None,

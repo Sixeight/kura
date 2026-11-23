@@ -2,7 +2,7 @@ use crate::app::{App, DetailTab, TreeRow};
 use crate::ui::{
     parent_state_color, progress_bar, session_status_color, spinner_char, status_color,
 };
-use kura_core::{Issue, IssueStatus, LogLevel, ParentState, SessionStatus};
+use kura_core::{Issue, IssueStatus, LogLevel, ParentMessageSender, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -455,6 +455,35 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 Style::default().fg(Color::DarkGray),
             )));
             lines.push(Line::from(ctx.summary.clone()));
+            if let Some(last_msg) = ctx.messages.last() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("Latest Message  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        "(press c to chat with parent)",
+                        Style::default().add_modifier(Modifier::DIM),
+                    ),
+                ]));
+                let sender_color = match last_msg.sender {
+                    ParentMessageSender::Operator => Color::Cyan,
+                    ParentMessageSender::Parent => Color::Magenta,
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{}: ", last_msg.sender.label()),
+                        Style::default()
+                            .fg(sender_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(last_msg.content.clone()),
+                ]));
+            } else {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Press c to send a message to the Parent Orchestrator",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
         }
     } else if let Some(sess) = state.latest_session_for_issue(&issue.id) {
         let s_color = session_status_color(sess.status);
@@ -665,6 +694,47 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                     Span::styled("  · ", Style::default().fg(Color::Cyan)),
                     Span::raw(d.clone()),
                 ]));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("Messages  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "(press c to message parent)",
+                Style::default().add_modifier(Modifier::DIM),
+            ),
+        ]));
+        if ctx.messages.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No messages yet.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            for msg in ctx.messages.iter().rev().take(6).rev() {
+                let sender_color = match msg.sender {
+                    ParentMessageSender::Operator => Color::Cyan,
+                    ParentMessageSender::Parent => Color::Magenta,
+                };
+                let mut spans = vec![
+                    Span::styled(
+                        format!("  {}  ", msg.timestamp.format("%H:%M")),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        format!("{:<6}  ", msg.sender.label()),
+                        Style::default()
+                            .fg(sender_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(msg.content.clone()),
+                ];
+                if msg.sender == ParentMessageSender::Operator && !msg.delivered {
+                    spans.push(Span::styled(
+                        " (queued)",
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                lines.push(Line::from(spans));
             }
         }
     } else {

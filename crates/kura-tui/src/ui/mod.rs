@@ -3,7 +3,7 @@ mod inbox_view;
 mod modal;
 mod tree_view;
 
-use crate::app::{App, ViewMode};
+use crate::app::{ActiveModal, App, ViewMode};
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
@@ -59,8 +59,15 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if app.show_help {
         modal::render_help_modal(frame);
-    } else if let Some(att_modal) = &app.modal {
-        modal::render_attention_modal(frame, app, att_modal);
+    } else if let Some(active_modal) = &app.modal {
+        match active_modal {
+            ActiveModal::Attention(att_modal) => {
+                modal::render_attention_modal(frame, app, att_modal);
+            }
+            ActiveModal::ParentMessage(msg_modal) => {
+                modal::render_parent_message_modal(frame, app, msg_modal);
+            }
+        }
     }
 }
 
@@ -205,6 +212,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("⏎", "answer / start"),
             ("s", "start"),
             ("w", "wake"),
+            ("c", "msg"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -212,6 +220,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("1-3", "view"),
             ("j/k", "select"),
             ("⏎", "resolve"),
+            ("c", "msg"),
             ("r", "repo"),
             ("R", "sync"),
             ("?", "help"),
@@ -222,6 +231,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("h/l", "column"),
             ("j/k", "card"),
             ("⏎", "resolve"),
+            ("c", "msg"),
             ("p", "pause"),
             ("r", "repo"),
             ("R", "sync"),
@@ -340,6 +350,12 @@ mod tests {
         app.set_view(ViewMode::Inbox);
         app.open_attention_for_selection();
         assert!(app.modal.is_some());
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.modal = None;
+        app.set_view(ViewMode::Tree);
+        app.open_parent_message_modal();
+        assert!(matches!(app.modal, Some(ActiveModal::ParentMessage(_))));
         terminal.draw(|f| render(f, &app)).unwrap();
 
         app.modal = None;

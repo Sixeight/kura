@@ -65,6 +65,7 @@ Commands:
   init      Generate a starter ~/.config/kura/config.toml (--force to overwrite)
   doctor    Diagnose Linear connectivity, team keys, labels, and matching issues
   daemon    Manage the background daemon (start | stop | status | run)
+  message   Send a message to a Parent Issue's management agent (alias: msg)
 
 Options:
   -c, --config <PATH>   Path to config.toml [env: KURA_CONFIG]
@@ -194,6 +195,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
 | `s` | Start orchestration for the selected Linear Parent Issue |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
+| `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
 | `?` | Toggle help overlay |
 | `q` / `Ctrl+c` | Quit |
