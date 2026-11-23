@@ -1,5 +1,6 @@
 use crate::app::App;
-use crate::ui::spinner_char;
+use crate::mouse::MouseTarget;
+use crate::ui::{push_hit, spinner_char, sticky_scroll};
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -65,6 +66,12 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
         let col_inner = col_block.inner(chunks[col_idx]);
         frame.render_widget(col_block, chunks[col_idx]);
+        push_hit(
+            app,
+            chunks[col_idx],
+            chunks[col_idx],
+            MouseTarget::BoardColumn(col_idx),
+        );
 
         let issues: Vec<_> = cols[col_idx]
             .iter()
@@ -84,8 +91,12 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
         let visible_slots = (col_inner.height / CARD_HEIGHT).max(1) as usize;
         let selected_row = app.board_row.min(issues.len().saturating_sub(1));
-        let scroll_start = if is_active_col && selected_row >= visible_slots {
-            selected_row + 1 - visible_slots
+        let scroll_start = if is_active_col {
+            let (scroll_col, prev) = app.board_scroll.get();
+            let prev = if scroll_col == col_idx { prev } else { 0 };
+            let start = sticky_scroll(prev, selected_row, visible_slots);
+            app.board_scroll.set((col_idx, start));
+            start
         } else {
             0
         };
@@ -107,6 +118,15 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 width: col_inner.width,
                 height: CARD_HEIGHT,
             };
+            push_hit(
+                app,
+                col_inner,
+                card_area,
+                MouseTarget::BoardCard {
+                    col: col_idx,
+                    row: row_idx,
+                },
+            );
 
             let is_selected = is_active_col && selected_row == row_idx;
             let repo = state

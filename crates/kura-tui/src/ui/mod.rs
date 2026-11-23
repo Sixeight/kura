@@ -4,6 +4,7 @@ mod modal;
 mod tree_view;
 
 use crate::app::{ActiveModal, App, ViewMode};
+use crate::mouse::MouseTarget;
 use crate::notification::NotificationLevel;
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
@@ -13,6 +14,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 pub fn render(frame: &mut Frame, app: &App) {
+    app.hit_map.clear();
+
     // Generous outer breathing room (Claude Code / yazi style)
     let outer = frame.area().inner(Margin {
         horizontal: 2,
@@ -194,18 +197,23 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             left.push(Span::raw("   "));
         }
         let num = idx + 1;
+        let label = format!("{num} {}", view.name());
+        let x = cols[0].x + Line::from(left.clone()).width() as u16;
+        push_hit(
+            app,
+            cols[0],
+            Rect::new(x, cols[0].y, label.len() as u16, 1),
+            MouseTarget::View(*view),
+        );
         if app.view == *view {
             left.push(Span::styled(
-                format!("{num} {}", view.name()),
+                label,
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             ));
         } else {
-            left.push(Span::styled(
-                format!("{num} {}", view.name()),
-                Style::default().fg(Color::DarkGray),
-            ));
+            left.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
         }
     }
 
@@ -214,6 +222,21 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(right_line).alignment(Alignment::Right),
         cols[1],
     );
+}
+
+/// Records `target` for the part of `area` that lies inside `bounds` (what is actually drawn).
+pub(crate) fn push_hit(app: &App, bounds: Rect, area: Rect, target: MouseTarget) {
+    let visible = area.intersection(bounds);
+    if !visible.is_empty() {
+        app.hit_map.push(visible, target);
+    }
+}
+
+/// First visible item of a list with `visible` slots: keep the last render's position
+/// unless that would hide the selection.
+pub(crate) fn sticky_scroll(prev: usize, selected: usize, visible: usize) -> usize {
+    prev.min(selected)
+        .max((selected + 1).saturating_sub(visible.max(1)))
 }
 
 /// Stacks recent notifications in the bottom-right corner of the body, inset so the

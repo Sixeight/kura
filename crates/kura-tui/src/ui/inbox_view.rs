@@ -1,5 +1,6 @@
 use crate::app::App;
-use crate::ui::session_status_color;
+use crate::mouse::MouseTarget;
+use crate::ui::{push_hit, session_status_color, sticky_scroll};
 use kura_core::AttentionSeverity;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -80,16 +81,14 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
 
     let inbox_inner = inbox_block.inner(cols[0]);
     frame.render_widget(inbox_block, cols[0]);
+    push_hit(app, cols[0], cols[0], MouseTarget::InboxList);
 
     // Render each pending attention request as a crisp rounded card (4 lines tall)
     const CARD_HEIGHT: u16 = 4;
     let visible_slots = (inbox_inner.height / CARD_HEIGHT).max(1) as usize;
     let selected_idx = app.inbox_idx.min(pending.len().saturating_sub(1));
-    let scroll_start = if selected_idx >= visible_slots {
-        selected_idx + 1 - visible_slots
-    } else {
-        0
-    };
+    let scroll_start = sticky_scroll(app.inbox_scroll.get(), selected_idx, visible_slots);
+    app.inbox_scroll.set(scroll_start);
 
     for (slot_idx, (idx, att)) in pending
         .iter()
@@ -108,6 +107,7 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
             width: inbox_inner.width,
             height: CARD_HEIGHT,
         };
+        push_hit(app, inbox_inner, card_area, MouseTarget::InboxCard(idx));
 
         let selected = idx == selected_idx;
         let issue_key = state
