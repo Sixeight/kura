@@ -3,7 +3,9 @@ use crate::ui::{
     format_tokens, format_usd, parent_state_color, progress_bar, session_status_color,
     spinner_char, status_color,
 };
-use kura_core::{Issue, IssueStatus, LogLevel, ParentMessageSender, ParentState, SessionStatus};
+use kura_core::{
+    Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState, SessionStatus,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -328,7 +330,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(if issue.linear_fields.is_some() { 5 } else { 4 }),
             Constraint::Length(2), // clean divider + breathing room
             Constraint::Min(4),
         ])
@@ -419,6 +421,10 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         )),
     ];
 
+    if let Some(fields) = &issue.linear_fields {
+        lines.push(linear_fields_line(fields));
+    }
+
     let mut meta = vec![Span::styled(
         issue.linear_url.clone(),
         Style::default().fg(Color::DarkGray),
@@ -462,6 +468,34 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+}
+
+/// kura の状態とは別に、Linear 上の state・priority・担当者・ラベルを 1 行で見せる。
+fn linear_fields_line(fields: &LinearFields) -> Line<'static> {
+    let sep = || Span::styled("  ·  ", Style::default().fg(Color::DarkGray));
+    let mut spans = vec![
+        Span::styled("Linear: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            fields.state_name.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(priority) = fields.priority_label() {
+        spans.push(sep());
+        spans.push(Span::styled(priority, Style::default().fg(Color::Yellow)));
+    }
+    if let Some(assignee) = &fields.assignee {
+        spans.push(sep());
+        spans.push(Span::raw(assignee.clone()));
+    }
+    if !fields.labels.is_empty() {
+        spans.push(sep());
+        spans.push(Span::styled(
+            fields.labels.join(", "),
+            Style::default().fg(Color::Magenta),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
