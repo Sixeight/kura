@@ -17,6 +17,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 pub fn render(frame: &mut Frame, app: &App) {
     app.hit_map.clear();
+    app.link_map.clear();
 
     // Generous outer breathing room (Claude Code / yazi style)
     let outer = frame.area().inner(Margin {
@@ -80,6 +81,8 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else if let Some(rev_modal) = &app.review_modal {
         modal::render_review_modal(frame, app, rev_modal);
     }
+
+    app.link_map.resolve(frame.buffer_mut(), app.state());
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {

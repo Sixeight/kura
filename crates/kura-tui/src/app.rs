@@ -1,4 +1,5 @@
 use crate::backend::KuraBackend;
+use crate::hyperlink::LinkMap;
 use crate::mouse::HitMap;
 use crate::notification::{
     Notification, NotificationTracker, expire_notifications, push_notifications,
@@ -429,6 +430,8 @@ pub struct App {
     pub should_quit: bool,
     /// Click and wheel targets recorded by the last render.
     pub hit_map: HitMap,
+    /// OSC 8 hyperlink spans recorded and resolved by the last render.
+    pub link_map: LinkMap,
     /// First visible item of each list in the last render. Reusing it keeps rows from
     /// shifting under the pointer when a click moves the selection within the viewport.
     pub tree_scroll: Cell<usize>,
@@ -487,6 +490,7 @@ impl App {
             pending_g_ttl: 0,
             should_quit: false,
             hit_map: HitMap::default(),
+            link_map: LinkMap::default(),
             tree_scroll: Cell::new(0),
             inbox_scroll: Cell::new(0),
             board_scroll: Cell::new((0, 0)),
@@ -2180,6 +2184,30 @@ impl App {
         (base_branch, Vec::new())
     }
 
+    pub fn open_url_in_browser(&mut self, url: &str, label: impl Into<String>) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.backend.is_demo() {
+            self.set_toast(format!("Demo mode: would open {trimmed}"));
+            return;
+        }
+        let Some((program, args)) = browser_open_command(trimmed) else {
+            self.set_toast(format!("No browser opener found in PATH ({trimmed})"));
+            return;
+        };
+        self.pending_viewer = Some(ExternalViewerLaunch {
+            working_dir: ".".into(),
+            program,
+            args,
+            label: label.into(),
+            interactive: false,
+            prefer_rex_floating_pane: false,
+            exit_note: None,
+        });
+    }
+
     pub fn open_selected_in_linear(&mut self) {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
@@ -2191,26 +2219,7 @@ impl App {
             self.set_toast(format!("{}: no Linear URL", issue.key));
             return;
         }
-        if self.backend.is_demo() {
-            self.set_toast(format!("Demo mode: would open {}", issue.linear_url));
-            return;
-        }
-        let Some((program, args)) = browser_open_command(&issue.linear_url) else {
-            self.set_toast(format!(
-                "No browser opener found in PATH ({})",
-                issue.linear_url
-            ));
-            return;
-        };
-        self.pending_viewer = Some(ExternalViewerLaunch {
-            working_dir: ".".into(),
-            program,
-            args,
-            label: format!("{} in Linear", issue.key),
-            interactive: false,
-            prefer_rex_floating_pane: false,
-            exit_note: None,
-        });
+        self.open_url_in_browser(&issue.linear_url, format!("{} in Linear", issue.key));
     }
 
     pub fn open_external_viewer(&mut self) {

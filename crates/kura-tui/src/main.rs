@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 mod app;
 mod backend;
+mod hyperlink;
 mod mouse;
 mod notification;
 mod rex_pane;
@@ -777,6 +778,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     let mut last_tick = Instant::now();
     // Demo data must not reach the terminal's status records (and Rex notifications).
     let mut rex_status = (!app.backend.is_demo()).then(RexStatus::default);
+    let mut hyperlinks = hyperlink::HyperlinkWriter::default();
     // Mouse capture reports every pointer move; those alone do not warrant a redraw.
     let mut needs_draw = true;
 
@@ -784,10 +786,23 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         if needs_draw {
             app.ensure_diff_loaded();
             app.ensure_selected_conflicts_checked();
-            // Wrap draw + hardware cursor placement in synchronized output (DEC mode 2026)
-            // so background spinner redraws never flicker or shift the IME preedit anchor.
+            // Wrap draw + OSC 8 overlay + hardware cursor placement in synchronized output
+            // (DEC mode 2026) so background spinner redraws never flicker or shift the IME
+            // preedit anchor.
             let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
-            let draw_res = terminal.draw(|frame| ui::render(frame, app)).map(|_| ());
+            let draw_res = terminal
+                .draw(|frame| ui::render(frame, app))
+                .map(|completed| {
+                    let spans = app.link_map.spans();
+                    if spans.is_empty() && !hyperlinks.has_prev_spans() {
+                        None
+                    } else {
+                        Some((completed.buffer.clone(), spans))
+                    }
+                });
+            if let Ok(Some((buffer, spans))) = &draw_res {
+                let _ = hyperlinks.apply(terminal.backend_mut(), buffer, spans);
+            }
             let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
             draw_res?;
             needs_draw = false;
@@ -796,8 +811,11 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         if let Some(launch) = app.pending_viewer.take() {
             let took_terminal = run_external_viewer(terminal, app, launch)?;
             // An interactive viewer (e.g. claude) had the terminal and may have replaced the root record.
-            if took_terminal && let Some(rex) = rex_status.as_mut() {
-                rex.invalidate();
+            if took_terminal {
+                hyperlinks.reset();
+                if let Some(rex) = rex_status.as_mut() {
+                    rex.invalidate();
+                }
             }
             needs_draw = true;
             continue;

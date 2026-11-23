@@ -1,4 +1,5 @@
 use crate::app::{App, InboxItem};
+use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
 use crate::ui::{push_hit, session_status_color, sticky_scroll};
 use kura_core::{AttentionRequest, AttentionSeverity, Issue};
@@ -269,8 +270,14 @@ fn render_review_card(
         ),
         Span::styled(repo_name, Style::default().fg(Color::DarkGray)),
     ];
-    if issue.pr_url.is_some() {
-        line1_spans.push(Span::styled("  PR", Style::default().fg(Color::Cyan)));
+    if let Some(pr) = &issue.pr_url {
+        let pr_label = format_pr_label(pr);
+        app.link_map
+            .push_scoped(card_area, pr_label.clone(), pr.clone());
+        line1_spans.push(Span::styled(
+            format!("  {pr_label}"),
+            Style::default().fg(Color::Cyan),
+        ));
     }
 
     let line2 = Line::from(vec![

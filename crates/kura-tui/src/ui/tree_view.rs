@@ -1,4 +1,5 @@
 use crate::app::{App, DetailTab, TreeRow};
+use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
 use crate::ui::markdown::{render_inline, render_markdown, render_markdown_indented};
 use crate::ui::{
@@ -364,6 +365,11 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
+    if let Some(pr) = &issue.pr_url {
+        app.link_map
+            .push_scoped(inner, format_pr_label(pr), pr.clone());
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -479,17 +485,9 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         ));
     }
     if let Some(pr) = &issue.pr_url {
-        let short_pr = pr
-            .rsplit('/')
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("/");
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         meta.push(Span::styled(
-            format!("PR {short_pr}"),
+            format_pr_label(pr),
             Style::default().fg(Color::Cyan),
         ));
     }
@@ -1210,9 +1208,11 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if diff.pr_url.is_some() {
+    if let Some(pr) = &diff.pr_url {
+        let pr_label = format_pr_label(pr);
+        app.link_map.push_scoped(area, pr_label.clone(), pr.clone());
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        meta.push(Span::styled("GitHub PR", Style::default().fg(Color::Cyan)));
+        meta.push(Span::styled(pr_label, Style::default().fg(Color::Cyan)));
     } else if diff.github_pr_available {
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         meta.push(Span::styled(
