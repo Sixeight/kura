@@ -18,7 +18,7 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
 const OSC8_CLOSE: &str = "\x1b]8;;\x1b\\";
@@ -80,36 +80,98 @@ impl LinkMap {
         }
 
         // 2) Full Linear and PR URLs verbatim on screen (before bare keys so the whole URL is one link).
-        let mut seen_urls: HashSet<&str> = HashSet::new();
-        let mut verbatim_urls: Vec<&str> = state
-            .issues
-            .iter()
-            .flat_map(|i| {
-                std::iter::once(i.linear_url.trim()).chain(i.pr_url.as_deref().map(str::trim))
+        // Only scan rows that actually contain an `http://` or `https://` substring.
+        let url_rows: Vec<Rect> = (area.y..area.bottom())
+            .filter_map(|y| {
+                let mut row_text = String::with_capacity(area.width as usize);
+                for x in area.x..area.right() {
+                    let cell = &buffer[(x, y)];
+                    if !cell.skip {
+                        row_text.push_str(cell.symbol());
+                    }
+                }
+                (row_text.contains("http://") || row_text.contains("https://"))
+                    .then(|| Rect::new(area.x, y, area.width, 1))
             })
-            .filter(|u| is_safe_http_url(u) && seen_urls.insert(*u))
             .collect();
-        verbatim_urls.sort_by_key(|u| std::cmp::Reverse(u.len()));
-        for url in verbatim_urls {
-            find_label_in_rect(buffer, area, url, url, &mut resolved);
+
+        if !url_rows.is_empty() {
+            let mut seen_urls: HashSet<&str> = HashSet::new();
+            let mut verbatim_urls: Vec<&str> = state
+                .issues
+                .iter()
+                .flat_map(|i| {
+                    std::iter::once(i.linear_url.trim()).chain(i.pr_url.as_deref().map(str::trim))
+                })
+                .filter(|u| is_safe_http_url(u) && seen_urls.insert(*u))
+                .collect();
+            verbatim_urls.sort_by_key(|u| std::cmp::Reverse(u.len()));
+            for url in verbatim_urls {
+                for &row_rect in &url_rows {
+                    find_label_in_rect(buffer, row_rect, url, url, &mut resolved);
+                }
+            }
         }
 
         // 3) Linear issue keys (e.g. CORE-101, SIX-44) anywhere visible on screen.
-        let mut seen_keys: HashSet<&str> = HashSet::new();
-        let mut key_targets: Vec<(&str, &str)> = state
-            .issues
-            .iter()
-            .filter_map(|i| {
-                let url = i.linear_url.trim();
-                if i.key.is_empty() || !is_safe_http_url(url) || !seen_keys.insert(i.key.as_str()) {
-                    return None;
+        // Single-pass scan over buffer cells using a HashMap lookup instead of O(issues * cells).
+        let mut key_map: HashMap<&str, &str> = HashMap::with_capacity(state.issues.len());
+        let mut special_keys: Vec<(&str, &str)> = Vec::new();
+        for issue in &state.issues {
+            let url = issue.linear_url.trim();
+            let key = issue.key.as_str();
+            if key.is_empty() || !is_safe_http_url(url) || key_map.contains_key(key) {
+                continue;
+            }
+            if key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                key_map.insert(key, url);
+            } else {
+                special_keys.push((key, url));
+            }
+        }
+
+        if !key_map.is_empty() {
+            let mut token = String::with_capacity(32);
+            for y in area.y..area.bottom() {
+                let mut x = area.x;
+                while x < area.right() {
+                    if !is_key_word_cell(&buffer[(x, y)]) {
+                        x += 1;
+                        continue;
+                    }
+                    let start_x = x;
+                    token.clear();
+                    while x < area.right() {
+                        let cell = &buffer[(x, y)];
+                        if cell.skip || !is_key_word_cell(cell) {
+                            break;
+                        }
+                        token.push_str(cell.symbol());
+                        x += 1;
+                    }
+                    let width = x - start_x;
+                    if let Some(&url) = key_map.get(token.as_str())
+                        && !overlaps(&resolved, y, start_x, width)
+                    {
+                        resolved.push(HyperlinkSpan {
+                            x: start_x,
+                            y,
+                            width,
+                            url: url.to_string(),
+                        });
+                    }
                 }
-                Some((i.key.as_str(), url))
-            })
-            .collect();
-        key_targets.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
-        for (key, url) in key_targets {
-            find_key_in_rect(buffer, area, key, url, &mut resolved);
+            }
+        }
+
+        if !special_keys.is_empty() {
+            special_keys.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+            for (key, url) in special_keys {
+                find_key_in_rect(buffer, area, key, url, &mut resolved);
+            }
         }
 
         resolved.sort_by_key(|s| (s.y, s.x));
