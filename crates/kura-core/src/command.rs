@@ -30,6 +30,8 @@ pub enum Command {
     ResolveConflicts { issue_id: IssueId },
     /// レビュー済みの Sub Issue を承認・マージし、worktree をクリーンアップして完了にする
     ApproveIssue { issue_id: IssueId },
+    /// Backlog の Issue を Ready にし、Linear の state も Todo に変える
+    MoveIssueToTodo { issue_id: IssueId },
     /// Sub Issue の worktree / ブランチを破棄して Ready に戻す
     DiscardWorktree { issue_id: IssueId },
     /// バックグラウンドイベントを処理し、デモモードでは 1 ステップ進める

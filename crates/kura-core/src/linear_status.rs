@@ -23,12 +23,13 @@ pub fn classify_linear_state(state_type: &str, state_name: &str) -> IssueStatus 
     }
 }
 
-/// kura の状態のうち Linear へ反映するもの。それ以外は Linear を動かさない。
-pub fn is_pushed_to_linear(status: IssueStatus) -> bool {
+/// kura の状態遷移のうち Linear へ反映するもの。それ以外は Linear を動かさない。
+/// Ready への遷移は Backlog からの Todo 化だけを反映し、差し戻しやエスカレーションでは動かさない。
+pub fn is_pushed_to_linear(previous: IssueStatus, current: IssueStatus) -> bool {
     matches!(
-        status,
+        current,
         IssueStatus::InProgress | IssueStatus::InReview | IssueStatus::Done
-    )
+    ) || (previous == IssueStatus::Backlog && current == IssueStatus::Ready)
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -255,15 +256,18 @@ mod tests {
     }
 
     #[test]
-    fn only_progress_review_and_done_are_pushed() {
-        assert!(is_pushed_to_linear(IssueStatus::InProgress));
-        assert!(is_pushed_to_linear(IssueStatus::InReview));
-        assert!(is_pushed_to_linear(IssueStatus::Done));
-        assert!(!is_pushed_to_linear(IssueStatus::Archived));
-        assert!(!is_pushed_to_linear(IssueStatus::Ready));
-        assert!(!is_pushed_to_linear(IssueStatus::WaitingHuman));
-        assert!(!is_pushed_to_linear(IssueStatus::Failed));
-        assert!(!is_pushed_to_linear(IssueStatus::Backlog));
+    fn progress_review_done_and_backlog_to_ready_are_pushed() {
+        use IssueStatus::*;
+        assert!(is_pushed_to_linear(Ready, InProgress));
+        assert!(is_pushed_to_linear(InProgress, InReview));
+        assert!(is_pushed_to_linear(InReview, Done));
+        assert!(is_pushed_to_linear(Backlog, Ready));
+        assert!(!is_pushed_to_linear(Done, Archived));
+        assert!(!is_pushed_to_linear(WaitingHuman, Ready));
+        assert!(!is_pushed_to_linear(Failed, Ready));
+        assert!(!is_pushed_to_linear(InProgress, WaitingHuman));
+        assert!(!is_pushed_to_linear(InProgress, Failed));
+        assert!(!is_pushed_to_linear(Ready, Backlog));
     }
 
     #[test]
