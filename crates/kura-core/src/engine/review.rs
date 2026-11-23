@@ -324,7 +324,9 @@ impl KuraEngine {
         let now = Utc::now();
 
         let settings = match &self.mode {
-            EngineMode::Live { config, .. } => config.agent_settings(),
+            EngineMode::Live { config, .. } => {
+                config.agent_settings_for_purpose(HarnessPurpose::PrDraft)
+            }
             EngineMode::Demo => return Ok(()),
         };
         let backend = settings.backend;
@@ -960,7 +962,9 @@ impl KuraEngine {
         let prompt = self.build_review_prompt(&issue, &parent_id, &diff, next_round);
 
         let settings = match &self.mode {
-            EngineMode::Live { config, .. } => config.agent_settings(),
+            EngineMode::Live { config, .. } => {
+                config.agent_settings_for_purpose(HarnessPurpose::Review)
+            }
             EngineMode::Demo => return Ok(()),
         };
         let backend = settings.backend;
@@ -1482,16 +1486,17 @@ impl KuraEngine {
             )
         };
 
+        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings();
         let latest_worker = self
             .state
             .sessions
             .iter()
             .rev()
             .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
-            .map(|s| (s.id.clone(), s.external_session_id.clone()));
+            .map(|s| (s.id.clone(), s.backend, s.external_session_id.clone()));
 
         match latest_worker {
-            Some((sid, Some(ext_id))) => {
+            Some((sid, prev_backend, Some(ext_id))) if prev_backend == conflict_backend => {
                 self.launch_live_worker_session(
                     issue_id,
                     Some(WorkerResumePrompt::ResolveConflicts {
@@ -1514,17 +1519,13 @@ impl KuraEngine {
                 }
             }
             _ => {
-                let prompt_note = build_conflict_resolution_prompt(
-                    &issue.key,
-                    &base_branch,
-                    &conflict_files,
-                    has_pr,
-                );
-                self.launch_live_worker_session_with_options(
+                self.launch_live_worker_session(
                     issue_id,
-                    None,
-                    Some(prompt_note),
-                    Some("low".to_string()),
+                    Some(WorkerResumePrompt::ResolveConflictsFresh {
+                        base_branch: base_branch.clone(),
+                        conflict_files: conflict_files.clone(),
+                        has_pr,
+                    }),
                 )?;
             }
         }

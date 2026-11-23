@@ -380,7 +380,7 @@ impl KuraEngine {
 
         let (settings, socket_path, agent_language) = match &self.mode {
             EngineMode::Live { config, .. } => (
-                config.agent_settings(),
+                config.agent_settings_for_purpose(mode.harness_purpose()),
                 config.socket_path(),
                 config.effective_agent_language().to_string(),
             ),
@@ -512,7 +512,9 @@ impl KuraEngine {
         let ctx = self.state.parent_context(parent_id);
         let subs = self.state.sub_issues(parent_id, None);
         let has_mcp = match &self.mode {
-            EngineMode::Live { config, .. } => config.harness != AgentBackend::GrokBuild,
+            EngineMode::Live { config, .. } => {
+                config.harness_for(mode.harness_purpose()) != AgentBackend::GrokBuild
+            }
             EngineMode::Demo => true,
         };
 

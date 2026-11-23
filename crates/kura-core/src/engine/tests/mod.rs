@@ -1,3 +1,4 @@
+mod harnesses;
 mod linear;
 mod mcp;
 mod parent;
