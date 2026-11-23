@@ -530,6 +530,10 @@ pub struct App {
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
     pub diff_scroll: u16,
+    /// Number of wrapped lines scrolled up from the bottom of the Logs tab (0 = auto-tail LIVE).
+    pub logs_scroll_from_bottom: Cell<u16>,
+    /// Maximum valid `logs_scroll_from_bottom` observed during the most recent render.
+    pub logs_max_scroll: Cell<u16>,
     pub cached_diff: Option<IssueDiff>,
     pub diff_error: Option<(IssueId, String)>,
     pub diff_daemon_fallback: bool,
@@ -605,6 +609,8 @@ impl App {
             modal: None,
             review_modal: None,
             diff_scroll: 0,
+            logs_scroll_from_bottom: Cell::new(0),
+            logs_max_scroll: Cell::new(0),
             cached_diff: None,
             diff_error: None,
             diff_daemon_fallback: false,
@@ -846,6 +852,8 @@ impl App {
             _ => None,
         };
 
+        actions.scroll_diff = self.view == ViewMode::Tree && self.detail_tab == DetailTab::Logs;
+
         if is_leaf {
             actions.attach_worker = worker_sess.is_some_and(|s| {
                 self.backend.is_demo()
@@ -859,14 +867,17 @@ impl App {
                 && self.detail_tab != DetailTab::Diff
                 && (has_worktree_or_branch || issue.review_summary.is_some());
 
-            actions.scroll_diff = self.view == ViewMode::Tree
+            if self.view == ViewMode::Tree
                 && self.detail_tab == DetailTab::Diff
                 && self.cached_diff.as_ref().is_some_and(|d| {
                     d.issue_id == issue_id
                         && (!d.unified_diff.is_empty()
                             || !d.files.is_empty()
                             || !d.commits.is_empty())
-                });
+                })
+            {
+                actions.scroll_diff = true;
+            }
 
             actions.open_viewer = issue.pr_url.is_some()
                 || if self.backend.is_demo() {
@@ -999,14 +1010,102 @@ impl App {
     }
 
     pub fn scroll_diff_down(&mut self) {
-        if self.view == ViewMode::Tree && self.detail_tab == DetailTab::Diff {
-            self.diff_scroll = self.diff_scroll.saturating_add(4);
+        if self.view == ViewMode::Tree {
+            match self.detail_tab {
+                DetailTab::Diff => {
+                    self.diff_scroll = self.diff_scroll.saturating_add(4);
+                }
+                DetailTab::Logs => {
+                    let next = self.logs_scroll_from_bottom.get().saturating_sub(4);
+                    self.logs_scroll_from_bottom.set(next);
+                }
+                _ => {}
+            }
         }
     }
 
     pub fn scroll_diff_up(&mut self) {
-        if self.view == ViewMode::Tree && self.detail_tab == DetailTab::Diff {
-            self.diff_scroll = self.diff_scroll.saturating_sub(4);
+        if self.view == ViewMode::Tree {
+            match self.detail_tab {
+                DetailTab::Diff => {
+                    self.diff_scroll = self.diff_scroll.saturating_sub(4);
+                }
+                DetailTab::Logs => {
+                    let max = self.logs_max_scroll.get();
+                    let next = self
+                        .logs_scroll_from_bottom
+                        .get()
+                        .saturating_add(4)
+                        .min(max);
+                    self.logs_scroll_from_bottom.set(next);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Active non-archived issues (matching `repo_filter`) with a running worker or awake parent.
+    pub fn active_live_issue_ids(&self) -> Vec<IssueId> {
+        let state = self.state();
+        let rf = self.repo_filter.as_ref();
+        let mut ids: Vec<IssueId> = Vec::new();
+
+        for sess in state.sessions.iter().rev() {
+            if sess.status != SessionStatus::Running {
+                continue;
+            }
+            if state.is_issue_id_archived(&sess.issue_id) {
+                continue;
+            }
+            if rf.is_some_and(|f| &sess.repo_id != f) {
+                continue;
+            }
+            if !ids.contains(&sess.issue_id) {
+                ids.push(sess.issue_id.clone());
+            }
+        }
+
+        for ctx in &state.parent_contexts {
+            if ctx.state != ParentState::Awake {
+                continue;
+            }
+            if state.is_issue_id_archived(&ctx.issue_id) {
+                continue;
+            }
+            if let Some(issue) = state.issue_by_id(&ctx.issue_id)
+                && rf.is_some_and(|f| &issue.repo_id != f)
+            {
+                continue;
+            }
+            if !ids.contains(&ctx.issue_id) {
+                ids.push(ctx.issue_id.clone());
+            }
+        }
+
+        ids
+    }
+
+    /// Jump the Tree selection to `issue_id`, expanding its parent if currently folded.
+    pub fn select_issue_in_tree(&mut self, issue_id: &IssueId) {
+        if let Some(parent_id) = self
+            .state()
+            .issue_by_id(issue_id)
+            .and_then(|i| i.parent_id().cloned())
+        {
+            self.collapsed_parents.remove(&parent_id);
+        }
+        if let Some(idx) = self
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == issue_id)
+        {
+            if self.tree_idx != idx {
+                self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
+                self.logs_scroll_from_bottom.set(0);
+                self.tree_idx = idx;
+            }
+            self.view = ViewMode::Tree;
         }
     }
 
@@ -1498,6 +1597,7 @@ impl App {
 
     fn on_search_changed(&mut self) {
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         self.tree_idx = 0;
         self.board_row = 0;
         self.clamp_selections();
@@ -1684,6 +1784,7 @@ impl App {
 
     pub fn move_down(&mut self) {
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         match self.view {
             ViewMode::Tree => {
                 let len = self.tree_rows().len();
@@ -1715,6 +1816,7 @@ impl App {
 
     pub fn move_up(&mut self) {
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         match self.view {
             ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(1),
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(1),
@@ -1726,6 +1828,7 @@ impl App {
 
     pub fn move_top(&mut self) {
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         match self.view {
             ViewMode::Tree => self.tree_idx = 0,
             ViewMode::Inbox => self.inbox_idx = 0,
@@ -1737,6 +1840,7 @@ impl App {
 
     pub fn move_bottom(&mut self) {
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         match self.view {
             ViewMode::Tree => {
                 let len = self.tree_rows().len();
@@ -1768,6 +1872,7 @@ impl App {
 
     pub fn move_half_page_down(&mut self) {
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         const STEP: usize = 5;
         match self.view {
             ViewMode::Tree => {
@@ -1804,6 +1909,7 @@ impl App {
 
     pub fn move_half_page_up(&mut self) {
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         const STEP: usize = 5;
         match self.view {
             ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(STEP),
@@ -1856,6 +1962,7 @@ impl App {
             }
             ViewMode::Tree => {
                 self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
                 self.detail_tab = match self.detail_tab {
                     DetailTab::Overview => DetailTab::Diff,
                     DetailTab::Logs => DetailTab::Overview,
@@ -1876,6 +1983,7 @@ impl App {
             }
             ViewMode::Tree => {
                 self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
                 self.detail_tab = match self.detail_tab {
                     DetailTab::Overview => DetailTab::Logs,
                     DetailTab::Logs => DetailTab::ParentMemo,
@@ -2125,6 +2233,7 @@ impl App {
             return;
         }
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         self.detail_tab = DetailTab::Diff;
     }
 
@@ -2154,6 +2263,7 @@ impl App {
             self.tree_idx = idx;
         }
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         self.detail_tab = DetailTab::Diff;
         self.clamp_selections();
     }

@@ -814,10 +814,11 @@ impl Text {
         self.pick(" Activity ", " アクティビティ ")
     }
 
-    pub const fn sessions_table_headers(self) -> [&'static str; 9] {
+    pub const fn sessions_table_headers(self) -> [&'static str; 11] {
         match self.lang {
             Language::En => [
-                "Issue", "Repo", "Role", "Harness", "Model", "Effort", "Status", "Prog", "Tok",
+                "Issue", "Repo", "Role", "Harness", "Model", "Effort", "Status", "Prog", "Time",
+                "Tok", "Activity",
             ],
             Language::Ja => [
                 "イシュー",
@@ -828,9 +829,60 @@ impl Text {
                 "強度",
                 "状態",
                 "進捗",
+                "経過",
                 "消費",
+                "アクティビティ",
             ],
         }
+    }
+
+    // ── Live progress ─────────────────────────────────────────────────────
+
+    pub fn live_activity_title(self, count: usize) -> String {
+        match self.lang {
+            Language::En => format!(" Live ({count}) "),
+            Language::Ja => format!(" 稼働中 ({count}) "),
+        }
+    }
+
+    pub const fn live_badge(self) -> &'static str {
+        "LIVE"
+    }
+
+    pub fn scrolled_badge(self, lines: u16) -> String {
+        format!("↑ +{lines}")
+    }
+
+    pub fn tools_count(self, count: usize) -> String {
+        match self.lang {
+            Language::En => {
+                if count == 1 {
+                    "1 tool".into()
+                } else {
+                    format!("{count} tools")
+                }
+            }
+            Language::Ja => format!("{count} ツール"),
+        }
+    }
+
+    pub const fn activity_age_live(self) -> &'static str {
+        self.pick("live", "稼働中")
+    }
+
+    pub fn activity_age_ago(self, elapsed: &str) -> String {
+        match self.lang {
+            Language::En => format!("{elapsed} ago"),
+            Language::Ja => format!("{elapsed}前"),
+        }
+    }
+
+    pub const fn label_now(self) -> &'static str {
+        self.pick("Now       ", "実行中    ")
+    }
+
+    pub const fn parent_running_stream(self) -> &'static str {
+        self.pick("Parent Orchestrator Stream", "親オーケストレーター ログ")
     }
 
     // ── Board view ────────────────────────────────────────────────────────

@@ -64,6 +64,10 @@ pub enum RunnerEvent {
         level: LogLevel,
         message: String,
     },
+    Progress {
+        session_id: SessionId,
+        progress_pct: u8,
+    },
     Tokens {
         session_id: SessionId,
         tokens_used: u64,

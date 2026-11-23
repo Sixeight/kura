@@ -4,12 +4,14 @@ use crate::i18n::Text;
 use crate::mouse::MouseTarget;
 use crate::ui::markdown::{render_inline, render_markdown, render_markdown_indented};
 use crate::ui::{
-    format_tokens, format_usd, parent_state_color, progress_bar, push_hit, session_status_color,
-    spinner_char, status_color, sticky_scroll,
+    format_activity_age, format_elapsed, format_tokens, format_usd, latest_activity_text,
+    parent_state_color, progress_bar, push_hit, session_status_color, spinner_char, status_color,
+    sticky_scroll, tool_call_count, truncate_chars,
 };
+use chrono::Utc;
 use kura_core::{
-    Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState, SessionRole,
-    SessionStatus,
+    AgentSession, Issue, IssueId, IssueStatus, LinearFields, LogLevel, ParentMessageSender,
+    ParentState, SessionRole, SessionStatus,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -26,8 +28,124 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Fill(46), Constraint::Fill(54)])
         .split(area);
 
-    render_tree(frame, app, panes[0]);
+    let live_ids = app.active_live_issue_ids();
+    if !live_ids.is_empty() && panes[0].height >= 18 {
+        let visible_live = live_ids.len().min(4) as u16;
+        let left_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .spacing(1)
+            .constraints([Constraint::Min(8), Constraint::Length(visible_live + 2)])
+            .split(panes[0]);
+        render_tree(frame, app, left_chunks[0]);
+        render_live_activity(frame, app, &live_ids, left_chunks[1]);
+    } else {
+        render_tree(frame, app, panes[0]);
+    }
     render_detail(frame, app, panes[1]);
+}
+
+fn render_live_activity(frame: &mut Frame, app: &App, live_ids: &[IssueId], area: Rect) {
+    let t = app.t();
+    let state = app.state();
+    let now = Utc::now();
+    let selected_id = app.selected_issue_id();
+
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                format!("{} ", spinner_char(state.tick_count)),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(
+                t.live_activity_title(live_ids.len()).trim().to_string(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .padding(Padding::horizontal(1));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let max_rows = usize::from(inner.height);
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, issue_id) in live_ids.iter().take(max_rows).enumerate() {
+        let Some(issue) = state.issue_by_id(issue_id) else {
+            continue;
+        };
+        let sess = state
+            .sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.status == SessionStatus::Running);
+        let is_parent_awake = sess.is_none_or(|s| s.role == SessionRole::ParentOrchestrator)
+            && state
+                .parent_context(issue_id)
+                .is_some_and(|c| c.state == ParentState::Awake);
+        let accent = if is_parent_awake {
+            parent_state_color(ParentState::Awake)
+        } else {
+            Color::Cyan
+        };
+        let elapsed = sess
+            .map(|s| format_elapsed(s.started_at, now))
+            .or_else(|| {
+                state
+                    .parent_context(issue_id)
+                    .and_then(|c| c.last_woke_at)
+                    .map(|at| format_elapsed(at, now))
+            })
+            .unwrap_or_else(|| "0s".into());
+        let activity = sess
+            .and_then(latest_activity_text)
+            .or_else(|| {
+                state
+                    .parent_context(issue_id)
+                    .and_then(|c| c.last_woke_reason.as_deref())
+            })
+            .unwrap_or(issue.title.as_str());
+
+        let is_selected = selected_id.as_ref() == Some(issue_id);
+        let key_style = if is_selected {
+            Style::default()
+                .fg(accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        };
+        let prefix_w = 2 + 10 + 7 + 2; // spinner + key + elapsed + gap
+        let avail = usize::from(inner.width).saturating_sub(prefix_w).max(8);
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", spinner_char(state.tick_count)),
+                Style::default().fg(accent),
+            ),
+            Span::styled(format!("{:<9} ", issue.key), key_style),
+            Span::styled(
+                format!("{elapsed:>6}  "),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                truncate_chars(activity, avail),
+                if is_selected {
+                    Style::default()
+                } else {
+                    Style::default().add_modifier(Modifier::DIM)
+                },
+            ),
+        ]));
+
+        let row_rect = Rect::new(inner.x, inner.y + idx as u16, inner.width, 1);
+        push_hit(app, inner, row_rect, MouseTarget::LiveActivityRow(idx));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
@@ -764,6 +882,75 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         lines.push(Line::from(""));
     }
 
+    let now = Utc::now();
+    let worker_sess = if !state.has_sub_issues(&issue.id) {
+        state.latest_worker_session_for_issue(&issue.id)
+    } else {
+        None
+    };
+    let worker_is_active = worker_sess.is_some_and(|s| {
+        matches!(
+            s.status,
+            SessionStatus::Running
+                | SessionStatus::Paused
+                | SessionStatus::WaitingHuman
+                | SessionStatus::Queued
+        )
+    });
+    if worker_is_active && let Some(sess) = worker_sess {
+        push_worker_session_section(&mut lines, sess, state.tick_count, t, now, true);
+        lines.push(Line::from(""));
+    }
+
+    if issue.is_parent()
+        && let Some(ctx) = state.parent_context(&issue.id)
+        && ctx.state == ParentState::Awake
+    {
+        let parent_sess = state.sessions.iter().rev().find(|s| {
+            s.issue_id == issue.id
+                && s.role == SessionRole::ParentOrchestrator
+                && s.status == SessionStatus::Running
+        });
+        let elapsed = parent_sess
+            .map(|s| format_elapsed(s.started_at, now))
+            .or_else(|| ctx.last_woke_at.map(|at| format_elapsed(at, now)))
+            .unwrap_or_else(|| "0s".into());
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Magenta)),
+            Span::styled(
+                format!(
+                    "{} {}  ",
+                    spinner_char(state.tick_count),
+                    t.parent_state(ctx.state)
+                ),
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(elapsed, Style::default().fg(Color::DarkGray)),
+        ]));
+        if let Some(reason) = &ctx.last_woke_reason {
+            lines.push(Line::from(vec![
+                Span::styled("│ ", Style::default().fg(Color::Magenta)),
+                Span::styled(t.last_wake(), Style::default().fg(Color::DarkGray)),
+                Span::raw(reason.clone()),
+            ]));
+        }
+        if let Some(ps) = parent_sess {
+            if let Some(latest) = latest_activity_text(ps) {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Magenta)),
+                    Span::styled("▸ ", Style::default().fg(Color::Magenta)),
+                    Span::raw(truncate_chars(latest, area.width.saturating_sub(6) as usize)),
+                ]));
+            }
+            for entry in ps.logs.iter().rev().take(4).rev() {
+                lines.push(format_log_line(entry));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+
     if !state.has_sub_issues(&issue.id) {
         if let Some(review_sess) = state
             .latest_review_session_for_issue(&issue.id)
@@ -773,16 +960,23 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 Span::styled("AI Review  ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
                     format!(
-                        "{} Reviewing ({} · {}%)",
+                        "{} Reviewing ({} · {}% · {})",
                         spinner_char(state.tick_count),
                         review_sess.display_model(),
-                        review_sess.progress_pct
+                        review_sess.progress_pct,
+                        format_elapsed(review_sess.started_at, now),
                     ),
                     Style::default()
                         .fg(Color::Magenta)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
+            if let Some(latest) = latest_activity_text(review_sess) {
+                lines.push(Line::from(vec![
+                    Span::styled("  ▸ ", Style::default().fg(Color::Magenta)),
+                    Span::raw(truncate_chars(latest, area.width.saturating_sub(6) as usize)),
+                ]));
+            }
             lines.push(Line::from(""));
         } else if let Some(review) = &issue.agent_review {
             let (verdict_label, verdict_color) = match review.verdict {
@@ -838,8 +1032,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     }
 
     if !state.has_sub_issues(&issue.id)
-        && let Some(report) = state
-            .latest_worker_session_for_issue(&issue.id)
+        && let Some(report) = worker_sess
             .filter(|s| s.status == SessionStatus::Completed)
             .and_then(|s| s.final_report.as_deref())
     {
@@ -930,84 +1123,9 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     }
 
     // Sub-issues run their own workers; a parent without sub-issues is implemented by one.
-    if !state.has_sub_issues(&issue.id) {
-        if let Some(sess) = state.latest_worker_session_for_issue(&issue.id) {
-            let s_color = session_status_color(sess.status);
-            let (filled, track) = progress_bar(sess.progress_pct, 16);
-
-            lines.push(Line::from(Span::styled(
-                t.worker_session(),
-                Style::default().fg(Color::DarkGray),
-            )));
-            lines.push(Line::from(vec![
-                Span::styled(
-                    t.session_status(sess.status),
-                    Style::default().fg(s_color).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("   "),
-                Span::styled(filled, Style::default().fg(s_color)),
-                Span::styled(track, Style::default().fg(Color::DarkGray)),
-                Span::raw(format!(" {:>3}%", sess.progress_pct)),
-                Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!(
-                    "{} tok",
-                    format_tokens(sess.effective_total_tokens())
-                )),
-            ]));
-            if !sess.token_usage.is_zero() {
-                lines.push(Line::from(vec![
-                    Span::styled(t.label_usage(), Style::default().fg(Color::DarkGray)),
-                    Span::styled("cr ", Style::default().fg(Color::Cyan)),
-                    Span::raw(format!(
-                        "{}  ",
-                        format_tokens(sess.token_usage.cache_read_input_tokens)
-                    )),
-                    Span::styled("cw ", Style::default().fg(Color::Yellow)),
-                    Span::raw(format!(
-                        "{}  ",
-                        format_tokens(sess.token_usage.cache_creation_input_tokens)
-                    )),
-                    Span::styled("out ", Style::default().fg(Color::Green)),
-                    Span::raw(format!(
-                        "{}  ",
-                        format_tokens(sess.token_usage.output_tokens)
-                    )),
-                    Span::styled(
-                        format_usd(sess.effective_cost_usd()),
-                        Style::default().fg(Color::Yellow),
-                    ),
-                ]));
-            }
-            let model_summary = match sess.display_effort() {
-                "-" => format!("{} ({})", sess.display_model(), sess.backend.label()),
-                effort => format!(
-                    "{} [{}] ({})",
-                    sess.display_model(),
-                    effort,
-                    sess.backend.label()
-                ),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(t.label_model(), Style::default().fg(Color::DarkGray)),
-                Span::raw(model_summary),
-            ]));
-            if let Some(wt) = &sess.worktree_path {
-                lines.push(Line::from(vec![
-                    Span::styled(t.label_worktree(), Style::default().fg(Color::DarkGray)),
-                    Span::styled(wt.clone(), Style::default().fg(Color::Green)),
-                ]));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(vec![
-                Span::styled(t.recent_logs(), Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    t.press_l_for_full_stream(),
-                    Style::default().add_modifier(Modifier::DIM),
-                ),
-            ]));
-            for entry in sess.logs.iter().rev().take(4).rev() {
-                lines.push(format_log_line(entry));
-            }
+    if !state.has_sub_issues(&issue.id) && !worker_is_active {
+        if let Some(sess) = worker_sess {
+            push_worker_session_section(&mut lines, sess, state.tick_count, t, now, false);
         } else {
             let waiting = if issue.is_parent() {
                 t.waiting_parent_worker()
@@ -1028,15 +1146,283 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
+fn push_worker_session_section(
+    lines: &mut Vec<Line<'static>>,
+    sess: &AgentSession,
+    tick_count: u64,
+    t: Text,
+    now: chrono::DateTime<Utc>,
+    prominent: bool,
+) {
+    let s_color = session_status_color(sess.status);
+    let (filled, track) = progress_bar(sess.progress_pct, 16);
+    let elapsed = if sess.status == SessionStatus::Running {
+        format_elapsed(sess.started_at, now)
+    } else {
+        format_elapsed(sess.started_at, sess.updated_at)
+    };
+    let tools = tool_call_count(sess);
+
+    lines.push(Line::from(Span::styled(
+        t.worker_session(),
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let mut status_spans = Vec::new();
+    if sess.status == SessionStatus::Running {
+        status_spans.push(Span::styled(
+            format!("{} ", spinner_char(tick_count)),
+            Style::default().fg(s_color),
+        ));
+    }
+    status_spans.extend([
+        Span::styled(
+            t.session_status(sess.status),
+            Style::default().fg(s_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("   "),
+        Span::styled(filled, Style::default().fg(s_color)),
+        Span::styled(track, Style::default().fg(Color::DarkGray)),
+        Span::raw(format!(" {:>3}%", sess.progress_pct)),
+        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+        Span::raw(elapsed),
+    ]);
+    if tools > 0 {
+        status_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        status_spans.push(Span::raw(t.tools_count(tools)));
+    }
+    status_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+    status_spans.push(Span::raw(format!(
+        "{} tok",
+        format_tokens(sess.effective_total_tokens())
+    )));
+    if sess.status == SessionStatus::Running {
+        let age = format_activity_age(sess.updated_at, now, t);
+        let age_color = if (now - sess.updated_at).num_seconds() < 5 {
+            Color::Green
+        } else {
+            Color::DarkGray
+        };
+        status_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        status_spans.push(Span::styled(age, Style::default().fg(age_color)));
+    }
+    lines.push(Line::from(status_spans));
+
+    if sess.status == SessionStatus::Running
+        && let Some(latest) = latest_activity_text(sess)
+    {
+        lines.push(Line::from(vec![
+            Span::styled(t.label_now(), Style::default().fg(Color::DarkGray)),
+            Span::styled("▸ ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                latest.to_string(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    if !sess.token_usage.is_zero() {
+        lines.push(Line::from(vec![
+            Span::styled(t.label_usage(), Style::default().fg(Color::DarkGray)),
+            Span::styled("cr ", Style::default().fg(Color::Cyan)),
+            Span::raw(format!(
+                "{}  ",
+                format_tokens(sess.token_usage.cache_read_input_tokens)
+            )),
+            Span::styled("cw ", Style::default().fg(Color::Yellow)),
+            Span::raw(format!(
+                "{}  ",
+                format_tokens(sess.token_usage.cache_creation_input_tokens)
+            )),
+            Span::styled("out ", Style::default().fg(Color::Green)),
+            Span::raw(format!(
+                "{}  ",
+                format_tokens(sess.token_usage.output_tokens)
+            )),
+            Span::styled(
+                format_usd(sess.effective_cost_usd()),
+                Style::default().fg(Color::Yellow),
+            ),
+        ]));
+    }
+    let model_summary = match sess.display_effort() {
+        "-" => format!("{} ({})", sess.display_model(), sess.backend.label()),
+        effort => format!(
+            "{} [{}] ({})",
+            sess.display_model(),
+            effort,
+            sess.backend.label()
+        ),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(t.label_model(), Style::default().fg(Color::DarkGray)),
+        Span::raw(model_summary),
+    ]));
+    if let Some(wt) = &sess.worktree_path {
+        lines.push(Line::from(vec![
+            Span::styled(t.label_worktree(), Style::default().fg(Color::DarkGray)),
+            Span::styled(wt.clone(), Style::default().fg(Color::Green)),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(t.recent_logs(), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            t.press_l_for_full_stream(),
+            Style::default().add_modifier(Modifier::DIM),
+        ),
+    ]));
+    let log_count = if prominent { 6 } else { 4 };
+    for entry in sess.logs.iter().rev().take(log_count).rev() {
+        lines.push(format_log_line(entry));
+    }
+}
+
 fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     let t = app.t();
     let state = app.state();
-    let mut lines: Vec<Line> = Vec::new();
+    let now = Utc::now();
 
     let worker_session = state.latest_worker_session_for_issue(&issue.id);
     let review_session = state.latest_review_session_for_issue(&issue.id);
+    let running_parent_session = if issue.is_parent() {
+        state.sessions.iter().rev().find(|s| {
+            s.issue_id == issue.id
+                && s.role == SessionRole::ParentOrchestrator
+                && s.status == SessionStatus::Running
+        })
+    } else {
+        None
+    };
     let has_sub_issues = state.has_sub_issues(&issue.id);
-    if has_sub_issues || (issue.is_parent() && worker_session.is_none() && review_session.is_none()) {
+
+    // Order sessions chronologically so the newest/running session sits at the bottom where auto-tail lands.
+    let active_stream_session = if let Some(ps) = running_parent_session {
+        Some((ps, true))
+    } else if !has_sub_issues {
+        match (review_session, worker_session) {
+            (Some(rev), Some(wrk))
+                if rev.status == SessionStatus::Running || rev.started_at >= wrk.started_at =>
+            {
+                Some((rev, false))
+            }
+            (Some(_), Some(wrk)) => Some((wrk, false)),
+            (Some(rev), None) => Some((rev, false)),
+            (None, Some(wrk)) => Some((wrk, false)),
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
+
+    let mut header_lines: Vec<Line> = Vec::new();
+    let mut body_lines: Vec<Line> = Vec::new();
+
+    if let Some((sess, is_parent_stream)) = active_stream_session {
+        let s_color = session_status_color(sess.status);
+        let elapsed = if sess.status == SessionStatus::Running {
+            format_elapsed(sess.started_at, now)
+        } else {
+            format_elapsed(sess.started_at, sess.updated_at)
+        };
+        let tools = tool_call_count(sess);
+        let mut status_spans = Vec::new();
+        if sess.status == SessionStatus::Running {
+            status_spans.push(Span::styled(
+                format!("{} ", spinner_char(state.tick_count)),
+                Style::default().fg(s_color),
+            ));
+        }
+        if is_parent_stream {
+            status_spans.push(Span::styled(
+                format!("{}  ", t.parent_running_stream()),
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            status_spans.push(Span::styled(
+                t.session_status(sess.status),
+                Style::default().fg(s_color).add_modifier(Modifier::BOLD),
+            ));
+            status_spans.push(Span::raw(format!("  {}%", sess.progress_pct)));
+        }
+        status_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        status_spans.push(Span::raw(elapsed));
+        if tools > 0 {
+            status_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            status_spans.push(Span::raw(t.tools_count(tools)));
+        }
+        status_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        status_spans.push(Span::raw(format!(
+            "{} tok",
+            format_tokens(sess.effective_total_tokens())
+        )));
+        if sess.status == SessionStatus::Running {
+            let age = format_activity_age(sess.updated_at, now, t);
+            status_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            status_spans.push(Span::styled(age, Style::default().fg(Color::Green)));
+        }
+
+        header_lines.push(Line::from(status_spans));
+        header_lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} {}", sess.role.label(), t.session_prefix()),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                sess.id.0.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                match sess.display_effort() {
+                    "-" => format!(
+                        "  ·  {} ({})",
+                        sess.display_model(),
+                        sess.backend.short_label()
+                    ),
+                    effort => format!(
+                        "  ·  {} [{}] ({})",
+                        sess.display_model(),
+                        effort,
+                        sess.backend.short_label()
+                    ),
+                },
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+
+        // If both worker and review sessions exist, render the older session first, then the primary session.
+        let secondary = if !is_parent_stream {
+            match (review_session, worker_session) {
+                (Some(rev), Some(wrk)) if std::ptr::eq(sess, rev) => Some(wrk),
+                (Some(rev), Some(wrk)) if std::ptr::eq(sess, wrk) => Some(rev),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(prev) = secondary {
+            body_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} {}", prev.role.label(), t.session_prefix()),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(prev.id.0.clone(), Style::default().fg(Color::DarkGray)),
+            ]));
+            for entry in &prev.logs {
+                body_lines.push(format_log_line(entry));
+            }
+            body_lines.push(Line::from(""));
+        }
+        for entry in &sess.logs {
+            body_lines.push(format_log_line(entry));
+        }
+    } else if has_sub_issues
+        || (issue.is_parent() && worker_session.is_none() && review_session.is_none())
+    {
         let sub_ids: Vec<_> = state
             .sub_issues(&issue.id, None)
             .into_iter()
@@ -1047,12 +1433,11 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         } else {
             t.event_stream()
         };
-        lines.push(Line::from(Span::styled(
+        header_lines.push(Line::from(Span::styled(
             stream_title,
             Style::default().fg(Color::DarkGray),
         )));
-        lines.push(Line::from(""));
-        for ev in state.events.iter().rev().take(20).rev() {
+        for ev in state.events.iter().rev().take(60).rev() {
             let match_key = ev.issue_key.as_deref() == Some(issue.key.as_str())
                 || sub_ids.iter().any(|sid| {
                     state
@@ -1060,7 +1445,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                         .is_some_and(|si| ev.issue_key.as_deref() == Some(si.key.as_str()))
                 });
             if match_key {
-                lines.push(Line::from(vec![
+                body_lines.push(Line::from(vec![
                     Span::styled(
                         format!("{}  ", ev.timestamp.format("%H:%M:%S")),
                         Style::default().fg(Color::DarkGray),
@@ -1073,80 +1458,26 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                 ]));
             }
         }
-    } else if worker_session.is_some() || review_session.is_some() {
-        let mut sessions_to_show: Vec<&kura_core::AgentSession> = Vec::new();
-        // If a review session is running or newer, show it first so live review logs are immediately visible.
-        match (review_session, worker_session) {
-            (Some(rev), Some(wrk))
-                if rev.status == SessionStatus::Running || rev.started_at >= wrk.started_at =>
-            {
-                sessions_to_show.push(rev);
-                sessions_to_show.push(wrk);
-            }
-            (Some(rev), Some(wrk)) => {
-                sessions_to_show.push(wrk);
-                sessions_to_show.push(rev);
-            }
-            (Some(rev), None) => sessions_to_show.push(rev),
-            (None, Some(wrk)) => sessions_to_show.push(wrk),
-            (None, None) => {}
-        }
-        for (idx, sess) in sessions_to_show.into_iter().enumerate() {
-            if idx > 0 {
-                lines.push(Line::from(""));
-            }
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{} {}", sess.role.label(), t.session_prefix()),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    sess.id.0.clone(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    match sess.display_effort() {
-                        "-" => format!(
-                            "  ·  {} ({})",
-                            sess.display_model(),
-                            sess.backend.short_label()
-                        ),
-                        effort => format!(
-                            "  ·  {} [{}] ({})",
-                            sess.display_model(),
-                            effort,
-                            sess.backend.short_label()
-                        ),
-                    },
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]));
-            lines.push(Line::from(""));
-            for entry in &sess.logs {
-                lines.push(format_log_line(entry));
-            }
-        }
     } else {
         let matching_events: Vec<_> = state
             .events
             .iter()
             .rev()
             .filter(|ev| ev.issue_key.as_deref() == Some(issue.key.as_str()))
-            .take(20)
+            .take(60)
             .collect();
         if matching_events.is_empty() {
-            lines.push(Line::from(Span::styled(
+            body_lines.push(Line::from(Span::styled(
                 t.no_logs_yet(),
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
-            lines.push(Line::from(Span::styled(
+            header_lines.push(Line::from(Span::styled(
                 t.issue_events(),
                 Style::default().fg(Color::DarkGray),
             )));
-            lines.push(Line::from(""));
             for ev in matching_events.into_iter().rev() {
-                lines.push(Line::from(vec![
+                body_lines.push(Line::from(vec![
                     Span::styled(
                         format!("{}  ", ev.timestamp.format("%H:%M:%S")),
                         Style::default().fg(Color::DarkGray),
@@ -1157,7 +1488,58 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         }
     }
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    let header_height = if header_lines.is_empty() {
+        0
+    } else {
+        (header_lines.len() as u16) + 1
+    };
+    let (header_area, body_area) = if header_height > 0 && area.height > header_height + 1 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(header_height), Constraint::Min(1)])
+            .split(area);
+        (Some(split[0]), split[1])
+    } else {
+        (None, area)
+    };
+
+    let body_para = Paragraph::new(body_lines).wrap(Wrap { trim: false });
+    let total_wrapped = body_para.line_count(body_area.width) as u16;
+    let max_scroll = total_wrapped.saturating_sub(body_area.height);
+    app.logs_max_scroll.set(max_scroll);
+    let from_bottom = app.logs_scroll_from_bottom.get().min(max_scroll);
+    app.logs_scroll_from_bottom.set(from_bottom);
+    let scroll_y = max_scroll.saturating_sub(from_bottom);
+
+    if let Some(h_area) = header_area {
+        if let Some(first_header) = header_lines.first_mut()
+            && (max_scroll > 0
+                || active_stream_session
+                    .is_some_and(|(s, _)| s.status == SessionStatus::Running))
+        {
+            first_header.spans.push(Span::raw("  "));
+            if from_bottom > 0 {
+                first_header.spans.push(Span::styled(
+                    t.scrolled_badge(from_bottom),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else if active_stream_session
+                .is_some_and(|(s, _)| s.status == SessionStatus::Running)
+            {
+                first_header.spans.push(Span::styled(
+                    t.live_badge(),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
+        frame.render_widget(Paragraph::new(header_lines), h_area);
+    }
+
+    frame.render_widget(body_para.scroll((scroll_y, 0)), body_area);
 }
 
 fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {

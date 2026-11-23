@@ -717,6 +717,62 @@ pub fn format_tokens(n: u64) -> String {
     }
 }
 
+pub fn format_duration_secs(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+pub fn format_elapsed(
+    started_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    format_duration_secs((now - started_at).num_seconds())
+}
+
+pub fn format_activity_age(
+    updated_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    t: crate::i18n::Text,
+) -> String {
+    let secs = (now - updated_at).num_seconds().max(0);
+    if secs < 5 {
+        t.activity_age_live().to_string()
+    } else {
+        t.activity_age_ago(&format_duration_secs(secs))
+    }
+}
+
+pub fn latest_activity_text(sess: &kura_core::AgentSession) -> Option<&str> {
+    sess.logs
+        .iter()
+        .rev()
+        .map(|l| l.message.trim())
+        .find(|m| !m.is_empty())
+}
+
+pub fn tool_call_count(sess: &kura_core::AgentSession) -> usize {
+    sess.logs
+        .iter()
+        .filter(|l| l.level == kura_core::LogLevel::Tool)
+        .count()
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 pub fn format_usd(cost: f64) -> String {
     if cost <= 0.0 || !cost.is_finite() {
         "-".into()
@@ -2382,6 +2438,128 @@ mod tests {
         assert_eq!(
             app.state().worker_settings.harness,
             kura_core::AgentBackend::ClaudeCode
+        );
+    }
+
+    #[test]
+    fn tree_live_activity_strip_and_overview_prioritize_running_progress() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(ViewMode::Tree);
+        let running_id = app
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.status == SessionStatus::Running)
+            .map(|s| s.issue_id.clone())
+            .expect("demo has a running worker");
+        let running_key = app.state().issue_by_id(&running_id).unwrap().key.clone();
+        app.select_issue_in_tree(&running_id);
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = screen_text(&terminal);
+
+        assert!(
+            text.contains("Live ("),
+            "Tree view should render Live activity strip when workers are running:\n{text}"
+        );
+        assert!(
+            text.contains("Now       ▸"),
+            "Overview should highlight current activity for a running worker:\n{text}"
+        );
+        let worker_pos = text.find("Worker Session").expect("Worker Session heading");
+        let desc_pos = text.find("Description").expect("Description heading");
+        assert!(
+            worker_pos < desc_pos,
+            "Active Worker Session should appear above Description"
+        );
+        assert!(text.contains(&running_key));
+    }
+
+    #[test]
+    fn logs_tab_auto_tails_and_scrolls_up_from_bottom() {
+        // 1. Running session in demo mode displays LIVE badge in Logs tab.
+        let mut demo_app = App::new(KuraEngine::with_demo_data());
+        demo_app.set_view(ViewMode::Tree);
+        let running_id = demo_app
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.status == SessionStatus::Running)
+            .map(|s| s.issue_id.clone())
+            .expect("demo has a running worker");
+        demo_app.select_issue_in_tree(&running_id);
+        demo_app.detail_tab = crate::app::DetailTab::Logs;
+        let mut terminal = Terminal::new(TestBackend::new(140, 26)).unwrap();
+        terminal.draw(|f| render(f, &demo_app)).unwrap();
+        let demo_logs = screen_text(&terminal);
+        assert!(
+            demo_logs.contains("LIVE"),
+            "Running logs tab should show LIVE indicator:\n{demo_logs}"
+        );
+
+        // 2. Long log stream auto-tails to the newest entry and scrolls up with K.
+        let mut snapshot = kura_core::seed::demo_snapshot();
+        let sess = snapshot
+            .sessions
+            .iter_mut()
+            .find(|s| s.status == SessionStatus::Running)
+            .expect("running session");
+        let issue_id = sess.issue_id.clone();
+        sess.logs = (0..50)
+            .map(|i| kura_core::LogEntry {
+                timestamp: chrono::Utc::now(),
+                level: kura_core::LogLevel::Tool,
+                message: format!("Step #{i:02} executing"),
+            })
+            .collect();
+
+        let cfg = kura_core::KuraConfig {
+            linear: kura_core::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                assignee: vec![],
+                sync_interval_secs: 0,
+                workspaces: Default::default(),
+            },
+            ..Default::default()
+        };
+        let store = kura_core::InMemoryStore::new(snapshot);
+        let runner = kura_core::ClaudeCodeRunner::new("claude");
+        let engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+        let mut app = App::new(engine);
+        app.set_view(ViewMode::Tree);
+        app.select_issue_in_tree(&issue_id);
+        app.detail_tab = crate::app::DetailTab::Logs;
+
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let at_bottom = screen_text(&terminal);
+        assert!(
+            at_bottom.contains("Step #49 executing"),
+            "Logs tab should auto-tail to the newest entry:\n{at_bottom}"
+        );
+        assert!(
+            !at_bottom.contains("Step #00 executing"),
+            "Oldest entry should be scrolled off-screen at the bottom"
+        );
+
+        // Scroll up multiple times to reach earlier entries
+        for _ in 0..15 {
+            app.scroll_diff_up();
+        }
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let scrolled_up = screen_text(&terminal);
+        assert!(
+            scrolled_up.contains("↑ +"),
+            "Scrolled logs tab should show scroll-up indicator:\n{scrolled_up}"
+        );
+        assert!(
+            scrolled_up.contains("Step #00 executing"),
+            "Scrolling up should reveal earliest log entries:\n{scrolled_up}"
         );
     }
 }
