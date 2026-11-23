@@ -157,6 +157,10 @@ impl KuraEngine {
         if self.maybe_tick_live_heartbeat() {
             changed = true;
         }
+        // 7) Periodic knowledge consolidation check
+        if self.maybe_tick_live_knowledge() {
+            changed = true;
+        }
         changed
     }
 
@@ -361,6 +365,7 @@ impl KuraEngine {
             } => {
                 let mut parent_update: Option<(IssueId, u64)> = None;
                 let mut supervisor_tokens: u64 = 0;
+                let mut knowledge_tokens: u64 = 0;
                 if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     sess.tokens_used += tokens_used;
                     sess.token_usage.add_assign(&usage);
@@ -369,6 +374,8 @@ impl KuraEngine {
                         parent_update = Some((sess.issue_id.clone(), tokens_used));
                     } else if sess.role == SessionRole::Supervisor {
                         supervisor_tokens = tokens_used;
+                    } else if sess.role == SessionRole::Knowledge {
+                        knowledge_tokens = tokens_used;
                     }
                 }
                 if let Some((pid, tok)) = parent_update
@@ -382,6 +389,9 @@ impl KuraEngine {
                 }
                 if supervisor_tokens > 0 {
                     self.state.heartbeat.total_tokens += supervisor_tokens;
+                }
+                if knowledge_tokens > 0 {
+                    self.state.knowledge.total_tokens += knowledge_tokens;
                 }
             }
             RunnerEvent::Finished {
@@ -456,6 +466,15 @@ impl KuraEngine {
                             &session_id,
                             &issue_id,
                             &repo_id,
+                            success,
+                            &final_text,
+                            structured_output,
+                            error,
+                        );
+                    }
+                    SessionRole::Knowledge => {
+                        self.handle_live_knowledge_finished(
+                            &session_id,
                             success,
                             &final_text,
                             structured_output,

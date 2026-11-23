@@ -362,7 +362,7 @@ impl Text {
         self.pick(" to close", " で閉じる")
     }
 
-    pub const fn help_bindings(self) -> [(&'static str, &'static str); 34] {
+    pub const fn help_bindings(self) -> [(&'static str, &'static str); 35] {
         match self.lang {
             Language::En => [
                 (
@@ -402,6 +402,7 @@ impl Text {
                 ("t", "Attach to worker's agent session"),
                 ("W", "Switch worker harness, model, and effort"),
                 ("H", "Supervisor heartbeat status & controls"),
+                ("Ctrl+k / Alt+k", "Consolidate knowledge / Toggle auto"),
                 ("n", "Notification history"),
                 ("Q / Ctrl+C", "Quit"),
                 ("?", "Toggle this help"),
@@ -444,6 +445,7 @@ impl Text {
                 ("t", "ワーカーのエージェントセッションに接続"),
                 ("W", "ワーカーのハーネス・モデル・強度を切替"),
                 ("H", "統括ハートビートの状況確認・操作"),
+                ("Ctrl+k / Alt+k", "知見を手動整理 / 定期整理を切替"),
                 ("n", "通知の履歴"),
                 ("Q / Ctrl+C", "終了"),
                 ("?", "このヘルプを表示・閉じる"),

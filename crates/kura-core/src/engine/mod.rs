@@ -1,4 +1,5 @@
 mod heartbeat;
+mod knowledge;
 mod linear_sync;
 mod mcp;
 mod parent;
@@ -58,6 +59,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
+
+pub use knowledge::{
+    KNOWLEDGE_CONSOLIDATION_SCHEMA, KnowledgeConsolidationOutput, RepoKnowledgeOutput,
+};
 
 enum WorkerResumePrompt {
     AttentionAnswer {
@@ -541,6 +546,8 @@ pub struct KuraEngine {
     worker_override: Option<WorkerOverride>,
     /// Trigger reason recorded when the currently running Supervisor heartbeat session was launched.
     active_heartbeat_reason: Option<String>,
+    /// Inbox scopes snapshotted when the currently running knowledge consolidation session was launched.
+    active_knowledge_inboxes: Vec<crate::knowledge::KnowledgeScope>,
 }
 
 impl KuraEngine {
@@ -563,6 +570,7 @@ impl KuraEngine {
             active_conflict_resolutions: HashMap::new(),
             worker_override: None,
             active_heartbeat_reason: None,
+            active_knowledge_inboxes: Vec::new(),
         };
         engine.sync_worker_settings_snapshot();
         engine
@@ -631,6 +639,29 @@ impl KuraEngine {
         }
         state.heartbeat.enabled = config.heartbeat.enabled;
         state.heartbeat.interval_secs = config.heartbeat.interval_secs;
+        if state.knowledge.state == KnowledgeState::Running {
+            state.knowledge.state = KnowledgeState::Idle;
+        }
+        state.knowledge.enabled = config.knowledge.enabled && config.knowledge.consolidate_enabled;
+        state.knowledge.interval_secs = config.knowledge.consolidate_interval_secs;
+        state.knowledge.min_entries = config.knowledge.consolidate_min_entries;
+        if !state.knowledge.enabled {
+            state.knowledge.next_consolidation_at = None;
+        } else if state.knowledge.interval_secs > 0
+            && state.knowledge.next_consolidation_at.is_none()
+        {
+            let base = state
+                .knowledge
+                .last_consolidated_at
+                .unwrap_or_else(Utc::now);
+            state.knowledge.next_consolidation_at =
+                Some(base + chrono::Duration::seconds(state.knowledge.interval_secs as i64));
+        }
+        if let Ok(count) = crate::knowledge::KnowledgeStore::from_config(&config.knowledge)
+            .count_all_inbox_entries()
+        {
+            state.knowledge.pending_inbox_count = count;
+        }
 
         let linear = LinearClients::from_config(&config);
 
@@ -676,6 +707,7 @@ impl KuraEngine {
             active_conflict_resolutions: HashMap::new(),
             worker_override: None,
             active_heartbeat_reason: None,
+            active_knowledge_inboxes: Vec::new(),
         };
         engine.sync_worker_settings_snapshot();
 
@@ -759,6 +791,9 @@ impl KuraEngine {
         }
         if self.state.heartbeat.state == HeartbeatState::Running {
             self.state.heartbeat.state = HeartbeatState::Idle;
+        }
+        if self.state.knowledge.state == KnowledgeState::Running {
+            self.state.knowledge.state = KnowledgeState::Idle;
         }
 
         self.push_event(None, None, "Daemon stopped gracefully".into());
@@ -874,6 +909,14 @@ impl KuraEngine {
             }
             Command::SetHeartbeatEnabled { enabled } => {
                 self.set_heartbeat_enabled(enabled);
+                Ok(true)
+            }
+            Command::TriggerKnowledgeConsolidation => {
+                self.trigger_knowledge_consolidation()?;
+                Ok(true)
+            }
+            Command::SetKnowledgeConsolidationEnabled { enabled } => {
+                self.set_knowledge_consolidation_enabled(enabled);
                 Ok(true)
             }
             Command::ReorderWorkerQueue { issue_ids } => {

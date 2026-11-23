@@ -493,4 +493,25 @@ impl Text {
             "統括ハートビートを無効にしました",
         )
     }
+
+    pub const fn toast_knowledge_consolidation_triggered(self) -> &'static str {
+        self.pick(
+            "Knowledge consolidation triggered",
+            "知見の整理を実行しました",
+        )
+    }
+
+    pub const fn toast_knowledge_consolidation_enabled(self) -> &'static str {
+        self.pick(
+            "Auto knowledge consolidation enabled",
+            "知見の定期整理を有効にしました",
+        )
+    }
+
+    pub const fn toast_knowledge_consolidation_disabled(self) -> &'static str {
+        self.pick(
+            "Auto knowledge consolidation disabled",
+            "知見の定期整理を無効にしました",
+        )
+    }
 }

@@ -42,8 +42,9 @@ mod tests;
 use app::App;
 use backend::KuraBackend;
 use cli::{
-    Cli, CliCommand, HeartbeatAction, WorkerAction, connect_or_spawn_daemon, handle_daemon_command,
-    handle_heartbeat_command, handle_message_command, handle_worker_command,
+    Cli, CliCommand, HeartbeatAction, KnowledgeAction, WorkerAction, connect_or_spawn_daemon,
+    handle_daemon_command, handle_heartbeat_command, handle_knowledge_command,
+    handle_message_command, handle_worker_command,
 };
 use doctor::run_doctor;
 use input::handle_key;
@@ -88,6 +89,12 @@ fn main() -> Result<()> {
                 return handle_heartbeat_command(
                     &config_path,
                     action.unwrap_or(HeartbeatAction::Status),
+                );
+            }
+            CliCommand::Knowledge { action } => {
+                return handle_knowledge_command(
+                    &config_path,
+                    action.unwrap_or(KnowledgeAction::Status),
                 );
             }
             CliCommand::Mcp {

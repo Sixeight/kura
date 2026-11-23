@@ -1,6 +1,7 @@
 mod conflict_resolution;
 mod harnesses;
 mod heartbeat;
+mod knowledge;
 mod linear;
 mod linear_comments;
 mod mcp;

@@ -393,7 +393,7 @@ fn resolve_conflicts_resumes_worker_and_unblocks_local_approve() {
                         error: None,
                     });
                 }
-                SessionRole::Supervisor => {}
+                SessionRole::Supervisor | SessionRole::Knowledge => {}
             }
             Ok(crate::runner::RunnerHandle {
                 session_id: spec.session_id.clone(),
@@ -1380,7 +1380,7 @@ fn auto_review_triggers_on_in_review_and_auto_fixes_until_approved() {
                         error: None,
                     });
                 }
-                SessionRole::Supervisor => {}
+                SessionRole::Supervisor | SessionRole::Knowledge => {}
             }
             Ok(crate::runner::RunnerHandle {
                 session_id: spec.session_id.clone(),
@@ -1649,7 +1649,7 @@ fn auto_review_stops_at_max_auto_fix_rounds_and_waits_for_human() {
                         error: None,
                     });
                 }
-                SessionRole::Supervisor => {}
+                SessionRole::Supervisor | SessionRole::Knowledge => {}
             }
             Ok(crate::runner::RunnerHandle {
                 session_id: spec.session_id.clone(),
@@ -1863,7 +1863,7 @@ fn auto_review_disabled_skips_auto_launch_and_manual_run_review_works() {
                         error: None,
                     });
                 }
-                SessionRole::Supervisor => {}
+                SessionRole::Supervisor | SessionRole::Knowledge => {}
             }
             Ok(crate::runner::RunnerHandle {
                 session_id: spec.session_id.clone(),

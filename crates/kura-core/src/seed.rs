@@ -864,6 +864,10 @@ pub fn demo_snapshot() -> StateSnapshot {
             overridden: false,
             harness_defaults: crate::config::KuraConfig::default().worker_defaults(),
         },
+        knowledge: KnowledgeContext {
+            pending_inbox_count: 3,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

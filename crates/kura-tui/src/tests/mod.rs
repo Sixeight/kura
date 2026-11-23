@@ -1,6 +1,7 @@
 mod actions;
 mod heartbeat;
 mod keybindings;
+mod knowledge;
 mod search;
 
 use crate::app::{self, App};

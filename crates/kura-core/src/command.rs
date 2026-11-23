@@ -56,6 +56,10 @@ pub enum Command {
     TriggerHeartbeat,
     /// 統括エージェント（ハートビート）の自動実行をランタイムで有効/無効切替する
     SetHeartbeatEnabled { enabled: bool },
+    /// 共有知見の定期整理ジョブを手動でワンショット実行する
+    TriggerKnowledgeConsolidation,
+    /// 共有知見の定期整理ジョブの自動実行をランタイムで有効/無効切替する
+    SetKnowledgeConsolidationEnabled { enabled: bool },
     /// 待機中 Worker キューの優先順位を変更する
     ReorderWorkerQueue { issue_ids: Vec<IssueId> },
     /// バックグラウンドイベントを処理し、デモモードでは 1 ステップ進める
