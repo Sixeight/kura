@@ -4792,13 +4792,7 @@ impl KuraEngine {
                 severity.label(),
                 issue_key.as_deref().unwrap_or("task")
             );
-            let body = title;
-            thread::spawn(move || {
-                let _ = std::process::Command::new("notify-send")
-                    .arg(&summary)
-                    .arg(&body)
-                    .status();
-            });
+            crate::desktop_notification::notify(summary, title);
         }
     }
 
