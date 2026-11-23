@@ -22,7 +22,7 @@ use crate::command::Command;
 use crate::config::{
     HarnessPurpose, KuraConfig, PrCreationMode, RepoConfig, ReviewMode, format_language_for_prompt,
 };
-use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
+use crate::linear::{CreateParentIssueInput, CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
 };

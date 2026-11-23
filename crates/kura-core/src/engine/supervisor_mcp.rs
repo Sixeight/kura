@@ -36,6 +36,10 @@ impl KuraEngine {
                 mutated = true;
                 self.supervisor_mcp_dismiss_attention(&arguments)
             }
+            "kura_supervisor_create_parent_issue" => {
+                mutated = true;
+                self.supervisor_mcp_create_parent_issue(&arguments)
+            }
             other => bail!("Unknown supervisor MCP tool: {other}"),
         }?;
 
@@ -498,5 +502,193 @@ impl KuraEngine {
             "ok": true,
             "attention_id": attention_id,
         }))
+    }
+
+    pub(super) fn resolve_supervisor_parent_creation_target(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<(
+        LinearClient,
+        Option<RepoId>,
+        Vec<RepoConfig>,
+        CreateParentIssueInput,
+    )> {
+        let title = args
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `title`"))?
+            .to_string();
+        let description = args
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let priority = args
+            .get("priority")
+            .and_then(serde_json::Value::as_i64)
+            .map(|p| p as i32);
+        if let Some(p) = priority
+            && !(0..=4).contains(&p)
+        {
+            bail!("Linear priority must be between 0 (none) and 4 (low)");
+        }
+        let state_name = args
+            .get("state_name")
+            .or_else(|| args.get("state"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let team_id = args
+            .get("team_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_team_key = args
+            .get("team_key")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let repo_id_arg = args
+            .get("repo_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut labels: Vec<String> = args
+            .get("labels")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let EngineMode::Live { config, linear, .. } = &self.mode else {
+            bail!("Linear API calls are unavailable in demo mode");
+        };
+
+        let target_repo = if let Some(rid) = repo_id_arg {
+            let repo = config
+                .repos
+                .iter()
+                .find(|r| r.id == rid)
+                .ok_or_else(|| anyhow::anyhow!("Unknown repository `{rid}`"))?;
+            Some(repo.clone())
+        } else if let Some(tkey) = explicit_team_key.as_deref() {
+            config
+                .repos
+                .iter()
+                .find(|r| r.linear_team.eq_ignore_ascii_case(tkey))
+                .or_else(|| config.repos.first())
+                .cloned()
+        } else {
+            config.repos.first().cloned()
+        };
+
+        let (client, repos, ws) = if let Some(repo) = &target_repo {
+            let rid = RepoId(repo.id.clone());
+            let (client, repos) = self.linear_client_and_workspace_repos(&rid)?;
+            let ws = config.linear_workspace_for_repo(&rid);
+            (client, repos, ws)
+        } else {
+            let ws = config.linear.resolve_workspace(None);
+            let Some(client) = linear.get(None) else {
+                bail!("Linear API key is not configured in kura");
+            };
+            (client.clone(), Vec::new(), ws)
+        };
+
+        if let Some(repo) = &target_repo
+            && let Some(label) = repo
+                .linear_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !labels.iter().any(|l| l.eq_ignore_ascii_case(label))
+        {
+            labels.push(label.to_string());
+        }
+        if let Some(ws_label) = ws.normalized_label()
+            && !labels.iter().any(|l| l.eq_ignore_ascii_case(ws_label))
+        {
+            labels.push(ws_label.to_string());
+        }
+
+        let team_key = explicit_team_key.or_else(|| {
+            target_repo
+                .as_ref()
+                .map(|r| r.linear_team.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+        let input = CreateParentIssueInput {
+            title,
+            description,
+            team_id,
+            team_key,
+            priority,
+            state_name,
+            labels,
+        };
+        let target_repo_id = target_repo.map(|r| RepoId(r.id));
+        Ok((client, target_repo_id, repos, input))
+    }
+
+    pub(super) fn register_created_parent_issue(&mut self, created: Issue) -> serde_json::Value {
+        if !self.state.issues.iter().any(|i| i.id == created.id) {
+            self.state.issues.push(created.clone());
+        }
+        self.linear_status
+            .baseline
+            .insert(created.id.clone(), created.status);
+        if !created.is_archived() && self.state.parent_context(&created.id).is_none() {
+            self.state.parent_contexts.push(ParentContext {
+                issue_id: created.id.clone(),
+                state: ParentState::Idle,
+                summary: "Created by Supervisor. Press [s] to wake Parent Orchestrator.".into(),
+                plan: vec![],
+                decisions: vec![],
+                messages: vec![],
+                wake_count: 0,
+                total_tokens: 0,
+                last_woke_reason: None,
+                last_woke_at: None,
+                awake_ticks_remaining: 0,
+            });
+        }
+        self.push_event(
+            Some(created.repo_id.clone()),
+            Some(created.key.clone()),
+            format!(
+                "Supervisor created Linear parent issue {}: {}",
+                created.key, created.title
+            ),
+        );
+
+        serde_json::json!({
+            "ok": true,
+            "id": created.id.0,
+            "key": created.key,
+            "title": created.title,
+            "repo_id": created.repo_id.0,
+            "status": created.status.label(),
+            "linear_url": created.linear_url,
+        })
+    }
+
+    fn supervisor_mcp_create_parent_issue(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let (client, target_repo_id, repos, input) =
+            self.resolve_supervisor_parent_creation_target(args)?;
+        let created = client.create_parent_issue(&input, target_repo_id.as_ref(), &repos)?;
+        Ok(self.register_created_parent_issue(created))
     }
 }
