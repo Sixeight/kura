@@ -43,12 +43,10 @@ impl AntigravityRunner {
     }
 }
 
-/// Parent runs get these deny rules in place of Claude Code's `--restricted`.
-const PARENT_SETTINGS: &str = r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#;
-
-/// Builds the inline `--settings` JSON for one-shot parent runs.
-/// When MCP servers are configured, allows `mcp(<server>/*)` so headless mode does not auto-deny them.
-fn parent_settings(spec: &AgentLaunchSpec) -> String {
+/// Builds the inline `--settings` for one-shot parent runs: deny rules in place of Claude Code's
+/// `--restricted`. When MCP servers are configured, allows `mcp(<server>/*)` so headless mode
+/// does not auto-deny them.
+fn parent_settings(spec: &AgentLaunchSpec) -> Value {
     let mut allow_rules: Vec<String> = spec
         .mcp_config_json
         .as_deref()
@@ -65,21 +63,22 @@ fn parent_settings(spec: &AgentLaunchSpec) -> String {
         })
         .unwrap_or_default();
     allow_rules.sort();
-    if allow_rules.is_empty() {
-        return PARENT_SETTINGS.to_string();
+    let mut permissions = serde_json::json!({ "deny": ["write_file(*)", "command(*)"] });
+    if !allow_rules.is_empty() {
+        permissions["allow"] = serde_json::json!(allow_rules);
     }
-    serde_json::json!({
-        "permissions": {
-            "allow": allow_rules,
-            "deny": ["write_file(*)", "command(*)"],
-        }
-    })
-    .to_string()
+    serde_json::json!({ "permissions": permissions })
 }
 
 /// Builds CLI arguments. Antigravity has no `--append-system-prompt`, so the system prompt is prepended.
 /// `--mode` and `--dangerously-skip-permissions` apply only to Sub Workers, never to one-shot parents.
-pub fn build_args(spec: &AgentLaunchSpec, skip_permissions: bool) -> Vec<String> {
+/// Inside an outer sandbox such as nono, Antigravity's own terminal sandbox cannot re-execute the
+/// CLI (`fork/exec ...: permission denied`), so `outer_sandbox` turns it off.
+pub fn build_args(
+    spec: &AgentLaunchSpec,
+    skip_permissions: bool,
+    outer_sandbox: bool,
+) -> Vec<String> {
     let prompt = match &spec.append_system_prompt {
         Some(sys) => format!("{sys}\n\n{}", spec.prompt),
         None => spec.prompt.clone(),
@@ -93,8 +92,18 @@ pub fn build_args(spec: &AgentLaunchSpec, skip_permissions: bool) -> Vec<String>
     if !spec.model.is_empty() {
         args.extend(["--model".into(), spec.model.clone()]);
     }
+    let mut settings = if spec.one_shot {
+        parent_settings(spec)
+    } else {
+        serde_json::json!({})
+    };
+    if outer_sandbox {
+        settings["enableTerminalSandbox"] = Value::Bool(false);
+    }
+    if settings.as_object().is_some_and(|o| !o.is_empty()) {
+        args.extend(["--settings".into(), settings.to_string()]);
+    }
     if spec.one_shot {
-        args.extend(["--settings".into(), parent_settings(spec)]);
         if let Some(schema) = &spec.json_schema {
             args.extend(["--json-schema".into(), schema.clone()]);
         }
@@ -402,7 +411,11 @@ impl AgentRunner for AntigravityRunner {
 
         let mut cmd = self.sandbox.command(
             &self.binary,
-            build_args(&effective_spec, self.skip_permissions),
+            build_args(
+                &effective_spec,
+                self.skip_permissions,
+                self.sandbox.is_active(),
+            ),
             &effective_spec,
         );
 
@@ -563,7 +576,7 @@ mod tests {
 
     #[test]
     fn worker_args_prepend_system_prompt_and_pass_mode() {
-        let args = build_args(&spec(), false);
+        let args = build_args(&spec(), false, false);
         assert_eq!(
             args,
             vec![
@@ -585,7 +598,7 @@ mod tests {
         s.model = String::new();
         s.permission_mode = String::new();
         s.append_system_prompt = None;
-        let args = build_args(&s, true);
+        let args = build_args(&s, true, false);
         assert_eq!(
             args,
             vec![
@@ -604,7 +617,7 @@ mod tests {
         s.one_shot = true;
         s.json_schema = Some("{}".into());
         s.resume_session_id = Some("conv-1".into());
-        let args = build_args(&s, true);
+        let args = build_args(&s, true, false);
         assert!(args.windows(2).any(|w| w == ["--json-schema", "{}"]));
         assert!(args.windows(2).any(|w| w == ["--conversation", "conv-1"]));
         // Parent runs never auto-approve tools or change mode.
@@ -626,7 +639,7 @@ mod tests {
             r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp","--parent-issue","p-1"]}}}"#
                 .into(),
         );
-        let args = build_args(&s, false);
+        let args = build_args(&s, false, false);
         let idx = args
             .iter()
             .position(|a| a == "--settings")
@@ -742,14 +755,43 @@ mod tests {
     fn add_dirs_are_passed_as_add_dir() {
         let mut s = spec();
         s.add_dirs = vec!["/repo/a".into(), "/repo/b".into()];
-        let args = build_args(&s, false);
+        let args = build_args(&s, false, false);
         assert!(args.windows(2).any(|w| w == ["--add-dir", "/repo/a"]));
         assert!(args.windows(2).any(|w| w == ["--add-dir", "/repo/b"]));
     }
 
+    /// Antigravity's terminal sandbox re-executes the CLI, which fails with `permission denied`
+    /// inside nono, so kura turns it off when an outer sandbox already confines the run.
+    #[test]
+    fn inside_an_outer_sandbox_runs_turn_off_the_terminal_sandbox() {
+        let settings = |args: Vec<String>| -> Value {
+            let idx = args
+                .iter()
+                .position(|a| a == "--settings")
+                .expect("--settings");
+            serde_json::from_str(&args[idx + 1]).unwrap()
+        };
+        assert_eq!(
+            settings(build_args(&spec(), false, true)),
+            serde_json::json!({"enableTerminalSandbox": false})
+        );
+        let mut parent = spec();
+        parent.one_shot = true;
+        let parent = settings(build_args(&parent, false, true));
+        assert_eq!(parent["enableTerminalSandbox"], serde_json::json!(false));
+        assert_eq!(
+            parent["permissions"]["deny"],
+            serde_json::json!(["write_file(*)", "command(*)"])
+        );
+    }
+
     #[test]
     fn worker_args_do_not_restrict_permissions() {
-        assert!(!build_args(&spec(), false).iter().any(|a| a == "--settings"));
+        assert!(
+            !build_args(&spec(), false, false)
+                .iter()
+                .any(|a| a == "--settings")
+        );
     }
 
     #[test]
@@ -900,6 +942,11 @@ mod tests {
             "{args:?}"
         );
         assert_eq!(args[sep + 1], "antigravity");
+        assert!(
+            args.iter()
+                .any(|a| a == r#"{"enableTerminalSandbox":false}"#),
+            "{args:?}"
+        );
         assert!(stopped, "grandchild {grandchild} survived stop()");
     }
 }

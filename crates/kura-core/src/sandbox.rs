@@ -160,6 +160,11 @@ impl AgentSandbox {
         self.backend.name()
     }
 
+    /// Whether launches are wrapped by a sandbox tool.
+    pub fn is_active(&self) -> bool {
+        self.config.backend != SandboxBackendKind::None
+    }
+
     /// `program args` wrapped by the sandbox, run in `spec.working_dir` with piped output.
     /// `spec.add_dirs` (other repos and worktrees to read) are granted read-only. The process
     /// gets its own process group so `kill_process_group` also reaches an agent that a sandbox
