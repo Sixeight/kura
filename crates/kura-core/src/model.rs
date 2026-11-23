@@ -319,6 +319,9 @@ pub struct AgentSession {
     pub started_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub logs: Vec<LogEntry>,
+    /// The agent's closing message from its last successful run.
+    #[serde(default)]
+    pub final_report: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

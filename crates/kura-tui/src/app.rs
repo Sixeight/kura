@@ -363,6 +363,10 @@ pub struct App {
     pub board_col: usize,
     pub board_row: usize,
     pub collapsed_parents: HashSet<IssueId>,
+    /// Query that narrows Tree rows and Board cards; empty means no filter.
+    pub search: TextInput,
+    /// True while `/` search input has keyboard focus.
+    pub search_editing: bool,
     pub show_help: bool,
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
@@ -410,6 +414,8 @@ impl App {
             board_col: 0,
             board_row: 0,
             collapsed_parents: HashSet::new(),
+            search: TextInput::new(),
+            search_editing: false,
             show_help: false,
             modal: None,
             review_modal: None,
@@ -556,7 +562,7 @@ impl App {
 
         actions.has_pr = issue.pr_url.is_some();
         actions.resolve_attention = state.pending_attention_for_issue(&issue_id).is_some();
-        actions.fold_parent = self.view == ViewMode::Tree && is_container;
+        actions.fold_parent = self.view == ViewMode::Tree && is_container && !self.is_searching();
 
         if let Some(parent_id) = self.selected_parent_id() {
             actions.message_parent = true;
@@ -855,16 +861,82 @@ impl App {
         }
     }
 
+    pub fn is_searching(&self) -> bool {
+        !self.search.value.trim().is_empty()
+    }
+
+    pub fn start_search(&mut self) {
+        self.search_editing = true;
+        self.search.move_end();
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search.clear();
+        self.search_editing = false;
+        self.clamp_selections();
+    }
+
+    pub fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.clear_search(),
+            KeyCode::Enter => self.search_editing = false,
+            KeyCode::Down => self.move_down(),
+            KeyCode::Up => self.move_up(),
+            _ => {
+                if self.search.handle_edit_key(key) {
+                    self.on_search_changed();
+                }
+            }
+        }
+    }
+
+    fn on_search_changed(&mut self) {
+        self.diff_scroll = 0;
+        self.tree_idx = 0;
+        self.board_row = 0;
+        self.clamp_selections();
+    }
+
+    /// True when every whitespace-separated word of the query appears in the issue's key or
+    /// title, ignoring case.
+    fn issue_matches_search(&self, issue: &kura_core::Issue) -> bool {
+        let key = issue.key.to_lowercase();
+        let title = issue.title.to_lowercase();
+        self.search
+            .value
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| key.contains(word) || title.contains(word))
+    }
+
+    /// Matches the issue itself or its parent, so searching a parent lists all of its tasks.
+    fn issue_or_parent_matches_search(&self, issue: &kura_core::Issue) -> bool {
+        self.issue_matches_search(issue)
+            || issue
+                .parent_id()
+                .and_then(|pid| self.state().issue_by_id(pid))
+                .is_some_and(|parent| self.issue_matches_search(parent))
+    }
+
     pub fn tree_rows(&self) -> Vec<TreeRow> {
         let state = self.state();
         let rf = self.repo_filter.as_ref();
+        let searching = self.is_searching();
         let mut rows = Vec::new();
         for parent in state.visible_parent_issues(rf) {
+            let parent_hit = !searching || self.issue_matches_search(parent);
+            let subs: Vec<_> = state
+                .visible_sub_issues(&parent.id, rf)
+                .into_iter()
+                .filter(|sub| parent_hit || self.issue_matches_search(sub))
+                .collect();
+            if !parent_hit && subs.is_empty() {
+                continue;
+            }
             rows.push(TreeRow::Parent(parent.id.clone()));
-            if !self.collapsed_parents.contains(&parent.id) {
-                for sub in state.visible_sub_issues(&parent.id, rf) {
-                    rows.push(TreeRow::Sub(sub.id.clone()));
-                }
+            // Folding would hide the hits, so search results are always expanded.
+            if searching || !self.collapsed_parents.contains(&parent.id) {
+                rows.extend(subs.into_iter().map(|sub| TreeRow::Sub(sub.id.clone())));
             }
         }
         rows
@@ -884,6 +956,9 @@ impl App {
             if let Some(f) = rf
                 && &issue.repo_id != f
             {
+                continue;
+            }
+            if self.is_searching() && !self.issue_or_parent_matches_search(issue) {
                 continue;
             }
             let col_idx = match issue.status {
@@ -1310,7 +1385,8 @@ impl App {
 
     /// True while a modal is capturing typed characters, so letter keys must not act as shortcuts.
     pub fn is_text_input_active(&self) -> bool {
-        matches!(self.modal, Some(ActiveModal::ParentMessage(_)))
+        self.search_editing
+            || matches!(self.modal, Some(ActiveModal::ParentMessage(_)))
             || matches!(&self.modal, Some(ActiveModal::Attention(m)) if m.custom_mode)
             || matches!(self.review_modal, Some(ReviewModal::RequestChanges { .. }))
     }
@@ -1330,6 +1406,10 @@ impl App {
             }
             Some(ActiveModal::Attention(modal)) if modal.custom_mode => {
                 modal.custom_input.insert_str(text);
+            }
+            _ if self.search_editing => {
+                self.search.insert_str(text);
+                self.on_search_changed();
             }
             _ => {}
         }
@@ -2186,6 +2266,7 @@ mod tests {
             started_at: now,
             updated_at: now,
             logs: vec![],
+            final_report: None,
         }
     }
 

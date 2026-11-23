@@ -802,6 +802,7 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
         ("{ / }", "Jump to previous / next parent group"),
         ("Space", "Fold / unfold parent issue group"),
+        ("/  (esc)", "Search tasks by key or title (clear)"),
         ("h / l  (← / →)", "Switch detail tab / Board column"),
         ("o / L / m / d", "Jump to Overview / Logs / Memo / Diff"),
         ("J / K", "Scroll Diff tab down / up"),

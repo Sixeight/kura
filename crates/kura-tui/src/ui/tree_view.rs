@@ -598,6 +598,20 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         lines.push(Line::from(""));
     }
 
+    if !state.has_sub_issues(&issue.id)
+        && let Some(report) = state
+            .latest_worker_session_for_issue(&issue.id)
+            .filter(|s| s.status == SessionStatus::Completed)
+            .and_then(|s| s.final_report.as_deref())
+    {
+        lines.push(Line::from(Span::styled(
+            "Worker Report",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.extend(report.lines().map(|l| Line::from(l.to_string())));
+        lines.push(Line::from(""));
+    }
+
     lines.push(Line::from(Span::styled(
         "Description",
         Style::default().fg(Color::DarkGray),
