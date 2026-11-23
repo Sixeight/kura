@@ -139,7 +139,10 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         None => ("·", Color::DarkGray),
                     };
 
-                    let fold_glyph = if app.collapsed_parents.contains(id) {
+                    let visible_subs = state.visible_sub_issues(id, app.repo_filter.as_ref()).len();
+                    let fold_glyph = if visible_subs == 0 {
+                        "  "
+                    } else if app.collapsed_parents.contains(id) {
                         "▸ "
                     } else {
                         "▾ "

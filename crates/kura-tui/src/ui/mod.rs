@@ -79,12 +79,12 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let awake_parents = state
         .parent_contexts
         .iter()
-        .filter(|c| c.state == ParentState::Awake)
+        .filter(|c| c.state == ParentState::Awake && !state.is_issue_id_archived(&c.issue_id))
         .count();
     let sleeping_parents = state
         .parent_contexts
         .iter()
-        .filter(|c| c.state == ParentState::Sleeping)
+        .filter(|c| c.state == ParentState::Sleeping && !state.is_issue_id_archived(&c.issue_id))
         .count();
     let running_workers = state
         .sessions
@@ -314,7 +314,7 @@ pub fn status_color(status: IssueStatus) -> Color {
         IssueStatus::Done | IssueStatus::InReview => Color::Green,
         IssueStatus::Failed => Color::Red,
         IssueStatus::Ready => Color::Reset,
-        IssueStatus::Backlog => Color::DarkGray,
+        IssueStatus::Backlog | IssueStatus::Archived => Color::DarkGray,
     }
 }
 
@@ -698,5 +698,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn archived_issues_are_hidden_from_tree_board_and_inbox() {
+        let mut snapshot = kura_core::seed::demo_snapshot();
+        // Archive parent CORE-120 (which has sub-issues CORE-121 with pending attention & CORE-122 running)
+        // and archive sub-issue CORE-101 under active parent CORE-100.
+        for issue in &mut snapshot.issues {
+            if issue.key == "CORE-120" || issue.key == "CORE-101" {
+                issue.status = IssueStatus::Archived;
+            }
+        }
+        let repos = snapshot
+            .repos
+            .iter()
+            .map(|r| kura_core::config::RepoConfig {
+                id: r.id.0.clone(),
+                name: r.name.clone(),
+                path: r.local_path.clone(),
+                default_branch: r.default_branch.clone(),
+                linear_team: r.linear_team.clone(),
+                linear_label: None,
+                review_mode: None,
+            })
+            .collect();
+        let cfg = kura_core::KuraConfig {
+            linear: kura_core::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            review: Default::default(),
+            storage: Default::default(),
+            repos,
+        };
+        let store = kura_core::InMemoryStore::new(snapshot);
+        let runner = kura_core::ClaudeCodeRunner::new("claude");
+        let engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+        let mut app = App::new(engine);
+
+        // Tree rows must hide archived parent CORE-120, its sub-issues CORE-121/122, and archived sub CORE-101
+        let tree_keys: Vec<String> = app
+            .tree_rows()
+            .iter()
+            .map(|r| app.state().issue_by_id(r.issue_id()).unwrap().key.clone())
+            .collect();
+        assert!(tree_keys.iter().any(|k| k == "CORE-100"));
+        assert!(tree_keys.iter().any(|k| k == "CORE-102"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-101"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-120"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-121"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-122"));
+
+        // Archived sub-issue CORE-101 still counts toward parent CORE-100's progress
+        let p1_id = issue_id_by_key(&app, "CORE-100");
+        assert_eq!(app.state().parent_progress(&p1_id), (1, 4));
+
+        // Board columns must hide archived issues and children of archived parents
+        let board_keys: Vec<String> = app
+            .board_columns()
+            .into_iter()
+            .flatten()
+            .map(|id| app.state().issue_by_id(&id).unwrap().key.clone())
+            .collect();
+        assert!(!board_keys.iter().any(|k| k == "CORE-101"));
+        assert!(!board_keys.iter().any(|k| k == "CORE-120"));
+        assert!(!board_keys.iter().any(|k| k == "CORE-121"));
+        assert!(!board_keys.iter().any(|k| k == "CORE-122"));
+
+        // Inbox pending attentions must hide attentions belonging to archived parent's sub-issues
+        let pending_keys: Vec<String> = app
+            .state()
+            .pending_attentions(None)
+            .iter()
+            .map(|a| app.state().issue_by_id(&a.issue_id).unwrap().key.clone())
+            .collect();
+        assert!(pending_keys.iter().any(|k| k == "CORE-102"));
+        assert!(!pending_keys.iter().any(|k| k == "CORE-121"));
+
+        // Render all views to ensure no panic; Tree and Board must not render archived keys at all.
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        for view in [ViewMode::Tree, ViewMode::Board] {
+            app.set_view(view);
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = screen_text(&terminal);
+            assert!(
+                !text.contains("CORE-120"),
+                "view={view:?} should not render archived parent CORE-120"
+            );
+            assert!(
+                !text.contains("CORE-121"),
+                "view={view:?} should not render sub-issue CORE-121 of archived parent"
+            );
+            assert!(
+                !text.contains("CORE-122"),
+                "view={view:?} should not render sub-issue CORE-122 of archived parent"
+            );
+        }
+
+        // Inbox renders without panic and hides archived issues from Attention Inbox & Sessions table
+        app.set_view(ViewMode::Inbox);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let inbox_text = screen_text(&terminal);
+        assert!(
+            !inbox_text.contains("Attention Inbox (2)"),
+            "archived parent's pending attention must not be counted in Inbox"
+        );
+        assert!(inbox_text.contains("Attention Inbox (1)"));
+        assert!(
+            !inbox_text.contains("CORE-122    api-server"),
+            "archived parent's worker session must not appear in Inbox Sessions table"
+        );
+        assert!(
+            !inbox_text.contains("CORE-101    api-server"),
+            "archived sub-issue's worker session must not appear in Inbox Sessions table"
+        );
+        assert!(inbox_text.contains("CORE-102    api-server"));
     }
 }

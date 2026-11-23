@@ -1378,7 +1378,7 @@ mod tests {
         assert_eq!(issues[0].repo_id, RepoId("api".into()));
         assert_eq!(issues[1].repo_id, RepoId("api".into()));
         assert_eq!(issues[2].repo_id, RepoId("web".into()));
-        assert_eq!(issues[2].status, IssueStatus::Done);
+        assert_eq!(issues[2].status, IssueStatus::Archived);
     }
 
     #[test]
@@ -1508,6 +1508,6 @@ mod tests {
         let updated = parse_updated_issue(&updated_json, &repos).unwrap();
         assert_eq!(updated.title, "Add PKCE verifier (v2)");
         assert_eq!(updated.priority, 1);
-        assert_eq!(updated.status, IssueStatus::Done);
+        assert_eq!(updated.status, IssueStatus::Archived);
     }
 }

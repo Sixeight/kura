@@ -820,6 +820,7 @@ impl KuraEngine {
     fn merge_synced_issues(&mut self, fetched: Vec<Issue>) {
         let count = fetched.len();
         for mut incoming in fetched {
+            let incoming_archived = incoming.is_archived();
             if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == incoming.id) {
                 existing.key = incoming.key;
                 existing.title = incoming.title;
@@ -827,21 +828,55 @@ impl KuraEngine {
                 existing.repo_id = incoming.repo_id;
                 existing.kind = incoming.kind;
                 existing.linear_url = incoming.linear_url;
-                // Preserve local agent runtime status when active or awaiting human input
-                if !matches!(
-                    existing.status,
-                    IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
-                ) {
+                // Linear "completed" maps to Archived and always takes precedence so tasks
+                // completed in Linear are archived even if still active/in-review locally.
+                // Otherwise preserve local agent runtime status when active or awaiting human input.
+                if incoming_archived
+                    || !matches!(
+                        existing.status,
+                        IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
+                    )
+                {
                     existing.status = incoming.status;
                 }
                 if existing.branch_name.is_none() {
                     existing.branch_name = incoming.branch_name.take();
                 }
+                let is_parent = existing.is_parent();
+                let issue_id = existing.id.clone();
+                if is_parent {
+                    if incoming_archived {
+                        if let Some(ctx) = self
+                            .state
+                            .parent_contexts
+                            .iter_mut()
+                            .find(|c| c.issue_id == issue_id)
+                        {
+                            ctx.state = ParentState::Completed;
+                        }
+                    } else if self.state.parent_context(&issue_id).is_none() {
+                        self.state.parent_contexts.push(ParentContext {
+                            issue_id,
+                            state: ParentState::Idle,
+                            summary: "Synced from Linear. Press [s] to wake Parent Orchestrator."
+                                .into(),
+                            plan: vec![],
+                            decisions: vec![],
+                            messages: vec![],
+                            wake_count: 0,
+                            total_tokens: 0,
+                            last_woke_reason: None,
+                            last_woke_at: None,
+                            awake_ticks_remaining: 0,
+                        });
+                    }
+                }
             } else {
                 let is_parent = incoming.is_parent();
                 let issue_id = incoming.id.clone();
                 self.state.issues.push(incoming);
-                if is_parent && self.state.parent_context(&issue_id).is_none() {
+                if is_parent && !incoming_archived && self.state.parent_context(&issue_id).is_none()
+                {
                     self.state.parent_contexts.push(ParentContext {
                         issue_id,
                         state: ParentState::Idle,
@@ -879,12 +914,20 @@ impl KuraEngine {
     }
 
     fn start_parent_issue(&mut self, issue_id: &IssueId) -> Result<()> {
-        let (key, repo_id, is_parent) = match self.state.issue_by_id(issue_id) {
-            Some(i) => (i.key.clone(), i.repo_id.clone(), i.is_parent()),
+        let (key, repo_id, is_parent, is_archived) = match self.state.issue_by_id(issue_id) {
+            Some(i) => (
+                i.key.clone(),
+                i.repo_id.clone(),
+                i.is_parent(),
+                i.is_archived(),
+            ),
             None => bail!("Issue not found"),
         };
         if !is_parent {
             bail!("Only Linear parent issues can start orchestration");
+        }
+        if is_archived {
+            bail!("{key} is archived");
         }
 
         if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
@@ -3446,8 +3489,8 @@ impl KuraEngine {
         if self.state.has_sub_issues(&issue.id) {
             bail!("Approve applies to individual Sub Issues");
         }
-        if issue.status == IssueStatus::Done {
-            bail!("{} is already Done", issue.key);
+        if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
+            bail!("{} is already {}", issue.key, issue.status.label());
         }
         if self.has_active_worker(issue_id) {
             bail!("Worker for {} is still active", issue.key);
@@ -3649,7 +3692,11 @@ impl KuraEngine {
             .filter(|i| i.parent_id() == Some(parent_id))
             .map(|i| i.status)
             .collect();
-        if !subs.is_empty() && subs.iter().all(|s| *s == IssueStatus::Done) {
+        if !subs.is_empty()
+            && subs
+                .iter()
+                .all(|s| matches!(s, IssueStatus::Done | IssueStatus::Archived))
+        {
             if let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id) {
                 parent.status = IssueStatus::Done;
             }
@@ -4156,10 +4203,12 @@ impl KuraEngine {
         // is vacuously true for it, so require the worker to have finished first.
         if dec.all_done
             && !self.state.has_sub_issues(parent_id)
-            && !self
-                .state
-                .issue_by_id(parent_id)
-                .is_some_and(|p| matches!(p.status, IssueStatus::InReview | IssueStatus::Done))
+            && !self.state.issue_by_id(parent_id).is_some_and(|p| {
+                matches!(
+                    p.status,
+                    IssueStatus::InReview | IssueStatus::Done | IssueStatus::Archived
+                )
+            })
         {
             dec.all_done = false;
         }
@@ -4908,7 +4957,7 @@ impl KuraEngine {
             .enumerate()
             .map(|(idx, sub)| {
                 let mark = match sub.status {
-                    IssueStatus::Done | IssueStatus::InReview => "[x]",
+                    IssueStatus::Done | IssueStatus::InReview | IssueStatus::Archived => "[x]",
                     IssueStatus::InProgress => "[~]",
                     IssueStatus::WaitingHuman => "[!]",
                     _ => "[ ]",
@@ -7737,5 +7786,154 @@ linear_team = "ENG"
         assert!(logs["logs"].as_array().unwrap().len() >= 3);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn linear_sync_archives_completed_issues_and_reopens_cleanly() {
+        let mut engine = KuraEngine::with_demo_data();
+        let parent_id = IssueId("issue-core-100".into());
+        let sub_review_id = IssueId("issue-core-101".into());
+        let sub_waiting_id = IssueId("issue-core-102".into());
+        let new_archived_parent_id = IssueId("issue-core-999".into());
+
+        // Preconditions from demo data
+        assert_eq!(
+            engine.state().issue_by_id(&parent_id).unwrap().status,
+            IssueStatus::InProgress
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&sub_review_id).unwrap().status,
+            IssueStatus::InReview
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&sub_waiting_id).unwrap().status,
+            IssueStatus::WaitingHuman
+        );
+
+        let make_issue = |id: &IssueId, key: &str, kind: IssueKind, status: IssueStatus| Issue {
+            id: id.clone(),
+            key: key.into(),
+            title: format!("Title {key}"),
+            description: String::new(),
+            repo_id: RepoId("repo-api".into()),
+            kind,
+            status,
+            linear_url: format!("https://linear.app/acme/issue/{key}"),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+        };
+
+        // 1) Syncing Archived overrides local InProgress / InReview / WaitingHuman
+        engine.merge_synced_issues(vec![
+            make_issue(
+                &parent_id,
+                "CORE-100",
+                IssueKind::Parent,
+                IssueStatus::Archived,
+            ),
+            make_issue(
+                &sub_review_id,
+                "CORE-101",
+                IssueKind::Sub {
+                    parent_id: parent_id.clone(),
+                },
+                IssueStatus::Archived,
+            ),
+            make_issue(
+                &sub_waiting_id,
+                "CORE-102",
+                IssueKind::Sub {
+                    parent_id: parent_id.clone(),
+                },
+                IssueStatus::Archived,
+            ),
+            make_issue(
+                &new_archived_parent_id,
+                "CORE-999",
+                IssueKind::Parent,
+                IssueStatus::Archived,
+            ),
+        ]);
+
+        assert_eq!(
+            engine.state().issue_by_id(&parent_id).unwrap().status,
+            IssueStatus::Archived
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&sub_review_id).unwrap().status,
+            IssueStatus::Archived
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&sub_waiting_id).unwrap().status,
+            IssueStatus::Archived
+        );
+        assert_eq!(
+            engine.state().parent_context(&parent_id).unwrap().state,
+            ParentState::Completed
+        );
+        assert!(
+            engine
+                .state()
+                .parent_context(&new_archived_parent_id)
+                .is_none()
+        );
+        assert!(
+            engine
+                .dispatch(Command::StartParentIssue {
+                    issue_id: new_archived_parent_id.clone(),
+                })
+                .is_err()
+        );
+
+        // Archived parent and its sub-issues are excluded from visible lists and pending attentions
+        assert!(
+            engine
+                .state()
+                .visible_parent_issues(None)
+                .iter()
+                .all(|i| i.id != parent_id && i.id != new_archived_parent_id)
+        );
+        assert!(
+            engine
+                .state()
+                .visible_sub_issues(&parent_id, None)
+                .is_empty()
+        );
+        assert!(
+            engine
+                .state()
+                .pending_attention_for_issue(&sub_waiting_id)
+                .is_none()
+        );
+
+        // 2) Reopening an archived parent in Linear restores it and creates a ParentContext
+        engine.merge_synced_issues(vec![make_issue(
+            &new_archived_parent_id,
+            "CORE-999",
+            IssueKind::Parent,
+            IssueStatus::Ready,
+        )]);
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&new_archived_parent_id)
+                .unwrap()
+                .status,
+            IssueStatus::Ready
+        );
+        assert!(
+            engine
+                .state()
+                .parent_context(&new_archived_parent_id)
+                .is_some()
+        );
+        assert!(
+            engine
+                .state()
+                .visible_parent_issues(None)
+                .iter()
+                .any(|i| i.id == new_archived_parent_id)
+        );
     }
 }

@@ -584,10 +584,10 @@ impl App {
         let state = self.state();
         let rf = self.repo_filter.as_ref();
         let mut rows = Vec::new();
-        for parent in state.parent_issues(rf) {
+        for parent in state.visible_parent_issues(rf) {
             rows.push(TreeRow::Parent(parent.id.clone()));
             if !self.collapsed_parents.contains(&parent.id) {
-                for sub in state.sub_issues(&parent.id, rf) {
+                for sub in state.visible_sub_issues(&parent.id, rf) {
                     rows.push(TreeRow::Sub(sub.id.clone()));
                 }
             }
@@ -600,6 +600,9 @@ impl App {
         let rf = self.repo_filter.as_ref();
         let mut cols: [Vec<IssueId>; 4] = Default::default();
         for issue in &state.issues {
+            if state.is_issue_archived(issue) {
+                continue;
+            }
             if state.has_sub_issues(&issue.id) {
                 continue;
             }
@@ -613,6 +616,7 @@ impl App {
                 IssueStatus::Ready | IssueStatus::Backlog => 1,
                 IssueStatus::InProgress => 2,
                 IssueStatus::Done | IssueStatus::InReview => 3,
+                IssueStatus::Archived => continue,
             };
             cols[col_idx].push(issue.id.clone());
         }
@@ -1228,8 +1232,8 @@ impl App {
             self.set_toast("Select a Sub Issue to approve");
             return;
         }
-        if issue.status == IssueStatus::Done {
-            self.set_toast(format!("{} is already Done", issue.key));
+        if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
+            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
             return;
         }
         if issue.status == IssueStatus::InProgress {

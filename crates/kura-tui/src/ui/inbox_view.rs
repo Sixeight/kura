@@ -230,7 +230,7 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
     let rows: Vec<Row> = state
         .sessions
         .iter()
-        .filter(|s| rf.is_none_or(|f| &s.repo_id == f))
+        .filter(|s| !state.is_issue_id_archived(&s.issue_id) && rf.is_none_or(|f| &s.repo_id == f))
         .map(|s| {
             let key = state
                 .issue_by_id(&s.issue_id)

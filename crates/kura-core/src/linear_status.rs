@@ -17,8 +17,8 @@ pub fn classify_linear_state(state_type: &str, state_name: &str) -> IssueStatus 
         "unstarted" => IssueStatus::Ready,
         "started" if state_name.to_ascii_lowercase().contains("review") => IssueStatus::InReview,
         "started" => IssueStatus::InProgress,
-        // Canceled は実行対象ではないので完了扱いにする
-        "completed" | "canceled" => IssueStatus::Done,
+        // Completed / Canceled は Linear 上で終了済みなので Archive 状態にする
+        "completed" | "canceled" => IssueStatus::Archived,
         _ => IssueStatus::Ready,
     }
 }
@@ -65,12 +65,18 @@ pub fn plan_state_change(
     team_states: &[WorkflowState],
     desired: IssueStatus,
 ) -> StateChange {
-    if current.classify() == desired {
+    // kura 上の Done は Linear の completed 状態（読み取り時は Archived）に対応する
+    let target = if desired == IssueStatus::Done {
+        IssueStatus::Archived
+    } else {
+        desired
+    };
+    if current.classify() == target {
         return StateChange::AlreadyInState;
     }
     let mut candidates: Vec<&WorkflowState> = team_states
         .iter()
-        .filter(|s| s.state_type != "canceled" && s.classify() == desired)
+        .filter(|s| s.state_type != "canceled" && s.classify() == target)
         .collect();
     candidates.sort_by(|a, b| a.position.total_cmp(&b.position));
     match candidates.first() {
@@ -240,7 +246,7 @@ mod tests {
         );
         assert_eq!(
             classify_linear_state("completed", "Done"),
-            IssueStatus::Done
+            IssueStatus::Archived
         );
         assert_eq!(
             classify_linear_state("unstarted", "Todo"),
@@ -253,6 +259,7 @@ mod tests {
         assert!(is_pushed_to_linear(IssueStatus::InProgress));
         assert!(is_pushed_to_linear(IssueStatus::InReview));
         assert!(is_pushed_to_linear(IssueStatus::Done));
+        assert!(!is_pushed_to_linear(IssueStatus::Archived));
         assert!(!is_pushed_to_linear(IssueStatus::Ready));
         assert!(!is_pushed_to_linear(IssueStatus::WaitingHuman));
         assert!(!is_pushed_to_linear(IssueStatus::Failed));
@@ -299,7 +306,7 @@ mod tests {
     fn canceled_counts_as_done_but_is_never_a_target() {
         assert_eq!(
             classify_linear_state("canceled", "Canceled"),
-            IssueStatus::Done
+            IssueStatus::Archived
         );
         let states = team();
         // 人が Canceled にした issue を Done で上書きしない
