@@ -597,7 +597,7 @@ fn overview_shows_phase_stepper_intent_checklist_and_milestones_without_live_log
         "Raw-log Live strip should no longer appear in Tree view:\n{text}"
     );
     assert!(
-        text.contains("Explore") && text.contains("Implement") && text.contains("Test"),
+        text.contains("Explore") && text.contains("Implement") && text.contains("Verify"),
         "Overview should render 4-stage phase stepper:\n{text}"
     );
     assert!(
@@ -760,6 +760,7 @@ fn build_tree_test_app(snapshot: kura_core::StateSnapshot) -> App {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         repos,
         ..Default::default()
