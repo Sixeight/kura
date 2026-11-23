@@ -1297,6 +1297,18 @@ impl Text {
         self.pick(" Help ", " ヘルプ ")
     }
 
+    pub const fn modal_notifications_title(self) -> &'static str {
+        self.pick(" Notifications ", " 通知 ")
+    }
+
+    pub const fn modal_notifications_empty(self) -> &'static str {
+        self.pick("No notifications yet", "通知はまだありません")
+    }
+
+    pub const fn modal_notifications_hint(self) -> &'static str {
+        self.pick("j/k scroll · esc close", "j/k スクロール · esc で閉じる")
+    }
+
     pub const fn modal_help_heading(self) -> &'static str {
         self.pick("kura — Keybindings", "kura — キー操作一覧")
     }
@@ -1309,7 +1321,7 @@ impl Text {
         self.pick(" to close", " で閉じる")
     }
 
-    pub const fn help_bindings(self) -> [(&'static str, &'static str); 31] {
+    pub const fn help_bindings(self) -> [(&'static str, &'static str); 32] {
         match self.lang {
             Language::En => [
                 (
@@ -1347,6 +1359,7 @@ impl Text {
                 ("p", "Pause / resume selected worker"),
                 ("t", "Attach to worker's agent session"),
                 ("W", "Switch worker harness, model, and effort"),
+                ("n", "Notification history"),
                 ("Q / Ctrl+C", "Quit"),
                 ("?", "Toggle this help"),
             ],
@@ -1386,6 +1399,7 @@ impl Text {
                 ("p", "選択中のワーカーを一時停止・再開"),
                 ("t", "ワーカーのエージェントセッションに接続"),
                 ("W", "ワーカーのハーネス・モデル・強度を切替"),
+                ("n", "通知の履歴"),
                 ("Q / Ctrl+C", "終了"),
                 ("?", "このヘルプを表示・閉じる"),
             ],

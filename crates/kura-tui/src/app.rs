@@ -3,7 +3,8 @@ use crate::hyperlink::LinkMap;
 use crate::i18n::Text;
 use crate::mouse::HitMap;
 use crate::notification::{
-    Notification, NotificationTracker, expire_notifications, push_notifications,
+    Notification, NotificationRecord, NotificationTracker, expire_notifications,
+    push_notifications, record_notifications,
 };
 use crate::settings::{SettingsPaneFocus, SettingsSection, SettingsState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -423,6 +424,13 @@ pub enum ActiveModal {
     Attention(AttentionModal),
     ParentMessage(ParentMessageModal),
     WorkerConfig(WorkerConfigModal),
+    Notifications(NotificationsModal),
+}
+
+/// Scrollable history of past notifications; `scroll` counts entries skipped from the newest.
+#[derive(Debug, Clone, Default)]
+pub struct NotificationsModal {
+    pub scroll: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -540,6 +548,7 @@ pub struct App {
     pub agent_binaries: AgentBinaries,
     pub toast: Option<(String, u8)>,
     pub notifications: Vec<Notification>,
+    pub notification_history: Vec<NotificationRecord>,
     notification_tracker: NotificationTracker,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
@@ -609,6 +618,7 @@ impl App {
             agent_binaries: AgentBinaries::default(),
             toast: None,
             notifications: Vec::new(),
+            notification_history: Vec::new(),
             notification_tracker: NotificationTracker::default(),
             pending_g_ttl: 0,
             should_quit: false,
@@ -1062,6 +1072,7 @@ impl App {
         let new = self
             .notification_tracker
             .observe_in(self.backend.state(), text);
+        record_notifications(&mut self.notification_history, &new);
         push_notifications(&mut self.notifications, new);
         self.clamp_selections();
     }
@@ -2254,6 +2265,39 @@ impl App {
         self.modal = Some(ActiveModal::WorkerConfig(modal));
     }
 
+    pub fn open_notifications_modal(&mut self) {
+        self.modal = Some(ActiveModal::Notifications(NotificationsModal::default()));
+    }
+
+    #[cfg(test)]
+    pub fn record_notification_history_for_test(&mut self, entries: &[(&str, &str)]) {
+        let new: Vec<Notification> = entries
+            .iter()
+            .map(|(key, message)| Notification {
+                level: crate::notification::NotificationLevel::Info,
+                issue_key: (*key).into(),
+                message: (*message).into(),
+                ttl: 0,
+            })
+            .collect();
+        record_notifications(&mut self.notification_history, &new);
+    }
+
+    fn handle_notifications_modal_key(&mut self, key: KeyEvent) {
+        let last = self.notification_history.len().saturating_sub(1);
+        let Some(ActiveModal::Notifications(modal)) = &mut self.modal else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => self.modal = None,
+            KeyCode::Char('j') | KeyCode::Down => modal.scroll = (modal.scroll + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => modal.scroll = modal.scroll.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => modal.scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => modal.scroll = last,
+            _ => {}
+        }
+    }
+
     /// True while a modal is capturing typed characters, so letter keys must not act as shortcuts.
     pub fn is_text_input_active(&self) -> bool {
         self.search_editing
@@ -2269,6 +2313,7 @@ impl App {
             Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),
             Some(ActiveModal::ParentMessage(_)) => self.handle_parent_message_modal_key(key),
             Some(ActiveModal::WorkerConfig(_)) => self.handle_worker_config_modal_key(key),
+            Some(ActiveModal::Notifications(_)) => self.handle_notifications_modal_key(key),
             None => {}
         }
     }

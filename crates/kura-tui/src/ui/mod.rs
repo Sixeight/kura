@@ -82,6 +82,9 @@ pub fn render(frame: &mut Frame, app: &App) {
             ActiveModal::WorkerConfig(worker_modal) => {
                 modal::render_worker_config_modal(frame, app, worker_modal);
             }
+            ActiveModal::Notifications(notif_modal) => {
+                modal::render_notifications_modal(frame, app, notif_modal);
+            }
         }
     } else if let Some(rev_modal) = &app.review_modal {
         modal::render_review_modal(frame, app, rev_modal);
@@ -2284,6 +2287,40 @@ mod tests {
         let help_screen = logical_screen(&terminal);
         assert!(help_screen.contains("ヘルプ"), "{help_screen}");
         assert!(help_screen.contains("キー操作一覧"), "{help_screen}");
+    }
+
+    #[test]
+    fn notifications_modal_lists_history_newest_first_and_closes_on_esc() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.record_notification_history_for_test(&[
+            ("SIX-1", "first finished"),
+            ("SIX-2", "second needs decision"),
+        ]);
+        app.open_notifications_modal();
+        assert!(matches!(app.modal, Some(ActiveModal::Notifications(_))));
+
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let screen = screen_text(&terminal);
+        let newest = screen.find("second needs decision").expect(&screen);
+        let oldest = screen.find("first finished").expect(&screen);
+        assert!(newest < oldest, "newest first:\n{screen}");
+
+        app.handle_modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn notifications_modal_shows_placeholder_when_history_is_empty() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.open_notifications_modal();
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(screen_text(&terminal).contains("No notifications yet"));
     }
 
     #[test]
