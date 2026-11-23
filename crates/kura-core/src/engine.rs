@@ -2993,8 +2993,8 @@ impl KuraEngine {
                            spec. Provide options to both (1) approve and start implementation now, \
                            and (2) finalize the spec only without starting implementation yet.\n\
                          - If the operator approves starting implementation, start the worker via \
-                           `kura_dispatch_worker` (for direct implementation) or create and \
-                           dispatch Sub Issues (`kura_linear_create_sub_issue` with \
+                           `kura_dispatch_worker` or `dispatch_sub_keys` (for direct implementation) \
+                           or create and dispatch Sub Issues (`kura_linear_create_sub_issue` with \
                            `state_name: \"In Progress\"` + `kura_dispatch_worker`, or \
                            `sub_issues_to_create` with `dispatch_now: true`).\n\
                          - If the operator chooses to finalize the spec only without starting \
@@ -6120,7 +6120,11 @@ impl KuraEngine {
             };
 
             // Only issues moved to In Progress (in Linear or by kura) run; Backlog / Todo wait.
-            if matches!(sub_status, IssueStatus::Backlog | IssueStatus::Ready) {
+            // A childless parent itself may be dispatched directly once approved after spec
+            // refinement (matching `kura_dispatch_worker`), which transitions it to InProgress.
+            let is_direct_parent = !has_sub_issues && &sid == parent_id;
+            if matches!(sub_status, IssueStatus::Backlog | IssueStatus::Ready) && !is_direct_parent
+            {
                 self.push_event(
                     Some(sub_repo_id),
                     Some(sub_key),
@@ -6131,8 +6135,10 @@ impl KuraEngine {
                 );
                 continue;
             }
-            let dispatchable =
-                sub_status == IssueStatus::InProgress && !self.has_active_worker(&sid);
+            let dispatchable = (sub_status == IssueStatus::InProgress
+                || (is_direct_parent
+                    && matches!(sub_status, IssueStatus::Backlog | IssueStatus::Ready)))
+                && !self.has_active_worker(&sid);
 
             if !dispatchable {
                 self.push_event(
@@ -9053,6 +9059,38 @@ linear_team = "ENG"
             assert_eq!(
                 engine.state().issue_by_id(&parent_id).unwrap().status,
                 IssueStatus::Done
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn refine_parent_issue_can_dispatch_self_via_dispatch_sub_keys_after_approval() {
+            let (mut engine, runner, parent_id, base) = setup(decision(&["ENG-1"], false));
+
+            // Keep parent in Ready while refining, then parent dispatches itself via dispatch_sub_keys.
+            engine
+                .dispatch(Command::RefineParentIssue {
+                    issue_id: parent_id.clone(),
+                })
+                .unwrap();
+            assert_eq!(
+                engine.state().issue_by_id(&parent_id).unwrap().status,
+                IssueStatus::Ready
+            );
+
+            engine.dispatch(Command::Tick).unwrap();
+
+            assert_eq!(
+                engine.state().issue_by_id(&parent_id).unwrap().status,
+                IssueStatus::InProgress
+            );
+            assert!(
+                runner
+                    .launched
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.role == SessionRole::SubWorker && s.issue_id == parent_id)
             );
             let _ = fs::remove_dir_all(&base);
         }

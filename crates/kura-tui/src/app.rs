@@ -820,7 +820,8 @@ impl App {
             };
             actions.refine_parent = issue.is_parent()
                 && matches!(issue.status, IssueStatus::Backlog | IssueStatus::Ready)
-                && !has_active_or_queued_worker;
+                && !has_active_or_queued_worker
+                && !matches!(parent_state, Some(ParentState::Awake));
             actions.wake_parent = !can_start_parent
                 && matches!(
                     parent_state,
