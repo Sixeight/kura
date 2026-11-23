@@ -53,16 +53,31 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 let repos = state.parent_repo_names(id).join("+");
                 let parent_ctx = state.parent_context(id);
 
-                let (p_glyph, p_color) = match parent_ctx {
-                    Some(ctx) => {
-                        let g = match ctx.state {
-                            ParentState::Awake => spinner_char(state.tick_count),
+                let worker_running = total == 0
+                    && state
+                        .latest_worker_session_for_issue(id)
+                        .is_some_and(|s| s.status == SessionStatus::Running);
+
+                let (p_glyph, p_color) = match parent_ctx.map(|ctx| ctx.state) {
+                    Some(ParentState::Awake) => (
+                        spinner_char(state.tick_count),
+                        parent_state_color(ParentState::Awake),
+                    ),
+                    Some(ParentState::WaitingHuman) => {
+                        ("!", parent_state_color(ParentState::WaitingHuman))
+                    }
+                    _ if worker_running => (
+                        spinner_char(state.tick_count),
+                        session_status_color(SessionStatus::Running),
+                    ),
+                    Some(parent_state) => {
+                        let g = match parent_state {
                             ParentState::Sleeping => "◦",
                             ParentState::Idle => "·",
-                            ParentState::WaitingHuman => "!",
                             ParentState::Completed => "✓",
+                            ParentState::Awake | ParentState::WaitingHuman => unreachable!(),
                         };
-                        (g, parent_state_color(ctx.state))
+                        (g, parent_state_color(parent_state))
                     }
                     None => ("·", Color::DarkGray),
                 };

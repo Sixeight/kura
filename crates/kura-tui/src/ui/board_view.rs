@@ -1,6 +1,6 @@
 use crate::app::App;
 use crate::ui::spinner_char;
-use kura_core::{IssueStatus, SessionStatus};
+use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -131,6 +131,13 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                     }
                     Some(s) if s.status == SessionStatus::Paused => "  paused".into(),
                     Some(s) if s.status == SessionStatus::WaitingHuman => "  waiting".into(),
+                    _ if issue.is_parent()
+                        && state
+                            .parent_context(&issue.id)
+                            .is_some_and(|c| c.state == ParentState::Awake) =>
+                    {
+                        format!("  {}", spinner_char(state.tick_count))
+                    }
                     _ => String::new(),
                 }
             };
