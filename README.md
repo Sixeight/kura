@@ -79,7 +79,8 @@ Options:
 In live mode (`kura`), `kura` automatically starts a detached background daemon (`setsid`, Unix socket at `~/.local/share/kura/kura.sock`) if one is not already running, and attaches the TUI to it:
 
 - Pressing `q` in the TUI **only detaches the UI**—Linear sync, parent wakeups, and Claude Code workers continue running in the background.
-- When an agent needs human judgment while the TUI is closed, the daemon sends an OS desktop notification via `notify-send` (best-effort) and queues the request in SQLite.
+- When an agent needs human judgment while the TUI is closed, the daemon sends an OS desktop notification (best-effort; `notify-send` on Linux, `osascript` on macOS) and queues the request in SQLite.
+- While the TUI is open, it reports each task's state (running, waiting on you, done, failed) to the terminal with the [Program Status Protocol (OSC 7501)](https://www.superlogical.com/rex/docs/build/program-status), so Rex shows it on tabs and in its notifications. Terminals without support ignore it. Not shown in `--demo`.
 - Re-run `kura` anytime to reattach, `kura daemon status` to inspect running workers, `kura daemon restart` (with `--force` if agents are active, automatically resuming interrupted workers via `--resume`), or `kura daemon stop` to gracefully stop the daemon and its child workers.
 
 ---

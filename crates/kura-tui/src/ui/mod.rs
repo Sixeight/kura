@@ -4,12 +4,13 @@ mod modal;
 mod tree_view;
 
 use crate::app::{ActiveModal, App, ViewMode};
+use crate::notification::NotificationLevel;
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 pub fn render(frame: &mut Frame, app: &App) {
     // Generous outer breathing room (Claude Code / yazi style)
@@ -47,6 +48,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         ViewMode::Inbox => inbox_view::render(frame, app, chunks[2]),
         ViewMode::Board => board_view::render(frame, app, chunks[2]),
     }
+
+    render_notifications(frame, app, chunks[2]);
 
     render_footer(
         frame,
@@ -210,6 +213,61 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(right_line).alignment(Alignment::Right),
         cols[1],
+    );
+}
+
+/// Stacks recent notifications in the bottom-right corner of the body, inset so the
+/// underlying pane keeps its border.
+fn render_notifications(frame: &mut Frame, app: &App, area: Rect) {
+    if app.notifications.is_empty() {
+        return;
+    }
+    let area = area.inner(Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+    let lines: Vec<Line> = app
+        .notifications
+        .iter()
+        .map(|n| {
+            let color = match n.level {
+                NotificationLevel::Info => Color::Cyan,
+                NotificationLevel::Success => Color::Green,
+                NotificationLevel::Attention => Color::Yellow,
+                NotificationLevel::Error => Color::Red,
+            };
+            Line::from(vec![
+                Span::styled("● ", Style::default().fg(color)),
+                Span::styled(
+                    format!("{} ", n.issue_key),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(n.message.as_str()),
+            ])
+        })
+        .collect();
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = (content_width + 4)
+        .min(area.width / 2)
+        .max(20)
+        .min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let rect = Rect {
+        x: area.right().saturating_sub(width),
+        y: area.bottom().saturating_sub(height),
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .padding(ratatui::widgets::Padding::horizontal(1)),
+        ),
+        rect,
     );
 }
 
@@ -430,6 +488,58 @@ mod tests {
     use kura_core::KuraEngine;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    fn buffer_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notification_renders_in_bottom_right_of_body() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.notifications.push(crate::notification::Notification {
+            level: NotificationLevel::Success,
+            issue_key: "ENG-42".into(),
+            message: "Done: 通知のテスト".into(),
+            ttl: 10,
+        });
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let rows = buffer_rows(&terminal);
+        let (y, row) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.contains("ENG-42"))
+            .expect("notification is drawn");
+        // Below the body: outer margin, footer, gap (3 rows), the inset row, and the box border.
+        assert_eq!(y, 40 - 3 - 1 - 2, "{row}");
+        let col = row[..row.find("ENG-42").unwrap()].chars().count();
+        assert!(col > 70, "{row}");
+    }
+
+    #[test]
+    fn notification_with_long_wide_text_fits_small_terminal() {
+        let backend = TestBackend::new(30, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        for i in 0..3 {
+            app.notifications.push(crate::notification::Notification {
+                level: NotificationLevel::Error,
+                issue_key: format!("ENG-{i}"),
+                message: "とても長い日本語のタイトルが入ると幅を超える".repeat(4),
+                ttl: 10,
+            });
+        }
+        terminal.draw(|f| render(f, &app)).unwrap();
+    }
 
     #[test]
     fn renders_all_views_and_modals_without_panic() {
