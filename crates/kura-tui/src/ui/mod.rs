@@ -1723,8 +1723,8 @@ mod tests {
     }
 
     #[test]
-    fn tree_renders_rows_without_blank_lines_between_parents() {
-        let backend = TestBackend::new(140, 40);
+    fn tree_adds_spacer_line_between_every_row() {
+        let backend = TestBackend::new(140, 50);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new(KuraEngine::with_demo_data());
         app.set_view(ViewMode::Tree);
@@ -1736,9 +1736,10 @@ mod tests {
 
         terminal.draw(|f| render(f, &app)).unwrap();
         let screen = screen_text(&terminal);
-        let line_of = |screen: &str, key: &str| {
-            screen
-                .lines()
+        let lines: Vec<&str> = screen.lines().collect();
+        let line_of = |key: &str| {
+            lines
+                .iter()
                 .position(|l| {
                     // Inspect only the left Tasks pane so Detail pane text never matches.
                     let left_pane: String = l.chars().take(60).collect();
@@ -1747,25 +1748,44 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} should be visible in tree pane:\n{screen}"))
         };
 
+        // Parent -> Sub has a spacer row with the vertical tree stem.
+        let core_100 = line_of("CORE-100");
+        let core_101 = line_of("CORE-101");
+        assert_eq!(core_101, core_100 + 2, "spacer expected between parent and sub:\n{screen}");
+        let stem_row: String = lines[core_100 + 1].chars().take(60).collect();
+        assert!(
+            stem_row.contains("    │"),
+            "spacer between parent and sub should draw tree stem: {stem_row:?}"
+        );
+
+        // Sub -> Sub has a spacer row with the vertical tree stem.
         assert_eq!(
-            line_of(&screen, "CORE-120"),
-            line_of(&screen, "CORE-104") + 1,
-            "no blank line expected after expanded CORE-100 cluster:\n{screen}"
+            line_of("CORE-102"),
+            core_101 + 2,
+            "spacer expected between sub rows:\n{screen}"
+        );
+
+        // Sub -> Parent, collapsed Parent -> standalone Parent, standalone -> expanded Parent
+        // all have a blank spacer row between them.
+        assert_eq!(
+            line_of("CORE-120"),
+            line_of("CORE-104") + 2,
+            "spacer expected after expanded CORE-100 cluster:\n{screen}"
         );
         assert_eq!(
-            line_of(&screen, "CLI-42"),
-            line_of(&screen, "CORE-123") + 1,
-            "no blank line expected after expanded CORE-120 cluster:\n{screen}"
+            line_of("CLI-42"),
+            line_of("CORE-123") + 2,
+            "spacer expected after expanded CORE-120 cluster:\n{screen}"
         );
         assert_eq!(
-            line_of(&screen, "CLI-50"),
-            line_of(&screen, "CLI-42") + 1,
-            "no blank line expected between collapsed/standalone parents:\n{screen}"
+            line_of("CLI-50"),
+            line_of("CLI-42") + 2,
+            "spacer expected between collapsed and standalone parents:\n{screen}"
         );
         assert_eq!(
-            line_of(&screen, "CLI-60"),
-            line_of(&screen, "CLI-50") + 1,
-            "no blank line expected before expanded CLI-60 cluster:\n{screen}"
+            line_of("CLI-60"),
+            line_of("CLI-50") + 2,
+            "spacer expected before expanded CLI-60 cluster:\n{screen}"
         );
     }
 }
