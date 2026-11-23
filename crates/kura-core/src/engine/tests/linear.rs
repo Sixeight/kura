@@ -763,12 +763,33 @@ linear_team = "ENG"
     }
 
     #[test]
-    fn parent_first_seen_in_progress_does_not_start() {
+    fn parent_first_seen_in_progress_starts_automatically() {
         let (mut engine, runner) = setup(vec![], None);
 
         engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
 
-        assert_eq!(parent_launches(&runner), 0);
+        assert_eq!(parent_launches(&runner), 1);
+        assert_eq!(status_of(&engine, PARENT), IssueStatus::InProgress);
+
+        // Re-syncing the same InProgress parent must not start it again.
+        engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+        assert_eq!(parent_launches(&runner), 1);
+    }
+
+    #[test]
+    fn newly_synced_in_progress_parent_on_subsequent_sync_starts_automatically() {
+        let existing_parent = issue(
+            "lin-existing",
+            "ENG-10",
+            IssueKind::Parent,
+            IssueStatus::Ready,
+        );
+        let (mut engine, runner) = setup(vec![existing_parent.clone()], None);
+
+        engine.merge_synced_issues(vec![existing_parent, parent(IssueStatus::InProgress)]);
+
+        assert_eq!(parent_launches(&runner), 1);
+        assert_eq!(status_of(&engine, PARENT), IssueStatus::InProgress);
     }
 
     #[test]
@@ -936,6 +957,124 @@ linear_team = "ENG"
         engine.dispatch(Command::Tick).unwrap();
 
         assert_eq!(parent_launches(&runner), 1);
+    }
+
+    #[test]
+    fn sub_first_seen_in_progress_wakes_sleeping_parent() {
+        let (mut engine, runner) = setup(
+            vec![parent(IssueStatus::InProgress)],
+            Some(ParentState::Sleeping),
+        );
+
+        engine.merge_synced_issues(vec![
+            parent(IssueStatus::InProgress),
+            sub(IssueStatus::InProgress),
+        ]);
+
+        assert_eq!(parent_launches(&runner), 1);
+        assert_eq!(status_of(&engine, SUB), IssueStatus::InProgress);
+    }
+
+    #[test]
+    fn sub_first_seen_in_progress_does_not_wake_idle_parent() {
+        let (mut engine, runner) = setup(vec![parent(IssueStatus::Ready)], Some(ParentState::Idle));
+
+        engine.merge_synced_issues(vec![
+            parent(IssueStatus::Ready),
+            sub(IssueStatus::InProgress),
+        ]);
+
+        assert_eq!(parent_launches(&runner), 0);
+        assert_eq!(status_of(&engine, SUB), IssueStatus::InProgress);
+    }
+
+    #[test]
+    fn sub_first_seen_in_progress_while_parent_awake_wakes_parent_after_run() {
+        let (mut engine, runner) = setup(vec![parent(IssueStatus::Ready)], Some(ParentState::Idle));
+        engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+        assert_eq!(parent_launches(&runner), 1);
+
+        engine.merge_synced_issues(vec![
+            parent(IssueStatus::InProgress),
+            sub(IssueStatus::InProgress),
+        ]);
+        assert_eq!(parent_launches(&runner), 1);
+
+        let first = runner.launched.lock().unwrap()[0].session_id.clone();
+        runner.events.lock().unwrap().push(RunnerEvent::Finished {
+            session_id: first,
+            success: true,
+            final_text: String::new(),
+            structured_output: Some(decision(&[])),
+            error: None,
+        });
+        engine.dispatch(Command::Tick).unwrap();
+
+        assert_eq!(parent_launches(&runner), 2);
+        let prompt = runner.launched.lock().unwrap()[1].prompt.clone();
+        assert!(prompt.contains("ENG-2 [InProgress (no worker)]"));
+    }
+
+    #[test]
+    fn parent_and_sub_first_seen_in_progress_together_start_parent_once() {
+        let (mut engine, runner) = setup(vec![], None);
+
+        engine.merge_synced_issues(vec![
+            parent(IssueStatus::InProgress),
+            sub(IssueStatus::InProgress),
+        ]);
+        engine.dispatch(Command::Tick).unwrap();
+
+        assert_eq!(parent_launches(&runner), 1);
+        assert_eq!(status_of(&engine, PARENT), IssueStatus::InProgress);
+        assert_eq!(status_of(&engine, SUB), IssueStatus::InProgress);
+    }
+
+    #[test]
+    fn failed_auto_start_for_first_seen_in_progress_parent_keeps_status_and_records_event() {
+        let mut engine = setup_with(Box::new(FailingRunner), vec![], None);
+
+        engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+
+        assert_eq!(status_of(&engine, PARENT), IssueStatus::InProgress);
+        assert_eq!(
+            engine
+                .state()
+                .parent_context(&IssueId(PARENT.into()))
+                .unwrap()
+                .state,
+            ParentState::Idle
+        );
+        assert!(
+            engine
+                .state()
+                .events
+                .iter()
+                .any(|e| e.message.contains("Failed to auto-start"))
+        );
+    }
+
+    #[test]
+    fn failed_auto_start_for_first_seen_in_progress_sub_keeps_status_and_records_event() {
+        let mut engine = setup_with(
+            Box::new(FailingRunner),
+            vec![parent(IssueStatus::InProgress)],
+            Some(ParentState::Sleeping),
+        );
+
+        engine.merge_synced_issues(vec![
+            parent(IssueStatus::InProgress),
+            sub(IssueStatus::InProgress),
+        ]);
+
+        assert_eq!(status_of(&engine, SUB), IssueStatus::InProgress);
+        assert!(
+            engine
+                .state()
+                .events
+                .iter()
+                .any(|e| e.message.contains("Failed to auto-start"))
+        );
     }
 }
 
