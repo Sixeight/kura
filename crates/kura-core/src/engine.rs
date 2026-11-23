@@ -1777,7 +1777,11 @@ impl KuraEngine {
                 let (backend, model, worker_effort) = match &self.mode {
                     EngineMode::Live { config, .. } => {
                         let settings = config.agent_settings();
-                        (settings.backend, settings.worker_model, settings.worker_effort)
+                        (
+                            settings.backend,
+                            settings.worker_model,
+                            settings.worker_effort,
+                        )
                     }
                     EngineMode::Demo => (AgentBackend::Simulated, "claude-opus-4-6".into(), None),
                 };
@@ -1901,7 +1905,11 @@ impl KuraEngine {
         let (backend, worker_model, worker_effort) = match &self.mode {
             EngineMode::Live { config, .. } => {
                 let settings = config.agent_settings();
-                (settings.backend, settings.worker_model, settings.worker_effort)
+                (
+                    settings.backend,
+                    settings.worker_model,
+                    settings.worker_effort,
+                )
             }
             EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into(), None),
         };

@@ -417,7 +417,10 @@ mod tests {
     #[test]
     fn extracts_socket_paths_from_mcp_config_json() {
         let json = r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp","--parent-issue","p-1","--socket","/tmp/kura.sock"]}}}"#;
-        assert_eq!(mcp_socket_paths(json), vec![PathBuf::from("/tmp/kura.sock")]);
+        assert_eq!(
+            mcp_socket_paths(json),
+            vec![PathBuf::from("/tmp/kura.sock")]
+        );
     }
 
     #[test]

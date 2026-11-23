@@ -1754,7 +1754,11 @@ mod tests {
         // Parent -> Sub and Sub -> Sub stay compact without blank lines.
         let core_100 = line_of("CORE-100");
         let core_101 = line_of("CORE-101");
-        assert_eq!(core_101, core_100 + 1, "no blank line expected between parent and sub:\n{screen}");
+        assert_eq!(
+            core_101,
+            core_100 + 1,
+            "no blank line expected between parent and sub:\n{screen}"
+        );
         assert_eq!(
             line_of("CORE-102"),
             core_101 + 1,

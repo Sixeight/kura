@@ -120,13 +120,13 @@ fn render_markdown_with_indent(input: &str, indent: &str) -> Vec<Line<'static>> 
                     Style::default().fg(Color::Green),
                     Style::default().add_modifier(Modifier::DIM),
                 ),
-                Some(false) => (
-                    "☐ ",
-                    Style::default().fg(Color::DarkGray),
-                    Style::default(),
-                ),
+                Some(false) => ("☐ ", Style::default().fg(Color::DarkGray), Style::default()),
                 None => {
-                    let glyph = if leading_ws.len() >= 2 { "◦ " } else { "• " };
+                    let glyph = if leading_ws.len() >= 2 {
+                        "◦ "
+                    } else {
+                        "• "
+                    };
                     (glyph, Style::default().fg(Color::Cyan), Style::default())
                 }
             };
@@ -231,7 +231,10 @@ pub fn render_inline(input: &str, base_style: Style) -> Vec<Span<'static>> {
         {
             flush(&mut buf, &mut spans, base_style);
             let inner = &rest[2..2 + close_rel];
-            spans.extend(render_inline(inner, base_style.add_modifier(Modifier::BOLD)));
+            spans.extend(render_inline(
+                inner,
+                base_style.add_modifier(Modifier::BOLD),
+            ));
             i += 2 + close_rel + 2;
             continue;
         }
@@ -245,7 +248,10 @@ pub fn render_inline(input: &str, base_style: Style) -> Vec<Span<'static>> {
         {
             flush(&mut buf, &mut spans, base_style);
             let inner = &rest[2..2 + close_rel];
-            spans.extend(render_inline(inner, base_style.add_modifier(Modifier::BOLD)));
+            spans.extend(render_inline(
+                inner,
+                base_style.add_modifier(Modifier::BOLD),
+            ));
             i += 2 + close_rel + 2;
             continue;
         }
@@ -509,8 +515,14 @@ mod tests {
         let lines = render_markdown(input);
         assert_eq!(lines.len(), 1);
         let text = line_text(&lines[0]);
-        assert!(text.starts_with("• SIX-40 (O で Linear を開く) : コミット 30848e3b あり"), "{text}");
-        assert!(!text.contains("**"), "bold markers must be stripped: {text}");
+        assert!(
+            text.starts_with("• SIX-40 (O で Linear を開く) : コミット 30848e3b あり"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("**"),
+            "bold markers must be stripped: {text}"
+        );
         assert!(!text.contains('`'), "backticks must be stripped: {text}");
 
         // `O` inside bold should be both BOLD and Yellow
@@ -570,7 +582,10 @@ let x = 1;
 
     #[test]
     fn renders_links_and_strikethrough() {
-        let spans = render_inline("See [Linear](https://linear.app) and ~~old~~", Style::default());
+        let spans = render_inline(
+            "See [Linear](https://linear.app) and ~~old~~",
+            Style::default(),
+        );
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "See Linear (https://linear.app) and old");
         let link = spans.iter().find(|s| s.content == "Linear").unwrap();
