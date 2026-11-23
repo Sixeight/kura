@@ -138,6 +138,7 @@ fn live_review_lifecycle_auto_commits_diffs_requests_changes_and_approves_locall
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -471,6 +472,7 @@ fn resolve_conflicts_resumes_worker_and_unblocks_local_approve() {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -708,6 +710,7 @@ fn resolve_conflicts_without_prior_session_forces_low_effort() {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -873,6 +876,7 @@ mod childless_parent {
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -1127,6 +1131,7 @@ fn parent_agent_drafts_pr_with_repo_conventions_in_english() {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1432,6 +1437,7 @@ fn auto_review_triggers_on_in_review_and_auto_fixes_until_approved() {
             linear_workspace: None,
             linear_label: None,
             review_mode: Some(ReviewMode::Local),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1696,6 +1702,7 @@ fn auto_review_stops_at_max_auto_fix_rounds_and_waits_for_human() {
             linear_workspace: None,
             linear_label: None,
             review_mode: Some(ReviewMode::Local),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1909,6 +1916,7 @@ fn auto_review_disabled_skips_auto_launch_and_manual_run_review_works() {
             linear_workspace: None,
             linear_label: None,
             review_mode: Some(ReviewMode::Local),
+            ..Default::default()
         }],
         ..Default::default()
     };

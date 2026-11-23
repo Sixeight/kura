@@ -31,7 +31,7 @@ pub use command::Command;
 pub use config::{
     HarnessPurpose, HarnessesConfig, HeartbeatConfig, HyperlightConfig, KnowledgeConfig,
     KuraConfig, Language, LinearCommentsConfig, LocalMergeStrategy, PrCreationMode, RepoConfig,
-    ReviewConfig, ReviewMode, SandboxBackendKind, SandboxConfig, UiConfig,
+    RepoHarnessesConfig, ReviewConfig, ReviewMode, SandboxBackendKind, SandboxConfig, UiConfig,
     normalize_sandbox_profile,
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};

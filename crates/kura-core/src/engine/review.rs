@@ -335,7 +335,7 @@ impl KuraEngine {
 
         let settings = match &self.mode {
             EngineMode::Live { config, .. } => {
-                config.agent_settings_for_purpose(HarnessPurpose::PrDraft)
+                config.agent_settings_for_repo_purpose(&issue.repo_id, HarnessPurpose::PrDraft)
             }
             EngineMode::Demo => return Ok(()),
         };
@@ -975,7 +975,7 @@ impl KuraEngine {
 
         let settings = match &self.mode {
             EngineMode::Live { config, .. } => {
-                config.agent_settings_for_purpose(HarnessPurpose::Review)
+                config.agent_settings_for_repo_purpose(&issue.repo_id, HarnessPurpose::Review)
             }
             EngineMode::Demo => return Ok(()),
         };
@@ -1544,7 +1544,7 @@ impl KuraEngine {
             )
         };
 
-        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings();
+        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings(&issue.repo_id);
         let latest_worker = self
             .state
             .sessions

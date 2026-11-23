@@ -69,6 +69,7 @@ linear_team = "ENG"
         linear_team: "API".into(),
         linear_label: Some("repo:api".into()),
         review_mode: Some(ReviewMode::Local),
+        ..Default::default()
     });
     cfg.save_preserving_comments(&path).unwrap();
     let reloaded2 = KuraConfig::load(&path).unwrap();

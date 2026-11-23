@@ -99,6 +99,7 @@ fn live_engine_parent_decision_and_sqlite_persistence() {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };

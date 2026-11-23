@@ -1053,6 +1053,7 @@ impl KuraEngine {
 
     fn effective_worker_settings(
         &self,
+        repo_id: &RepoId,
     ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
         match &self.mode {
             EngineMode::Live { config, .. } => {
@@ -1069,7 +1070,8 @@ impl KuraEngine {
                         budget,
                     )
                 } else {
-                    let base = config.agent_settings_for_purpose(HarnessPurpose::Worker);
+                    let base =
+                        config.agent_settings_for_repo_purpose(repo_id, HarnessPurpose::Worker);
                     let budget = (base.backend == AgentBackend::ClaudeCode)
                         .then_some(config.claude.worker_max_budget_usd)
                         .flatten();
@@ -1106,10 +1108,19 @@ impl KuraEngine {
 
     fn effective_conflict_settings(
         &self,
+        repo_id: &RepoId,
     ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
         match &self.mode {
             EngineMode::Live { config, .. } => {
-                let (backend, model_override) = if let Some(h) = config.harnesses.conflict {
+                let repo = config.repos.iter().find(|r| r.id == repo_id.0);
+                let explicit_conflict = repo.and_then(|r| r.harnesses.conflict).or_else(|| {
+                    let has_repo_worker_or_default =
+                        repo.is_some_and(|r| r.harnesses.worker.is_some() || r.harness.is_some());
+                    (!has_repo_worker_or_default)
+                        .then_some(config.harnesses.conflict)
+                        .flatten()
+                });
+                let (backend, model_override) = if let Some(h) = explicit_conflict {
                     (h, None)
                 } else if let Some(ov) = &self.worker_override {
                     let raw_conflict_model = match ov.harness {
@@ -1128,7 +1139,10 @@ impl KuraEngine {
                         (!has_explicit_conflict_model).then(|| ov.model.clone()),
                     )
                 } else {
-                    (config.harness_for(HarnessPurpose::Conflict), None)
+                    (
+                        config.harness_for_repo(repo_id, HarnessPurpose::Conflict),
+                        None,
+                    )
                 };
                 let base = config.agent_settings_for(backend);
                 let model = model_override.unwrap_or(base.conflict_model);
@@ -1144,7 +1158,8 @@ impl KuraEngine {
                 )
             }
             EngineMode::Demo => {
-                let (backend, model, _, permission_mode, budget) = self.effective_worker_settings();
+                let (backend, model, _, permission_mode, budget) =
+                    self.effective_worker_settings(repo_id);
                 (backend, model, Some("low".into()), permission_mode, budget)
             }
         }
