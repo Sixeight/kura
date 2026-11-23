@@ -459,6 +459,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
             let role_color = match s.role {
                 SessionRole::SubWorker => Color::Cyan,
                 SessionRole::ParentOrchestrator => Color::Magenta,
+                SessionRole::Reviewer => Color::Green,
             };
             let model_cell = match s.display_effort() {
                 "-" => s.display_model().to_string(),

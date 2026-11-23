@@ -413,6 +413,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.create_pr {
                 pairs.push(("P", t.action_pr(), None));
             }
+            if actions.run_review {
+                pairs.push(("V", "review", Some(Color::Magenta)));
+            }
             if actions.request_changes {
                 pairs.push(("C", t.action_changes(), None));
             }
@@ -471,6 +474,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.create_pr {
                 pairs.push(("P", t.action_pr(), None));
             }
+            if actions.run_review {
+                pairs.push(("V", "review", Some(Color::Magenta)));
+            }
             if actions.request_changes {
                 pairs.push(("C", t.action_changes(), None));
             }
@@ -517,6 +523,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.create_pr {
                 pairs.push(("P", t.action_pr(), None));
+            }
+            if actions.run_review {
+                pairs.push(("V", "review", Some(Color::Magenta)));
             }
             if actions.request_changes {
                 pairs.push(("C", t.action_changes(), None));

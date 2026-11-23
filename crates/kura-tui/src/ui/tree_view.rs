@@ -251,6 +251,24 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     ));
+                } else if state.has_running_review(&issue.id) {
+                    spans.push(Span::styled(
+                        format!("{} reviewing  ", spinner_char(state.tick_count)),
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else if issue.status == IssueStatus::InReview
+                    && let Some(review) = &issue.agent_review
+                {
+                    let (badge, color) = match review.verdict {
+                        kura_core::ReviewVerdict::Approved => ("AI ✓  ", Color::Green),
+                        kura_core::ReviewVerdict::ChangesRequested => ("AI !  ", Color::Yellow),
+                    };
+                    spans.push(Span::styled(
+                        badge,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ));
                 } else if let Some(s) = sess {
                     match s.status {
                         SessionStatus::Running => {
@@ -712,6 +730,9 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         if actions.create_pr {
             action_items.push(("P", t.btn_create_pr(), Color::Cyan));
         }
+        if actions.run_review {
+            action_items.push(("V", "AI Review", Color::Magenta));
+        }
         if actions.request_changes {
             action_items.push(("C", t.btn_changes(), Color::Cyan));
         }
@@ -741,6 +762,79 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             lines.push(Line::from(action_spans));
         }
         lines.push(Line::from(""));
+    }
+
+    if !state.has_sub_issues(&issue.id) {
+        if let Some(review_sess) = state
+            .latest_review_session_for_issue(&issue.id)
+            .filter(|s| s.status == SessionStatus::Running)
+        {
+            lines.push(Line::from(vec![
+                Span::styled("AI Review  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!(
+                        "{} Reviewing ({} · {}%)",
+                        spinner_char(state.tick_count),
+                        review_sess.display_model(),
+                        review_sess.progress_pct
+                    ),
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(""));
+        } else if let Some(review) = &issue.agent_review {
+            let (verdict_label, verdict_color) = match review.verdict {
+                kura_core::ReviewVerdict::Approved => ("✓ Approved", Color::Green),
+                kura_core::ReviewVerdict::ChangesRequested => {
+                    if review.auto_fix_limit_reached {
+                        ("! Changes Requested (auto-fix limit reached)", Color::Yellow)
+                    } else if review.auto_fix_dispatched {
+                        ("! Changes Requested (auto-fix dispatched)", Color::Yellow)
+                    } else {
+                        ("! Changes Requested", Color::Yellow)
+                    }
+                }
+            };
+            lines.push(Line::from(vec![
+                Span::styled("AI Review  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    verdict_label,
+                    Style::default()
+                        .fg(verdict_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  ·  round {}", review.round),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+            lines.extend(render_markdown(&review.summary, area.width));
+            for f in &review.findings {
+                let sev_color = match f.severity.as_str() {
+                    "critical" => Color::Red,
+                    "warning" => Color::Yellow,
+                    _ => Color::Cyan,
+                };
+                let mut fspans = vec![
+                    Span::styled("  - ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("[{}] ", f.severity),
+                        Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if let Some(file) = f.file.as_deref().filter(|p| !p.trim().is_empty()) {
+                    fspans.push(Span::styled(
+                        format!("{file}: "),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                fspans.push(Span::raw(f.message.clone()));
+                lines.push(Line::from(fspans));
+            }
+            lines.push(Line::from(""));
+        }
     }
 
     if !state.has_sub_issues(&issue.id)
@@ -940,8 +1034,9 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
 
     let worker_session = state.latest_worker_session_for_issue(&issue.id);
+    let review_session = state.latest_review_session_for_issue(&issue.id);
     let has_sub_issues = state.has_sub_issues(&issue.id);
-    if has_sub_issues || (issue.is_parent() && worker_session.is_none()) {
+    if has_sub_issues || (issue.is_parent() && worker_session.is_none() && review_session.is_none()) {
         let sub_ids: Vec<_> = state
             .sub_issues(&issue.id, None)
             .into_iter()
@@ -978,33 +1073,58 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                 ]));
             }
         }
-    } else if let Some(sess) = worker_session {
-        lines.push(Line::from(vec![
-            Span::styled(t.session_prefix(), Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                sess.id.0.clone(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                match sess.display_effort() {
-                    "-" => format!(
-                        "  ·  {} ({})",
-                        sess.display_model(),
-                        sess.backend.short_label()
-                    ),
-                    effort => format!(
-                        "  ·  {} [{}] ({})",
-                        sess.display_model(),
-                        effort,
-                        sess.backend.short_label()
-                    ),
-                },
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
-        lines.push(Line::from(""));
-        for entry in &sess.logs {
-            lines.push(format_log_line(entry));
+    } else if worker_session.is_some() || review_session.is_some() {
+        let mut sessions_to_show: Vec<&kura_core::AgentSession> = Vec::new();
+        // If a review session is running or newer, show it first so live review logs are immediately visible.
+        match (review_session, worker_session) {
+            (Some(rev), Some(wrk))
+                if rev.status == SessionStatus::Running || rev.started_at >= wrk.started_at =>
+            {
+                sessions_to_show.push(rev);
+                sessions_to_show.push(wrk);
+            }
+            (Some(rev), Some(wrk)) => {
+                sessions_to_show.push(wrk);
+                sessions_to_show.push(rev);
+            }
+            (Some(rev), None) => sessions_to_show.push(rev),
+            (None, Some(wrk)) => sessions_to_show.push(wrk),
+            (None, None) => {}
+        }
+        for (idx, sess) in sessions_to_show.into_iter().enumerate() {
+            if idx > 0 {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} {}", sess.role.label(), t.session_prefix()),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    sess.id.0.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    match sess.display_effort() {
+                        "-" => format!(
+                            "  ·  {} ({})",
+                            sess.display_model(),
+                            sess.backend.short_label()
+                        ),
+                        effort => format!(
+                            "  ·  {} [{}] ({})",
+                            sess.display_model(),
+                            effort,
+                            sess.backend.short_label()
+                        ),
+                    },
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+            lines.push(Line::from(""));
+            for entry in &sess.logs {
+                lines.push(format_log_line(entry));
+            }
         }
     } else {
         let matching_events: Vec<_> = state

@@ -184,6 +184,12 @@ pub struct ReviewConfig {
     pub local_merge_strategy: LocalMergeStrategy,
     #[serde(default = "default_cleanup_worktree")]
     pub cleanup_worktree_on_approve: bool,
+    /// Automatically launch a Review Agent when a task transitions to `InReview`.
+    #[serde(default = "default_auto_review")]
+    pub auto_review: bool,
+    /// Maximum number of automatic worker fix rounds triggered by Review Agent feedback (0 = report only).
+    #[serde(default = "default_max_auto_fix_rounds")]
+    pub max_auto_fix_rounds: u32,
     /// Optional external command for local review (e.g. `rui --local`, `lazygit`).
     /// Placeholders: `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`.
     pub viewer_command: Option<String>,
@@ -199,6 +205,8 @@ impl Default for ReviewConfig {
             pr_creation: PrCreationMode::default(),
             local_merge_strategy: LocalMergeStrategy::default(),
             cleanup_worktree_on_approve: default_cleanup_worktree(),
+            auto_review: default_auto_review(),
+            max_auto_fix_rounds: default_max_auto_fix_rounds(),
             viewer_command: None,
             pr_viewer_command: None,
         }
@@ -563,6 +571,9 @@ pub struct ClaudeConfig {
     pub planner_model: Option<String>,
     #[serde(default = "default_worker_model")]
     pub worker_model: String,
+    /// Optional model override for Review Agent runs (defaults to `worker_model`).
+    #[serde(default)]
+    pub review_model: Option<String>,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     /// Legacy location for top-level `max_concurrent_workers`; used as fallback when top-level is unset.
@@ -579,6 +590,9 @@ pub struct ClaudeConfig {
     /// Optional effort level passed to `--effort` for Sub Workers (e.g. "medium", "high").
     #[serde(default)]
     pub worker_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for Review Agent runs (defaults to `worker_effort`).
+    #[serde(default)]
+    pub review_effort: Option<String>,
     /// Optional per-run USD budget cap passed to `--max-budget-usd` for Sub Workers.
     #[serde(default)]
     pub worker_max_budget_usd: Option<f64>,
@@ -597,11 +611,13 @@ impl Default for ClaudeConfig {
             parent_model: default_parent_model(),
             planner_model: None,
             worker_model: default_worker_model(),
+            review_model: None,
             permission_mode: default_permission_mode(),
             max_concurrent_workers: None,
             parent_effort: default_parent_effort(),
             planner_effort: None,
             worker_effort: None,
+            review_effort: None,
             worker_max_budget_usd: None,
             parent_max_decisions: default_parent_max_decisions(),
             sandbox_profile: None,
@@ -623,6 +639,9 @@ pub struct AntigravityConfig {
     /// Empty uses the CLI's default model.
     #[serde(default = "default_antigravity_worker_model")]
     pub worker_model: String,
+    /// Optional model override for Review Agent runs (defaults to `worker_model`).
+    #[serde(default)]
+    pub review_model: Option<String>,
     /// Optional effort level passed to `--effort` for Sub Workers (e.g. "low", "medium", "high", "xhigh", "max").
     #[serde(default)]
     pub worker_effort: Option<String>,
@@ -644,6 +663,7 @@ impl Default for AntigravityConfig {
             parent_model: default_antigravity_parent_model(),
             planner_model: None,
             worker_model: default_antigravity_worker_model(),
+            review_model: None,
             worker_effort: None,
             mode: String::new(),
             dangerously_skip_permissions: false,
@@ -666,6 +686,9 @@ pub struct CodexConfig {
     /// Empty uses the model from `~/.codex/config.toml`.
     #[serde(default = "default_codex_worker_model")]
     pub worker_model: String,
+    /// Optional model override for Review Agent runs (defaults to `worker_model`).
+    #[serde(default)]
+    pub review_model: Option<String>,
     /// Optional reasoning effort passed as `-c model_reasoning_effort="..."` for Sub Workers.
     #[serde(default)]
     pub worker_effort: Option<String>,
@@ -685,6 +708,7 @@ impl Default for CodexConfig {
             parent_model: default_codex_parent_model(),
             planner_model: None,
             worker_model: default_codex_worker_model(),
+            review_model: None,
             worker_effort: None,
             sandbox: default_codex_sandbox(),
             sandbox_profile: None,
@@ -704,6 +728,9 @@ pub struct GrokConfig {
     pub planner_model: Option<String>,
     #[serde(default = "default_grok_worker_model")]
     pub worker_model: String,
+    /// Optional model override for Review Agent runs (defaults to `worker_model`).
+    #[serde(default)]
+    pub review_model: Option<String>,
     /// Optional reasoning effort passed to `--effort` for Sub Workers.
     #[serde(default)]
     pub worker_effort: Option<String>,
@@ -721,6 +748,7 @@ impl Default for GrokConfig {
             parent_model: default_grok_parent_model(),
             planner_model: None,
             worker_model: default_grok_worker_model(),
+            review_model: None,
             worker_effort: None,
             permission_mode: default_permission_mode(),
             sandbox_profile: None,
@@ -735,9 +763,11 @@ pub struct AgentSettings {
     pub parent_model: String,
     pub planner_model: String,
     pub worker_model: String,
+    pub review_model: String,
     pub parent_effort: Option<String>,
     pub planner_effort: Option<String>,
     pub worker_effort: Option<String>,
+    pub review_effort: Option<String>,
     pub permission_mode: String,
 }
 
@@ -858,53 +888,87 @@ impl KuraConfig {
     }
 
     pub fn agent_settings_for(&self, harness: AgentBackend) -> AgentSettings {
+        fn resolve_review_model(override_model: &Option<String>, fallback: &str) -> String {
+            override_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback.to_string())
+        }
         match harness {
-            AgentBackend::Antigravity => AgentSettings {
-                backend: AgentBackend::Antigravity,
-                parent_model: self.antigravity.parent_model.clone(),
-                planner_model: self
-                    .antigravity
-                    .planner_model
-                    .clone()
-                    .unwrap_or_else(|| self.antigravity.worker_model.clone()),
-                worker_model: self.antigravity.worker_model.clone(),
-                parent_effort: None,
-                planner_effort: None,
-                worker_effort: normalize_effort(&self.antigravity.worker_effort),
-                permission_mode: self.antigravity.mode.clone(),
-            },
-            AgentBackend::Codex => AgentSettings {
-                backend: AgentBackend::Codex,
-                parent_model: self.codex.parent_model.clone(),
-                planner_model: self
-                    .codex
-                    .planner_model
-                    .clone()
-                    .unwrap_or_else(|| self.codex.worker_model.clone()),
-                worker_model: self.codex.worker_model.clone(),
-                parent_effort: None,
-                planner_effort: None,
-                worker_effort: normalize_effort(&self.codex.worker_effort),
-                permission_mode: self.codex.sandbox.clone(),
-            },
-            AgentBackend::GrokBuild => AgentSettings {
-                backend: AgentBackend::GrokBuild,
-                parent_model: self.grok.parent_model.clone(),
-                planner_model: self
-                    .grok
-                    .planner_model
-                    .clone()
-                    .unwrap_or_else(|| self.grok.worker_model.clone()),
-                worker_model: self.grok.worker_model.clone(),
-                parent_effort: None,
-                planner_effort: None,
-                worker_effort: normalize_effort(&self.grok.worker_effort),
-                permission_mode: self.grok.permission_mode.clone(),
-            },
+            AgentBackend::Antigravity => {
+                let worker_effort = normalize_effort(&self.antigravity.worker_effort);
+                AgentSettings {
+                    backend: AgentBackend::Antigravity,
+                    parent_model: self.antigravity.parent_model.clone(),
+                    planner_model: self
+                        .antigravity
+                        .planner_model
+                        .clone()
+                        .unwrap_or_else(|| self.antigravity.worker_model.clone()),
+                    worker_model: self.antigravity.worker_model.clone(),
+                    review_model: resolve_review_model(
+                        &self.antigravity.review_model,
+                        &self.antigravity.worker_model,
+                    ),
+                    parent_effort: None,
+                    planner_effort: None,
+                    worker_effort,
+                    review_effort: None,
+                    permission_mode: self.antigravity.mode.clone(),
+                }
+            }
+            AgentBackend::Codex => {
+                let worker_effort = normalize_effort(&self.codex.worker_effort);
+                AgentSettings {
+                    backend: AgentBackend::Codex,
+                    parent_model: self.codex.parent_model.clone(),
+                    planner_model: self
+                        .codex
+                        .planner_model
+                        .clone()
+                        .unwrap_or_else(|| self.codex.worker_model.clone()),
+                    worker_model: self.codex.worker_model.clone(),
+                    review_model: resolve_review_model(
+                        &self.codex.review_model,
+                        &self.codex.worker_model,
+                    ),
+                    parent_effort: None,
+                    planner_effort: None,
+                    worker_effort,
+                    review_effort: None,
+                    permission_mode: self.codex.sandbox.clone(),
+                }
+            }
+            AgentBackend::GrokBuild => {
+                let worker_effort = normalize_effort(&self.grok.worker_effort);
+                AgentSettings {
+                    backend: AgentBackend::GrokBuild,
+                    parent_model: self.grok.parent_model.clone(),
+                    planner_model: self
+                        .grok
+                        .planner_model
+                        .clone()
+                        .unwrap_or_else(|| self.grok.worker_model.clone()),
+                    worker_model: self.grok.worker_model.clone(),
+                    review_model: resolve_review_model(
+                        &self.grok.review_model,
+                        &self.grok.worker_model,
+                    ),
+                    parent_effort: None,
+                    planner_effort: None,
+                    worker_effort,
+                    review_effort: None,
+                    permission_mode: self.grok.permission_mode.clone(),
+                }
+            }
             AgentBackend::ClaudeCode | AgentBackend::Simulated => {
                 let worker_effort = normalize_effort(&self.claude.worker_effort);
                 let planner_effort =
                     normalize_effort(&self.claude.planner_effort).or_else(|| worker_effort.clone());
+                let review_effort =
+                    normalize_effort(&self.claude.review_effort).or_else(|| worker_effort.clone());
                 AgentSettings {
                     backend: AgentBackend::ClaudeCode,
                     parent_model: self.claude.parent_model.clone(),
@@ -914,9 +978,14 @@ impl KuraConfig {
                         .clone()
                         .unwrap_or_else(|| self.claude.worker_model.clone()),
                     worker_model: self.claude.worker_model.clone(),
+                    review_model: resolve_review_model(
+                        &self.claude.review_model,
+                        &self.claude.worker_model,
+                    ),
                     parent_effort: normalize_effort(&self.claude.parent_effort),
                     planner_effort,
                     worker_effort,
+                    review_effort,
                     permission_mode: self.claude.permission_mode.clone(),
                 }
             }
@@ -1363,10 +1432,12 @@ parent_model = "sonnet"
 # Optional stronger model for task decomposition into Sub Issues (defaults to worker_model)
 # planner_model = "opus"
 worker_model = "opus"
+# review_model = "opus"       # optional model override for Review Agent (defaults to worker_model)
 permission_mode = "acceptEdits"
 parent_effort = "low"
 # planner_effort = "high"
 # worker_effort = "high"
+# review_effort = "medium"
 # worker_max_budget_usd = 5.0
 parent_max_decisions = 20
 
@@ -1409,6 +1480,10 @@ pr_creation = "manual"
 # Local approve strategy: "merge" | "squash" | "ff_only"
 local_merge_strategy = "merge"
 cleanup_worktree_on_approve = true
+# Automatically run a Review Agent when a task moves to In Review
+auto_review = true
+# Max automatic worker fix rounds on Review Agent feedback (0 = report only)
+max_auto_fix_rounds = 2
 # Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
 # viewer_command = "rui --local"       # or "lazygit", "git diff {{base}}...HEAD | delta"
 # pr_viewer_command = "rui {{pr_url}}"
@@ -1553,6 +1628,14 @@ fn default_branch() -> String {
 
 fn default_cleanup_worktree() -> bool {
     true
+}
+
+fn default_auto_review() -> bool {
+    true
+}
+
+fn default_max_auto_fix_rounds() -> u32 {
+    2
 }
 
 fn default_show_backlog() -> bool {
@@ -1816,9 +1899,11 @@ permission_mode = "bypassPermissions"
                 parent_model: "grok-4.7-build-fast".into(),
                 planner_model: "grok-4.6".into(),
                 worker_model: "grok-4.6".into(),
+                review_model: "grok-4.6".into(),
                 parent_effort: None,
                 planner_effort: None,
                 worker_effort: None,
+                review_effort: None,
                 permission_mode: "bypassPermissions".into(),
             }
         );
@@ -2060,6 +2145,35 @@ assignee = [" me ", "", "alice@example.com", "  "]
             list.linear.assignee_filter_display().as_deref(),
             Some("me, alice@example.com")
         );
+    }
+
+    #[test]
+    fn review_agent_config_defaults_and_overrides() {
+        let default_cfg: KuraConfig = toml::from_str("").unwrap();
+        assert!(default_cfg.review.auto_review);
+        assert_eq!(default_cfg.review.max_auto_fix_rounds, 2);
+        let default_settings = default_cfg.agent_settings();
+        assert_eq!(default_settings.review_model, "opus");
+        assert_eq!(default_settings.review_effort, None);
+
+        let custom: KuraConfig = toml::from_str(
+            r#"
+[claude]
+worker_model = "opus"
+review_model = "sonnet"
+review_effort = "high"
+
+[review]
+auto_review = false
+max_auto_fix_rounds = 4
+"#,
+        )
+        .unwrap();
+        assert!(!custom.review.auto_review);
+        assert_eq!(custom.review.max_auto_fix_rounds, 4);
+        let custom_settings = custom.agent_settings();
+        assert_eq!(custom_settings.review_model, "sonnet");
+        assert_eq!(custom_settings.review_effort.as_deref(), Some("high"));
     }
 
     #[test]

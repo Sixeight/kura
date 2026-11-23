@@ -72,6 +72,7 @@ impl Text {
         match role {
             SessionRole::ParentOrchestrator => self.pick("Parent", "親"),
             SessionRole::SubWorker => self.pick("Worker", "ワーカー"),
+            SessionRole::Reviewer => self.pick("Reviewer", "レビュアー"),
         }
     }
 
@@ -1330,7 +1331,7 @@ impl Text {
                     "Click / Wheel",
                     "Select row, view, or tab / Move or scroll Diff",
                 ),
-                ("v", "Open external review viewer"),
+                ("v / V", "Open review viewer / Run AI review agent"),
                 ("O", "Open issue in Linear (browser)"),
                 ("P", "Create GitHub PR for Sub Issue (manual)"),
                 ("C", "Request changes (resume worker with feedback)"),
@@ -1369,7 +1370,7 @@ impl Text {
                     "Click / Wheel",
                     "行・画面・タブを選択 / 移動・差分スクロール",
                 ),
-                ("v", "外部レビュービューアを開く"),
+                ("v / V", "レビュービューアを開く / AI レビュー実行"),
                 ("O", "イシューを Linear で開く (ブラウザ)"),
                 ("P", "サブイシューの GitHub PR を作成 (手動)"),
                 ("C", "修正依頼 (フィードバック付きでワーカー再開)"),

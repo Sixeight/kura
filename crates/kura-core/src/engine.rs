@@ -1,8 +1,8 @@
 use crate::antigravity_runner::AntigravityRunner;
 use crate::claude_runner::{
     ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
-    PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput, SubIssueDraft,
-    extract_attention_payload,
+    PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
+    REVIEW_DECISION_SCHEMA, ReviewDecisionOutput, SubIssueDraft, extract_attention_payload,
 };
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
@@ -643,6 +643,7 @@ impl KuraEngine {
             Command::RequestChanges { issue_id, feedback } => {
                 self.request_changes(&issue_id, feedback)?
             }
+            Command::RunReview { issue_id } => self.run_review(&issue_id)?,
             Command::ResolveConflicts { issue_id } => self.resolve_conflicts(&issue_id)?,
             Command::ApproveIssue { issue_id } => self.approve_issue(&issue_id)?,
             Command::MoveIssueToTodo { issue_id } => self.move_issue_to_todo(&issue_id)?,
@@ -1673,6 +1674,7 @@ impl KuraEngine {
                 branch_name: Some(format!("kura/{}", first_key.to_lowercase())),
                 pr_url: None,
                 review_summary: None,
+                agent_review: None,
                 linear_fields: None,
             });
             self.state.issues.push(Issue {
@@ -1689,6 +1691,7 @@ impl KuraEngine {
                 branch_name: None,
                 pr_url: None,
                 review_summary: None,
+                agent_review: None,
                 linear_fields: None,
             });
             let worker_sid = SessionId(self.next_id("worker"));
@@ -4698,7 +4701,45 @@ impl KuraEngine {
         );
     }
 
+    fn stop_running_reviews(&mut self, issue_id: &IssueId) {
+        let running_ids: Vec<SessionId> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| {
+                &s.issue_id == issue_id
+                    && s.role == SessionRole::Reviewer
+                    && s.status == SessionStatus::Running
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        if running_ids.is_empty() {
+            return;
+        }
+        if let EngineMode::Live { runners, .. } = &self.mode {
+            for sid in &running_ids {
+                runners.stop(sid);
+            }
+        }
+        let now = Utc::now();
+        for sess in &mut self.state.sessions {
+            if running_ids.contains(&sess.id) {
+                sess.status = SessionStatus::Paused;
+                sess.updated_at = now;
+            }
+        }
+    }
+
     fn request_changes(&mut self, issue_id: &IssueId, feedback: String) -> Result<()> {
+        self.request_changes_internal(issue_id, feedback, true)
+    }
+
+    fn request_changes_internal(
+        &mut self,
+        issue_id: &IssueId,
+        feedback: String,
+        reset_review_state: bool,
+    ) -> Result<()> {
         let feedback = feedback.trim().to_string();
         if feedback.is_empty() {
             bail!("Review feedback cannot be empty");
@@ -4711,6 +4752,13 @@ impl KuraEngine {
         }
         if self.has_active_worker(issue_id) {
             bail!("Worker for {} is already active", issue.key);
+        }
+
+        self.stop_running_reviews(issue_id);
+        if reset_review_state
+            && let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+        {
+            i.agent_review = None;
         }
 
         let now = Utc::now();
@@ -4812,6 +4860,518 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn run_review(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!("AI review applies to individual Sub Issues");
+        }
+        if issue.status != IssueStatus::InReview {
+            bail!("{} must be In Review to run Review Agent", issue.key);
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Worker for {} is still active", issue.key);
+        }
+        if self.state.has_running_review(issue_id) {
+            bail!("Review agent is already running for {}", issue.key);
+        }
+
+        // Manual review starts a fresh round counter so auto-fix rounds apply cleanly.
+        if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            i.agent_review = None;
+        }
+
+        if self.is_demo() {
+            let now = Utc::now();
+            let session_id = SessionId(self.next_id("review"));
+            self.state.sessions.push(AgentSession {
+                id: session_id,
+                issue_id: issue.id.clone(),
+                repo_id: issue.repo_id.clone(),
+                role: SessionRole::Reviewer,
+                status: SessionStatus::Running,
+                backend: AgentBackend::Simulated,
+                model: "opus".into(),
+                effort: Some("medium".into()),
+                external_session_id: None,
+                worktree_path: self
+                    .state
+                    .latest_worker_session_for_issue(&issue.id)
+                    .and_then(|s| s.worktree_path.clone()),
+                progress_pct: 20,
+                tokens_used: 0,
+                token_usage: TokenUsage::default(),
+                started_at: now,
+                updated_at: now,
+                logs: vec![LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Info,
+                    message: format!("Review agent started for {} (round 1)", issue.key),
+                }],
+                final_report: None,
+            });
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Review agent started for {} (round 1)...", issue.key),
+            );
+            return Ok(());
+        }
+
+        self.launch_live_review_session(issue_id)
+    }
+
+    fn launch_live_review_session(&mut self, issue_id: &IssueId) -> Result<()> {
+        if self.state.has_running_review(issue_id) {
+            return Ok(());
+        }
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned() else {
+            bail!("Repository not found for {}", issue.key);
+        };
+        let Some(wt_path) = self
+            .resolve_issue_worktree_path(&issue)
+            .filter(|p| p.exists())
+        else {
+            bail!("No local worktree found for {}", issue.key);
+        };
+
+        let configured_mode = self.configured_review_mode(&issue.repo_id);
+        let diff = collect_issue_diff(
+            &issue,
+            &wt_path,
+            Path::new(&repo.local_path),
+            &repo.default_branch,
+            configured_mode,
+            DEFAULT_MAX_DIFF_BYTES,
+        )?;
+        if diff.commits.is_empty() && !diff.has_uncommitted_changes && diff.unified_diff.is_empty()
+        {
+            bail!(
+                "No changes ahead of '{}' to review for {}",
+                diff.base_branch,
+                issue.key
+            );
+        }
+
+        let next_round = issue.agent_review.as_ref().map_or(1, |r| r.round + 1);
+        let parent_id = issue
+            .parent_id()
+            .cloned()
+            .unwrap_or_else(|| issue.id.clone());
+        let prompt = self.build_review_prompt(&issue, &parent_id, &diff, next_round);
+
+        let settings = match &self.mode {
+            EngineMode::Live { config, .. } => config.agent_settings(),
+            EngineMode::Demo => return Ok(()),
+        };
+        let backend = settings.backend;
+        let model = settings.review_model;
+        let review_effort = settings.review_effort;
+        let permission_mode = settings.permission_mode;
+
+        let session_id = SessionId(self.next_id("review"));
+        let now = Utc::now();
+
+        let spec = AgentLaunchSpec {
+            session_id: session_id.clone(),
+            issue_id: issue.id.clone(),
+            repo_id: issue.repo_id.clone(),
+            role: SessionRole::Reviewer,
+            working_dir: wt_path.to_string_lossy().to_string(),
+            repo_dir: repo.local_path.clone(),
+            prompt,
+            append_system_prompt: Some(
+                "You are kura's automated Code Review Agent. \
+                 Review the implementation strictly in read-only mode (do not modify files). \
+                 Check for bugs, logic errors, edge cases, regressions, security issues, missing tests, \
+                 and adherence to the issue requirements and repository conventions. \
+                 Use Read/Grep/Glob to inspect surrounding code when needed. \
+                 Choose `approve` if the changes are sound and ready for human review (minor non-blocking \
+                 suggestions can still be included in `findings`). \
+                 Choose `request_changes` only for concrete, actionable issues that should be fixed by the worker, \
+                 and provide clear, specific instructions in `feedback_for_worker`. \
+                 Return valid JSON matching the required schema."
+                    .into(),
+            ),
+            model: model.clone(),
+            permission_mode,
+            one_shot: true,
+            json_schema: Some(REVIEW_DECISION_SCHEMA.to_string()),
+            resume_session_id: None,
+            mcp_config_json: None,
+            builtin_tools: Some("Read,Grep,Glob".into()),
+            allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
+            add_dirs: vec![],
+            permission_prompts: Some("none".into()),
+            effort: review_effort.clone(),
+            max_budget_usd: None,
+        };
+
+        if let EngineMode::Live {
+            config, runners, ..
+        } = &mut self.mode
+        {
+            runners.launch(backend, config, &spec)?;
+        }
+
+        self.state.sessions.push(AgentSession {
+            id: session_id,
+            issue_id: issue.id.clone(),
+            repo_id: issue.repo_id.clone(),
+            role: SessionRole::Reviewer,
+            status: SessionStatus::Running,
+            backend,
+            model,
+            effort: review_effort,
+            external_session_id: None,
+            worktree_path: Some(wt_path.to_string_lossy().to_string()),
+            progress_pct: 15,
+            tokens_used: 0,
+            token_usage: TokenUsage::default(),
+            started_at: now,
+            updated_at: now,
+            logs: vec![LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: format!("Review agent started for {} (round {next_round})", issue.key),
+            }],
+            final_report: None,
+        });
+
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("Review agent started for {} (round {next_round})...", issue.key),
+        );
+        Ok(())
+    }
+
+    fn build_review_prompt(
+        &self,
+        issue: &Issue,
+        parent_id: &IssueId,
+        diff: &IssueDiff,
+        round: u32,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Review the implementation for issue {} ({}) — Review Round {round}.\n",
+            issue.key, issue.title
+        ));
+        if !issue.description.trim().is_empty() {
+            out.push_str(&format!(
+                "\nIssue Description:\n{}\n",
+                issue.description.trim()
+            ));
+        }
+
+        if let Some(ctx) = self.state.parent_context(parent_id) {
+            let max_decisions = match &self.mode {
+                EngineMode::Live { config, .. } => config.claude.parent_max_decisions,
+                EngineMode::Demo => 20,
+            };
+            if !ctx.summary.trim().is_empty() || !ctx.decisions.is_empty() {
+                out.push_str("\nParent Orchestrator Context:\n");
+                if !ctx.summary.trim().is_empty() {
+                    out.push_str(&format!("Summary: {}\n", ctx.summary.trim()));
+                }
+                let recent = slice_recent_decisions(&ctx.decisions, max_decisions);
+                if !recent.is_empty() {
+                    out.push_str("Recorded Decisions:\n");
+                    for d in recent {
+                        out.push_str(&format!("- {d}\n"));
+                    }
+                }
+            }
+        }
+
+        if let Some(report) = self
+            .state
+            .latest_worker_session_for_issue(&issue.id)
+            .and_then(|s| s.final_report.as_deref())
+        {
+            out.push_str(&format!("\nWorker Final Report:\n{report}\n"));
+        }
+
+        if let Some(prev) = &issue.agent_review {
+            out.push_str(&format!(
+                "\nPrevious Review (Round {}, verdict: {}):\nSummary: {}\n",
+                prev.round,
+                prev.verdict.label(),
+                prev.summary
+            ));
+            for f in &prev.findings {
+                let loc = f
+                    .file
+                    .as_deref()
+                    .map(|p| format!(" ({p})"))
+                    .unwrap_or_default();
+                out.push_str(&format!("- [{}]{loc}: {}\n", f.severity, f.message));
+            }
+            out.push_str("Verify whether the previous findings have been properly addressed.\n");
+        }
+
+        if !diff.commits.is_empty() {
+            out.push_str(&format!(
+                "\nCommits ahead of `{}` ({}):\n",
+                diff.base_branch,
+                diff.commits.len()
+            ));
+            for c in &diff.commits {
+                out.push_str(&format!("- {c}\n"));
+            }
+        }
+
+        if !diff.files.is_empty() {
+            out.push_str("\nChanged Files:\n");
+            for f in &diff.files {
+                out.push_str(&format!(
+                    "- [{}] {} (+{} -{})\n",
+                    f.status, f.path, f.insertions, f.deletions
+                ));
+            }
+        }
+
+        if !diff.conflict_files.is_empty() {
+            out.push_str(&format!(
+                "\nWARNING: Merge conflicts detected with `{}` in: {}\n",
+                diff.base_branch,
+                diff.conflict_files.join(", ")
+            ));
+        }
+
+        if !diff.unified_diff.is_empty() {
+            out.push_str(&format!(
+                "\nGit Diff (`{}...HEAD`{}):\n```diff\n{}\n```\n",
+                diff.base_branch,
+                if diff.truncated { ", truncated" } else { "" },
+                diff.unified_diff
+            ));
+        }
+
+        out.push_str(
+            "\nInstructions:\n\
+             - Inspect the diff and read any surrounding files you need to verify correctness.\n\
+             - Set `verdict` to `\"approve\"` if there are no blocking defects, or `\"request_changes\"` if concrete fixes are needed.\n\
+             - Keep `summary` concise (1-3 sentences).\n\
+             - List specific `findings` with `severity` (`\"critical\"`, `\"warning\"`, or `\"suggestion\"`), `file` (or `null`), and `message`.\n\
+             - When `verdict` is `\"request_changes\"`, populate `feedback_for_worker` with clear, actionable fix instructions. Otherwise set it to `null`.",
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_live_review_finished(
+        &mut self,
+        session_id: &SessionId,
+        issue_id: &IssueId,
+        repo_id: &RepoId,
+        success: bool,
+        final_text: &str,
+        structured_output: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        let now = Utc::now();
+        let issue_key = self
+            .state
+            .issue_by_id(issue_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| "UNKNOWN".into());
+
+        // If the review session was cancelled (e.g. human approved/requested changes), ignore its exit.
+        if self
+            .state
+            .sessions
+            .iter()
+            .any(|s| &s.id == session_id && s.status == SessionStatus::Paused)
+        {
+            return;
+        }
+
+        if !success {
+            let err_msg = error.unwrap_or_else(|| "Review agent exited with error".into());
+            if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.status = SessionStatus::Failed;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Warn,
+                    message: err_msg.clone(),
+                });
+            }
+            self.push_event(
+                Some(repo_id.clone()),
+                Some(issue_key.clone()),
+                format!("Review agent failed for {issue_key}: {err_msg}"),
+            );
+            return;
+        }
+
+        let parsed: Option<ReviewDecisionOutput> = structured_output
+            .and_then(|v| serde_json::from_value(v).ok())
+            .or_else(|| serde_json::from_str(final_text.trim()).ok())
+            .or_else(|| {
+                let start = final_text.find('{')?;
+                let end = final_text.rfind('}')?;
+                serde_json::from_str(&final_text[start..=end]).ok()
+            });
+
+        let Some(output) = parsed else {
+            let msg = "Review agent returned invalid JSON output".to_string();
+            if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.status = SessionStatus::Failed;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Warn,
+                    message: msg.clone(),
+                });
+            }
+            self.push_event(
+                Some(repo_id.clone()),
+                Some(issue_key.clone()),
+                format!("{msg} for {issue_key}"),
+            );
+            return;
+        };
+
+        let round = self
+            .state
+            .issue_by_id(issue_id)
+            .and_then(|i| i.agent_review.as_ref())
+            .map_or(1, |r| r.round + 1);
+        let verdict = if output.verdict.eq_ignore_ascii_case("request_changes") {
+            ReviewVerdict::ChangesRequested
+        } else {
+            ReviewVerdict::Approved
+        };
+        let report = format_review_report(&output, verdict, round);
+
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.status = SessionStatus::Completed;
+            sess.progress_pct = 100;
+            sess.updated_at = now;
+            sess.final_report = Some(report);
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: if verdict == ReviewVerdict::Approved {
+                    LogLevel::Success
+                } else {
+                    LogLevel::Warn
+                },
+                message: format!(
+                    "Review round {round} finished: {} ({} finding(s))",
+                    verdict.label(),
+                    output.findings.len()
+                ),
+            });
+        }
+
+        // Only act on the verdict if the issue is still InReview (human hasn't already acted).
+        let still_in_review = self
+            .state
+            .issue_by_id(issue_id)
+            .is_some_and(|i| i.status == IssueStatus::InReview);
+        if !still_in_review {
+            return;
+        }
+
+        let max_auto_fix_rounds = match &self.mode {
+            EngineMode::Live { config, .. } => config.review.max_auto_fix_rounds,
+            EngineMode::Demo => 2,
+        };
+
+        match verdict {
+            ReviewVerdict::Approved => {
+                if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                    issue.agent_review = Some(AgentReview {
+                        verdict: ReviewVerdict::Approved,
+                        summary: output.summary.clone(),
+                        findings: output.findings.clone(),
+                        round,
+                        reviewed_at: now,
+                        auto_fix_dispatched: false,
+                        auto_fix_limit_reached: false,
+                    });
+                }
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(issue_key.clone()),
+                    format!(
+                        "Review agent approved {issue_key} (round {round}) — ready for human approval"
+                    ),
+                );
+            }
+            ReviewVerdict::ChangesRequested => {
+                let can_auto_fix =
+                    round <= max_auto_fix_rounds && !self.has_active_worker(issue_id);
+                if can_auto_fix {
+                    let feedback = format_review_feedback(&output, round);
+                    if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                        issue.agent_review = Some(AgentReview {
+                            verdict: ReviewVerdict::ChangesRequested,
+                            summary: output.summary.clone(),
+                            findings: output.findings.clone(),
+                            round,
+                            reviewed_at: now,
+                            auto_fix_dispatched: true,
+                            auto_fix_limit_reached: false,
+                        });
+                    }
+                    match self.request_changes_internal(issue_id, feedback, false) {
+                        Ok(()) => {
+                            self.push_event(
+                                Some(repo_id.clone()),
+                                Some(issue_key.clone()),
+                                format!(
+                                    "Review agent requested changes on {issue_key} (round {round}/{max_auto_fix_rounds}) -> worker resumed"
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            if let Some(issue) =
+                                self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                                && let Some(review) = &mut issue.agent_review
+                            {
+                                review.auto_fix_dispatched = false;
+                            }
+                            self.push_event(
+                                Some(repo_id.clone()),
+                                Some(issue_key.clone()),
+                                format!(
+                                    "Review agent requested changes on {issue_key} (round {round}), but failed to resume worker: {e:#}"
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                        issue.agent_review = Some(AgentReview {
+                            verdict: ReviewVerdict::ChangesRequested,
+                            summary: output.summary.clone(),
+                            findings: output.findings.clone(),
+                            round,
+                            reviewed_at: now,
+                            auto_fix_dispatched: false,
+                            auto_fix_limit_reached: max_auto_fix_rounds > 0,
+                        });
+                    }
+                    self.push_event(
+                        Some(repo_id.clone()),
+                        Some(issue_key.clone()),
+                        format!(
+                            "Review agent requested changes on {issue_key} (round {round}, auto-fix limit {max_auto_fix_rounds} reached) — awaiting human review"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     fn resolve_conflicts(&mut self, issue_id: &IssueId) -> Result<()> {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
@@ -4825,6 +5385,7 @@ impl KuraEngine {
         if self.has_active_worker(issue_id) {
             bail!("Worker for {} is already active", issue.key);
         }
+        self.stop_running_reviews(issue_id);
 
         let now = Utc::now();
         let parent_id = issue.parent_id().cloned();
@@ -4998,6 +5559,7 @@ impl KuraEngine {
         if self.has_active_worker(issue_id) {
             bail!("Worker for {} is still active", issue.key);
         }
+        self.stop_running_reviews(issue_id);
 
         if self.is_demo() {
             if let Some(summary) = &issue.review_summary
@@ -5232,6 +5794,7 @@ impl KuraEngine {
         if self.has_active_worker(issue_id) {
             bail!("Pause or stop the active worker for {} first", issue.key);
         }
+        self.stop_running_reviews(issue_id);
 
         if !self.is_demo()
             && let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned()
@@ -5249,6 +5812,7 @@ impl KuraEngine {
             i.branch_name = None;
             i.pr_url = None;
             i.review_summary = None;
+            i.agent_review = None;
         }
         self.resolve_pending_attentions_for_issue(
             issue_id,
@@ -5679,6 +6243,17 @@ impl KuraEngine {
                             &repo_id,
                             success,
                             &final_text,
+                            error,
+                        );
+                    }
+                    SessionRole::Reviewer => {
+                        self.handle_live_review_finished(
+                            &session_id,
+                            &issue_id,
+                            &repo_id,
+                            success,
+                            &final_text,
+                            structured_output,
                             error,
                         );
                     }
@@ -6270,6 +6845,24 @@ impl KuraEngine {
                 }
             }
 
+            // Automatically launch Review Agent when configured and there are changes to review.
+            let auto_review = match &self.mode {
+                EngineMode::Live { config, .. } => config.review.auto_review,
+                EngineMode::Demo => false,
+            };
+            if auto_review
+                && summary
+                    .as_ref()
+                    .is_some_and(|s| s.commits_ahead > 0 || s.has_uncommitted_changes)
+                && let Err(e) = self.launch_live_review_session(issue_id)
+            {
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(issue_key.clone()),
+                    format!("Failed to start review agent for {issue_key}: {e:#}"),
+                );
+            }
+
             self.push_event(
                 Some(repo_id.clone()),
                 Some(issue_key.clone()),
@@ -6513,6 +7106,63 @@ impl KuraEngine {
                     format!("{key} completed -> evaluate next sub-issue dispatch"),
                 );
             }
+        }
+
+        // Advance simulated Review Agent sessions in demo mode.
+        let mut completed_reviews: Vec<(IssueId, RepoId, String)> = Vec::new();
+        for sess in &mut self.state.sessions {
+            if sess.role != SessionRole::Reviewer || sess.status != SessionStatus::Running {
+                continue;
+            }
+            sess.progress_pct = (sess.progress_pct + 25).min(100);
+            sess.tokens_used += 900;
+            sess.token_usage.add_assign(&TokenUsage {
+                input_tokens: 100,
+                output_tokens: 200,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 600,
+                cost_usd: 0.0,
+            });
+            sess.updated_at = now;
+            if sess.progress_pct >= 100 {
+                sess.status = SessionStatus::Completed;
+                sess.final_report = Some(
+                    "### AI Review (Round 1) — Approved\n\nImplementation matches issue requirements and tests look clean."
+                        .into(),
+                );
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Success,
+                    message: "Review round 1 finished: Approved (0 finding(s))".into(),
+                });
+                if let Some(issue) = self.state.issues.iter().find(|i| i.id == sess.issue_id) {
+                    completed_reviews.push((
+                        issue.id.clone(),
+                        issue.repo_id.clone(),
+                        issue.key.clone(),
+                    ));
+                }
+            }
+        }
+        for (issue_id, repo_id, key) in completed_reviews {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
+                let round = issue.agent_review.as_ref().map_or(1, |r| r.round + 1);
+                issue.agent_review = Some(AgentReview {
+                    verdict: ReviewVerdict::Approved,
+                    summary: "Implementation matches issue requirements and tests look clean."
+                        .into(),
+                    findings: vec![],
+                    round,
+                    reviewed_at: now,
+                    auto_fix_dispatched: false,
+                    auto_fix_limit_reached: false,
+                });
+            }
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!("Review agent approved {key} (round 1) — ready for human approval"),
+            );
         }
     }
 
@@ -6830,6 +7480,52 @@ fn build_conflict_resolution_prompt(
     )
 }
 
+fn format_review_report(output: &ReviewDecisionOutput, verdict: ReviewVerdict, round: u32) -> String {
+    let mut out = format!(
+        "### AI Review (Round {round}) — {}\n\n{}\n",
+        verdict.label(),
+        output.summary.trim()
+    );
+    if !output.findings.is_empty() {
+        out.push_str("\n#### Findings\n");
+        for f in &output.findings {
+            let loc = f
+                .file
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| format!(" `{p}`"))
+                .unwrap_or_default();
+            out.push_str(&format!("- **[{}]**{loc}: {}\n", f.severity, f.message));
+        }
+    }
+    out
+}
+
+fn format_review_feedback(output: &ReviewDecisionOutput, round: u32) -> String {
+    if let Some(fb) = output
+        .feedback_for_worker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("Automated code review (round {round}) requested changes:\n\n{fb}");
+    }
+    let mut out = format!(
+        "Automated code review (round {round}) requested changes:\n\n{}\n",
+        output.summary.trim()
+    );
+    for f in &output.findings {
+        let loc = f
+            .file
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        out.push_str(&format!("- [{}]{loc}: {}\n", f.severity, f.message));
+    }
+    out
+}
+
 fn truncate_preview(s: &str, max_chars: usize) -> String {
     let one_line = s.replace('\n', " ");
     let mut chars = one_line.chars();
@@ -7017,6 +7713,7 @@ mod tests {
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    agent_review: None,
                     linear_fields: None,
                 }],
                 ..Default::default()
@@ -7117,6 +7814,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    agent_review: None,
                     linear_fields: None,
                 }],
                 ..Default::default()
@@ -7257,6 +7955,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                     Issue {
@@ -7273,6 +7972,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                 ],
@@ -7504,6 +8204,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    agent_review: None,
                     linear_fields: None,
                 }],
                 ..Default::default()
@@ -7725,6 +8426,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                     Issue {
@@ -7741,6 +8443,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                     Issue {
@@ -7757,6 +8460,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                 ],
@@ -8041,6 +8745,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                     Issue {
@@ -8057,6 +8762,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                 ],
@@ -8257,6 +8963,20 @@ linear_team = "ENG"
                             error: None,
                         });
                     }
+                    SessionRole::Reviewer => {
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: String::new(),
+                            structured_output: Some(serde_json::json!({
+                                "verdict": "approve",
+                                "summary": "LGTM",
+                                "findings": [],
+                                "feedback_for_worker": null
+                            })),
+                            error: None,
+                        });
+                    }
                 }
                 Ok(crate::runner::RunnerHandle {
                     session_id: spec.session_id.clone(),
@@ -8361,6 +9081,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                     Issue {
@@ -8377,6 +9098,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                 ],
@@ -8600,6 +9322,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                     Issue {
@@ -8616,6 +9339,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                 ],
@@ -8770,6 +9494,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     }],
                     ..Default::default()
@@ -9001,6 +9726,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                     Issue {
@@ -9017,6 +9743,7 @@ linear_team = "ENG"
                         branch_name: Some(branch.clone()),
                         pr_url: None,
                         review_summary: None,
+                    agent_review: None,
                         linear_fields: None,
                     },
                 ],
@@ -9198,6 +9925,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+                    agent_review: None,
             linear_fields: None,
         });
         engine.state.sessions.push(AgentSession {
@@ -9428,6 +10156,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+                    agent_review: None,
             linear_fields: None,
         }
     }
@@ -9694,6 +10423,7 @@ linear_team = "ENG"
                 branch_name: None,
                 pr_url: None,
                 review_summary: None,
+                    agent_review: None,
                 linear_fields: None,
             }],
             ..Default::default()
@@ -9849,6 +10579,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    agent_review: None,
                     linear_fields: None,
                 },
                 Issue {
@@ -9865,6 +10596,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    agent_review: None,
                     linear_fields: None,
                 },
                 Issue {
@@ -9879,6 +10611,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    agent_review: None,
                     linear_fields: None,
                 },
                 Issue {
@@ -9895,6 +10628,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    agent_review: None,
                     linear_fields: None,
                 },
             ],
@@ -10120,6 +10854,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+                    agent_review: None,
             linear_fields: None,
         };
 
@@ -10343,6 +11078,7 @@ linear_team = "ENG"
                 branch_name: None,
                 pr_url: None,
                 review_summary: None,
+                    agent_review: None,
                 linear_fields: None,
             }
         }
@@ -10791,6 +11527,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+                    agent_review: None,
             linear_fields: None,
         };
         let sub = || IssueKind::Sub {
@@ -11309,6 +12046,763 @@ linear_team = "SIX"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_review_triggers_on_in_review_and_auto_fixes_until_approved() {
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("kura-review-agent-flow-{ts}"));
+        let repo_dir = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = ProcessCommand::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo_dir, &["init", "-b", "main"]);
+        git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        git(&repo_dir, &["config", "user.name", "Test"]);
+        fs::write(repo_dir.join("lib.rs"), "pub fn val() -> i32 { 0 }\n").unwrap();
+        git(&repo_dir, &["add", "."]);
+        git(&repo_dir, &["commit", "-m", "initial"]);
+
+        let launched_specs: Arc<Mutex<Vec<AgentLaunchSpec>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct ReviewFlowRunner {
+            specs: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            events: Mutex<Vec<RunnerEvent>>,
+            worker_runs: Mutex<u32>,
+            review_runs: Mutex<u32>,
+        }
+        impl AgentRunner for ReviewFlowRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.specs.lock().unwrap().push(spec.clone());
+                let mut evs = self.events.lock().unwrap();
+                match spec.role {
+                    SessionRole::ParentOrchestrator => {
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: String::new(),
+                            structured_output: Some(serde_json::json!({
+                                "summary": "Dispatching sub-issue",
+                                "plan": ["Implement ENG-2"],
+                                "decisions_to_record": [],
+                                "dispatch_sub_keys": ["ENG-2"],
+                                "all_done": false,
+                                "reply": null,
+                                "attention_request": null
+                            })),
+                            error: None,
+                        });
+                    }
+                    SessionRole::SubWorker => {
+                        let mut runs = self.worker_runs.lock().unwrap();
+                        *runs += 1;
+                        let wt = Path::new(&spec.working_dir);
+                        if *runs == 1 {
+                            fs::write(wt.join("lib.rs"), "pub fn val() -> i32 { 41 }\n").unwrap();
+                        } else {
+                            fs::write(wt.join("lib.rs"), "pub fn val() -> i32 { 42 }\n").unwrap();
+                        }
+                        evs.push(RunnerEvent::SessionBound {
+                            session_id: spec.session_id.clone(),
+                            external_session_id: "ext-worker-rv".into(),
+                        });
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: format!("Worker round {} done", *runs),
+                            structured_output: None,
+                            error: None,
+                        });
+                    }
+                    SessionRole::Reviewer => {
+                        let mut r = self.review_runs.lock().unwrap();
+                        *r += 1;
+                        let output = if *r == 1 {
+                            serde_json::json!({
+                                "verdict": "request_changes",
+                                "summary": "val() returns 41 instead of 42.",
+                                "findings": [{
+                                    "severity": "critical",
+                                    "file": "lib.rs",
+                                    "message": "Return 42 instead of 41"
+                                }],
+                                "feedback_for_worker": "Change val() in lib.rs to return 42."
+                            })
+                        } else {
+                            serde_json::json!({
+                                "verdict": "approve",
+                                "summary": "val() now returns 42 as requested.",
+                                "findings": [],
+                                "feedback_for_worker": null
+                            })
+                        };
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: String::new(),
+                            structured_output: Some(output),
+                            error: None,
+                        });
+                    }
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let mut cfg = KuraConfig {
+            harness: AgentBackend::ClaudeCode,
+            max_concurrent_workers: None,
+            agent_language: None,
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                assignee: vec![],
+                sync_interval_secs: 0,
+                workspaces: Default::default(),
+            },
+            claude: crate::config::ClaudeConfig {
+                review_model: Some("sonnet".into()),
+                review_effort: Some("medium".into()),
+                ..Default::default()
+            },
+            antigravity: Default::default(),
+            codex: Default::default(),
+            grok: Default::default(),
+            storage: crate::config::StorageConfig {
+                db_path: ":memory:".into(),
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
+                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
+            },
+            review: crate::config::ReviewConfig {
+                mode: ReviewMode::Local,
+                auto_review: true,
+                max_auto_fix_rounds: 2,
+                ..Default::default()
+            },
+            ui: Default::default(),
+            sandbox: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "r1".into(),
+                name: "repo".into(),
+                path: repo_dir.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_workspace: None,
+                linear_label: None,
+                review_mode: Some(ReviewMode::Local),
+            }],
+        };
+        cfg.claude.worker_model = "opus".into();
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let initial = StateSnapshot {
+            repos: cfg.repositories(),
+            issues: vec![
+                Issue {
+                    id: IssueId("p1".into()),
+                    key: "ENG-1".into(),
+                    title: "Parent".into(),
+                    description: String::new(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/test/ENG-1".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                    agent_review: None,
+                    linear_fields: None,
+                },
+                Issue {
+                    id: IssueId("s1".into()),
+                    key: "ENG-2".into(),
+                    title: "Return 42".into(),
+                    description: "Make val() return 42".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Sub {
+                        parent_id: IssueId("p1".into()),
+                    },
+                    status: IssueStatus::InProgress,
+                    linear_url: "https://linear.app/test/ENG-2".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                    agent_review: None,
+                    linear_fields: None,
+                },
+            ],
+            parent_contexts: vec![ParentContext {
+                issue_id: IssueId("p1".into()),
+                state: ParentState::Idle,
+                summary: String::new(),
+                plan: vec![],
+                decisions: vec![],
+                messages: vec![],
+                wake_count: 0,
+                total_tokens: 0,
+                last_woke_reason: None,
+                last_woke_at: None,
+                awake_ticks_remaining: 0,
+            }],
+            ..Default::default()
+        };
+        let mut store = store;
+        store.save(&initial).unwrap();
+
+        let runner = ReviewFlowRunner {
+            specs: Arc::clone(&launched_specs),
+            events: Mutex::new(Vec::new()),
+            worker_runs: Mutex::new(0),
+            review_runs: Mutex::new(0),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // Start parent -> dispatches worker -> worker finishes -> review round 1 requests changes
+        // -> worker resumes & finishes -> review round 2 approves -> stays InReview for human
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: IssueId("p1".into()),
+            })
+            .unwrap();
+        for _ in 0..8 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+
+        let sub = engine.state().issue_by_id(&IssueId("s1".into())).unwrap();
+        assert_eq!(sub.status, IssueStatus::InReview);
+        let review = sub.agent_review.as_ref().expect("agent_review recorded");
+        assert_eq!(review.verdict, ReviewVerdict::Approved);
+        assert_eq!(review.round, 2);
+        assert!(!review.auto_fix_dispatched);
+        assert!(!review.auto_fix_limit_reached);
+
+        let specs = launched_specs.lock().unwrap();
+        let review_specs: Vec<_> = specs
+            .iter()
+            .filter(|s| s.role == SessionRole::Reviewer)
+            .collect();
+        assert_eq!(review_specs.len(), 2);
+        assert!(review_specs[0].one_shot);
+        assert_eq!(review_specs[0].model, "sonnet");
+        assert_eq!(review_specs[0].effort.as_deref(), Some("medium"));
+        assert_eq!(
+            review_specs[0].builtin_tools.as_deref(),
+            Some("Read,Grep,Glob")
+        );
+        assert!(review_specs[0].json_schema.is_some());
+        // Round 2 prompt includes previous round 1 findings
+        assert!(review_specs[1].prompt.contains("Return 42 instead of 41"));
+
+        let worker_specs: Vec<_> = specs
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker)
+            .collect();
+        assert_eq!(worker_specs.len(), 2);
+        assert_eq!(
+            worker_specs[1].resume_session_id.as_deref(),
+            Some("ext-worker-rv")
+        );
+        assert!(
+            worker_specs[1]
+                .prompt
+                .contains("Change val() in lib.rs to return 42.")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_review_stops_at_max_auto_fix_rounds_and_waits_for_human() {
+        use std::process::Command as ProcessCommand;
+        use std::sync::Mutex;
+
+        let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("kura-review-limit-{ts}"));
+        let repo_dir = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = ProcessCommand::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&repo_dir, &["init", "-b", "main"]);
+        git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        git(&repo_dir, &["config", "user.name", "Test"]);
+        fs::write(repo_dir.join("lib.rs"), "pub fn x() -> i32 { 0 }\n").unwrap();
+        git(&repo_dir, &["add", "."]);
+        git(&repo_dir, &["commit", "-m", "initial"]);
+
+        struct AlwaysRejectRunner {
+            events: Mutex<Vec<RunnerEvent>>,
+            worker_runs: Mutex<u32>,
+            review_runs: Mutex<u32>,
+        }
+        impl AgentRunner for AlwaysRejectRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                let mut evs = self.events.lock().unwrap();
+                match spec.role {
+                    SessionRole::ParentOrchestrator => {
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: String::new(),
+                            structured_output: Some(serde_json::json!({
+                                "summary": "go",
+                                "plan": [],
+                                "decisions_to_record": [],
+                                "dispatch_sub_keys": ["ENG-2"],
+                                "all_done": false,
+                                "reply": null,
+                                "attention_request": null
+                            })),
+                            error: None,
+                        });
+                    }
+                    SessionRole::SubWorker => {
+                        let mut runs = self.worker_runs.lock().unwrap();
+                        *runs += 1;
+                        let wt = Path::new(&spec.working_dir);
+                        fs::write(wt.join("lib.rs"), format!("pub fn x() -> i32 {{ {} }}\n", *runs))
+                            .unwrap();
+                        evs.push(RunnerEvent::SessionBound {
+                            session_id: spec.session_id.clone(),
+                            external_session_id: "ext-w-lim".into(),
+                        });
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: "done".into(),
+                            structured_output: None,
+                            error: None,
+                        });
+                    }
+                    SessionRole::Reviewer => {
+                        let mut r = self.review_runs.lock().unwrap();
+                        *r += 1;
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: String::new(),
+                            structured_output: Some(serde_json::json!({
+                                "verdict": "request_changes",
+                                "summary": format!("Still broken (round {})", *r),
+                                "findings": [{
+                                    "severity": "warning",
+                                    "file": "lib.rs",
+                                    "message": "Fix x()"
+                                }],
+                                "feedback_for_worker": "Fix x()"
+                            })),
+                            error: None,
+                        });
+                    }
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let cfg = KuraConfig {
+            harness: AgentBackend::ClaudeCode,
+            max_concurrent_workers: None,
+            agent_language: None,
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                assignee: vec![],
+                sync_interval_secs: 0,
+                workspaces: Default::default(),
+            },
+            claude: Default::default(),
+            antigravity: Default::default(),
+            codex: Default::default(),
+            grok: Default::default(),
+            storage: crate::config::StorageConfig {
+                db_path: ":memory:".into(),
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
+                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
+            },
+            review: crate::config::ReviewConfig {
+                mode: ReviewMode::Local,
+                auto_review: true,
+                max_auto_fix_rounds: 1,
+                ..Default::default()
+            },
+            ui: Default::default(),
+            sandbox: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "r1".into(),
+                name: "repo".into(),
+                path: repo_dir.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_workspace: None,
+                linear_label: None,
+                review_mode: Some(ReviewMode::Local),
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: IssueId("p1".into()),
+                        key: "ENG-1".into(),
+                        title: "Parent".into(),
+                        description: String::new(),
+                        repo_id: RepoId("r1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        agent_review: None,
+                        linear_fields: None,
+                    },
+                    Issue {
+                        id: IssueId("s1".into()),
+                        key: "ENG-2".into(),
+                        title: "Sub".into(),
+                        description: String::new(),
+                        repo_id: RepoId("r1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: IssueId("p1".into()),
+                        },
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        agent_review: None,
+                        linear_fields: None,
+                    },
+                ],
+                parent_contexts: vec![ParentContext {
+                    issue_id: IssueId("p1".into()),
+                    state: ParentState::Idle,
+                    summary: String::new(),
+                    plan: vec![],
+                    decisions: vec![],
+                    messages: vec![],
+                    wake_count: 0,
+                    total_tokens: 0,
+                    last_woke_reason: None,
+                    last_woke_at: None,
+                    awake_ticks_remaining: 0,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let runner = AlwaysRejectRunner {
+            events: Mutex::new(Vec::new()),
+            worker_runs: Mutex::new(0),
+            review_runs: Mutex::new(0),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: IssueId("p1".into()),
+            })
+            .unwrap();
+        for _ in 0..10 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+
+        let sub = engine.state().issue_by_id(&IssueId("s1".into())).unwrap();
+        assert_eq!(sub.status, IssueStatus::InReview);
+        let review = sub.agent_review.as_ref().expect("agent_review recorded");
+        assert_eq!(review.verdict, ReviewVerdict::ChangesRequested);
+        assert_eq!(review.round, 2);
+        assert!(!review.auto_fix_dispatched);
+        assert!(review.auto_fix_limit_reached);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_review_disabled_skips_auto_launch_and_manual_run_review_works() {
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("kura-review-manual-{ts}"));
+        let repo_dir = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = ProcessCommand::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&repo_dir, &["init", "-b", "main"]);
+        git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        git(&repo_dir, &["config", "user.name", "Test"]);
+        fs::write(repo_dir.join("lib.rs"), "pub fn y() {}\n").unwrap();
+        git(&repo_dir, &["add", "."]);
+        git(&repo_dir, &["commit", "-m", "initial"]);
+
+        let review_launches = Arc::new(Mutex::new(0u32));
+
+        struct ManualReviewRunner {
+            review_launches: Arc<Mutex<u32>>,
+            events: Mutex<Vec<RunnerEvent>>,
+        }
+        impl AgentRunner for ManualReviewRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                let mut evs = self.events.lock().unwrap();
+                match spec.role {
+                    SessionRole::ParentOrchestrator => {
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: String::new(),
+                            structured_output: Some(serde_json::json!({
+                                "summary": "go",
+                                "plan": [],
+                                "decisions_to_record": [],
+                                "dispatch_sub_keys": ["ENG-2"],
+                                "all_done": false,
+                                "reply": null,
+                                "attention_request": null
+                            })),
+                            error: None,
+                        });
+                    }
+                    SessionRole::SubWorker => {
+                        let wt = Path::new(&spec.working_dir);
+                        fs::write(wt.join("lib.rs"), "pub fn y() -> bool { true }\n").unwrap();
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: "done".into(),
+                            structured_output: None,
+                            error: None,
+                        });
+                    }
+                    SessionRole::Reviewer => {
+                        *self.review_launches.lock().unwrap() += 1;
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: String::new(),
+                            structured_output: Some(serde_json::json!({
+                                "verdict": "approve",
+                                "summary": "Looks good",
+                                "findings": [],
+                                "feedback_for_worker": null
+                            })),
+                            error: None,
+                        });
+                    }
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let cfg = KuraConfig {
+            harness: AgentBackend::ClaudeCode,
+            max_concurrent_workers: None,
+            agent_language: None,
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                assignee: vec![],
+                sync_interval_secs: 0,
+                workspaces: Default::default(),
+            },
+            claude: Default::default(),
+            antigravity: Default::default(),
+            codex: Default::default(),
+            grok: Default::default(),
+            storage: crate::config::StorageConfig {
+                db_path: ":memory:".into(),
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
+                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
+            },
+            review: crate::config::ReviewConfig {
+                mode: ReviewMode::Local,
+                auto_review: false,
+                ..Default::default()
+            },
+            ui: Default::default(),
+            sandbox: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "r1".into(),
+                name: "repo".into(),
+                path: repo_dir.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_workspace: None,
+                linear_label: None,
+                review_mode: Some(ReviewMode::Local),
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: IssueId("p1".into()),
+                        key: "ENG-1".into(),
+                        title: "Parent".into(),
+                        description: String::new(),
+                        repo_id: RepoId("r1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        agent_review: None,
+                        linear_fields: None,
+                    },
+                    Issue {
+                        id: IssueId("s1".into()),
+                        key: "ENG-2".into(),
+                        title: "Sub".into(),
+                        description: String::new(),
+                        repo_id: RepoId("r1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: IssueId("p1".into()),
+                        },
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        agent_review: None,
+                        linear_fields: None,
+                    },
+                ],
+                parent_contexts: vec![ParentContext {
+                    issue_id: IssueId("p1".into()),
+                    state: ParentState::Idle,
+                    summary: String::new(),
+                    plan: vec![],
+                    decisions: vec![],
+                    messages: vec![],
+                    wake_count: 0,
+                    total_tokens: 0,
+                    last_woke_reason: None,
+                    last_woke_at: None,
+                    awake_ticks_remaining: 0,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let runner = ManualReviewRunner {
+            review_launches: Arc::clone(&review_launches),
+            events: Mutex::new(Vec::new()),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: IssueId("p1".into()),
+            })
+            .unwrap();
+        for _ in 0..4 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+        assert_eq!(*review_launches.lock().unwrap(), 0);
+        assert_eq!(
+            engine.state().issue_by_id(&IssueId("s1".into())).unwrap().status,
+            IssueStatus::InReview
+        );
+
+        // Manual RunReview launches the reviewer and records Approved
+        engine
+            .dispatch(Command::RunReview {
+                issue_id: IssueId("s1".into()),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        assert_eq!(*review_launches.lock().unwrap(), 1);
+        let review = engine
+            .state()
+            .issue_by_id(&IssueId("s1".into()))
+            .unwrap()
+            .agent_review
+            .as_ref()
+            .expect("manual review recorded");
+        assert_eq!(review.verdict, ReviewVerdict::Approved);
+        assert_eq!(review.round, 1);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -12087,6 +13581,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        agent_review: None,
                         linear_fields: None,
                     },
                     Issue {
@@ -12101,6 +13596,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        agent_review: None,
                         linear_fields: None,
                     },
                     Issue {
@@ -12117,6 +13613,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        agent_review: None,
                         linear_fields: None,
                     },
                 ],
