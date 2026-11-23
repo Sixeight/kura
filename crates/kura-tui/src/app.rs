@@ -358,8 +358,14 @@ impl App {
             return;
         };
         let current_tick = self.state().tick_count;
-        let cache_fresh = (self.cached_diff.as_ref().is_some_and(|d| d.issue_id == issue_id)
-            || self.diff_error.as_ref().is_some_and(|(id, _)| id == &issue_id))
+        let cache_fresh = (self
+            .cached_diff
+            .as_ref()
+            .is_some_and(|d| d.issue_id == issue_id)
+            || self
+                .diff_error
+                .as_ref()
+                .is_some_and(|(id, _)| id == &issue_id))
             && current_tick.saturating_sub(self.diff_cache_tick) < 8;
         if cache_fresh {
             return;
@@ -396,9 +402,7 @@ impl App {
         let state = self.state();
         let issue = state.issue_by_id(issue_id)?;
         let repo = state.repo_by_id(&issue.repo_id);
-        let default_branch = repo
-            .map(|r| r.default_branch.as_str())
-            .unwrap_or("main");
+        let default_branch = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
         let repo_path = repo
             .map(|r| Path::new(r.local_path.as_str()))
             .unwrap_or_else(|| Path::new("."));
@@ -858,10 +862,9 @@ impl App {
             self.set_toast("Parent issue already started (press [w] to wake parent)");
             return;
         }
-        match self
-            .backend
-            .dispatch(Command::StartParentIssue { issue_id: parent_id })
-        {
+        match self.backend.dispatch(Command::StartParentIssue {
+            issue_id: parent_id,
+        }) {
             Ok(()) => self.set_toast("Parent agent woken (one-shot) — dispatching workers soon"),
             Err(e) => self.set_toast(format!("Error: {e}")),
         }
@@ -1195,9 +1198,9 @@ impl App {
                     if self.backend.is_demo() {
                         true
                     } else {
-                        self.state()
-                            .repo_by_id(&issue.repo_id)
-                            .is_some_and(|r| detect_github_remote(Path::new(&r.local_path)).is_some())
+                        self.state().repo_by_id(&issue.repo_id).is_some_and(|r| {
+                            detect_github_remote(Path::new(&r.local_path)).is_some()
+                        })
                     }
                 }
             }
@@ -1361,9 +1364,8 @@ impl App {
         }
 
         let quoted_base = shell_quote(&base_branch);
-        let fallback_cmd = format!(
-            "git diff --color=always {quoted_base}...HEAD | ${{PAGER:-less -R}}"
-        );
+        let fallback_cmd =
+            format!("git diff --color=always {quoted_base}...HEAD | ${{PAGER:-less -R}}");
         self.pending_viewer = Some(ExternalViewerLaunch {
             working_dir,
             program: "sh".into(),

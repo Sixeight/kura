@@ -496,17 +496,13 @@ impl KuraEngine {
     }
 
     fn resolve_issue_worktree_path(&self, issue: &Issue) -> Option<PathBuf> {
-        self.state
-            .sessions
-            .iter()
-            .rev()
-            .find_map(|s| {
-                if s.issue_id == issue.id {
-                    s.worktree_path.as_deref().map(PathBuf::from)
-                } else {
-                    None
-                }
-            })
+        self.state.sessions.iter().rev().find_map(|s| {
+            if s.issue_id == issue.id {
+                s.worktree_path.as_deref().map(PathBuf::from)
+            } else {
+                None
+            }
+        })
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -852,10 +848,11 @@ impl KuraEngine {
                 .parent_contexts
                 .iter_mut()
                 .find(|c| &c.issue_id == parent_id)
-                && ctx
-                    .messages
-                    .last()
-                    .is_some_and(|m| m.sender == ParentMessageSender::Operator && !m.delivered && m.content == trimmed)
+                && ctx.messages.last().is_some_and(|m| {
+                    m.sender == ParentMessageSender::Operator
+                        && !m.delivered
+                        && m.content == trimmed
+                })
             {
                 ctx.messages.pop();
             }
@@ -873,10 +870,7 @@ impl KuraEngine {
             None => bail!("Parent issue not found"),
         };
 
-        let prev_state = self
-            .state
-            .parent_context(parent_id)
-            .map(|c| c.state);
+        let prev_state = self.state.parent_context(parent_id).map(|c| c.state);
 
         if let Some(ctx) = self
             .state
@@ -911,9 +905,7 @@ impl KuraEngine {
             });
         }
 
-        if !is_demo
-            && let Err(e) = self.launch_live_parent_session(parent_id, &reason)
-        {
+        if !is_demo && let Err(e) = self.launch_live_parent_session(parent_id, &reason) {
             if let Some(ctx) = self
                 .state
                 .parent_contexts
@@ -1303,12 +1295,12 @@ impl KuraEngine {
                 .repo_by_id(&s.repo_id)
                 .map(|r| r.name.as_str())
                 .unwrap_or("?");
-            let status_label = if s.status == IssueStatus::InProgress && !self.has_active_worker(&s.id)
-            {
-                "InProgress (no worker)"
-            } else {
-                s.status.label()
-            };
+            let status_label =
+                if s.status == IssueStatus::InProgress && !self.has_active_worker(&s.id) {
+                    "InProgress (no worker)"
+                } else {
+                    s.status.label()
+                };
             out.push_str(&format!(
                 "- {} [{}] ({}) : {}\n",
                 s.key, status_label, repo, s.title
@@ -1327,21 +1319,17 @@ impl KuraEngine {
 
     fn toggle_pause_session(&mut self, session_id: &SessionId) -> Result<()> {
         let now = Utc::now();
-        let (issue_id, repo_id, role, old_status, ext_id) = match self
-            .state
-            .sessions
-            .iter()
-            .find(|s| &s.id == session_id)
-        {
-            Some(s) => (
-                s.issue_id.clone(),
-                s.repo_id.clone(),
-                s.role,
-                s.status,
-                s.external_session_id.clone(),
-            ),
-            None => bail!("Session not found"),
-        };
+        let (issue_id, repo_id, role, old_status, ext_id) =
+            match self.state.sessions.iter().find(|s| &s.id == session_id) {
+                Some(s) => (
+                    s.issue_id.clone(),
+                    s.repo_id.clone(),
+                    s.role,
+                    s.status,
+                    s.external_session_id.clone(),
+                ),
+                None => bail!("Session not found"),
+            };
 
         let (new_status, log_msg) = match old_status {
             SessionStatus::Running => {
@@ -1484,7 +1472,8 @@ impl KuraEngine {
             }
         }
 
-        if is_demo || (role == SessionRole::SubWorker && ext_session_id.is_some() && !escalate_to_parent)
+        if is_demo
+            || (role == SessionRole::SubWorker && ext_session_id.is_some() && !escalate_to_parent)
         {
             if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
                 issue.status = IssueStatus::InProgress;
@@ -1530,7 +1519,10 @@ impl KuraEngine {
             bail!("Pull requests are created per Sub Issue, not Parent Issue");
         }
         if self.has_active_worker(issue_id) {
-            bail!("Worker for {} is still active; wait for it to finish first", issue.key);
+            bail!(
+                "Worker for {} is still active; wait for it to finish first",
+                issue.key
+            );
         }
 
         if self.is_demo() {
@@ -1577,7 +1569,10 @@ impl KuraEngine {
             bail!("GitHub CLI `gh` is not authenticated; run `gh auth login` first");
         }
 
-        let Some(wt_path) = self.resolve_issue_worktree_path(&issue).filter(|p| p.exists()) else {
+        let Some(wt_path) = self
+            .resolve_issue_worktree_path(&issue)
+            .filter(|p| p.exists())
+        else {
             bail!("No worktree found for {}; run the worker first", issue.key);
         };
         let Some(branch_name) = issue.branch_name.clone() else {
@@ -1640,7 +1635,10 @@ impl KuraEngine {
             );
         }
 
-        let parent_id = issue.parent_id().cloned().unwrap_or_else(|| issue.id.clone());
+        let parent_id = issue
+            .parent_id()
+            .cloned()
+            .unwrap_or_else(|| issue.id.clone());
         let prompt = self.build_parent_pr_prompt(issue, &parent_id, &pr_ctx, draft);
 
         let session_id = SessionId(self.next_id("parent-pr"));
@@ -1756,13 +1754,20 @@ impl KuraEngine {
         let mut out = String::new();
         out.push_str(&format!(
             "Draft a GitHub {} for issue {} ({}).\nLinear URL: {}\n",
-            if draft { "Draft Pull Request" } else { "Pull Request" },
+            if draft {
+                "Draft Pull Request"
+            } else {
+                "Pull Request"
+            },
             issue.key,
             issue.title,
             issue.linear_url,
         ));
         if !issue.description.trim().is_empty() {
-            out.push_str(&format!("\nIssue Description:\n{}\n", issue.description.trim()));
+            out.push_str(&format!(
+                "\nIssue Description:\n{}\n",
+                issue.description.trim()
+            ));
         }
 
         if let Some(ctx) = self.state.parent_context(parent_id) {
@@ -1785,7 +1790,9 @@ impl KuraEngine {
         }
 
         if !pr_ctx.repo_guidelines.is_empty() {
-            out.push_str("\nRepository Guidelines (follow any PR / commit / style conventions mentioned):\n");
+            out.push_str(
+                "\nRepository Guidelines (follow any PR / commit / style conventions mentioned):\n",
+            );
             for (path, content) in &pr_ctx.repo_guidelines {
                 out.push_str(&format!("\n--- {path} ---\n{content}\n"));
             }
@@ -1816,7 +1823,11 @@ impl KuraEngine {
             out.push_str(&format!(
                 "\nGit Diff (`{}...HEAD`{}):\n```diff\n{}\n```\n",
                 pr_ctx.base_branch,
-                if pr_ctx.diff_truncated { ", truncated" } else { "" },
+                if pr_ctx.diff_truncated {
+                    ", truncated"
+                } else {
+                    ""
+                },
                 pr_ctx.unified_diff
             ));
         }
@@ -1853,7 +1864,8 @@ impl KuraEngine {
         }
 
         if !success {
-            let msg = error.unwrap_or_else(|| "Parent agent exited with error while drafting PR".into());
+            let msg =
+                error.unwrap_or_else(|| "Parent agent exited with error while drafting PR".into());
             self.record_pr_draft_failure(session_id, &pending, &msg, now);
             return;
         }
@@ -1862,7 +1874,9 @@ impl KuraEngine {
             .and_then(|v| serde_json::from_value(v).ok())
             .or_else(|| serde_json::from_str(final_text.trim()).ok());
 
-        let Some(draft_out) = parsed.filter(|d| !d.title.trim().is_empty() && !d.body.trim().is_empty()) else {
+        let Some(draft_out) =
+            parsed.filter(|d| !d.title.trim().is_empty() && !d.body.trim().is_empty())
+        else {
             self.record_pr_draft_failure(
                 session_id,
                 &pending,
@@ -1893,7 +1907,9 @@ impl KuraEngine {
             sess.logs.push(LogEntry {
                 timestamp: now,
                 level: LogLevel::Info,
-                message: format!("Parent drafted PR \"{title}\" -> pushing & creating on GitHub..."),
+                message: format!(
+                    "Parent drafted PR \"{title}\" -> pushing & creating on GitHub..."
+                ),
             });
         }
 
@@ -1971,7 +1987,10 @@ impl KuraEngine {
         self.push_event(
             Some(pending.repo_id.clone()),
             Some(pending.issue_key.clone()),
-            format!("Parent agent failed to draft PR for {}: {msg}", pending.issue_key),
+            format!(
+                "Parent agent failed to draft PR for {}: {msg}",
+                pending.issue_key
+            ),
         );
     }
 
@@ -2164,7 +2183,10 @@ impl KuraEngine {
 
         // Local merge path (synchronous so dirty-repo or conflict errors surface immediately)
         let Some(branch_name) = issue.branch_name.clone() else {
-            bail!("No worktree branch found for {} to merge locally", issue.key);
+            bail!(
+                "No worktree branch found for {} to merge locally",
+                issue.key
+            );
         };
         if let Some(ref wt) = wt_path
             && wt.exists()
@@ -2294,101 +2316,100 @@ impl KuraEngine {
                 repo_id,
                 issue_key,
                 result,
-            } => match result {
-                Ok(url) => {
-                    if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
-                        issue.pr_url = Some(url.clone());
+            } => {
+                match result {
+                    Ok(url) => {
+                        if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                        {
+                            issue.pr_url = Some(url.clone());
+                        }
+                        if let Some(sess) =
+                            self.state.sessions.iter_mut().rev().find(|s| {
+                                s.issue_id == issue_id && s.role == SessionRole::SubWorker
+                            })
+                        {
+                            sess.updated_at = now;
+                            sess.logs.push(LogEntry {
+                                timestamp: now,
+                                level: LogLevel::Success,
+                                message: format!("GitHub PR ready: {url}"),
+                            });
+                        }
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("PR created for {issue_key}: {url}"),
+                        );
+                        // Best-effort comment on Linear issue
+                        if let EngineMode::Live {
+                            linear: Some(client),
+                            ..
+                        } = &self.mode
+                        {
+                            let client = client.clone();
+                            let lin_id = issue_id.0.clone();
+                            let body = format!("Pull request opened by kura: {url}");
+                            thread::spawn(move || {
+                                let _ = client.post_comment(&lin_id, &body);
+                            });
+                        }
                     }
-                    if let Some(sess) = self
-                        .state
-                        .sessions
-                        .iter_mut()
-                        .rev()
-                        .find(|s| s.issue_id == issue_id && s.role == SessionRole::SubWorker)
-                    {
-                        sess.updated_at = now;
-                        sess.logs.push(LogEntry {
-                            timestamp: now,
-                            level: LogLevel::Success,
-                            message: format!("GitHub PR ready: {url}"),
-                        });
-                    }
-                    self.push_event(
-                        Some(repo_id),
-                        Some(issue_key.clone()),
-                        format!("PR created for {issue_key}: {url}"),
-                    );
-                    // Best-effort comment on Linear issue
-                    if let EngineMode::Live {
-                        linear: Some(client),
-                        ..
-                    } = &self.mode
-                    {
-                        let client = client.clone();
-                        let lin_id = issue_id.0.clone();
-                        let body = format!("Pull request opened by kura: {url}");
-                        thread::spawn(move || {
-                            let _ = client.post_comment(&lin_id, &body);
-                        });
+                    Err(err) => {
+                        if let Some(sess) =
+                            self.state.sessions.iter_mut().rev().find(|s| {
+                                s.issue_id == issue_id && s.role == SessionRole::SubWorker
+                            })
+                        {
+                            sess.updated_at = now;
+                            sess.logs.push(LogEntry {
+                                timestamp: now,
+                                level: LogLevel::Warn,
+                                message: format!("PR creation failed: {err}"),
+                            });
+                        }
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("Failed to create PR for {issue_key}: {err}"),
+                        );
                     }
                 }
-                Err(err) => {
-                    if let Some(sess) = self
-                        .state
-                        .sessions
-                        .iter_mut()
-                        .rev()
-                        .find(|s| s.issue_id == issue_id && s.role == SessionRole::SubWorker)
-                    {
-                        sess.updated_at = now;
-                        sess.logs.push(LogEntry {
-                            timestamp: now,
-                            level: LogLevel::Warn,
-                            message: format!("PR creation failed: {err}"),
-                        });
-                    }
-                    self.push_event(
-                        Some(repo_id),
-                        Some(issue_key.clone()),
-                        format!("Failed to create PR for {issue_key}: {err}"),
-                    );
-                }
-            },
+            }
             ReviewJobResult::BranchPushed {
                 issue_id,
                 repo_id,
                 issue_key,
                 result,
-            } => match result {
-                Ok(()) => {
-                    if let Some(sess) = self
-                        .state
-                        .sessions
-                        .iter_mut()
-                        .rev()
-                        .find(|s| s.issue_id == issue_id && s.role == SessionRole::SubWorker)
-                    {
-                        sess.updated_at = now;
-                        sess.logs.push(LogEntry {
-                            timestamp: now,
-                            level: LogLevel::Success,
-                            message: "Pushed updated commits to PR".into(),
-                        });
+            } => {
+                match result {
+                    Ok(()) => {
+                        if let Some(sess) =
+                            self.state.sessions.iter_mut().rev().find(|s| {
+                                s.issue_id == issue_id && s.role == SessionRole::SubWorker
+                            })
+                        {
+                            sess.updated_at = now;
+                            sess.logs.push(LogEntry {
+                                timestamp: now,
+                                level: LogLevel::Success,
+                                message: "Pushed updated commits to PR".into(),
+                            });
+                        }
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("Updated PR branch for {issue_key}"),
+                        );
                     }
-                    self.push_event(
-                        Some(repo_id),
-                        Some(issue_key.clone()),
-                        format!("Updated PR branch for {issue_key}"),
-                    );
+                    Err(err) => {
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("Failed to push updates for {issue_key}: {err}"),
+                        );
+                    }
                 }
-                Err(err) => {
-                    self.push_event(
-                        Some(repo_id),
-                        Some(issue_key.clone()),
-                        format!("Failed to push updates for {issue_key}: {err}"),
-                    );
-                }
-            },
+            }
             ReviewJobResult::PrMerged {
                 issue_id,
                 repo_id,
@@ -2399,12 +2420,12 @@ impl KuraEngine {
             } => match result {
                 Ok(()) => {
                     let cleanup = match &self.mode {
-                        EngineMode::Live { config, .. } => config.review.cleanup_worktree_on_approve,
+                        EngineMode::Live { config, .. } => {
+                            config.review.cleanup_worktree_on_approve
+                        }
                         EngineMode::Demo => false,
                     };
-                    if cleanup
-                        && let Some(repo) = self.state.repo_by_id(&repo_id).cloned()
-                    {
+                    if cleanup && let Some(repo) = self.state.repo_by_id(&repo_id).cloned() {
                         let wt = worktree_path.as_deref().map(Path::new);
                         let _ = remove_worktree_and_branch(
                             Path::new(&repo.local_path),
@@ -2739,7 +2760,10 @@ impl KuraEngine {
                 self.push_event(
                     Some(repo_id.clone()),
                     Some(parent_key.clone()),
-                    format!("Parent {parent_key} replied: {}", truncate_preview(trimmed_text, 80)),
+                    format!(
+                        "Parent {parent_key} replied: {}",
+                        truncate_preview(trimmed_text, 80)
+                    ),
                 );
             } else {
                 self.push_event(
@@ -2814,7 +2838,10 @@ impl KuraEngine {
             self.push_event(
                 Some(repo_id.clone()),
                 Some(parent_key.clone()),
-                format!("Parent {parent_key} replied: {}", truncate_preview(reply, 80)),
+                format!(
+                    "Parent {parent_key} replied: {}",
+                    truncate_preview(reply, 80)
+                ),
             );
         }
 
@@ -2868,8 +2895,8 @@ impl KuraEngine {
                 .issues
                 .iter()
                 .find(|i| {
-                    let in_scope = i.parent_id() == Some(parent_id)
-                        || (!has_sub_issues && &i.id == parent_id);
+                    let in_scope =
+                        i.parent_id() == Some(parent_id) || (!has_sub_issues && &i.id == parent_id);
                     in_scope && i.key.eq_ignore_ascii_case(&sub_key)
                 })
                 .map(|i| (i.id.clone(), i.repo_id.clone(), i.status));
@@ -3129,9 +3156,13 @@ impl KuraEngine {
                         ) == EffectiveReviewMode::GithubPr
                     {
                         let draft = pr_creation == PrCreationMode::AutoDraft;
-                        if let Err(e) =
-                            self.launch_parent_pr_draft(&issue, &repo, &wt_path, &branch_name, draft)
-                        {
+                        if let Err(e) = self.launch_parent_pr_draft(
+                            &issue,
+                            &repo,
+                            &wt_path,
+                            &branch_name,
+                            draft,
+                        ) {
                             self.push_event(
                                 Some(issue.repo_id.clone()),
                                 Some(issue.key.clone()),
@@ -3384,10 +3415,7 @@ impl KuraEngine {
             .issue_by_id(parent_id)
             .map(|i| i.key.clone())
             .unwrap_or_default();
-        let parent_repo = self
-            .state
-            .issue_by_id(parent_id)
-            .map(|i| i.repo_id.clone());
+        let parent_repo = self.state.issue_by_id(parent_id).map(|i| i.repo_id.clone());
 
         let running_subs = self
             .state
@@ -3395,7 +3423,10 @@ impl KuraEngine {
             .iter()
             .filter(|i| {
                 i.parent_id() == Some(parent_id)
-                    && matches!(i.status, IssueStatus::InProgress | IssueStatus::WaitingHuman)
+                    && matches!(
+                        i.status,
+                        IssueStatus::InProgress | IssueStatus::WaitingHuman
+                    )
             })
             .count();
 
@@ -3456,7 +3487,9 @@ impl KuraEngine {
                     LogEntry {
                         timestamp: now,
                         level: LogLevel::Info,
-                        message: format!("親エージェント ({parent_key}) からディスパッチされました"),
+                        message: format!(
+                            "親エージェント ({parent_key}) からディスパッチされました"
+                        ),
                     },
                     LogEntry {
                         timestamp: now,
@@ -3955,7 +3988,12 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(engine.state().pending_attention_for_issue(&sub_id).is_some());
+        assert!(
+            engine
+                .state()
+                .pending_attention_for_issue(&sub_id)
+                .is_some()
+        );
         assert_eq!(
             engine.state().issue_by_id(&sub_id).unwrap().status,
             IssueStatus::WaitingHuman
@@ -3984,7 +4022,12 @@ mod tests {
             })
             .unwrap();
 
-        assert!(engine.state().pending_attention_for_issue(&sub_id).is_none());
+        assert!(
+            engine
+                .state()
+                .pending_attention_for_issue(&sub_id)
+                .is_none()
+        );
         assert_eq!(
             engine.state().issue_by_id(&sub_id).unwrap().status,
             IssueStatus::InProgress
@@ -4000,7 +4043,12 @@ mod tests {
     fn send_parent_message_in_demo_wakes_and_replies() {
         let mut engine = KuraEngine::with_demo_data();
         let parent_id = IssueId("issue-core-100".into());
-        let initial_len = engine.state().parent_context(&parent_id).unwrap().messages.len();
+        let initial_len = engine
+            .state()
+            .parent_context(&parent_id)
+            .unwrap()
+            .messages
+            .len();
 
         // Rejects empty messages and sub-issues
         assert!(
@@ -4030,7 +4078,10 @@ mod tests {
         let ctx = engine.state().parent_context(&parent_id).unwrap();
         assert_eq!(ctx.state, ParentState::Awake);
         assert_eq!(ctx.messages.len(), initial_len + 1);
-        assert_eq!(ctx.messages.last().unwrap().sender, ParentMessageSender::Operator);
+        assert_eq!(
+            ctx.messages.last().unwrap().sender,
+            ParentMessageSender::Operator
+        );
         assert!(!ctx.messages.last().unwrap().delivered);
 
         for _ in 0..6 {
@@ -4041,8 +4092,17 @@ mod tests {
         assert_eq!(ctx.state, ParentState::Sleeping);
         assert_eq!(ctx.messages.len(), initial_len + 2);
         assert!(ctx.messages[initial_len].delivered);
-        assert_eq!(ctx.messages.last().unwrap().sender, ParentMessageSender::Parent);
-        assert!(ctx.messages.last().unwrap().content.contains("テストを優先して進めてください"));
+        assert_eq!(
+            ctx.messages.last().unwrap().sender,
+            ParentMessageSender::Parent
+        );
+        assert!(
+            ctx.messages
+                .last()
+                .unwrap()
+                .content
+                .contains("テストを優先して進めてください")
+        );
     }
 
     #[test]
@@ -4169,8 +4229,16 @@ mod tests {
         let second_session_id = {
             let calls = launched.lock().unwrap();
             assert_eq!(calls.len(), 2);
-            assert!(calls[1].prompt.contains("追加の指示: OpenAPI スキーマも更新して"));
-            assert!(calls[1].prompt.contains("了解しました。REST API を優先して進めます。"));
+            assert!(
+                calls[1]
+                    .prompt
+                    .contains("追加の指示: OpenAPI スキーマも更新して")
+            );
+            assert!(
+                calls[1]
+                    .prompt
+                    .contains("了解しました。REST API を優先して進めます。")
+            );
             calls[1].session_id.clone()
         };
 
@@ -4197,7 +4265,10 @@ mod tests {
         assert_eq!(ctx.messages.len(), 4);
         assert_eq!(ctx.messages[0].sender, ParentMessageSender::Operator);
         assert_eq!(ctx.messages[1].sender, ParentMessageSender::Parent);
-        assert_eq!(ctx.messages[1].content, "了解しました。REST API を優先して進めます。");
+        assert_eq!(
+            ctx.messages[1].content,
+            "了解しました。REST API を優先して進めます。"
+        );
         assert_eq!(ctx.messages[2].sender, ParentMessageSender::Operator);
         assert_eq!(ctx.messages[3].sender, ParentMessageSender::Parent);
         assert_eq!(
@@ -4426,7 +4497,11 @@ mod tests {
             specs[0].resume_session_id.as_deref(),
             Some("claude-ext-123")
         );
-        assert!(specs[0].prompt.contains("Session resumed after pause/restart"));
+        assert!(
+            specs[0]
+                .prompt
+                .contains("Session resumed after pause/restart")
+        );
         assert_eq!(specs[1].session_id, s2_id);
         assert_eq!(specs[1].resume_session_id, None);
         assert!(specs[1].prompt.contains("ENG-3"));
@@ -4486,8 +4561,11 @@ mod tests {
                     // Simulate worker editing a file inside the worktree without committing
                     let wt = Path::new(&spec.working_dir);
                     if run_no == 1 {
-                        fs::write(wt.join("hello.rs"), "pub fn hi() -> &'static str { \"hi\" }\n")
-                            .unwrap();
+                        fs::write(
+                            wt.join("hello.rs"),
+                            "pub fn hi() -> &'static str { \"hi\" }\n",
+                        )
+                        .unwrap();
                     } else {
                         fs::write(
                             wt.join("hello.rs"),
@@ -4636,7 +4714,10 @@ mod tests {
 
         let sub = engine.state().issue_by_id(&sub_id).unwrap();
         assert_eq!(sub.status, IssueStatus::InReview);
-        let summary = sub.review_summary.as_ref().expect("review summary populated");
+        let summary = sub
+            .review_summary
+            .as_ref()
+            .expect("review summary populated");
         assert_eq!(summary.commits_ahead, 1);
         assert_eq!(summary.files_changed, 1);
 
@@ -4980,7 +5061,11 @@ mod tests {
         }
 
         let (wt, branch) = ensure_worktree(&repo, "main", &wt_root, "demo-repo", "ENG-2").unwrap();
-        fs::write(wt.join("auth.rs"), "pub fn refresh_token() -> bool { true }\n").unwrap();
+        fs::write(
+            wt.join("auth.rs"),
+            "pub fn refresh_token() -> bool { true }\n",
+        )
+        .unwrap();
         ensure_worktree_committed(&wt, "ENG-2", "トークン更新ヘルパーを追加").unwrap();
 
         let cfg = KuraConfig {
@@ -5069,7 +5154,11 @@ mod tests {
             KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
 
         let issue_snap = engine.state().issue_by_id(&sub_id).unwrap().clone();
-        let repo_snap = engine.state().repo_by_id(&RepoId("repo-1".into())).unwrap().clone();
+        let repo_snap = engine
+            .state()
+            .repo_by_id(&RepoId("repo-1".into()))
+            .unwrap()
+            .clone();
 
         engine
             .launch_parent_pr_draft(&issue_snap, &repo_snap, &wt, &branch, true)

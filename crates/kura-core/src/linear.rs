@@ -146,9 +146,7 @@ pub struct LinearClient {
 
 impl LinearClient {
     pub fn new(api_key: String) -> Result<Self> {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()?;
+        let http = Client::builder().timeout(Duration::from_secs(20)).build()?;
         Ok(Self { api_key, http })
     }
 
@@ -157,11 +155,8 @@ impl LinearClient {
             bail!("No repositories configured in config.toml");
         }
 
-        let mut team_keys: Vec<String> = config
-            .repos
-            .iter()
-            .map(|r| r.linear_team.clone())
-            .collect();
+        let mut team_keys: Vec<String> =
+            config.repos.iter().map(|r| r.linear_team.clone()).collect();
         team_keys.sort();
         team_keys.dedup();
 

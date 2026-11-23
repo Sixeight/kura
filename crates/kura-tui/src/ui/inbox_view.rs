@@ -131,7 +131,10 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
         };
 
         let pointer = if selected {
-            Span::styled("❯ ", Style::default().fg(sev_color).add_modifier(Modifier::BOLD))
+            Span::styled(
+                "❯ ",
+                Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
+            )
         } else {
             Span::raw("  ")
         };

@@ -234,10 +234,7 @@ fn resolve_base_ref(worktree_path: &Path, default_branch: &str) -> String {
 }
 
 /// Collect compact review metadata for a worktree compared against `default_branch`.
-pub fn collect_review_summary(
-    worktree_path: &Path,
-    default_branch: &str,
-) -> Result<ReviewSummary> {
+pub fn collect_review_summary(worktree_path: &Path, default_branch: &str) -> Result<ReviewSummary> {
     if !worktree_path.exists() {
         bail!("Worktree does not exist: {}", worktree_path.display());
     }
@@ -354,7 +351,12 @@ fn collect_commits(worktree_path: &Path, base_ref: &str) -> (usize, Vec<String>)
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
         .unwrap_or(0);
 
     let subjects = Command::new("git")
@@ -415,10 +417,7 @@ fn collect_file_stats(worktree_path: &Path, base_ref: &str, dirty: bool) -> Vec<
                 let ins = parts[0].parse::<usize>().unwrap_or(0);
                 let del = parts[1].parse::<usize>().unwrap_or(0);
                 let path = parts[2].to_string();
-                let status = status_map
-                    .get(&path)
-                    .cloned()
-                    .unwrap_or_else(|| "M".into());
+                let status = status_map.get(&path).cloned().unwrap_or_else(|| "M".into());
                 files.push(DiffFileStat {
                     status,
                     path,
@@ -465,7 +464,12 @@ pub fn collect_pr_draft_context(
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
         .unwrap_or(0);
 
     let recent_base_commits = Command::new("git")
@@ -705,7 +709,14 @@ pub fn create_github_pr(
     ensure_worktree_committed(worktree_path, &issue.key, &issue.title)?;
     let title = format!("{}: {}", issue.key, issue.title);
     let body = ensure_linear_url_in_body(&issue.description, &issue.linear_url);
-    create_github_pr_with_content(worktree_path, default_branch, branch_name, &title, &body, draft)
+    create_github_pr_with_content(
+        worktree_path,
+        default_branch,
+        branch_name,
+        &title,
+        &body,
+        draft,
+    )
 }
 
 /// Push the worktree branch to `origin`.
@@ -944,7 +955,9 @@ mod tests {
     use crate::worktree::ensure_worktree;
     use std::fs;
 
-    fn init_temp_repo(prefix: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    fn init_temp_repo(
+        prefix: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         let base = std::env::temp_dir().join(format!(
             "{prefix}-{}",
             std::time::SystemTime::now()
@@ -1110,7 +1123,11 @@ mod tests {
         }
 
         let (wt, _branch) = ensure_worktree(&repo, "main", &wt_root, "kura", "SIX-20").unwrap();
-        fs::write(wt.join("lib.rs"), "pub fn greet() -> &'static str { \"hello\" }\n").unwrap();
+        fs::write(
+            wt.join("lib.rs"),
+            "pub fn greet() -> &'static str { \"hello\" }\n",
+        )
+        .unwrap();
         ensure_worktree_committed(&wt, "SIX-20", "Add greet helper").unwrap();
 
         let ctx = collect_pr_draft_context(&wt, "main").unwrap();

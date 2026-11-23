@@ -429,10 +429,7 @@ impl StateSnapshot {
     }
 
     pub fn latest_session_for_issue(&self, issue_id: &IssueId) -> Option<&AgentSession> {
-        self.sessions
-            .iter()
-            .rev()
-            .find(|s| &s.issue_id == issue_id)
+        self.sessions.iter().rev().find(|s| &s.issue_id == issue_id)
     }
 
     pub fn pending_attentions(&self, repo_filter: Option<&RepoId>) -> Vec<&AttentionRequest> {
@@ -469,7 +466,11 @@ impl StateSnapshot {
         if let Some(parent) = self.issue_by_id(parent_id) {
             ids.push(&parent.repo_id);
         }
-        for sub in self.issues.iter().filter(|i| i.parent_id() == Some(parent_id)) {
+        for sub in self
+            .issues
+            .iter()
+            .filter(|i| i.parent_id() == Some(parent_id))
+        {
             if !ids.contains(&&sub.repo_id) {
                 ids.push(&sub.repo_id);
             }

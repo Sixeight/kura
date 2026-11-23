@@ -133,10 +133,7 @@ impl AgentRunner for ClaudeCodeRunner {
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to spawn `{}` in {}",
-                self.binary, spec.working_dir
-            )
+            format!("Failed to spawn `{}` in {}", self.binary, spec.working_dir)
         })?;
 
         let pid = child.id();
@@ -432,7 +429,10 @@ mod tests {
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            RunnerEvent::Tokens { tokens_used: 1500, .. }
+            RunnerEvent::Tokens {
+                tokens_used: 1500,
+                ..
+            }
         )));
 
         let att = extract_attention_payload(&final_text).unwrap();

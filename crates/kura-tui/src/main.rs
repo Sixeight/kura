@@ -194,8 +194,8 @@ fn connect_or_spawn_daemon(config_path: &Path, cfg: &KuraConfig) -> Result<KuraB
     match client.fetch_status() {
         Ok(status) => {
             let config_mismatch = status.config_path.as_deref().is_some_and(|daemon_cfg| {
-                let expected =
-                    std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+                let expected = std::fs::canonicalize(config_path)
+                    .unwrap_or_else(|_| config_path.to_path_buf());
                 let actual =
                     std::fs::canonicalize(daemon_cfg).unwrap_or_else(|_| PathBuf::from(daemon_cfg));
                 expected != actual
@@ -211,12 +211,7 @@ fn connect_or_spawn_daemon(config_path: &Path, cfg: &KuraConfig) -> Result<KuraB
                     let _ = stop_daemon_and_wait(&client, &socket_path);
                     let exe =
                         std::env::current_exe().context("Failed to determine kura binary path")?;
-                    spawn_detached_daemon(
-                        &exe,
-                        config_path,
-                        &socket_path,
-                        &cfg.daemon_log_path(),
-                    )?;
+                    spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
                 }
             }
         }
@@ -261,7 +256,8 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                 return Ok(());
             }
             let exe = std::env::current_exe().context("Failed to determine kura binary path")?;
-            let pid = spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
+            let pid =
+                spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
             println!(
                 "Started kura daemon (pid {pid}, socket {}).",
                 socket_path.display()
@@ -366,8 +362,7 @@ impl ActiveSessions {
         }
 
         for ctx in &state.parent_contexts {
-            if ctx.state == ParentState::Awake
-                && !parents.iter().any(|(id, _)| id == &ctx.issue_id)
+            if ctx.state == ParentState::Awake && !parents.iter().any(|(id, _)| id == &ctx.issue_id)
             {
                 let key = state
                     .issue_by_id(&ctx.issue_id)
@@ -554,7 +549,10 @@ fn run_doctor(config_path: &Path) -> Result<()> {
     println!("  Configured teams: {:?}", teams);
     println!(
         "  Configured parent label filter: {}",
-        cfg.linear.label.as_deref().unwrap_or("(none — all parent issues)")
+        cfg.linear
+            .label
+            .as_deref()
+            .unwrap_or("(none — all parent issues)")
     );
 
     println!("\nRepositories & Review Modes:");
@@ -663,7 +661,11 @@ fn run_doctor(config_path: &Path) -> Result<()> {
             .find(|r| r.id == issue.repo_id.0)
             .map(|r| r.name.as_str())
             .unwrap_or(issue.repo_id.0.as_str());
-        let prefix = if issue.is_parent() { "  -" } else { "    └─" };
+        let prefix = if issue.is_parent() {
+            "  -"
+        } else {
+            "    └─"
+        };
         println!(
             "{prefix} {:<10} [{} | {}] {}",
             issue.key,
@@ -702,12 +704,8 @@ fn run_doctor(config_path: &Path) -> Result<()> {
                 status.protocol_version
             );
         } else {
-            let daemon_keys: std::collections::HashSet<&str> = status
-                .state
-                .issues
-                .iter()
-                .map(|i| i.key.as_str())
-                .collect();
+            let daemon_keys: std::collections::HashSet<&str> =
+                status.state.issues.iter().map(|i| i.key.as_str()).collect();
             let missing: Vec<&str> = matched
                 .iter()
                 .map(|i| i.key.as_str())
@@ -820,7 +818,9 @@ fn run_external_viewer(
             app.set_toast(format!(
                 "{} exited with status {}",
                 launch.label,
-                s.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
+                s.code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into())
             ));
         }
         Err(e) => {
@@ -956,7 +956,10 @@ mod tests {
 
         handle_key(&mut app, press(KeyCode::Char('}'), KeyModifiers::SHIFT));
         assert!(app.tree_idx > 0);
-        assert!(matches!(app.tree_rows()[app.tree_idx], app::TreeRow::Parent(_)));
+        assert!(matches!(
+            app.tree_rows()[app.tree_idx],
+            app::TreeRow::Parent(_)
+        ));
 
         handle_key(&mut app, press(KeyCode::Char('{'), KeyModifiers::SHIFT));
         assert_eq!(app.tree_idx, 0);
@@ -984,7 +987,10 @@ mod tests {
             .len();
 
         handle_key(&mut app, press(KeyCode::Char('c'), KeyModifiers::NONE));
-        assert!(matches!(app.modal, Some(app::ActiveModal::ParentMessage(_))));
+        assert!(matches!(
+            app.modal,
+            Some(app::ActiveModal::ParentMessage(_))
+        ));
 
         for ch in "進捗教えて！".chars() {
             handle_key(&mut app, press(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -1078,7 +1084,10 @@ mod tests {
         let err_msg = refused.err().expect("expected refusal").to_string();
         assert!(err_msg.contains("Refusing to restart"));
         assert!(err_msg.contains("--force"));
-        assert!(client.ping(), "daemon should still be running after refusal");
+        assert!(
+            client.ping(),
+            "daemon should still be running after refusal"
+        );
 
         // 2) With --force: stops old daemon, spawns new daemon, and auto-resumes interrupted workers
         let h2_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));

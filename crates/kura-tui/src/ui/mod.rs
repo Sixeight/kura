@@ -95,7 +95,10 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     // Right: compact telemetry using pure ASCII separators for guaranteed 1-cell width
     let mut right = vec![
         Span::styled("repo ", Style::default().fg(Color::DarkGray)),
-        Span::styled(app.active_repo_filter_label(), Style::default().fg(Color::Cyan)),
+        Span::styled(
+            app.active_repo_filter_label(),
+            Style::default().fg(Color::Cyan),
+        ),
         Span::styled("  |  ", Style::default().fg(Color::DarkGray)),
         Span::styled("parent ", Style::default().fg(Color::DarkGray)),
     ];
@@ -115,11 +118,16 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
-    right.push(Span::styled("workers ", Style::default().fg(Color::DarkGray)));
+    right.push(Span::styled(
+        "workers ",
+        Style::default().fg(Color::DarkGray),
+    ));
     right.push(Span::styled(
         format!("{running_workers}"),
         if running_workers > 0 {
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::DarkGray)
         },
@@ -166,7 +174,12 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 
     // Left: clean wordmark + understated view switcher
     let mut left = vec![
-        Span::styled("kura", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "kura",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::raw("    "),
     ];
 
@@ -254,7 +267,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         if idx > 0 {
             spans.push(Span::raw("   "));
         }
-        spans.push(Span::styled(*k, Style::default().add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(
+            *k,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(*label, Style::default().fg(Color::DarkGray)));
     }
@@ -268,7 +284,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let right_status = if app.pending_g_ttl > 0 {
-        Span::styled(format!("g-  |  {mode_tag}"), Style::default().fg(Color::Cyan))
+        Span::styled(
+            format!("g-  |  {mode_tag}"),
+            Style::default().fg(Color::Cyan),
+        )
     } else {
         Span::styled(mode_tag, Style::default().fg(Color::DarkGray))
     };

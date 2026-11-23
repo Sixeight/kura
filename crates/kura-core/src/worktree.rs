@@ -21,15 +21,13 @@ pub fn ensure_worktree(
     }
 
     if !repo_path.exists() {
-        bail!(
-            "Repository path does not exist: {}",
-            repo_path.display()
-        );
+        bail!("Repository path does not exist: {}", repo_path.display());
     }
 
     if let Some(parent) = target_dir.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create worktree parent dir {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create worktree parent dir {}", parent.display())
+        })?;
     }
 
     // Choose start ref: prefer default_branch if it resolves to a commit, else fall back to HEAD.
@@ -54,7 +52,12 @@ pub fn ensure_worktree(
         .arg(&target_dir)
         .arg(&start_ref)
         .output()
-        .with_context(|| format!("Failed to execute git worktree add in {}", repo_path.display()))?;
+        .with_context(|| {
+            format!(
+                "Failed to execute git worktree add in {}",
+                repo_path.display()
+            )
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -77,7 +80,13 @@ pub fn git_commit_exists(repo_path: &Path, git_ref: &str) -> bool {
 fn sanitize_slug(raw: &str) -> String {
     raw.to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect()
 }
 

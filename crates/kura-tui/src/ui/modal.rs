@@ -144,11 +144,7 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
     }
 }
 
-pub fn render_parent_message_modal(
-    frame: &mut Frame,
-    app: &App,
-    modal: &ParentMessageModal,
-) {
+pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentMessageModal) {
     let area = centered_rect(72, 74, frame.area());
     frame.render_widget(Clear, area);
 
@@ -356,7 +352,10 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                         "{} commit(s) · {} file(s)  ",
                         s.commits_ahead, s.files_changed
                     )),
-                    Span::styled(format!("+{}", s.insertions), Style::default().fg(Color::Green)),
+                    Span::styled(
+                        format!("+{}", s.insertions),
+                        Style::default().fg(Color::Green),
+                    ),
                     Span::raw(" "),
                     Span::styled(format!("-{}", s.deletions), Style::default().fg(Color::Red)),
                 ]));
@@ -421,7 +420,11 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             selected_option,
             warn_no_pr_on_github,
         } => {
-            let area = centered_rect(66, if *warn_no_pr_on_github { 60 } else { 52 }, frame.area());
+            let area = centered_rect(
+                66,
+                if *warn_no_pr_on_github { 60 } else { 52 },
+                frame.area(),
+            );
             frame.render_widget(Clear, area);
 
             let Some(issue) = state.issue_by_id(issue_id) else {
@@ -562,10 +565,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                         format!("{}  ", issue.key),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        issue.title.clone(),
-                        Style::default().fg(Color::DarkGray),
-                    ),
+                    Span::styled(issue.title.clone(), Style::default().fg(Color::DarkGray)),
                 ]),
                 Line::from(""),
                 Line::from(
@@ -580,7 +580,10 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 Line::from(""),
                 Line::from(vec![
                     Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(" send & resume worker   ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        " send & resume worker   ",
+                        Style::default().fg(Color::DarkGray),
+                    ),
                     Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
                     Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
                 ]),
@@ -629,7 +632,10 @@ pub fn render_help_modal(frame: &mut Frame) {
     let mut lines = vec![
         Line::from(vec![
             Span::styled("◈ ", Style::default().fg(Color::Cyan)),
-            Span::styled("kura — Keybindings", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "kura — Keybindings",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(""),
     ];

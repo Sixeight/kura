@@ -141,14 +141,13 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|p| p.key.as_str())
                 .unwrap_or("-");
 
-            let card_border_color = if is_selected {
-                *color
-            } else {
-                Color::DarkGray
-            };
+            let card_border_color = if is_selected { *color } else { Color::DarkGray };
 
             let pointer = if is_selected {
-                Span::styled("❯ ", Style::default().fg(*color).add_modifier(Modifier::BOLD))
+                Span::styled(
+                    "❯ ",
+                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                )
             } else {
                 Span::raw("  ")
             };
@@ -159,7 +158,10 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                     format!("{}  ", issue.key),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(progress_badge.trim_start().to_string(), Style::default().fg(*color)),
+                Span::styled(
+                    progress_badge.trim_start().to_string(),
+                    Style::default().fg(*color),
+                ),
             ]);
 
             let line2 = Line::from(vec![
@@ -234,9 +236,7 @@ mod tests {
 
         let backend = TestBackend::new(140, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| render(f, &app, f.area()))
-            .unwrap();
+        terminal.draw(|f| render(f, &app, f.area())).unwrap();
 
         let buf = terminal.backend().buffer();
         let header_row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();

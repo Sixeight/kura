@@ -135,10 +135,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
                 let mut spans = vec![
                     pointer,
-                    Span::styled(
-                        format!("  {branch} "),
-                        Style::default().fg(Color::DarkGray),
-                    ),
+                    Span::styled(format!("  {branch} "), Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         format!("{status_icon} "),
                         Style::default().fg(status_color(issue.status)),
@@ -827,11 +824,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         return;
     }
 
-    let Some(diff) = app
-        .cached_diff
-        .as_ref()
-        .filter(|d| d.issue_id == issue.id)
-    else {
+    let Some(diff) = app.cached_diff.as_ref().filter(|d| d.issue_id == issue.id) else {
         if let Some((_, err)) = app.diff_error.as_ref().filter(|(id, _)| id == &issue.id) {
             lines.push(Line::from(Span::styled(
                 format!("Failed to load diff: {err}"),
@@ -978,10 +971,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                     Style::default().fg(Color::Green),
                 ),
                 Span::raw(" "),
-                Span::styled(
-                    format!("-{}", f.deletions),
-                    Style::default().fg(Color::Red),
-                ),
+                Span::styled(format!("-{}", f.deletions), Style::default().fg(Color::Red)),
             ]));
         }
         lines.push(Line::from(""));
