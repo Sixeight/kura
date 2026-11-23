@@ -1,7 +1,7 @@
 use crate::antigravity_runner::AntigravityRunner;
 use crate::claude_runner::{
     ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
-    PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
+    PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput, SubIssueDraft,
     extract_attention_payload,
 };
 use crate::codex_runner::CodexRunner;
@@ -107,6 +107,26 @@ struct ConfigWatcher {
     last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentWakeMode {
+    /// Routine orchestration wake (progress check, sub-issue completion, operator message).
+    /// Uses the lightweight `parent_model` / `parent_effort`.
+    Standard,
+    /// Initial start of a childless parent issue: inspect the codebase and decide whether
+    /// to implement directly or split into Sub Issues and execute them.
+    /// Uses the stronger `planner_model` / `planner_effort`.
+    AutoPlan,
+    /// Explicit operator request to split the parent issue into Sub Issues and execute them.
+    /// Uses the stronger `planner_model` / `planner_effort`.
+    ForcePlan,
+}
+
+impl ParentWakeMode {
+    fn uses_planner_model(self) -> bool {
+        matches!(self, Self::AutoPlan | Self::ForcePlan)
+    }
+}
+
 fn parent_system_prompt(backend: AgentBackend, agent_language: &str) -> String {
     let lang = format_language_for_prompt(agent_language);
     let lang_rule = format!(
@@ -120,9 +140,11 @@ fn parent_system_prompt(backend: AgentBackend, agent_language: &str) -> String {
              logs/diffs, control child workers (dispatch, message/wake, pause, resume, request \
              changes, discard worktree, create PR, approve), and read/create/update/comment on \
              this Linear parent issue and its sub-issues. \
-             Use your tools when inspecting code, editing Linear issues, or messaging/managing \
-             child workers improves accuracy. Workers already dispatched or messaged via MCP \
-             tools do not need to be duplicated in `dispatch_sub_keys`. \
+             Use your tools when inspecting code, creating/editing Linear sub-issues, or \
+             messaging/managing child workers improves accuracy. Workers already dispatched or \
+             messaged via MCP tools do not need to be duplicated in `dispatch_sub_keys`, and \
+             sub-issues already created via `kura_linear_create_sub_issue` must not be duplicated \
+             in `sub_issues_to_create`. \
              Make concise, concrete decisions, answer operator messages directly in the `reply` \
              field, and raise an `attention_request` only when human judgment is genuinely \
              required. {lang_rule}"
@@ -137,9 +159,11 @@ fn parent_system_prompt(backend: AgentBackend, agent_language: &str) -> String {
              `kura_approve_issue`, `kura_linear_*`) to inspect worker logs/diffs, control child \
              workers, and read/create/update/comment on this Linear parent issue and its \
              sub-issues. \
-             Use your tools when inspecting code, editing Linear issues, or messaging/managing \
-             child workers improves accuracy. Workers already dispatched or messaged via MCP \
-             tools do not need to be duplicated in `dispatch_sub_keys`. \
+             Use your tools when inspecting code, creating/editing Linear sub-issues, or \
+             messaging/managing child workers improves accuracy. Workers already dispatched or \
+             messaged via MCP tools do not need to be duplicated in `dispatch_sub_keys`, and \
+             sub-issues already created via `kura_linear_create_sub_issue` must not be duplicated \
+             in `sub_issues_to_create`. \
              Make concise, concrete decisions, answer operator messages directly in the `reply` \
              field, and raise an `attention_request` only when human judgment is genuinely \
              required. {lang_rule}"
@@ -148,7 +172,8 @@ fn parent_system_prompt(backend: AgentBackend, agent_language: &str) -> String {
             "You are kura's stateless Parent Orchestrator. \
              You have read-only access to the repository in your working directory and act by \
              returning the structured `ParentDecisionOutput` JSON (`summary`, `plan`, \
-             `decisions_to_record`, `dispatch_sub_keys`, `all_done`, `reply`, `attention_request`). \
+             `decisions_to_record`, `dispatch_sub_keys`, `sub_issues_to_create`, `all_done`, \
+             `reply`, `attention_request`). \
              Make concise, concrete decisions, answer operator messages directly in the `reply` \
              field, and raise an `attention_request` only when human judgment is genuinely \
              required. {lang_rule}"
@@ -597,6 +622,7 @@ impl KuraEngine {
                 }
             }
             Command::StartParentIssue { issue_id } => self.start_parent_issue(&issue_id)?,
+            Command::DecomposeParentIssue { issue_id } => self.decompose_parent_issue(&issue_id)?,
             Command::StartSubIssue { issue_id } => self.start_sub_issue(&issue_id)?,
             Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
             Command::SendParentMessage { issue_id, message } => {
@@ -1583,18 +1609,165 @@ impl KuraEngine {
             bail!("{key} is archived");
         }
 
+        let mode = if !self.state.has_sub_issues(issue_id)
+            && self
+                .state
+                .latest_worker_session_for_issue(issue_id)
+                .is_none()
+        {
+            ParentWakeMode::AutoPlan
+        } else {
+            ParentWakeMode::Standard
+        };
+
         if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
             issue.status = IssueStatus::InProgress;
         }
 
-        self.wake_parent(
+        self.wake_parent_with_mode(
             issue_id,
             format!("Started orchestration for Linear parent issue {key}"),
+            mode,
         )?;
         self.push_event(
             Some(repo_id),
             Some(key.clone()),
             format!("Parent {key} started -> waking Parent Orchestrator (one-shot)"),
+        );
+        Ok(())
+    }
+
+    fn decompose_parent_issue(&mut self, issue_id: &IssueId) -> Result<()> {
+        let (key, title, repo_id, is_parent, is_archived, prev_status) =
+            match self.state.issue_by_id(issue_id) {
+                Some(i) => (
+                    i.key.clone(),
+                    i.title.clone(),
+                    i.repo_id.clone(),
+                    i.is_parent(),
+                    i.is_archived(),
+                    i.status,
+                ),
+                None => bail!("Issue not found"),
+            };
+        if !is_parent {
+            bail!("Only Linear parent issues can be decomposed into sub-issues");
+        }
+        if is_archived {
+            bail!("{key} is archived");
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("{key} already has an active direct worker; stop or finish it before splitting");
+        }
+        let parent_awake = self
+            .state
+            .parent_context(issue_id)
+            .is_some_and(|c| c.state == ParentState::Awake);
+        if parent_awake && !self.is_demo() {
+            bail!("Parent {key} is already awake");
+        }
+
+        if matches!(prev_status, IssueStatus::Backlog | IssueStatus::Ready)
+            && let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+        {
+            issue.status = IssueStatus::InProgress;
+        }
+
+        if self.is_demo() {
+            let now = Utc::now();
+            let existing_subs = self.state.sub_issues(issue_id, None).len();
+            let first_sub_id = IssueId(self.next_id("demo-sub"));
+            let second_sub_id = IssueId(self.next_id("demo-sub"));
+            let first_key = format!("{key}-S{}", existing_subs + 1);
+            let second_key = format!("{key}-S{}", existing_subs + 2);
+            self.state.issues.push(Issue {
+                id: first_sub_id.clone(),
+                key: first_key.clone(),
+                title: format!("Implement core changes for {title}"),
+                description: format!("Auto-decomposed subtask 1 for {key}."),
+                repo_id: repo_id.clone(),
+                kind: IssueKind::Sub {
+                    parent_id: issue_id.clone(),
+                },
+                status: IssueStatus::InProgress,
+                linear_url: format!("https://linear.app/demo/issue/{first_key}"),
+                branch_name: Some(format!("kura/{}", first_key.to_lowercase())),
+                pr_url: None,
+                review_summary: None,
+                linear_fields: None,
+            });
+            self.state.issues.push(Issue {
+                id: second_sub_id,
+                key: second_key.clone(),
+                title: format!("Add tests and verification for {title}"),
+                description: format!("Auto-decomposed subtask 2 for {key} (after {first_key})."),
+                repo_id: repo_id.clone(),
+                kind: IssueKind::Sub {
+                    parent_id: issue_id.clone(),
+                },
+                status: IssueStatus::Ready,
+                linear_url: format!("https://linear.app/demo/issue/{second_key}"),
+                branch_name: None,
+                pr_url: None,
+                review_summary: None,
+                linear_fields: None,
+            });
+            let worker_sid = SessionId(self.next_id("worker"));
+            self.state.sessions.push(AgentSession {
+                id: worker_sid,
+                issue_id: first_sub_id,
+                repo_id: repo_id.clone(),
+                role: SessionRole::SubWorker,
+                status: SessionStatus::Running,
+                backend: AgentBackend::Simulated,
+                model: "claude-opus-4-6".into(),
+                effort: Some("high".into()),
+                external_session_id: None,
+                worktree_path: None,
+                progress_pct: 5,
+                tokens_used: 0,
+                token_usage: TokenUsage::default(),
+                started_at: now,
+                updated_at: now,
+                logs: vec![LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Info,
+                    message: format!("Dispatched from decomposed parent {key}"),
+                }],
+                final_report: None,
+            });
+            self.wake_parent_with_mode(
+                issue_id,
+                format!("Decompose parent issue {key} into sub-issues and execute"),
+                ParentWakeMode::ForcePlan,
+            )?;
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!(
+                    "Demo: Parent {key} decomposed into {first_key} (Running) and {second_key} (Todo)"
+                ),
+            );
+            return Ok(());
+        }
+
+        if let Err(e) = self.wake_parent_with_mode(
+            issue_id,
+            format!("Decompose parent issue {key} into sub-issues and execute"),
+            ParentWakeMode::ForcePlan,
+        ) {
+            if matches!(prev_status, IssueStatus::Backlog | IssueStatus::Ready)
+                && let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+            {
+                issue.status = prev_status;
+            }
+            return Err(e);
+        }
+
+        self.push_event(
+            Some(repo_id),
+            Some(key.clone()),
+            format!("Parent {key} decomposition requested -> waking planner (one-shot)"),
         );
         Ok(())
     }
@@ -1791,6 +1964,15 @@ impl KuraEngine {
     }
 
     fn wake_parent(&mut self, parent_id: &IssueId, reason: String) -> Result<()> {
+        self.wake_parent_with_mode(parent_id, reason, ParentWakeMode::Standard)
+    }
+
+    fn wake_parent_with_mode(
+        &mut self,
+        parent_id: &IssueId,
+        reason: String,
+        mode: ParentWakeMode,
+    ) -> Result<()> {
         let now = Utc::now();
         let is_demo = self.is_demo();
         let (key, repo_id) = match self.state.issue_by_id(parent_id) {
@@ -1833,7 +2015,7 @@ impl KuraEngine {
             });
         }
 
-        if !is_demo && let Err(e) = self.launch_live_parent_session(parent_id, &reason) {
+        if !is_demo && let Err(e) = self.launch_live_parent_session(parent_id, &reason, mode) {
             if let Some(ctx) = self
                 .state
                 .parent_contexts
@@ -1846,16 +2028,22 @@ impl KuraEngine {
             return Err(e);
         }
 
-        self.push_event(
-            Some(repo_id),
-            Some(key),
-            format!("Parent woken (one-shot): {reason}"),
-        );
+        let event_msg = if mode.uses_planner_model() {
+            format!("Parent woken for planning (one-shot): {reason}")
+        } else {
+            format!("Parent woken (one-shot): {reason}")
+        };
+        self.push_event(Some(repo_id), Some(key), event_msg);
         Ok(())
     }
 
-    fn launch_live_parent_session(&mut self, parent_id: &IssueId, reason: &str) -> Result<()> {
-        let prompt = self.build_parent_prompt(parent_id, reason);
+    fn launch_live_parent_session(
+        &mut self,
+        parent_id: &IssueId,
+        reason: &str,
+        mode: ParentWakeMode,
+    ) -> Result<()> {
+        let prompt = self.build_parent_prompt(parent_id, reason, mode);
         let parent = self
             .state
             .issue_by_id(parent_id)
@@ -1884,8 +2072,11 @@ impl KuraEngine {
             ),
             EngineMode::Demo => return Ok(()),
         };
-        let model = settings.parent_model;
-        let parent_effort = settings.parent_effort;
+        let (model, parent_effort) = if mode.uses_planner_model() {
+            (settings.planner_model, settings.planner_effort)
+        } else {
+            (settings.parent_model, settings.parent_effort)
+        };
         let permission_mode = settings.permission_mode;
 
         let mut add_dirs: Vec<String> = Vec::new();
@@ -1964,6 +2155,12 @@ impl KuraEngine {
             }
         }
 
+        let log_message = match mode {
+            ParentWakeMode::Standard => format!("One-shot parent wake: {reason}"),
+            ParentWakeMode::AutoPlan => format!("One-shot parent planning wake: {reason}"),
+            ParentWakeMode::ForcePlan => format!("One-shot parent decompose wake: {reason}"),
+        };
+
         self.state.sessions.push(AgentSession {
             id: session_id,
             issue_id: parent_id.clone(),
@@ -1983,7 +2180,7 @@ impl KuraEngine {
             logs: vec![LogEntry {
                 timestamp: now,
                 level: LogLevel::Info,
-                message: format!("One-shot parent wake: {reason}"),
+                message: log_message,
             }],
             final_report: None,
         });
@@ -2538,10 +2735,19 @@ impl KuraEngine {
         );
     }
 
-    fn build_parent_prompt(&self, parent_id: &IssueId, reason: &str) -> String {
+    fn build_parent_prompt(
+        &self,
+        parent_id: &IssueId,
+        reason: &str,
+        mode: ParentWakeMode,
+    ) -> String {
         let parent = self.state.issue_by_id(parent_id);
         let ctx = self.state.parent_context(parent_id);
         let subs = self.state.sub_issues(parent_id, None);
+        let has_mcp = match &self.mode {
+            EngineMode::Live { config, .. } => config.harness != AgentBackend::GrokBuild,
+            EngineMode::Demo => true,
+        };
 
         let mut out = String::new();
         if let Some(p) = parent {
@@ -2549,6 +2755,16 @@ impl KuraEngine {
                 "Parent Issue: {} — {}\nDescription: {}\nWake Reason: {}\n\n",
                 p.key, p.title, p.description, reason
             ));
+        }
+        if mode.uses_planner_model() && !self.state.repos.is_empty() {
+            out.push_str("Configured Repositories:\n");
+            for r in &self.state.repos {
+                out.push_str(&format!(
+                    "- repo_id={} name={} team={} path={}\n",
+                    r.id.0, r.name, r.linear_team, r.local_path
+                ));
+            }
+            out.push('\n');
         }
         if let Some(c) = ctx {
             out.push_str(&format!("Previous Summary: {}\n", c.summary));
@@ -2599,12 +2815,50 @@ impl KuraEngine {
         if subs.is_empty()
             && let Some(p) = parent
         {
+            match mode {
+                ParentWakeMode::AutoPlan => {
+                    out.push_str(&format!(
+                        "(none) This parent has no sub-issues yet. Current status: {}.\n\
+                         Planning Mode (Auto): Inspect the codebase and this parent issue's scope.\n\
+                         - If the task is small, cohesive, and fits cleanly in a single PR/worktree, \
+                           implement it directly by dispatching the parent key {} in `dispatch_sub_keys`.\n\
+                         - If the task is large, spans multiple repositories/components, or naturally \
+                           breaks into independent or staged subtasks, decompose it into focused Linear \
+                           Sub Issues and execute them right away.\n",
+                        p.status.label(),
+                        p.key,
+                    ));
+                }
+                ParentWakeMode::ForcePlan => {
+                    out.push_str(&format!(
+                        "(none) Current status: {}.\n\
+                         Planning Mode (Explicit Split Requested): The operator explicitly requested \
+                         decomposing {} into Sub Issues and executing them. Inspect the codebase, \
+                         break the work into focused, actionable Linear Sub Issues, and start the \
+                         immediately runnable ones right away.\n",
+                        p.status.label(),
+                        p.key,
+                    ));
+                }
+                ParentWakeMode::Standard => {
+                    out.push_str(&format!(
+                        "(none) This parent has no sub-issues. Implement it directly: dispatch the parent \
+                         key {} itself in `dispatch_sub_keys`. Set `all_done` only after its worker has \
+                         finished (status In Review or Done). Current status: {}\n",
+                        p.key,
+                        p.status.label()
+                    ));
+                }
+            }
+        } else if mode == ParentWakeMode::ForcePlan
+            && let Some(p) = parent
+        {
             out.push_str(&format!(
-                "(none) This parent has no sub-issues. Implement it directly: dispatch the parent \
-                 key {} itself in `dispatch_sub_keys`. Set `all_done` only after its worker has \
-                 finished (status In Review or Done). Current status: {}\n",
+                "Planning Mode (Explicit Split Requested): The operator requested decomposing {} \
+                 into Sub Issues and executing them. Review the existing sub-issues below to avoid \
+                 duplicates, create any needed additional Sub Issues, and start immediately runnable \
+                 ones.\n",
                 p.key,
-                p.status.label()
             ));
         }
         for s in subs {
@@ -2624,12 +2878,42 @@ impl KuraEngine {
                 s.key, status_label, repo, s.title
             ));
         }
+        if mode.uses_planner_model() {
+            if has_mcp {
+                out.push_str(
+                    "\nHow to create & run Sub Issues:\n\
+                     - Use `kura_linear_create_sub_issue` (with concrete title, markdown description \
+                       covering target files/scope and acceptance criteria, and `repo_id` when \
+                       routing across repos). For subtasks that can run immediately in parallel, pass \
+                       `state_name: \"In Progress\"` and either call `kura_dispatch_worker` or list \
+                       their keys in `dispatch_sub_keys`. For subtasks that depend on earlier ones, \
+                       pass `state_name: \"Todo\"` and record the dependency order in `plan` and \
+                       `decisions_to_record` so you can dispatch them with `kura_dispatch_worker` once \
+                       their prerequisites finish.\n\
+                     - Alternatively, you may return new subtasks in `sub_issues_to_create` \
+                       (`dispatch_now: true` to create as In Progress and launch immediately; \
+                       `dispatch_now: false` to create as Todo). Never duplicate sub-issues already \
+                       created via MCP.\n",
+                );
+            } else {
+                out.push_str(
+                    "\nHow to create & run Sub Issues:\n\
+                     - Return the subtasks in `sub_issues_to_create` (concrete `title`, detailed \
+                       markdown `description` with target files/acceptance criteria, optional \
+                       `repo_id`/`priority`/`labels`, and `dispatch_now: true` for subtasks ready to \
+                       run immediately or `dispatch_now: false` for subtasks waiting on earlier ones). \
+                       Record the dependency order in `plan` and `decisions_to_record`.\n",
+                );
+            }
+        }
         out.push_str(
             "\nReturn JSON matching the schema: update summary/plan, record any durable \
              instructions in `decisions_to_record`, list any dispatchable (InProgress without an \
              active worker) sub-issue keys to dispatch now in `dispatch_sub_keys` (Backlog and \
-             Todo sub-issues do not run until moved to In Progress in Linear), set `all_done` if all sub-issues are completed, write a direct \
-             concise response in `reply` whenever there is a New Operator Message (or null \
+             Todo sub-issues do not run via `dispatch_sub_keys` until moved to In Progress in \
+             Linear; when a planned dependent sub-issue in Ready/Todo becomes unblocked, start it \
+             with `kura_dispatch_worker`), set `all_done` if all sub-issues are completed, write a \
+             direct concise response in `reply` whenever there is a New Operator Message (or null \
              otherwise), and set `attention_request` only if a human decision is needed.",
         );
         out
@@ -2869,6 +3153,7 @@ impl KuraEngine {
         }?;
 
         if mutated {
+            self.push_status_changes_to_linear();
             self.store.save(&self.state)?;
         }
         Ok(result)
@@ -3149,6 +3434,11 @@ impl KuraEngine {
 
         if self.must_queue_worker() {
             let position = self.enqueue_worker(&target.id, instructions)?;
+            if let Some(p) = self.state.issues.iter_mut().find(|i| i.id == parent.id)
+                && matches!(p.status, IssueStatus::Ready | IssueStatus::Backlog)
+            {
+                p.status = IssueStatus::InProgress;
+            }
             let worker = self.state.latest_worker_session_for_issue(&target.id);
             return Ok(serde_json::json!({
                 "ok": true,
@@ -3191,6 +3481,12 @@ impl KuraEngine {
             });
         } else {
             self.launch_live_worker_session_with_note(&target.id, None, instructions)?;
+        }
+
+        if let Some(p) = self.state.issues.iter_mut().find(|i| i.id == parent.id)
+            && matches!(p.status, IssueStatus::Ready | IssueStatus::Backlog)
+        {
+            p.status = IssueStatus::InProgress;
         }
 
         let worker = self.state.latest_worker_session_for_issue(&target.id);
@@ -3502,6 +3798,9 @@ impl KuraEngine {
         if !self.state.issues.iter().any(|i| i.id == created.id) {
             self.state.issues.push(created.clone());
         }
+        self.linear_status
+            .baseline
+            .insert(created.id.clone(), created.status);
         self.push_event(
             Some(created.repo_id.clone()),
             Some(created.key.clone()),
@@ -5596,9 +5895,21 @@ impl KuraEngine {
             );
         }
 
+        // Create any sub-issues requested in structured output (used by non-MCP harnesses like
+        // Grok Build, or when a parent prefers returning sub_issues_to_create in JSON).
+        let mut dispatched_any = false;
+        if !dec.sub_issues_to_create.is_empty()
+            && let Some(parent_snapshot) = self.state.issue_by_id(parent_id).cloned()
+        {
+            for draft in dec.sub_issues_to_create {
+                if self.create_and_maybe_dispatch_sub_issue(&parent_snapshot, draft) {
+                    dispatched_any = true;
+                }
+            }
+        }
+
         // Dispatch requested sub-issues; over max_concurrent_workers they wait in the worker queue
         let has_sub_issues = self.state.has_sub_issues(parent_id);
-        let mut dispatched_any = false;
 
         for raw_sub_key in dec.dispatch_sub_keys {
             let sub_key = raw_sub_key.trim().to_string();
@@ -5687,6 +5998,107 @@ impl KuraEngine {
         );
 
         self.wake_if_queued_operator_messages(parent_id);
+    }
+
+    fn create_and_maybe_dispatch_sub_issue(
+        &mut self,
+        parent: &Issue,
+        draft: SubIssueDraft,
+    ) -> bool {
+        let title = draft.title.trim().to_string();
+        if title.is_empty() {
+            return false;
+        }
+        let (client, repos) = match self.linear_client_and_workspace_repos(&parent.repo_id) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.push_event(
+                    Some(parent.repo_id.clone()),
+                    Some(parent.key.clone()),
+                    format!("Failed to create sub-issue \"{title}\": {e:#}"),
+                );
+                return false;
+            }
+        };
+
+        let mut labels = draft.labels;
+        if let Some(repo_id) = draft
+            .repo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(repo) = repos.iter().find(|r| r.id == repo_id)
+            && let Some(label) = &repo.linear_label
+            && !labels.iter().any(|l| l.eq_ignore_ascii_case(label))
+        {
+            labels.push(label.clone());
+        }
+
+        let input = CreateSubIssueInput {
+            title: title.clone(),
+            description: (!draft.description.trim().is_empty()).then_some(draft.description),
+            priority: draft.priority,
+            state_name: Some(if draft.dispatch_now {
+                "In Progress".into()
+            } else {
+                "Todo".into()
+            }),
+            labels,
+        };
+
+        let created = match client.create_sub_issue(&parent.id.0, &parent.repo_id, &input, &repos) {
+            Ok(issue) => issue,
+            Err(e) => {
+                self.push_event(
+                    Some(parent.repo_id.clone()),
+                    Some(parent.key.clone()),
+                    format!("Failed to create Linear sub-issue \"{title}\": {e:#}"),
+                );
+                return false;
+            }
+        };
+
+        if !self.state.issues.iter().any(|i| i.id == created.id) {
+            self.state.issues.push(created.clone());
+        }
+        self.linear_status
+            .baseline
+            .insert(created.id.clone(), created.status);
+        self.push_event(
+            Some(created.repo_id.clone()),
+            Some(created.key.clone()),
+            format!(
+                "Parent {} created Linear sub-issue {}: {}",
+                parent.key, created.key, created.title
+            ),
+        );
+
+        if !draft.dispatch_now {
+            return false;
+        }
+
+        if self.must_queue_worker() {
+            if let Err(e) = self.enqueue_worker(&created.id, None) {
+                self.push_event(
+                    Some(created.repo_id.clone()),
+                    Some(created.key.clone()),
+                    format!("Failed to queue worker: {e:#}"),
+                );
+                return false;
+            }
+            return true;
+        }
+
+        if let Err(e) = self.launch_live_worker_session(&created.id, None) {
+            self.record_worker_launch_failure(
+                &created.id,
+                &created.repo_id,
+                &created.key,
+                format!("{e:#}"),
+            );
+            return false;
+        }
+        true
     }
 
     fn wake_if_queued_operator_messages(&mut self, parent_id: &IssueId) {
@@ -6735,8 +7147,9 @@ linear_team = "ENG"
         let mut engine =
             KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(IdleRunner)).unwrap();
         engine
-            .dispatch(Command::StartParentIssue {
+            .dispatch(Command::WakeParent {
                 issue_id: parent_id.clone(),
+                reason: "Routine check".into(),
             })
             .unwrap();
 
@@ -11625,5 +12038,203 @@ linear_team = "ENG"
             reload_event.message
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn childless_parent_start_uses_planner_model_while_routine_wake_uses_parent_model() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+        }
+        impl AgentRunner for RecordingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                Vec::new()
+            }
+        }
+
+        let mut cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[claude]
+parent_model = "sonnet"
+planner_model = "opus-planner"
+worker_model = "opus"
+parent_effort = "low"
+planner_effort = "high"
+
+[[repos]]
+id = "repo-1"
+name = "demo-repo"
+path = "."
+linear_team = "ENG"
+"#,
+        )
+        .unwrap();
+        cfg.storage = Default::default();
+
+        let parent_id = IssueId("lin-parent-plan".into());
+        let sub_id = IssueId("lin-sub-existing".into());
+        let parent_with_sub_id = IssueId("lin-parent-with-sub".into());
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-10".into(),
+                        title: "Build multi-step feature".into(),
+                        description: "Large feature".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-10".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        linear_fields: None,
+                    },
+                    Issue {
+                        id: parent_with_sub_id.clone(),
+                        key: "ENG-20".into(),
+                        title: "Already split parent".into(),
+                        description: "Has sub".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-20".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        linear_fields: None,
+                    },
+                    Issue {
+                        id: sub_id,
+                        key: "ENG-21".into(),
+                        title: "Existing sub".into(),
+                        description: "Sub desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_with_sub_id.clone(),
+                        },
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-21".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        linear_fields: None,
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let runner = RecordingRunner {
+            launched: Arc::clone(&launched),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // 1) Starting a childless parent uses planner_model + planner_effort + AutoPlan prompt.
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+        {
+            let specs = launched.lock().unwrap();
+            assert_eq!(specs.len(), 1);
+            assert_eq!(specs[0].model, "opus-planner");
+            assert_eq!(specs[0].effort.as_deref(), Some("high"));
+            assert!(specs[0].prompt.contains("Planning Mode (Auto)"));
+            assert!(specs[0].prompt.contains("kura_linear_create_sub_issue"));
+            assert!(specs[0].prompt.contains("Configured Repositories:"));
+        }
+
+        // 2) Starting a parent that already has sub-issues uses lightweight parent_model.
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: parent_with_sub_id.clone(),
+            })
+            .unwrap();
+        {
+            let specs = launched.lock().unwrap();
+            assert_eq!(specs.len(), 2);
+            assert_eq!(specs[1].model, "sonnet");
+            assert_eq!(specs[1].effort.as_deref(), Some("low"));
+            assert!(!specs[1].prompt.contains("Planning Mode"));
+        }
+
+        // 3) Explicitly decomposing a parent uses planner_model + ForcePlan prompt even if it has subs.
+        // Put ENG-20 back to Sleeping first so it can be woken again.
+        engine
+            .state
+            .parent_contexts
+            .iter_mut()
+            .find(|c| c.issue_id == parent_with_sub_id)
+            .unwrap()
+            .state = ParentState::Sleeping;
+        engine
+            .dispatch(Command::DecomposeParentIssue {
+                issue_id: parent_with_sub_id.clone(),
+            })
+            .unwrap();
+        {
+            let specs = launched.lock().unwrap();
+            assert_eq!(specs.len(), 3);
+            assert_eq!(specs[2].model, "opus-planner");
+            assert_eq!(specs[2].effort.as_deref(), Some("high"));
+            assert!(
+                specs[2]
+                    .prompt
+                    .contains("Planning Mode (Explicit Split Requested)")
+            );
+        }
+    }
+
+    #[test]
+    fn decompose_parent_issue_in_demo_mode_creates_sub_issues_and_starts_worker() {
+        let mut engine = KuraEngine::with_demo_data();
+        let parent_id = engine
+            .state()
+            .issues
+            .iter()
+            .find(|i| i.is_parent() && !i.is_archived())
+            .unwrap()
+            .id
+            .clone();
+        let subs_before = engine.state().sub_issues(&parent_id, None).len();
+
+        engine
+            .dispatch(Command::DecomposeParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+
+        let subs_after = engine.state().sub_issues(&parent_id, None);
+        assert_eq!(subs_after.len(), subs_before + 2);
+        assert!(
+            subs_after
+                .iter()
+                .any(|s| s.status == IssueStatus::InProgress)
+        );
+        assert!(subs_after.iter().any(|s| s.status == IssueStatus::Ready));
     }
 }

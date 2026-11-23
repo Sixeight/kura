@@ -47,6 +47,7 @@ kura/
 - **UI → Core**: `IpcRequest::Dispatch(Command)` over Unix Domain Socket (`~/.local/share/kura/kura.sock`), or direct `KuraEngine::dispatch(Command)` in `--demo` mode:
   - `SyncLinear`
   - `StartParentIssue { issue_id }`
+  - `DecomposeParentIssue { issue_id }`
   - `StartSubIssue { issue_id }`
   - `WakeParent { issue_id, reason }`
   - `SendParentMessage { issue_id, message }`
@@ -104,9 +105,11 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    - `plan`: Ordered checklist of steps
    - `decisions_to_record`: Durable decisions appended to `ParentContext.decisions`
    - `dispatch_sub_keys`: Ready Sub Issue keys to launch now. Keys over `max_concurrent_workers` wait in the worker queue (`Queued` worker sessions) and start first in first out when a worker slot frees up. A parent with no Sub Issues dispatches its own key; its worker's clean exit marks the parent `Completed` without another wake, and `all_done` is ignored until that worker has finished
+   - `sub_issues_to_create`: Optional list of new Sub Issues (`title`, `description`, `repo_id`, `priority`, `labels`, `dispatch_now`) to create in Linear and immediately dispatch when `dispatch_now` is true (supports non-MCP harnesses like Grok Build as well as MCP harnesses)
    - `all_done`: Whether all Sub Issues are complete
    - `reply`: Optional direct reply to an operator message (stored in `ParentContext.messages`)
    - `attention_request`: Optional human decision request
+   Initial starts of childless Parent Issues (`StartParentIssue`) and explicit decomposition runs (`DecomposeParentIssue` / `S`) wake the parent with the stronger `planner_model` (defaulting to `worker_model`) and `planner_effort` (defaulting to `worker_effort` on Claude Code); routine wakes use `parent_model` / `parent_effort`.
 5. `KuraEngine` applies the decision, persists `ParentContext` to SQLite, spawns any requested Sub Workers, and transitions the parent back to `ParentState::Sleeping`.
 
 ### 2. Isolated Sub-Issue Workers

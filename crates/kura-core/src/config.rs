@@ -537,6 +537,10 @@ pub struct ClaudeConfig {
     pub binary: String,
     #[serde(default = "default_parent_model")]
     pub parent_model: String,
+    /// Optional stronger model for task decomposition / sub-issue planning wakes.
+    /// Falls back to `worker_model` when unset.
+    #[serde(default)]
+    pub planner_model: Option<String>,
     #[serde(default = "default_worker_model")]
     pub worker_model: String,
     #[serde(default = "default_permission_mode")]
@@ -548,6 +552,10 @@ pub struct ClaudeConfig {
     /// Set to "" to use Claude CLI's default.
     #[serde(default = "default_parent_effort")]
     pub parent_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for task decomposition / planning wakes.
+    /// Falls back to `worker_effort` when unset.
+    #[serde(default)]
+    pub planner_effort: Option<String>,
     /// Optional effort level passed to `--effort` for Sub Workers (e.g. "medium", "high").
     #[serde(default)]
     pub worker_effort: Option<String>,
@@ -567,10 +575,12 @@ impl Default for ClaudeConfig {
         Self {
             binary: default_claude_bin(),
             parent_model: default_parent_model(),
+            planner_model: None,
             worker_model: default_worker_model(),
             permission_mode: default_permission_mode(),
             max_concurrent_workers: None,
             parent_effort: default_parent_effort(),
+            planner_effort: None,
             worker_effort: None,
             worker_max_budget_usd: None,
             parent_max_decisions: default_parent_max_decisions(),
@@ -586,6 +596,10 @@ pub struct AntigravityConfig {
     /// Empty uses the CLI's default model.
     #[serde(default = "default_antigravity_parent_model")]
     pub parent_model: String,
+    /// Optional stronger model for task decomposition / sub-issue planning wakes.
+    /// Falls back to `worker_model` when unset.
+    #[serde(default)]
+    pub planner_model: Option<String>,
     /// Empty uses the CLI's default model.
     #[serde(default = "default_antigravity_worker_model")]
     pub worker_model: String,
@@ -608,6 +622,7 @@ impl Default for AntigravityConfig {
         Self {
             binary: default_antigravity_bin(),
             parent_model: default_antigravity_parent_model(),
+            planner_model: None,
             worker_model: default_antigravity_worker_model(),
             worker_effort: None,
             mode: String::new(),
@@ -624,6 +639,10 @@ pub struct CodexConfig {
     /// Empty uses the model from `~/.codex/config.toml`.
     #[serde(default = "default_codex_parent_model")]
     pub parent_model: String,
+    /// Optional stronger model for task decomposition / sub-issue planning wakes.
+    /// Falls back to `worker_model` when unset.
+    #[serde(default)]
+    pub planner_model: Option<String>,
     /// Empty uses the model from `~/.codex/config.toml`.
     #[serde(default = "default_codex_worker_model")]
     pub worker_model: String,
@@ -644,6 +663,7 @@ impl Default for CodexConfig {
         Self {
             binary: default_codex_bin(),
             parent_model: default_codex_parent_model(),
+            planner_model: None,
             worker_model: default_codex_worker_model(),
             worker_effort: None,
             sandbox: default_codex_sandbox(),
@@ -658,6 +678,10 @@ pub struct GrokConfig {
     pub binary: String,
     #[serde(default = "default_grok_parent_model")]
     pub parent_model: String,
+    /// Optional stronger model for task decomposition / sub-issue planning wakes.
+    /// Falls back to `worker_model` when unset.
+    #[serde(default)]
+    pub planner_model: Option<String>,
     #[serde(default = "default_grok_worker_model")]
     pub worker_model: String,
     /// Optional reasoning effort passed to `--effort` for Sub Workers.
@@ -675,6 +699,7 @@ impl Default for GrokConfig {
         Self {
             binary: default_grok_bin(),
             parent_model: default_grok_parent_model(),
+            planner_model: None,
             worker_model: default_grok_worker_model(),
             worker_effort: None,
             permission_mode: default_permission_mode(),
@@ -688,8 +713,10 @@ impl Default for GrokConfig {
 pub struct AgentSettings {
     pub backend: AgentBackend,
     pub parent_model: String,
+    pub planner_model: String,
     pub worker_model: String,
     pub parent_effort: Option<String>,
+    pub planner_effort: Option<String>,
     pub worker_effort: Option<String>,
     pub permission_mode: String,
 }
@@ -815,35 +842,64 @@ impl KuraConfig {
             AgentBackend::Antigravity => AgentSettings {
                 backend: AgentBackend::Antigravity,
                 parent_model: self.antigravity.parent_model.clone(),
+                planner_model: self
+                    .antigravity
+                    .planner_model
+                    .clone()
+                    .unwrap_or_else(|| self.antigravity.worker_model.clone()),
                 worker_model: self.antigravity.worker_model.clone(),
                 parent_effort: None,
+                planner_effort: None,
                 worker_effort: normalize_effort(&self.antigravity.worker_effort),
                 permission_mode: self.antigravity.mode.clone(),
             },
             AgentBackend::Codex => AgentSettings {
                 backend: AgentBackend::Codex,
                 parent_model: self.codex.parent_model.clone(),
+                planner_model: self
+                    .codex
+                    .planner_model
+                    .clone()
+                    .unwrap_or_else(|| self.codex.worker_model.clone()),
                 worker_model: self.codex.worker_model.clone(),
                 parent_effort: None,
+                planner_effort: None,
                 worker_effort: normalize_effort(&self.codex.worker_effort),
                 permission_mode: self.codex.sandbox.clone(),
             },
             AgentBackend::GrokBuild => AgentSettings {
                 backend: AgentBackend::GrokBuild,
                 parent_model: self.grok.parent_model.clone(),
+                planner_model: self
+                    .grok
+                    .planner_model
+                    .clone()
+                    .unwrap_or_else(|| self.grok.worker_model.clone()),
                 worker_model: self.grok.worker_model.clone(),
                 parent_effort: None,
+                planner_effort: None,
                 worker_effort: normalize_effort(&self.grok.worker_effort),
                 permission_mode: self.grok.permission_mode.clone(),
             },
-            AgentBackend::ClaudeCode | AgentBackend::Simulated => AgentSettings {
-                backend: AgentBackend::ClaudeCode,
-                parent_model: self.claude.parent_model.clone(),
-                worker_model: self.claude.worker_model.clone(),
-                parent_effort: normalize_effort(&self.claude.parent_effort),
-                worker_effort: normalize_effort(&self.claude.worker_effort),
-                permission_mode: self.claude.permission_mode.clone(),
-            },
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => {
+                let worker_effort = normalize_effort(&self.claude.worker_effort);
+                let planner_effort =
+                    normalize_effort(&self.claude.planner_effort).or_else(|| worker_effort.clone());
+                AgentSettings {
+                    backend: AgentBackend::ClaudeCode,
+                    parent_model: self.claude.parent_model.clone(),
+                    planner_model: self
+                        .claude
+                        .planner_model
+                        .clone()
+                        .unwrap_or_else(|| self.claude.worker_model.clone()),
+                    worker_model: self.claude.worker_model.clone(),
+                    parent_effort: normalize_effort(&self.claude.parent_effort),
+                    planner_effort,
+                    worker_effort,
+                    permission_mode: self.claude.permission_mode.clone(),
+                }
+            }
         }
     }
 
@@ -997,9 +1053,12 @@ sync_interval_secs = 60
 binary = "claude"
 # Parent orchestrator runs one-shot with --restricted to conserve rate limits
 parent_model = "sonnet"
+# Optional stronger model for task decomposition into Sub Issues (defaults to worker_model)
+# planner_model = "opus"
 worker_model = "opus"
 permission_mode = "acceptEdits"
 parent_effort = "low"
+# planner_effort = "high"
 # worker_effort = "high"
 # worker_max_budget_usd = 5.0
 parent_max_decisions = 20
@@ -1008,6 +1067,7 @@ parent_max_decisions = 20
 # [antigravity]
 # binary = "antigravity"
 # parent_model = "gemini-4-neon-medium"
+# planner_model = "gemini-4-neon-high"
 # worker_model = "gemini-4-neon-high"
 # mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
 # dangerously_skip_permissions = false
@@ -1017,6 +1077,7 @@ parent_max_decisions = 20
 # [codex]
 # binary = "codex"
 # parent_model = "gpt-6.2-sol"
+# planner_model = "gpt-6.2-astra"
 # worker_model = "gpt-6.2-astra"
 # sandbox = "workspace-write"
 
@@ -1025,6 +1086,7 @@ parent_max_decisions = 20
 # [grok]
 # binary = "grok"
 # parent_model = "grok-4.7-build-fast"
+# planner_model = "grok-4.7"
 # worker_model = "grok-4.7"
 # permission_mode = "acceptEdits"
 
@@ -1445,12 +1507,69 @@ permission_mode = "bypassPermissions"
             AgentSettings {
                 backend: AgentBackend::GrokBuild,
                 parent_model: "grok-4.7-build-fast".into(),
+                planner_model: "grok-4.6".into(),
                 worker_model: "grok-4.6".into(),
                 parent_effort: None,
+                planner_effort: None,
                 worker_effort: None,
                 permission_mode: "bypassPermissions".into(),
             }
         );
+    }
+
+    #[test]
+    fn planner_model_and_effort_fall_back_to_worker_and_support_overrides() {
+        let defaults: KuraConfig = toml::from_str("").unwrap();
+        let ds = defaults.agent_settings();
+        assert_eq!(ds.parent_model, "sonnet");
+        assert_eq!(ds.planner_model, "opus");
+        assert_eq!(ds.worker_model, "opus");
+        assert_eq!(ds.planner_effort, None);
+
+        let fallback_effort: KuraConfig = toml::from_str(
+            r#"
+[claude]
+worker_model = "opus"
+worker_effort = "high"
+"#,
+        )
+        .unwrap();
+        let fs = fallback_effort.agent_settings();
+        assert_eq!(fs.planner_model, "opus");
+        assert_eq!(fs.planner_effort.as_deref(), Some("high"));
+
+        let overridden: KuraConfig = toml::from_str(
+            r#"
+[claude]
+parent_model = "sonnet"
+planner_model = "opus-4-6"
+worker_model = "sonnet"
+planner_effort = "max"
+worker_effort = "medium"
+"#,
+        )
+        .unwrap();
+        let os = overridden.agent_settings();
+        assert_eq!(os.parent_model, "sonnet");
+        assert_eq!(os.planner_model, "opus-4-6");
+        assert_eq!(os.worker_model, "sonnet");
+        assert_eq!(os.planner_effort.as_deref(), Some("max"));
+        assert_eq!(os.worker_effort.as_deref(), Some("medium"));
+
+        let codex_override: KuraConfig = toml::from_str(
+            r#"
+harness = "codex"
+
+[codex]
+parent_model = "gpt-6.2-sol"
+planner_model = "gpt-6.2-pro"
+worker_model = "gpt-6.2-astra"
+"#,
+        )
+        .unwrap();
+        let cs = codex_override.agent_settings();
+        assert_eq!(cs.planner_model, "gpt-6.2-pro");
+        assert_eq!(cs.worker_model, "gpt-6.2-astra");
     }
 
     #[test]
