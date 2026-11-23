@@ -10,7 +10,7 @@ use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
 };
-use crate::mcp::build_parent_mcp_config_json;
+use crate::mcp::{build_parent_mcp_config_json, resolve_current_exe_for_mcp};
 use crate::model::*;
 use crate::review::{
     self, DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
@@ -1175,7 +1175,7 @@ impl KuraEngine {
             }
         }
 
-        let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kura"));
+        let exe_path = resolve_current_exe_for_mcp();
         let mcp_config_json = build_parent_mcp_config_json(&exe_path, parent_id, &socket_path);
 
         let spec = AgentLaunchSpec {
