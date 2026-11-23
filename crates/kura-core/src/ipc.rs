@@ -7,6 +7,10 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Bumped whenever `Command` / `IpcRequest` / `IpcResponse` gains breaking or new variants
+/// so a newly built CLI/TUI can detect an older resident daemon.
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     GetStatus,
@@ -20,6 +24,8 @@ pub enum IpcResponse {
         state: Box<StateSnapshot>,
         is_syncing: bool,
         pid: u32,
+        #[serde(default)]
+        protocol_version: u32,
     },
     Ok,
     Error(String),
@@ -30,6 +36,7 @@ pub struct DaemonStatus {
     pub state: StateSnapshot,
     pub is_syncing: bool,
     pub pid: u32,
+    pub protocol_version: u32,
 }
 
 /// Thin IPC client connecting UI layers (TUI, CLI, future Web UI) to the resident `kura` daemon.
@@ -59,10 +66,12 @@ impl IpcClient {
                 state,
                 is_syncing,
                 pid,
+                protocol_version,
             } => Ok(DaemonStatus {
                 state: *state,
                 is_syncing,
                 pid,
+                protocol_version,
             }),
             IpcResponse::Error(msg) => bail!("Daemon error: {msg}"),
             other => bail!("Unexpected daemon response: {other:?}"),
@@ -72,7 +81,14 @@ impl IpcClient {
     pub fn dispatch(&self, cmd: Command) -> Result<()> {
         match self.send(&IpcRequest::Dispatch(cmd))? {
             IpcResponse::Ok => Ok(()),
-            IpcResponse::Error(msg) => bail!("{msg}"),
+            IpcResponse::Error(msg) => {
+                if msg.contains("unknown variant") {
+                    bail!(
+                        "Running kura daemon is outdated and does not support this command. Run `kura daemon restart` (or `--force` if workers are active) to upgrade."
+                    );
+                }
+                bail!("{msg}")
+            }
             other => bail!("Unexpected daemon response: {other:?}"),
         }
     }

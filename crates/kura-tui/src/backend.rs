@@ -1,5 +1,5 @@
 use anyhow::Result;
-use kura_core::{Command, IpcClient, KuraEngine, StateSnapshot};
+use kura_core::{Command, IPC_PROTOCOL_VERSION, IpcClient, KuraEngine, StateSnapshot};
 
 /// Abstracts whether `kura-tui` talks to an in-process engine (`--demo` / tests)
 /// or to the resident background `kura` daemon over a Unix Domain Socket (live mode).
@@ -10,6 +10,7 @@ pub enum KuraBackend {
         cached_state: StateSnapshot,
         is_syncing: bool,
         daemon_pid: u32,
+        protocol_version: u32,
         disconnected: bool,
     },
 }
@@ -26,6 +27,7 @@ impl KuraBackend {
             cached_state: status.state,
             is_syncing: status.is_syncing,
             daemon_pid: status.pid,
+            protocol_version: status.protocol_version,
             disconnected: false,
         })
     }
@@ -62,6 +64,17 @@ impl KuraBackend {
         matches!(self, Self::Daemon { disconnected: true, .. })
     }
 
+    pub fn is_outdated_daemon(&self) -> bool {
+        matches!(
+            self,
+            Self::Daemon {
+                protocol_version,
+                disconnected: false,
+                ..
+            } if *protocol_version != IPC_PROTOCOL_VERSION
+        )
+    }
+
     pub fn dispatch(&mut self, cmd: Command) -> Result<()> {
         match self {
             Self::Local(engine) => engine.dispatch(cmd),
@@ -70,6 +83,7 @@ impl KuraBackend {
                 cached_state,
                 is_syncing,
                 daemon_pid,
+                protocol_version,
                 disconnected,
             } => {
                 client.dispatch(cmd)?;
@@ -77,6 +91,7 @@ impl KuraBackend {
                     *cached_state = status.state;
                     *is_syncing = status.is_syncing;
                     *daemon_pid = status.pid;
+                    *protocol_version = status.protocol_version;
                     *disconnected = false;
                 }
                 Ok(())
@@ -94,12 +109,14 @@ impl KuraBackend {
                 cached_state,
                 is_syncing,
                 daemon_pid,
+                protocol_version,
                 disconnected,
             } => match client.fetch_status() {
                 Ok(status) => {
                     *cached_state = status.state;
                     *is_syncing = status.is_syncing;
                     *daemon_pid = status.pid;
+                    *protocol_version = status.protocol_version;
                     *disconnected = false;
                 }
                 Err(_) => {

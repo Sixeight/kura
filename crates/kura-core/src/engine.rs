@@ -16,6 +16,22 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
+enum WorkerResumePrompt {
+    AttentionAnswer {
+        session_id: SessionId,
+        external_session_id: String,
+        answer: String,
+    },
+    ContinueWork {
+        session_id: SessionId,
+        external_session_id: String,
+        reason: String,
+    },
+    RestartInWorktree {
+        session_id: SessionId,
+    },
+}
+
 enum EngineMode {
     Demo,
     Live {
@@ -575,7 +591,7 @@ impl KuraEngine {
     fn launch_live_worker_session(
         &mut self,
         sub_id: &IssueId,
-        resume_prompt: Option<(SessionId, String, String)>,
+        resume: Option<WorkerResumePrompt>,
     ) -> Result<()> {
         let sub = self
             .state
@@ -617,36 +633,63 @@ impl KuraEngine {
         );
 
         let now = Utc::now();
-        let (session_id, prompt, resume_id, new_session) =
-            if let Some((sid, ext_id, answer)) = resume_prompt {
+        let build_fresh_prompt = |state: &StateSnapshot| {
+            let parent_decisions = sub
+                .parent_id()
+                .and_then(|pid| state.parent_context(pid))
+                .map(|ctx| {
+                    if ctx.decisions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n\nRecorded Parent Decisions:\n- {}",
+                            ctx.decisions.join("\n- ")
+                        )
+                    }
+                })
+                .unwrap_or_default();
+
+            format!(
+                "Implement Linear sub-issue {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}",
+                sub.key, sub.title, sub.description, sub.linear_url
+            )
+        };
+
+        let (session_id, prompt, resume_id, new_session) = match resume {
+            Some(WorkerResumePrompt::AttentionAnswer {
+                session_id,
+                external_session_id,
+                answer,
+            }) => {
                 let p = format!(
                     "The operator answered your attention request:\n\n{answer}\n\n\
                      Please continue implementing {} accordingly.",
                     sub.key
                 );
-                (sid, p, Some(ext_id), None)
-            } else {
-                let sid = SessionId(self.next_id("worker"));
-                let parent_decisions = sub
-                    .parent_id()
-                    .and_then(|pid| self.state.parent_context(pid))
-                    .map(|ctx| {
-                        if ctx.decisions.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                "\n\nRecorded Parent Decisions:\n- {}",
-                                ctx.decisions.join("\n- ")
-                            )
-                        }
-                    })
-                    .unwrap_or_default();
-
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ContinueWork {
+                session_id,
+                external_session_id,
+                reason,
+            }) => {
                 let p = format!(
-                    "Implement Linear sub-issue {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}",
-                    sub.key, sub.title, sub.description, sub.linear_url
+                    "{reason}\n\nPlease continue implementing {} from where you left off in this worktree.",
+                    sub.key
                 );
-
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::RestartInWorktree { session_id }) => {
+                let p = format!(
+                    "{}\n\nNote: A previous worker session was interrupted before completion. \
+                     Inspect the current git worktree state and continue from where it left off.",
+                    build_fresh_prompt(&self.state)
+                );
+                (session_id, p, None, None)
+            }
+            None => {
+                let sid = SessionId(self.next_id("worker"));
+                let p = build_fresh_prompt(&self.state);
                 let sess = AgentSession {
                     id: sid.clone(),
                     issue_id: sub_id.clone(),
@@ -668,7 +711,8 @@ impl KuraEngine {
                     }],
                 };
                 (sid, p, None, Some(sess))
-            };
+            }
+        };
 
         let spec = AgentLaunchSpec {
             session_id,
@@ -799,13 +843,19 @@ impl KuraEngine {
 
     fn toggle_pause_session(&mut self, session_id: &SessionId) -> Result<()> {
         let now = Utc::now();
-        let (issue_id, repo_id, old_status) = match self
+        let (issue_id, repo_id, role, old_status, ext_id) = match self
             .state
             .sessions
             .iter()
             .find(|s| &s.id == session_id)
         {
-            Some(s) => (s.issue_id.clone(), s.repo_id.clone(), s.status),
+            Some(s) => (
+                s.issue_id.clone(),
+                s.repo_id.clone(),
+                s.role,
+                s.status,
+                s.external_session_id.clone(),
+            ),
             None => bail!("Session not found"),
         };
 
@@ -816,34 +866,33 @@ impl KuraEngine {
                 }
                 (SessionStatus::Paused, "Session paused by operator")
             }
-            SessionStatus::Paused => (SessionStatus::Running, "Session resumed by operator"),
+            SessionStatus::Paused => {
+                if !self.is_demo() && role == SessionRole::SubWorker {
+                    let resume = match ext_id {
+                        Some(external_session_id) => WorkerResumePrompt::ContinueWork {
+                            session_id: session_id.clone(),
+                            external_session_id,
+                            reason: "Session resumed after pause/restart.".into(),
+                        },
+                        None => WorkerResumePrompt::RestartInWorktree {
+                            session_id: session_id.clone(),
+                        },
+                    };
+                    self.launch_live_worker_session(&issue_id, Some(resume))?;
+                }
+                (SessionStatus::Running, "Session resumed")
+            }
             _ => return Ok(()),
         };
 
-        let resume_info = self
-            .state
-            .sessions
-            .iter_mut()
-            .find(|s| &s.id == session_id)
-            .map(|sess| {
-                sess.status = new_status;
-                sess.updated_at = now;
-                sess.logs.push(LogEntry {
-                    timestamp: now,
-                    level: LogLevel::Info,
-                    message: log_msg.into(),
-                });
-                (sess.id.clone(), sess.external_session_id.clone())
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.status = new_status;
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: log_msg.into(),
             });
-
-        if !self.is_demo()
-            && new_status == SessionStatus::Running
-            && let Some((sid, Some(ext_id))) = resume_info
-        {
-            let _ = self.launch_live_worker_session(
-                &issue_id,
-                Some((sid, ext_id, "Resumed by operator. Continue your work.".into())),
-            );
         }
 
         let issue_key = self.state.issue_by_id(&issue_id).map(|i| i.key.clone());
@@ -900,7 +949,11 @@ impl KuraEngine {
                 if let Some(ext_id) = ext_session_id.clone() {
                     self.launch_live_worker_session(
                         &issue_id,
-                        Some((session_id.clone(), ext_id, answer.clone())),
+                        Some(WorkerResumePrompt::AttentionAnswer {
+                            session_id: session_id.clone(),
+                            external_session_id: ext_id,
+                            answer: answer.clone(),
+                        }),
                     )
                 } else {
                     self.launch_live_worker_session(&issue_id, None)
@@ -2546,5 +2599,238 @@ mod tests {
             ctx.messages[3].content,
             "承知しました。OpenAPI スキーマ更新も計画に追加しました。"
         );
+    }
+
+    #[test]
+    fn shutdown_and_resume_worker_uses_claude_resume_and_handles_missing_external_id() {
+        use std::fs;
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct RecordingRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+        }
+        impl AgentRunner for RecordingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-resume-worker-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "init\n").unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+            &["add", "README.md"][..],
+            &["commit", "-m", "Initial commit"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let cfg = KuraConfig {
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+            }],
+        };
+
+        let parent_id = IssueId("lin-parent-1".into());
+        let sub1_id = IssueId("lin-sub-1".into());
+        let sub2_id = IssueId("lin-sub-2".into());
+        let s1_id = SessionId("worker-1".into());
+        let s2_id = SessionId("worker-2".into());
+        let now = Utc::now();
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "Parent".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                    },
+                    Issue {
+                        id: sub1_id.clone(),
+                        key: "ENG-2".into(),
+                        title: "Sub with ext id".into(),
+                        description: "Sub1".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: None,
+                        pr_url: None,
+                    },
+                    Issue {
+                        id: sub2_id.clone(),
+                        key: "ENG-3".into(),
+                        title: "Sub without ext id".into(),
+                        description: "Sub2".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-3".into(),
+                        branch_name: None,
+                        pr_url: None,
+                    },
+                ],
+                sessions: vec![
+                    AgentSession {
+                        id: s1_id.clone(),
+                        issue_id: sub1_id.clone(),
+                        repo_id: RepoId("repo-1".into()),
+                        role: SessionRole::SubWorker,
+                        status: SessionStatus::Running,
+                        backend: AgentBackend::ClaudeCode,
+                        model: "opus".into(),
+                        external_session_id: Some("claude-ext-123".into()),
+                        worktree_path: None,
+                        progress_pct: 40,
+                        tokens_used: 1000,
+                        started_at: now,
+                        updated_at: now,
+                        logs: vec![],
+                    },
+                    AgentSession {
+                        id: s2_id.clone(),
+                        issue_id: sub2_id.clone(),
+                        repo_id: RepoId("repo-1".into()),
+                        role: SessionRole::SubWorker,
+                        status: SessionStatus::Running,
+                        backend: AgentBackend::ClaudeCode,
+                        model: "opus".into(),
+                        external_session_id: None,
+                        worktree_path: None,
+                        progress_pct: 5,
+                        tokens_used: 0,
+                        started_at: now,
+                        updated_at: now,
+                        logs: vec![],
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let runner = RecordingRunner {
+            launched: Arc::clone(&launched),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // On startup, previously Running sessions are safely marked Paused
+        assert_eq!(
+            engine
+                .state()
+                .sessions
+                .iter()
+                .find(|s| s.id == s1_id)
+                .unwrap()
+                .status,
+            SessionStatus::Paused
+        );
+        assert_eq!(
+            engine
+                .state()
+                .sessions
+                .iter()
+                .find(|s| s.id == s2_id)
+                .unwrap()
+                .status,
+            SessionStatus::Paused
+        );
+
+        // Resuming s1 uses --resume with its external_session_id
+        engine
+            .dispatch(Command::TogglePauseSession {
+                session_id: s1_id.clone(),
+            })
+            .unwrap();
+        // Resuming s2 (no external_session_id yet) restarts cleanly in the same worktree & session ID
+        engine
+            .dispatch(Command::TogglePauseSession {
+                session_id: s2_id.clone(),
+            })
+            .unwrap();
+
+        let specs = launched.lock().unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].session_id, s1_id);
+        assert_eq!(
+            specs[0].resume_session_id.as_deref(),
+            Some("claude-ext-123")
+        );
+        assert!(specs[0].prompt.contains("Session resumed after pause/restart"));
+        assert_eq!(specs[1].session_id, s2_id);
+        assert_eq!(specs[1].resume_session_id, None);
+        assert!(specs[1].prompt.contains("ENG-3"));
+
+        // No duplicate sessions created
+        assert_eq!(engine.state().sessions.len(), 2);
+        assert!(
+            engine
+                .state()
+                .sessions
+                .iter()
+                .all(|s| s.status == SessionStatus::Running)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
