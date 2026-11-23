@@ -35,9 +35,10 @@ struct Record {
 /// Tracks what was last written so that only changed records are re-sent each tick.
 #[derive(Debug, Default)]
 pub struct RexStatus {
-    seeded: bool,
-    /// Issues already Done/In Review/Failed when kura started; they are not reported as news.
-    settled_at_start: HashSet<IssueId>,
+    known: HashSet<IssueId>,
+    /// Issues that were already In Review/Done/Failed when first seen (at startup or after a
+    /// Linear sync); their finish is not news, so it is not reported until they run again.
+    settled_when_first_seen: HashSet<IssueId>,
     /// Last report written per record id ("" is the root record).
     sent: BTreeMap<String, String>,
 }
@@ -89,21 +90,14 @@ impl RexStatus {
     }
 
     fn track_settled(&mut self, state: &StateSnapshot) {
-        if !self.seeded {
-            self.seeded = true;
-            self.settled_at_start = state
-                .issues
-                .iter()
-                .filter(|i| is_settled(i.status))
-                .map(|i| i.id.clone())
-                .collect();
-            return;
+        for issue in &state.issues {
+            let first_seen = self.known.insert(issue.id.clone());
+            if !is_settled(issue.status) {
+                self.settled_when_first_seen.remove(&issue.id);
+            } else if first_seen {
+                self.settled_when_first_seen.insert(issue.id.clone());
+            }
         }
-        self.settled_at_start.retain(|id| {
-            state
-                .issue_by_id(id)
-                .is_some_and(|issue| is_settled(issue.status))
-        });
     }
 
     /// One record per issue that is running, waiting on the user, or finished since kura
@@ -111,9 +105,10 @@ impl RexStatus {
     fn child_records(&self, state: &StateSnapshot) -> BTreeMap<String, (String, Record)> {
         let mut records = BTreeMap::new();
         for issue in &state.issues {
-            if state.is_issue_archived(issue) || self.settled_at_start.contains(&issue.id) {
+            if state.is_issue_archived(issue) {
                 continue;
             }
+            let quiet = self.settled_when_first_seen.contains(&issue.id);
             let Some(id) = record_id(&issue.key) else {
                 continue;
             };
@@ -130,12 +125,13 @@ impl RexStatus {
                         Some(BlockedKind::Question),
                         status_msg(issue.status, &issue.title),
                     ),
-                    IssueStatus::InReview | IssueStatus::Done => {
+                    IssueStatus::InReview | IssueStatus::Done if !quiet => {
                         (State::Done, None, status_msg(issue.status, &issue.title))
                     }
-                    IssueStatus::Failed => {
+                    IssueStatus::Failed if !quiet => {
                         (State::Error, None, status_msg(issue.status, &issue.title))
                     }
+                    IssueStatus::InReview | IssueStatus::Done | IssueStatus::Failed => continue,
                     IssueStatus::Backlog | IssueStatus::Ready | IssueStatus::Archived => continue,
                 },
             };
@@ -478,6 +474,46 @@ mod tests {
             issue("SIX-3", IssueStatus::Backlog),
         ]));
         assert_eq!(out, vec![report("state=idle:app=kura")]);
+    }
+
+    #[test]
+    fn settled_issue_with_pending_attention_is_blocked() {
+        let mut rex = RexStatus::default();
+        let a = issue("SIX-1", IssueStatus::InReview);
+        let mut snap = snapshot(vec![a.clone()]);
+        snap.attentions = vec![attention(&a, AttentionSeverity::Approval, "Merge?")];
+        let out = rex.update(&snap);
+        assert!(
+            out.iter()
+                .any(|r| r.starts_with("\x1b]7501;state=blocked:kind=permission:id=SIX-1")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn attention_raised_later_on_settled_issue_is_blocked() {
+        let mut rex = RexStatus::default();
+        let a = issue("SIX-1", IssueStatus::InReview);
+        let mut snap = snapshot(vec![a.clone()]);
+        rex.update(&snap);
+        snap.attentions = vec![attention(&a, AttentionSeverity::Decision, "Which?")];
+        let out = rex.update(&snap);
+        assert!(
+            out.iter()
+                .any(|r| r.contains("state=blocked:kind=question:id=SIX-1")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn issue_first_seen_already_settled_is_not_reported() {
+        let mut rex = RexStatus::default();
+        rex.update(&snapshot(vec![]));
+        let out = rex.update(&snapshot(vec![
+            issue("SIX-1", IssueStatus::Done),
+            issue("SIX-2", IssueStatus::Failed),
+        ]));
+        assert!(out.is_empty(), "{out:?}");
     }
 
     #[test]

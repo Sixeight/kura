@@ -766,9 +766,10 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         draw_res?;
 
         if let Some(launch) = app.pending_viewer.take() {
+            let interactive = launch.interactive;
             run_external_viewer(terminal, app, launch)?;
-            // The viewer (e.g. an interactive claude) may have replaced the root record.
-            if let Some(rex) = rex_status.as_mut() {
+            // An interactive viewer (e.g. claude) had the terminal and may have replaced the root record.
+            if interactive && let Some(rex) = rex_status.as_mut() {
                 rex.invalidate();
             }
             continue;
