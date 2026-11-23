@@ -17,7 +17,7 @@ use kura_core::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -26,10 +26,12 @@ use std::time::{Duration, Instant};
 mod app;
 mod backend;
 mod notification;
+mod rex_status;
 mod ui;
 
 use app::App;
 use backend::KuraBackend;
+use rex_status::RexStatus;
 
 #[derive(Debug, Parser)]
 #[command(name = "kura", about = "Linear-driven multi-agent control center")]
@@ -752,6 +754,8 @@ fn run_doctor(config_path: &Path) -> Result<()> {
 fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     let tick_rate = Duration::from_millis(250);
     let mut last_tick = Instant::now();
+    // Demo data must not reach the terminal's status records (and Rex notifications).
+    let mut rex_status = (!app.backend.is_demo()).then(RexStatus::default);
 
     loop {
         app.ensure_diff_loaded();
@@ -764,7 +768,12 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         draw_res?;
 
         if let Some(launch) = app.pending_viewer.take() {
+            let interactive = launch.interactive;
             run_external_viewer(terminal, app, launch)?;
+            // An interactive viewer (e.g. claude) had the terminal and may have replaced the root record.
+            if interactive && let Some(rex) = rex_status.as_mut() {
+                rex.invalidate();
+            }
             continue;
         }
 
@@ -779,6 +788,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
                     {
                         handle_key(app, key);
                         if app.should_quit {
+                            if let Some(rex) = rex_status.as_mut() {
+                                write_terminal_reports(terminal, &rex.shutdown());
+                            }
                             return Ok(());
                         }
                     }
@@ -795,9 +807,27 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
 
         if last_tick.elapsed() >= tick_rate {
             app.on_tick();
+            if let Some(rex) = rex_status.as_mut() {
+                write_terminal_reports(terminal, &rex.update(app.state()));
+            }
             last_tick = Instant::now();
         }
     }
+}
+
+/// Best-effort: terminals ignore sequences they do not know, and a failed write only loses status.
+fn write_terminal_reports(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    reports: &[String],
+) {
+    if reports.is_empty() {
+        return;
+    }
+    let out = terminal.backend_mut();
+    for report in reports {
+        let _ = out.write_all(report.as_bytes());
+    }
+    let _ = out.flush();
 }
 
 fn run_external_viewer(
