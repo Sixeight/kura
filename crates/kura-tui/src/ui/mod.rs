@@ -331,7 +331,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 pairs.push(("Space", "fold", None));
             }
             pairs.push(("?", "help", None));
-            pairs.push(("q", "quit", None));
+            pairs.push(("Q", "quit", None));
         }
         ViewMode::Inbox => {
             pairs.push(("1-3", "view", None));
@@ -345,7 +345,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("r", "repo", None));
             pairs.push(("R", "sync", None));
             pairs.push(("?", "help", None));
-            pairs.push(("q", "quit", None));
+            pairs.push(("Q", "quit", None));
         }
         ViewMode::Board => {
             pairs.push(("1-3", "view", None));
@@ -384,7 +384,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 pairs.push(("c", "msg", None));
             }
             pairs.push(("?", "help", None));
-            pairs.push(("q", "quit", None));
+            pairs.push(("Q", "quit", None));
         }
     }
 

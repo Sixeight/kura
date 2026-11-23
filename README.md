@@ -272,7 +272,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `p` | Pause / resume the selected worker session |
 | `t` | Attach to the selected worker's Claude Code session (`claude --resume` in its worktree). A running worker is paused first; press `p` after exiting to hand it back |
 | `?` | Toggle help overlay |
-| `q` / `Ctrl+c` | Quit |
+| `Q` (Shift+q) / `Ctrl+c` | Quit from any screen (`Q` is typed as text while an input field is active) |
 
 ---
 
