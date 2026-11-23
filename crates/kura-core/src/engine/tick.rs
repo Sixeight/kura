@@ -97,7 +97,7 @@ impl KuraEngine {
         }
 
         // 3) Drain real RunnerEvents
-        let events = match &self.mode {
+        let events = match &mut self.mode {
             EngineMode::Live { runners, .. } => runners.drain_events(),
             EngineMode::Demo => Vec::new(),
         };
