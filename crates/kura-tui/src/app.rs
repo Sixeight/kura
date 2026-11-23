@@ -1560,7 +1560,7 @@ impl App {
             if self.is_hidden_backlog(issue) {
                 continue;
             }
-            let col_idx = match issue.status {
+            let col_idx = match state.effective_human_status(issue) {
                 IssueStatus::WaitingHuman | IssueStatus::Failed => 0,
                 IssueStatus::Ready | IssueStatus::Backlog => 1,
                 IssueStatus::InProgress => 2,

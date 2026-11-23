@@ -93,10 +93,11 @@ impl NotificationTracker {
             let Some(prev) = self.issue_status.get(&issue.id) else {
                 continue;
             };
-            if *prev == issue.status || notified_issues.contains(&issue.id) {
+            let current = state.effective_human_status(issue);
+            if *prev == current || notified_issues.contains(&issue.id) {
                 continue;
             }
-            let level = match issue.status {
+            let level = match current {
                 IssueStatus::WaitingHuman => NotificationLevel::Attention,
                 IssueStatus::InReview => NotificationLevel::Info,
                 IssueStatus::Done => NotificationLevel::Success,
@@ -109,7 +110,7 @@ impl NotificationTracker {
             transitions.push(notification(
                 level,
                 issue.key.clone(),
-                format!("{}: {}", text.issue_status(issue.status), issue.title),
+                format!("{}: {}", text.issue_status(current), issue.title),
             ));
         }
 
@@ -128,7 +129,7 @@ impl NotificationTracker {
         self.issue_status = state
             .issues
             .iter()
-            .map(|i| (i.id.clone(), i.status))
+            .map(|i| (i.id.clone(), state.effective_human_status(i)))
             .collect();
         self.session_status = state
             .sessions
@@ -419,5 +420,26 @@ mod tests {
             "{}",
             att_notifs[0].message
         );
+    }
+
+    #[test]
+    fn defers_in_review_notification_until_ai_review_finishes() {
+        let mut t = NotificationTracker::default();
+        let mut s = snapshot(vec![issue("a", IssueStatus::InProgress)]);
+        assert!(t.observe(&s).is_empty());
+
+        // Worker moves issue to InReview and AI review starts in the same tick -> no human notification yet
+        s.issues[0].status = IssueStatus::InReview;
+        let mut rev = session("rev-1", "a", SessionStatus::Running);
+        rev.role = SessionRole::Reviewer;
+        s.sessions.push(rev);
+        assert!(t.observe(&s).is_empty());
+
+        // AI review completes -> now notify human that the task is In Review
+        s.sessions[0].status = SessionStatus::Completed;
+        let notifs = t.observe(&s);
+        assert_eq!(notifs.len(), 1);
+        assert_eq!(notifs[0].level, NotificationLevel::Info);
+        assert!(notifs[0].message.contains("In Review"));
     }
 }

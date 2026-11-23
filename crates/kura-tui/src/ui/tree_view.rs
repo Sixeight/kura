@@ -658,18 +658,23 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     } else if !state.has_sub_issues(&issue.id) && issue.status == IssueStatus::InReview {
         let conflicts = app.conflicts_for_issue(&issue.id);
         let actions = app.available_actions();
-        let accent = if conflicts.is_empty() {
-            Color::Green
-        } else {
+        let reviewing = state.has_running_review(&issue.id);
+        let accent = if !conflicts.is_empty() {
             Color::Red
+        } else if reviewing {
+            Color::Magenta
+        } else {
+            Color::Green
         };
         let mut header = vec![
             Span::styled("│ ", Style::default().fg(accent)),
             Span::styled(
-                if conflicts.is_empty() {
-                    t.ready_for_review()
-                } else {
+                if !conflicts.is_empty() {
                     t.merge_conflict_banner()
+                } else if reviewing {
+                    "◈ AI REVIEWING"
+                } else {
+                    t.ready_for_review()
                 },
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
