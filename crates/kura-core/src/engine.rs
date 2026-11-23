@@ -1414,7 +1414,7 @@ impl KuraEngine {
         sub_id: &IssueId,
         resume: Option<WorkerResumePrompt>,
     ) -> Result<()> {
-        self.launch_live_worker_session_with_note(sub_id, resume, None)
+        self.launch_live_worker_session_with_options(sub_id, resume, None, None)
     }
 
     fn launch_live_worker_session_with_note(
@@ -1422,6 +1422,16 @@ impl KuraEngine {
         sub_id: &IssueId,
         resume: Option<WorkerResumePrompt>,
         extra_prompt_note: Option<String>,
+    ) -> Result<()> {
+        self.launch_live_worker_session_with_options(sub_id, resume, extra_prompt_note, None)
+    }
+
+    fn launch_live_worker_session_with_options(
+        &mut self,
+        sub_id: &IssueId,
+        resume: Option<WorkerResumePrompt>,
+        extra_prompt_note: Option<String>,
+        effort_override: Option<String>,
     ) -> Result<()> {
         let sub = self
             .state
@@ -1503,6 +1513,8 @@ impl KuraEngine {
             )
         };
 
+        let is_conflict_resolution =
+            matches!(resume, Some(WorkerResumePrompt::ResolveConflicts { .. }));
         let (session_id, prompt, resume_id, new_session) = match resume {
             Some(WorkerResumePrompt::AttentionAnswer {
                 session_id,
@@ -1603,6 +1615,12 @@ impl KuraEngine {
             }
         };
 
+        let effort = if is_conflict_resolution {
+            Some("low".to_string())
+        } else {
+            effort_override.or(worker_effort)
+        };
+
         let spec = AgentLaunchSpec {
             session_id,
             issue_id: sub_id.clone(),
@@ -1622,7 +1640,7 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: None,
-            effort: worker_effort,
+            effort,
             max_budget_usd: worker_max_budget_usd,
         };
 
@@ -3915,7 +3933,12 @@ impl KuraEngine {
                     &conflict_files,
                     has_pr,
                 );
-                self.launch_live_worker_session_with_note(issue_id, None, Some(prompt_note))?;
+                self.launch_live_worker_session_with_options(
+                    issue_id,
+                    None,
+                    Some(prompt_note),
+                    Some("low".to_string()),
+                )?;
             }
         }
 
@@ -6940,7 +6963,7 @@ linear_team = "ENG"
         use std::process::Command as ProcessCommand;
         use std::sync::{Arc, Mutex};
 
-        type RecordedLaunch = (SessionRole, Option<String>, String);
+        type RecordedLaunch = (SessionRole, Option<String>, Option<String>, String);
 
         struct ConflictResolvingRunner {
             prompts: Arc<Mutex<Vec<RecordedLaunch>>>,
@@ -6953,6 +6976,7 @@ linear_team = "ENG"
                 self.prompts.lock().unwrap().push((
                     spec.role,
                     spec.resume_session_id.clone(),
+                    spec.effort.clone(),
                     spec.prompt.clone(),
                 ));
                 let mut evs = self.events.lock().unwrap();
@@ -7085,7 +7109,10 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
-            claude: Default::default(),
+            claude: crate::config::ClaudeConfig {
+                worker_effort: Some("high".into()),
+                ..Default::default()
+            },
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
@@ -7213,12 +7240,15 @@ linear_team = "ENG"
         engine.dispatch(Command::Tick).unwrap();
 
         let recorded = prompts.lock().unwrap();
-        let (_, resume_id, conflict_prompt) = recorded
+        let worker_launches: Vec<_> = recorded
             .iter()
-            .rev()
-            .find(|(role, _, _)| *role == SessionRole::SubWorker)
-            .expect("worker launch recorded");
+            .filter(|(role, _, _, _)| *role == SessionRole::SubWorker)
+            .collect();
+        assert_eq!(worker_launches.len(), 2);
+        assert_eq!(worker_launches[0].2.as_deref(), Some("high"));
+        let (_, resume_id, conflict_effort, conflict_prompt) = worker_launches[1];
         assert_eq!(resume_id.as_deref(), Some("ext-worker-cf"));
+        assert_eq!(conflict_effort.as_deref(), Some("low"));
         assert!(conflict_prompt.contains("shared.txt"));
         assert!(conflict_prompt.contains("git merge main"));
         drop(recorded);
@@ -7240,6 +7270,157 @@ linear_team = "ENG"
             fs::read_to_string(repo.join("shared.txt")).unwrap(),
             "main line\nworker line\n"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_conflicts_without_prior_session_forces_low_effort() {
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingRunner {
+            efforts: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        impl AgentRunner for RecordingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.efforts.lock().unwrap().push(spec.effort.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                Vec::new()
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-engine-conflict-fresh-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        fs::write(repo.join("shared.txt"), "initial\n").unwrap();
+        for args in [&["add", "shared.txt"][..], &["commit", "-m", "Init"][..]] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            harness: Default::default(),
+            claude: crate::config::ClaudeConfig {
+                worker_effort: Some("high".into()),
+                ..Default::default()
+            },
+            antigravity: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            review: crate::config::ReviewConfig::default(),
+            sandbox: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-cf-fresh".into());
+        let sub_id = IssueId("lin-sub-cf-fresh".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-10".into(),
+                        title: "Parent".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-10".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        linear_fields: None,
+                    },
+                    Issue {
+                        id: sub_id.clone(),
+                        key: "ENG-11".into(),
+                        title: "Edit shared.txt".into(),
+                        description: "Update shared.txt".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InReview,
+                        linear_url: "https://linear.app/test/ENG-11".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        linear_fields: None,
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let runner = RecordingRunner {
+            efforts: efforts.clone(),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        engine
+            .dispatch(Command::ResolveConflicts {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap();
+
+        let recorded = efforts.lock().unwrap();
+        assert_eq!(recorded.as_slice(), &[Some("low".to_string())]);
 
         let _ = fs::remove_dir_all(&base);
     }
