@@ -36,6 +36,7 @@ fn settings_view_edits_and_saves_config_and_protects_text_input() {
 
     // Move to Linear section -> edit `label` with text containing uppercase 'Q'
     handle_key(&mut app, press(KeyCode::Char('h'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE)); // Harnesses
     handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE)); // Linear
     handle_key(&mut app, press(KeyCode::Char('l'), KeyModifiers::NONE)); // Fields
     handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE)); // label

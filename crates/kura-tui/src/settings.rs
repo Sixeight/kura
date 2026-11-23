@@ -10,6 +10,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     General,
+    Harnesses,
     Linear,
     Claude,
     Antigravity,
@@ -23,8 +24,9 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
+        Self::Harnesses,
         Self::Linear,
         Self::Claude,
         Self::Antigravity,
@@ -40,6 +42,7 @@ impl SettingsSection {
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Harnesses => "Harnesses",
             Self::Linear => "Linear",
             Self::Claude => "Claude",
             Self::Antigravity => "Antigravity",
@@ -56,6 +59,7 @@ impl SettingsSection {
     pub fn table_hint(self) -> &'static str {
         match self {
             Self::General => "top-level",
+            Self::Harnesses => "[harnesses]",
             Self::Linear => "[linear]",
             Self::Claude => "[claude]",
             Self::Antigravity => "[antigravity]",
@@ -122,6 +126,13 @@ pub enum SettingsFieldId {
     Harness,
     MaxConcurrentWorkers,
     AgentLanguage,
+
+    HarnessesParent,
+    HarnessesPlanner,
+    HarnessesWorker,
+    HarnessesReview,
+    HarnessesConflict,
+    HarnessesPrDraft,
 
     LinearApiKeyEnv,
     LinearLabel,
@@ -279,6 +290,7 @@ impl SettingsState {
                     || self.draft.max_concurrent_workers != self.saved.max_concurrent_workers
                     || self.draft.agent_language != self.saved.agent_language
             }
+            SettingsSection::Harnesses => self.draft.harnesses != self.saved.harnesses,
             SettingsSection::Linear => self.draft.linear != self.saved.linear,
             SettingsSection::Claude => self.draft.claude != self.saved.claude,
             SettingsSection::Antigravity => self.draft.antigravity != self.saved.antigravity,
@@ -552,6 +564,30 @@ impl SettingsState {
                 };
                 self.draft.harness = OPTIONS[next];
             }
+            SettingsFieldId::HarnessesParent => {
+                self.draft.harnesses.parent =
+                    cycle_optional_harness(self.draft.harnesses.parent, forward);
+            }
+            SettingsFieldId::HarnessesPlanner => {
+                self.draft.harnesses.planner =
+                    cycle_optional_harness(self.draft.harnesses.planner, forward);
+            }
+            SettingsFieldId::HarnessesWorker => {
+                self.draft.harnesses.worker =
+                    cycle_optional_harness(self.draft.harnesses.worker, forward);
+            }
+            SettingsFieldId::HarnessesReview => {
+                self.draft.harnesses.review =
+                    cycle_optional_harness(self.draft.harnesses.review, forward);
+            }
+            SettingsFieldId::HarnessesConflict => {
+                self.draft.harnesses.conflict =
+                    cycle_optional_harness(self.draft.harnesses.conflict, forward);
+            }
+            SettingsFieldId::HarnessesPrDraft => {
+                self.draft.harnesses.pr_draft =
+                    cycle_optional_harness(self.draft.harnesses.pr_draft, forward);
+            }
             SettingsFieldId::ReviewMode => {
                 self.draft.review.mode = cycle_review_mode(self.draft.review.mode, forward);
             }
@@ -691,6 +727,85 @@ impl SettingsState {
                     restart_required: false,
                 },
             ],
+            SettingsSection::Harnesses => {
+                let default_label = d.harness.label();
+                let worker_fallback = d.harnesses.worker.unwrap_or(d.harness).label();
+                let opt_display = |opt: Option<AgentBackend>, fallback: &str| match opt {
+                    Some(b) => b.label().to_string(),
+                    None => format!("default ({fallback})"),
+                };
+                let opt_seed = |opt: Option<AgentBackend>| {
+                    opt.map(|b| b.label()).unwrap_or("default").to_string()
+                };
+                vec![
+                    SettingsField {
+                        id: SettingsFieldId::HarnessesParent,
+                        key: "parent".into(),
+                        group: None,
+                        description: "Harness override for Parent Orchestrator standard wakes (default inherits top-level harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_display(d.harnesses.parent, default_label),
+                        edit_seed: opt_seed(d.harnesses.parent),
+                        modified: d.harnesses.parent != s.harnesses.parent,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HarnessesPlanner,
+                        key: "planner".into(),
+                        group: None,
+                        description: "Harness override for Parent planning & task decomposition wakes (default inherits top-level harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_display(d.harnesses.planner, default_label),
+                        edit_seed: opt_seed(d.harnesses.planner),
+                        modified: d.harnesses.planner != s.harnesses.planner,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HarnessesWorker,
+                        key: "worker".into(),
+                        group: None,
+                        description: "Harness override for Sub Worker sessions (default inherits top-level harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_display(d.harnesses.worker, default_label),
+                        edit_seed: opt_seed(d.harnesses.worker),
+                        modified: d.harnesses.worker != s.harnesses.worker,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HarnessesReview,
+                        key: "review".into(),
+                        group: None,
+                        description: "Harness override for Review Agent runs (default inherits top-level harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_display(d.harnesses.review, default_label),
+                        edit_seed: opt_seed(d.harnesses.review),
+                        modified: d.harnesses.review != s.harnesses.review,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HarnessesConflict,
+                        key: "conflict".into(),
+                        group: None,
+                        description: "Harness override for merge conflict resolution runs (default inherits worker harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_display(d.harnesses.conflict, worker_fallback),
+                        edit_seed: opt_seed(d.harnesses.conflict),
+                        modified: d.harnesses.conflict != s.harnesses.conflict,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HarnessesPrDraft,
+                        key: "pr_draft".into(),
+                        group: None,
+                        description: "Harness override for GitHub PR title & body drafting (default inherits top-level harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_display(d.harnesses.pr_draft, default_label),
+                        edit_seed: opt_seed(d.harnesses.pr_draft),
+                        modified: d.harnesses.pr_draft != s.harnesses.pr_draft,
+                        restart_required: false,
+                    },
+                ]
+            }
             SettingsSection::Linear => vec![
                 SettingsField {
                     id: SettingsFieldId::LinearApiKeyEnv,
@@ -1345,6 +1460,23 @@ impl SettingsState {
     }
 }
 
+fn cycle_optional_harness(current: Option<AgentBackend>, forward: bool) -> Option<AgentBackend> {
+    const OPTIONS: [Option<AgentBackend>; 5] = [
+        None,
+        Some(AgentBackend::ClaudeCode),
+        Some(AgentBackend::Antigravity),
+        Some(AgentBackend::Codex),
+        Some(AgentBackend::GrokBuild),
+    ];
+    let idx = OPTIONS.iter().position(|b| *b == current).unwrap_or(0);
+    let next = if forward {
+        (idx + 1) % OPTIONS.len()
+    } else {
+        (idx + OPTIONS.len() - 1) % OPTIONS.len()
+    };
+    OPTIONS[next]
+}
+
 fn cycle_review_mode(current: ReviewMode, forward: bool) -> ReviewMode {
     const OPTIONS: [ReviewMode; 3] = [ReviewMode::Auto, ReviewMode::GithubPr, ReviewMode::Local];
     let idx = OPTIONS.iter().position(|m| *m == current).unwrap_or(0);
@@ -1641,6 +1773,12 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
             cfg.storage.daemon_log_path = trimmed.to_string();
         }
         SettingsFieldId::Harness
+        | SettingsFieldId::HarnessesParent
+        | SettingsFieldId::HarnessesPlanner
+        | SettingsFieldId::HarnessesWorker
+        | SettingsFieldId::HarnessesReview
+        | SettingsFieldId::HarnessesConflict
+        | SettingsFieldId::HarnessesPrDraft
         | SettingsFieldId::AntigravityDangerouslySkipPermissions
         | SettingsFieldId::ReviewMode
         | SettingsFieldId::ReviewPrCreation
@@ -1712,6 +1850,88 @@ mod tests {
         let removed = state.delete_selected_repo();
         assert_eq!(removed.as_deref(), Some("repo-2"));
         assert_eq!(state.draft.repos.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn harnesses_section_cycles_saves_and_hot_reloads() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-settings-harnesses-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+        let harnesses_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Harnesses)
+            .unwrap();
+        state.select_section(harnesses_idx);
+        assert_eq!(state.current_section(), SettingsSection::Harnesses);
+        assert_eq!(state.current_section().table_hint(), "[harnesses]");
+
+        let fields = state.current_fields();
+        assert_eq!(fields.len(), 6);
+        assert_eq!(fields[0].key, "parent");
+        assert_eq!(fields[0].value_display, "default (claude-code)");
+        assert_eq!(fields[3].key, "review");
+        assert_eq!(fields[4].key, "conflict");
+        assert_eq!(fields[5].key, "pr_draft");
+
+        // Cycle `parent`: None -> ClaudeCode -> Antigravity
+        state.activate_selected();
+        assert_eq!(state.draft.harnesses.parent, Some(AgentBackend::ClaudeCode));
+        state.activate_selected();
+        assert_eq!(
+            state.draft.harnesses.parent,
+            Some(AgentBackend::Antigravity)
+        );
+        assert!(state.section_is_dirty(SettingsSection::Harnesses));
+        assert!(state.restart_required_changes().is_empty());
+
+        // Move to `review` (idx 3) and cycle to Codex (None -> ClaudeCode -> Antigravity -> Codex)
+        state.field_idx = 3;
+        state.activate_selected();
+        state.activate_selected();
+        state.activate_selected();
+        assert_eq!(state.draft.harnesses.review, Some(AgentBackend::Codex));
+
+        // Move to `conflict` (idx 4) and cycle to GrokBuild (4 steps)
+        state.field_idx = 4;
+        for _ in 0..4 {
+            state.activate_selected();
+        }
+        assert_eq!(
+            state.draft.harnesses.conflict,
+            Some(AgentBackend::GrokBuild)
+        );
+
+        let outcome = state.save_to_disk().unwrap();
+        assert!(outcome.persisted_to_disk);
+        assert!(outcome.restart_notes.is_empty());
+        assert!(!state.is_dirty());
+
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.harnesses.parent, Some(AgentBackend::Antigravity));
+        assert_eq!(reloaded.harnesses.review, Some(AgentBackend::Codex));
+        assert_eq!(reloaded.harnesses.conflict, Some(AgentBackend::GrokBuild));
+        assert_eq!(reloaded.harnesses.worker, None);
+        assert_eq!(reloaded.harnesses.planner, None);
+        assert_eq!(reloaded.harnesses.pr_draft, None);
+
+        // Cycle `conflict` once more wraps back to None (default)
+        state.activate_selected();
+        assert_eq!(state.draft.harnesses.conflict, None);
+        state.save_to_disk().unwrap();
+        let reloaded2 = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded2.harnesses.conflict, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
