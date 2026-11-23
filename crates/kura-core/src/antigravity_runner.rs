@@ -74,15 +74,24 @@ fn parent_settings(spec: &AgentLaunchSpec) -> Value {
 /// `--mode` and `--dangerously-skip-permissions` apply only to Sub Workers, never to one-shot parents.
 /// Inside an outer sandbox such as nono, Antigravity's own terminal sandbox cannot re-execute the
 /// CLI (`fork/exec ...: permission denied`), so `outer_sandbox` turns it off.
+const OUTER_SANDBOX_NOTE: &str = "This session already runs inside an outer OS sandbox (nono) that confines every command. Antigravity's own terminal sandbox cannot start inside it: sandboxed run_command calls always fail with \"connecting to sandbox server\". Always call run_command with BypassSandbox: true; the outer sandbox still applies.";
+
 pub fn build_args(
     spec: &AgentLaunchSpec,
     skip_permissions: bool,
     outer_sandbox: bool,
 ) -> Vec<String> {
-    let prompt = match &spec.append_system_prompt {
-        Some(sys) => format!("{sys}\n\n{}", spec.prompt),
-        None => spec.prompt.clone(),
-    };
+    let mut prompt = String::new();
+    if let Some(sys) = &spec.append_system_prompt {
+        prompt.push_str(sys);
+        prompt.push_str("\n\n");
+    }
+    // Landlock forbids the mounts Antigravity's own terminal sandbox needs, so sandboxed commands always fail.
+    if outer_sandbox {
+        prompt.push_str(OUTER_SANDBOX_NOTE);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(&spec.prompt);
     let mut args = vec![
         "-p".to_string(),
         prompt,
@@ -783,6 +792,14 @@ mod tests {
             parent["permissions"]["deny"],
             serde_json::json!(["write_file(*)", "command(*)"])
         );
+    }
+
+    #[test]
+    fn inside_an_outer_sandbox_the_prompt_asks_for_bypassed_commands() {
+        let prompt = |outer: bool| build_args(&spec(), false, outer)[1].clone();
+        assert!(prompt(true).contains("BypassSandbox: true"));
+        assert!(prompt(true).ends_with(&spec().prompt));
+        assert!(!prompt(false).contains("BypassSandbox"));
     }
 
     #[test]
