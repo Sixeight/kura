@@ -5863,6 +5863,7 @@ mod tests {
             grok: Default::default(),
             storage: Default::default(),
             review: Default::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
@@ -6095,6 +6096,7 @@ linear_team = "ENG"
                 ..Default::default()
             },
             review: Default::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
@@ -6339,6 +6341,7 @@ linear_team = "ENG"
             grok: Default::default(),
             storage: Default::default(),
             review: Default::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
@@ -6548,6 +6551,7 @@ linear_team = "ENG"
                 ..Default::default()
             },
             review: Default::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
@@ -6864,6 +6868,7 @@ linear_team = "ENG"
                 ..Default::default()
             },
             review: crate::config::ReviewConfig::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
@@ -7179,6 +7184,7 @@ linear_team = "ENG"
                 ..Default::default()
             },
             review: crate::config::ReviewConfig::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
@@ -7413,6 +7419,7 @@ linear_team = "ENG"
                 ..Default::default()
             },
             review: crate::config::ReviewConfig::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
@@ -7577,6 +7584,7 @@ linear_team = "ENG"
                 claude: Default::default(),
                 antigravity: Default::default(),
                 review: Default::default(),
+                ui: Default::default(),
                 sandbox: Default::default(),
                 storage: crate::config::StorageConfig {
                     worktree_root: base.join("worktrees").to_string_lossy().to_string(),
@@ -7804,6 +7812,7 @@ linear_team = "ENG"
                 ..Default::default()
             },
             review: Default::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
@@ -7998,6 +8007,7 @@ linear_team = "ENG"
             antigravity: Default::default(),
             storage: Default::default(),
             review: Default::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![],
         };
@@ -8474,6 +8484,7 @@ linear_team = "ENG"
                 daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
             },
             review: crate::config::ReviewConfig::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![
                 crate::config::RepoConfig {
@@ -8633,6 +8644,7 @@ linear_team = "ENG"
                 daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
             },
             review: crate::config::ReviewConfig::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "r1".into(),
@@ -9574,6 +9586,7 @@ linear_team = "ENG"
                 daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
             },
             review: crate::config::ReviewConfig::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "r1".into(),

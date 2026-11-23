@@ -7,7 +7,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
     ParentState, RepoId, ReviewConfig, ReviewMode, SessionRole, SessionStatus, StateSnapshot,
-    TokenUsage, binary_in_path, collect_issue_diff, detect_github_remote, detect_merge_conflicts,
+    TokenUsage, UiConfig, binary_in_path, collect_issue_diff, detect_github_remote,
+    detect_merge_conflicts,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -444,6 +445,7 @@ impl App {
             KuraBackend::local(engine),
             ReviewConfig::default(),
             HashMap::new(),
+            UiConfig::default(),
         )
     }
 
@@ -451,6 +453,7 @@ impl App {
         backend: KuraBackend,
         review_config: ReviewConfig,
         repo_review_modes: HashMap<RepoId, ReviewMode>,
+        ui_config: UiConfig,
     ) -> Self {
         Self {
             backend,
@@ -469,7 +472,7 @@ impl App {
             collapsed_parents: HashSet::new(),
             search: TextInput::new(),
             search_editing: false,
-            backlog_visible: true,
+            backlog_visible: ui_config.show_backlog,
             show_help: false,
             modal: None,
             review_modal: None,
@@ -2752,5 +2755,44 @@ mod tests {
             Some("/nonexistent/kura/worktree".into()),
         );
         assert!(plan_attach(&missing_wt, "ENG-2", "claude").is_err());
+    }
+
+    #[test]
+    fn backlog_visibility_follows_ui_config_and_can_still_be_toggled() {
+        let make_app = |show_backlog: bool| {
+            App::with_backend_and_config(
+                KuraBackend::local(kura_core::KuraEngine::with_demo_data()),
+                ReviewConfig::default(),
+                HashMap::new(),
+                kura_core::UiConfig { show_backlog },
+            )
+        };
+
+        let shown = make_app(true);
+        assert!(shown.backlog_visible);
+        assert!(shown.tree_rows().iter().any(|r| {
+            shown.state().issue_by_id(r.issue_id()).unwrap().status == IssueStatus::Backlog
+        }));
+
+        let mut hidden = make_app(false);
+        assert!(!hidden.backlog_visible);
+        // Backlog-only sub-issues are hidden while backlog_visible is false.
+        assert!(hidden.tree_rows().iter().all(|r| {
+            let issue = hidden.state().issue_by_id(r.issue_id()).unwrap();
+            issue.status != IssueStatus::Backlog
+                || hidden
+                    .state()
+                    .sub_issues(&issue.id, None)
+                    .iter()
+                    .any(|s| s.status != IssueStatus::Backlog)
+        }));
+
+        // Pressing `b` still toggles Backlog visibility back on at runtime.
+        hidden.toggle_backlog_visible();
+        assert!(hidden.backlog_visible);
+        assert!(hidden.tree_rows().iter().any(|r| {
+            let issue = hidden.state().issue_by_id(r.issue_id()).unwrap();
+            issue.status == IssueStatus::Backlog && !issue.is_parent()
+        }));
     }
 }
