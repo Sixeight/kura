@@ -143,6 +143,11 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             let has_conflicts = !app.conflicts_for_issue(&issue.id).is_empty();
             let (progress_badge, badge_color) = if issue.status == IssueStatus::Done {
                 (t.board_badge_done().into(), *color)
+            } else if state.has_running_review(&issue.id) {
+                (
+                    format!("  {} reviewing", spinner_char(state.tick_count)),
+                    Color::Magenta,
+                )
             } else if issue.status == IssueStatus::InReview {
                 if has_conflicts {
                     (t.board_badge_conflict().into(), Color::Red)

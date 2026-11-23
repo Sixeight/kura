@@ -774,6 +774,17 @@ impl StateSnapshot {
         })
     }
 
+    /// Effective status for human-facing review surfaces (Inbox, Board, notifications, Linear sync):
+    /// an `InReview` issue whose AI Review Agent is still running is treated as `InProgress`
+    /// until the AI review finishes.
+    pub fn effective_human_status(&self, issue: &Issue) -> IssueStatus {
+        if issue.status == IssueStatus::InReview && self.has_running_review(&issue.id) {
+            IssueStatus::InProgress
+        } else {
+            issue.status
+        }
+    }
+
     pub fn parent_context(&self, parent_id: &IssueId) -> Option<&ParentContext> {
         self.parent_contexts
             .iter()
@@ -819,6 +830,7 @@ impl StateSnapshot {
             .iter()
             .filter(|issue| {
                 issue.status == IssueStatus::InReview
+                    && !self.has_running_review(&issue.id)
                     && !self.is_issue_archived(issue)
                     && !self.has_sub_issues(&issue.id)
                     && self.pending_attention_for_issue(&issue.id).is_none()
@@ -995,5 +1007,52 @@ mod tests {
             .map(|i| i.key.as_str())
             .collect();
         assert_eq!(r2_keys, vec!["ENG-4"]);
+    }
+
+    #[test]
+    fn pending_reviews_waits_until_running_ai_review_finishes() {
+        let now = Utc::now();
+        let mut snapshot = StateSnapshot {
+            issues: vec![make_issue(
+                "s1",
+                "ENG-2",
+                "r1",
+                IssueKind::Parent,
+                IssueStatus::InReview,
+            )],
+            sessions: vec![AgentSession {
+                id: SessionId("rev-1".into()),
+                issue_id: IssueId("s1".into()),
+                repo_id: RepoId("r1".into()),
+                role: SessionRole::Reviewer,
+                status: SessionStatus::Running,
+                backend: AgentBackend::ClaudeCode,
+                model: "opus".into(),
+                effort: None,
+                external_session_id: None,
+                worktree_path: None,
+                progress_pct: 50,
+                tokens_used: 0,
+                token_usage: TokenUsage::default(),
+                started_at: now,
+                updated_at: now,
+                logs: vec![],
+                final_report: None,
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            snapshot.effective_human_status(&snapshot.issues[0]),
+            IssueStatus::InProgress
+        );
+        assert!(snapshot.pending_reviews(None).is_empty());
+
+        snapshot.sessions[0].status = SessionStatus::Completed;
+        assert_eq!(
+            snapshot.effective_human_status(&snapshot.issues[0]),
+            IssueStatus::InReview
+        );
+        assert_eq!(snapshot.pending_reviews(None).len(), 1);
     }
 }
