@@ -73,7 +73,7 @@ impl KuraEngine {
 
         if mutated {
             self.push_status_changes_to_linear();
-            self.store.save(&self.state)?;
+            self.persist_state()?;
         }
         Ok(result)
     }
@@ -397,6 +397,7 @@ impl KuraEngine {
                     message: format!("Dispatched by Parent Orchestrator for {}", target.key),
                 }],
                 final_report: None,
+                progress: SessionProgress::default(),
             });
         } else {
             self.launch_live_worker_session_with_note(&target.id, None, instructions)?;

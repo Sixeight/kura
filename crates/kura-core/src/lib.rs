@@ -25,14 +25,18 @@ pub use claude_runner::ClaudeCodeRunner;
 pub use codex_runner::CodexRunner;
 pub use command::Command;
 pub use config::{
-    HarnessPurpose, HarnessesConfig, KuraConfig, Language, LocalMergeStrategy, PrCreationMode,
-    RepoConfig, ReviewConfig, ReviewMode, SandboxBackendKind, SandboxConfig, UiConfig,
+    HarnessPurpose, HarnessesConfig, HeartbeatConfig, KuraConfig, Language, LocalMergeStrategy,
+    PrCreationMode, RepoConfig, ReviewConfig, ReviewMode, SandboxBackendKind, SandboxConfig,
+    UiConfig,
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::KuraEngine;
-pub use ipc::{DaemonStatus, IPC_PROTOCOL_VERSION, IpcClient};
+pub use ipc::{DaemonStatus, DaemonStatusPoll, IPC_PROTOCOL_VERSION, IpcClient};
 pub use linear::LinearClient;
-pub use mcp::{build_parent_mcp_config_json, mcp_tool_definitions, run_mcp_server};
+pub use mcp::{
+    build_parent_mcp_config_json, build_supervisor_mcp_config_json, mcp_tool_definitions,
+    run_mcp_server, run_supervisor_mcp_server, supervisor_mcp_tool_definitions,
+};
 pub use model::*;
 pub use review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, ReviewDiagnosis, binary_in_path,

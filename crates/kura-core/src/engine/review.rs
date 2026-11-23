@@ -1,8 +1,9 @@
 use super::*;
 
 impl KuraEngine {
-    /// Fetch the full git diff & commit list for an issue on demand (used by the TUI Diff tab).
-    pub fn get_issue_diff(&self, issue_id: &IssueId) -> Result<IssueDiff> {
+    /// Extract the inputs needed to collect an issue's git diff without running git on the
+    /// daemon's main event loop. Callers can run [`IssueDiffJob::run`] on a worker thread.
+    pub fn prepare_issue_diff(&self, issue_id: &IssueId) -> Result<PreparedIssueDiff> {
         let Some(issue) = self.state.issue_by_id(issue_id) else {
             bail!("Issue not found");
         };
@@ -12,7 +13,9 @@ impl KuraEngine {
             .unwrap_or_else(|| "main".into());
 
         if self.is_demo() {
-            return Ok(self.build_demo_issue_diff(issue, &default_branch));
+            return Ok(PreparedIssueDiff::Ready(Box::new(
+                self.build_demo_issue_diff(issue, &default_branch),
+            )));
         }
 
         let worktree_path = self.resolve_issue_worktree_path(issue);
@@ -23,7 +26,7 @@ impl KuraEngine {
                 .map(|s| s.commit_subjects.clone())
                 .unwrap_or_default();
             let github_pr_available = self.repo_github_available(&issue.repo_id);
-            return Ok(IssueDiff {
+            return Ok(PreparedIssueDiff::Ready(Box::new(IssueDiff {
                 issue_id: issue.id.clone(),
                 base_branch: default_branch,
                 branch_name: issue.branch_name.clone(),
@@ -50,7 +53,7 @@ impl KuraEngine {
                     .as_ref()
                     .map(|s| s.conflict_files.clone())
                     .unwrap_or_default(),
-            });
+            })));
         };
 
         let repo_path = repo
@@ -58,14 +61,21 @@ impl KuraEngine {
             .unwrap_or_else(|| PathBuf::from("."));
         let configured_mode = self.configured_review_mode(&issue.repo_id);
 
-        collect_issue_diff(
-            issue,
-            &wt_path,
-            &repo_path,
-            &default_branch,
+        Ok(PreparedIssueDiff::Collect(Box::new(IssueDiffJob {
+            issue: issue.clone(),
+            worktree_path: wt_path,
+            repo_path,
+            default_branch,
             configured_mode,
-            DEFAULT_MAX_DIFF_BYTES,
-        )
+        })))
+    }
+
+    /// Fetch the full git diff & commit list for an issue on demand (used by the TUI Diff tab).
+    pub fn get_issue_diff(&self, issue_id: &IssueId) -> Result<IssueDiff> {
+        match self.prepare_issue_diff(issue_id)? {
+            PreparedIssueDiff::Ready(diff) => Ok(*diff),
+            PreparedIssueDiff::Collect(job) => job.run(),
+        }
     }
 
     pub(super) fn build_demo_issue_diff(&self, issue: &Issue, default_branch: &str) -> IssueDiff {
@@ -414,6 +424,7 @@ impl KuraEngine {
                 message: format!("Parent agent drafting {kind} for {}", issue.key),
             }],
             final_report: None,
+            progress: SessionProgress::default(),
         });
 
         if let Some(sess) = self
@@ -907,6 +918,7 @@ impl KuraEngine {
                     message: format!("Review agent started for {} (round 1)", issue.key),
                 }],
                 final_report: None,
+                progress: SessionProgress::default(),
             });
             self.push_event(
                 Some(issue.repo_id),
@@ -1042,6 +1054,7 @@ impl KuraEngine {
                 ),
             }],
             final_report: None,
+            progress: SessionProgress::default(),
         });
 
         self.push_event(
@@ -1620,7 +1633,7 @@ impl KuraEngine {
                     {
                         summary.conflict_files = conflicts;
                     }
-                    let _ = self.store.save(&self.state);
+                    let _ = self.persist_state();
                     bail!(
                         "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
                     );
@@ -1687,7 +1700,7 @@ impl KuraEngine {
                     i.review_summary = Some(summary);
                 }
             }
-            let _ = self.store.save(&self.state);
+            let _ = self.persist_state();
             bail!(
                 "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
             );
@@ -1717,7 +1730,7 @@ impl KuraEngine {
                         i.review_summary = Some(summary);
                     }
                 }
-                let _ = self.store.save(&self.state);
+                let _ = self.persist_state();
             }
             return Err(err);
         }
@@ -1935,6 +1948,13 @@ impl KuraEngine {
                     );
                 }
             },
+            ReviewJobResult::LiveWorktreeSummary { issue_id, summary } => {
+                if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                    && issue.status == IssueStatus::InProgress
+                {
+                    issue.review_summary = Some(summary);
+                }
+            }
         }
     }
 }

@@ -1,8 +1,10 @@
 mod harnesses;
+mod heartbeat;
 mod linear;
 mod mcp;
 mod parent;
 mod review;
+mod spec_refinement;
 mod worker;
 
 use super::*;
@@ -246,4 +248,71 @@ impl AgentRunner for WorkspaceTestRunner {
     fn drain_events(&self) -> Vec<RunnerEvent> {
         Vec::new()
     }
+}
+
+#[test]
+fn idle_live_ticks_do_not_rewrite_store_or_bump_state_version() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingStore {
+        inner: InMemoryStore,
+        saves: Arc<AtomicUsize>,
+    }
+    impl StateStore for CountingStore {
+        fn load(&self) -> Result<StateSnapshot> {
+            self.inner.load()
+        }
+        fn save(&mut self, state: &StateSnapshot) -> Result<()> {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            self.inner.save(state)
+        }
+    }
+
+    struct NoopRunner;
+    impl AgentRunner for NoopRunner {
+        fn launch(&self, _spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+            bail!("unused in test")
+        }
+        fn stop(&self, _session_id: &SessionId) -> Result<()> {
+            Ok(())
+        }
+        fn drain_events(&self) -> Vec<RunnerEvent> {
+            Vec::new()
+        }
+    }
+
+    let saves = Arc::new(AtomicUsize::new(0));
+    let store = CountingStore {
+        inner: InMemoryStore::new(StateSnapshot::default()),
+        saves: Arc::clone(&saves),
+    };
+    let mut cfg = KuraConfig::default();
+    cfg.linear.api_key_env = "KURA_TEST_UNSET_KEY".into();
+    cfg.linear.sync_interval_secs = 0;
+    let mut engine =
+        KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(NoopRunner)).unwrap();
+
+    let saves_after_init = saves.load(Ordering::SeqCst);
+    let version_after_init = engine.state_version();
+
+    for _ in 0..10 {
+        engine.dispatch(Command::Tick).unwrap();
+    }
+    assert_eq!(
+        saves.load(Ordering::SeqCst),
+        saves_after_init,
+        "idle ticks must not rewrite SQLite/StateStore"
+    );
+    assert_eq!(
+        engine.state_version(),
+        version_after_init,
+        "idle ticks must not bump state_version"
+    );
+
+    engine.dispatch(Command::ResetWorkerConfig).unwrap();
+    assert_eq!(saves.load(Ordering::SeqCst), saves_after_init + 1);
+    assert_eq!(engine.state_version(), version_after_init + 1);
 }

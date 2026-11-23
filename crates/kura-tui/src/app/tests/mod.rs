@@ -33,6 +33,7 @@ pub(super) fn worker_with_backend(
         updated_at: now,
         logs: vec![],
         final_report: None,
+        progress: kura_core::SessionProgress::default(),
     }
 }
 
@@ -85,4 +86,94 @@ impl Drop for TempBinDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn stale_diff_and_conflict_results_after_invalidation_are_ignored() {
+    let mut app = App::new(kura_core::KuraEngine::with_demo_data());
+    let issue_id = IssueId("sub-1".into());
+
+    let (c_req_tx, _c_req_rx) = mpsc::channel();
+    let (c_res_tx, c_res_rx) = mpsc::channel();
+    app.conflict_worker = Some(ConflictWorker {
+        req_tx: c_req_tx,
+        res_rx: c_res_rx,
+        next_generation: 1,
+        in_flight: Some((issue_id.clone(), 1)),
+    });
+
+    let (d_req_tx, _d_req_rx) = mpsc::channel();
+    let (d_res_tx, d_res_rx) = mpsc::channel();
+    app.diff_worker = Some(DiffWorker {
+        req_tx: d_req_tx,
+        res_rx: d_res_rx,
+        next_generation: 1,
+        in_flight: Some((issue_id.clone(), 1)),
+    });
+
+    // Invalidate cache and simulate a newer generation-3 job in flight for the same issue.
+    app.invalidate_diff_cache();
+    app.conflict_worker.as_mut().unwrap().next_generation = 3;
+    app.conflict_worker.as_mut().unwrap().in_flight = Some((issue_id.clone(), 3));
+    app.diff_worker.as_mut().unwrap().next_generation = 3;
+    app.diff_worker.as_mut().unwrap().in_flight = Some((issue_id.clone(), 3));
+
+    // Pre-invalidation results (generation 1) arrive for the same IssueId.
+    c_res_tx
+        .send(ConflictCheckResult {
+            issue_id: issue_id.clone(),
+            conflicts: vec!["stale.rs".into()],
+            tick: 1,
+            generation: 1,
+        })
+        .unwrap();
+    d_res_tx
+        .send(DiffFetchResult {
+            issue_id: issue_id.clone(),
+            tick: 1,
+            generation: 1,
+            result: Ok(IssueDiff {
+                issue_id: issue_id.clone(),
+                unified_diff: "stale diff".into(),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+
+    assert!(!app.drain_conflict_results());
+    assert!(!app.drain_diff_results());
+    assert!(app.conflict_cache.is_none());
+    assert!(app.cached_diff.is_none());
+    assert!(app.has_async_work_in_flight());
+
+    // Matching generation-3 results are accepted and clear in_flight.
+    c_res_tx
+        .send(ConflictCheckResult {
+            issue_id: issue_id.clone(),
+            conflicts: vec!["fresh.rs".into()],
+            tick: 5,
+            generation: 3,
+        })
+        .unwrap();
+    d_res_tx
+        .send(DiffFetchResult {
+            issue_id: issue_id.clone(),
+            tick: 5,
+            generation: 3,
+            result: Ok(IssueDiff {
+                issue_id: issue_id.clone(),
+                unified_diff: "fresh diff".into(),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+
+    assert!(app.drain_conflict_results());
+    assert!(app.drain_diff_results());
+    assert_eq!(app.conflicts_for_issue(&issue_id), vec!["fresh.rs"]);
+    assert_eq!(
+        app.cached_diff.as_ref().map(|d| d.unified_diff.as_str()),
+        Some("fresh diff")
+    );
+    assert!(!app.has_async_work_in_flight());
 }

@@ -100,6 +100,13 @@ impl Text {
         )
     }
 
+    pub fn toast_refining_spec(self, key: &str) -> String {
+        match self.lang {
+            Language::En => format!("Refining spec for {key} with planner model..."),
+            Language::Ja => format!("{key} の仕様検討を開始しました (プランナーモデル)..."),
+        }
+    }
+
     pub const fn toast_parent_woken(self) -> &'static str {
         self.pick(
             "Parent agent woken (one-shot) — will sleep after evaluation",

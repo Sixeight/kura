@@ -1,7 +1,9 @@
+mod heartbeat;
 mod linear_sync;
 mod mcp;
 mod parent;
 mod review;
+mod supervisor_mcp;
 mod tick;
 mod worker;
 
@@ -11,8 +13,9 @@ mod tests;
 use crate::antigravity_runner::AntigravityRunner;
 use crate::claude_runner::{
     ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
-    PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
-    REVIEW_DECISION_SCHEMA, ReviewDecisionOutput, SubIssueDraft, extract_attention_payload,
+    HEARTBEAT_DECISION_SCHEMA, HeartbeatDecisionOutput, InboxPriorityDraft, PARENT_DECISION_SCHEMA,
+    PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput, REVIEW_DECISION_SCHEMA,
+    ReviewDecisionOutput, SubIssueDraft, extract_attention_payload,
 };
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
@@ -23,7 +26,9 @@ use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
 };
-use crate::mcp::{build_parent_mcp_config_json, resolve_current_exe_for_mcp};
+use crate::mcp::{
+    build_parent_mcp_config_json, build_supervisor_mcp_config_json, resolve_current_exe_for_mcp,
+};
 use crate::model::*;
 use crate::review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
@@ -103,6 +108,10 @@ enum ReviewJobResult {
         branch_name: Option<String>,
         result: Result<(), String>,
     },
+    LiveWorktreeSummary {
+        issue_id: IssueId,
+        summary: ReviewSummary,
+    },
 }
 
 struct PendingPrDraft {
@@ -134,11 +143,15 @@ enum ParentWakeMode {
     /// Explicit operator request to split the parent issue into Sub Issues and execute them.
     /// Uses the stronger `planner_model` / `planner_effort`.
     ForcePlan,
+    /// Explicit operator request to refine the specification of a Backlog/Ready parent issue
+    /// without starting any implementation worker until approved.
+    /// Uses the stronger `planner_model` / `planner_effort`.
+    RefineSpec,
 }
 
 impl ParentWakeMode {
     fn uses_planner_model(self) -> bool {
-        matches!(self, Self::AutoPlan | Self::ForcePlan)
+        matches!(self, Self::AutoPlan | Self::ForcePlan | Self::RefineSpec)
     }
 
     fn harness_purpose(self) -> HarnessPurpose {
@@ -414,11 +427,39 @@ struct LinearStatusSync {
     pusher: Option<StatusPusher>,
 }
 
+pub struct IssueDiffJob {
+    issue: Issue,
+    worktree_path: PathBuf,
+    repo_path: PathBuf,
+    default_branch: String,
+    configured_mode: ReviewMode,
+}
+
+impl IssueDiffJob {
+    pub fn run(self) -> Result<IssueDiff> {
+        collect_issue_diff(
+            &self.issue,
+            &self.worktree_path,
+            &self.repo_path,
+            &self.default_branch,
+            self.configured_mode,
+            DEFAULT_MAX_DIFF_BYTES,
+        )
+    }
+}
+
+pub enum PreparedIssueDiff {
+    Ready(Box<IssueDiff>),
+    Collect(Box<IssueDiffJob>),
+}
+
 /// UI から完全に独立したコアオーケストレーションエンジン。
 /// Demo モード（UX 検証用）と Live モード（SQLite + Linear GraphQL + Claude Code CLI）の両方を統一的に扱う。
 pub struct KuraEngine {
     store: Box<dyn StateStore>,
     state: StateSnapshot,
+    /// Monotonically incremented whenever persistent state mutates (not on idle ticks).
+    state_version: u64,
     mode: EngineMode,
     next_seq: u64,
     linear_status: Box<LinearStatusSync>,
@@ -430,6 +471,8 @@ pub struct KuraEngine {
     queued_worker_notes: HashMap<SessionId, String>,
     /// Optional runtime override for Sub Worker harness, model, and effort (never writes `config.toml`).
     worker_override: Option<WorkerOverride>,
+    /// Trigger reason recorded when the currently running Supervisor heartbeat session was launched.
+    active_heartbeat_reason: Option<String>,
 }
 
 impl KuraEngine {
@@ -439,6 +482,7 @@ impl KuraEngine {
         let mut engine = Self {
             store,
             state: initial,
+            state_version: 1,
             mode: EngineMode::Demo,
             next_seq: 100,
             linear_status: Box::new(LinearStatusSync {
@@ -448,6 +492,7 @@ impl KuraEngine {
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
             worker_override: None,
+            active_heartbeat_reason: None,
         };
         engine.sync_worker_settings_snapshot();
         engine
@@ -511,6 +556,11 @@ impl KuraEngine {
                 ctx.state = ParentState::Sleeping;
             }
         }
+        if state.heartbeat.state == HeartbeatState::Running {
+            state.heartbeat.state = HeartbeatState::Idle;
+        }
+        state.heartbeat.enabled = config.heartbeat.enabled;
+        state.heartbeat.interval_secs = config.heartbeat.interval_secs;
 
         let linear = LinearClients::from_config(&config);
 
@@ -530,6 +580,7 @@ impl KuraEngine {
         let mut engine = Self {
             store,
             state,
+            state_version: 1,
             mode: EngineMode::Live {
                 config: Box::new(config),
                 config_watcher,
@@ -551,6 +602,7 @@ impl KuraEngine {
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
             worker_override: None,
+            active_heartbeat_reason: None,
         };
         engine.sync_worker_settings_snapshot();
 
@@ -560,6 +612,15 @@ impl KuraEngine {
         }
 
         Ok(engine)
+    }
+
+    pub fn state_version(&self) -> u64 {
+        self.state_version
+    }
+
+    pub(super) fn persist_state(&mut self) -> Result<()> {
+        self.state_version = self.state_version.saturating_add(1);
+        self.store.save(&self.state)
     }
 
     pub fn config_path(&self) -> Option<&Path> {
@@ -623,63 +684,131 @@ impl KuraEngine {
                 ctx.state = ParentState::Sleeping;
             }
         }
+        if self.state.heartbeat.state == HeartbeatState::Running {
+            self.state.heartbeat.state = HeartbeatState::Idle;
+        }
 
         self.push_event(None, None, "Daemon stopped gracefully".into());
-        let _ = self.store.save(&self.state);
+        let _ = self.persist_state();
     }
 
     pub fn dispatch(&mut self, cmd: Command) -> Result<()> {
         let result = self.apply_command(cmd);
         self.push_status_changes_to_linear();
-        result?;
-        self.store.save(&self.state)?;
+        let dirty = result?;
+        if dirty {
+            self.persist_state()?;
+        }
         Ok(())
     }
 
-    fn apply_command(&mut self, cmd: Command) -> Result<()> {
+    /// Returns `Ok(true)` when persistent state changed and should be saved.
+    fn apply_command(&mut self, cmd: Command) -> Result<bool> {
         match cmd {
             Command::SyncLinear => {
                 let reloaded = self.reload_config_if_changed();
                 if !(reloaded && self.is_syncing()) {
                     self.trigger_linear_sync()?;
                 }
+                Ok(true)
             }
-            Command::StartParentIssue { issue_id } => self.start_parent_issue(&issue_id)?,
-            Command::DecomposeParentIssue { issue_id } => self.decompose_parent_issue(&issue_id)?,
-            Command::StartSubIssue { issue_id } => self.start_sub_issue(&issue_id)?,
-            Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
+            Command::StartParentIssue { issue_id } => {
+                self.start_parent_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::DecomposeParentIssue { issue_id } => {
+                self.decompose_parent_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::RefineParentIssue { issue_id } => {
+                self.refine_parent_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::StartSubIssue { issue_id } => {
+                self.start_sub_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::WakeParent { issue_id, reason } => {
+                self.wake_parent(&issue_id, reason)?;
+                Ok(true)
+            }
             Command::SendParentMessage { issue_id, message } => {
-                self.send_parent_message(&issue_id, message)?
+                self.send_parent_message(&issue_id, message)?;
+                Ok(true)
             }
             Command::SendWorkerMessage { issue_id, message } => {
-                self.send_worker_message(&issue_id, message)?
+                self.send_worker_message(&issue_id, message)?;
+                Ok(true)
             }
-            Command::TogglePauseSession { session_id } => self.toggle_pause_session(&session_id)?,
+            Command::TogglePauseSession { session_id } => {
+                self.toggle_pause_session(&session_id)?;
+                Ok(true)
+            }
             Command::ResolveAttention {
                 attention_id,
                 answer,
-            } => self.resolve_attention(&attention_id, answer)?,
-            Command::DismissAttention { attention_id } => self.dismiss_attention(&attention_id)?,
+            } => {
+                self.resolve_attention(&attention_id, answer)?;
+                Ok(true)
+            }
+            Command::DismissAttention { attention_id } => {
+                self.dismiss_attention(&attention_id)?;
+                Ok(true)
+            }
             Command::CreatePullRequest { issue_id, draft } => {
-                self.create_pull_request(&issue_id, draft)?
+                self.create_pull_request(&issue_id, draft)?;
+                Ok(true)
             }
             Command::RequestChanges { issue_id, feedback } => {
-                self.request_changes(&issue_id, feedback)?
+                self.request_changes(&issue_id, feedback)?;
+                Ok(true)
             }
-            Command::RunReview { issue_id } => self.run_review(&issue_id)?,
-            Command::ResolveConflicts { issue_id } => self.resolve_conflicts(&issue_id)?,
-            Command::ApproveIssue { issue_id } => self.approve_issue(&issue_id)?,
-            Command::MoveIssueToTodo { issue_id } => self.move_issue_to_todo(&issue_id)?,
-            Command::DiscardWorktree { issue_id } => self.discard_worktree(&issue_id)?,
+            Command::RunReview { issue_id } => {
+                self.run_review(&issue_id)?;
+                Ok(true)
+            }
+            Command::ResolveConflicts { issue_id } => {
+                self.resolve_conflicts(&issue_id)?;
+                Ok(true)
+            }
+            Command::ApproveIssue { issue_id } => {
+                self.approve_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::MoveIssueToTodo { issue_id } => {
+                self.move_issue_to_todo(&issue_id)?;
+                Ok(true)
+            }
+            Command::DiscardWorktree { issue_id } => {
+                self.discard_worktree(&issue_id)?;
+                Ok(true)
+            }
             Command::SetWorkerConfig {
                 harness,
                 model,
                 effort,
-            } => self.set_worker_config(harness, model, effort)?,
-            Command::ResetWorkerConfig => self.reset_worker_config(),
-            Command::Tick => self.tick(),
+            } => {
+                self.set_worker_config(harness, model, effort)?;
+                Ok(true)
+            }
+            Command::ResetWorkerConfig => {
+                self.reset_worker_config();
+                Ok(true)
+            }
+            Command::TriggerHeartbeat => {
+                self.trigger_heartbeat()?;
+                Ok(true)
+            }
+            Command::SetHeartbeatEnabled { enabled } => {
+                self.set_heartbeat_enabled(enabled);
+                Ok(true)
+            }
+            Command::ReorderWorkerQueue { issue_ids } => {
+                self.reorder_worker_queue(&issue_ids);
+                Ok(true)
+            }
+            Command::Tick => Ok(self.tick()),
         }
-        Ok(())
     }
 
     fn effective_worker_settings(
@@ -785,6 +914,16 @@ impl KuraEngine {
             overridden,
             harness_defaults,
         };
+    }
+
+    pub(super) fn sync_heartbeat_config(&mut self) {
+        if let EngineMode::Live { config, .. } = &self.mode {
+            self.state.heartbeat.enabled = config.heartbeat.enabled;
+            self.state.heartbeat.interval_secs = config.heartbeat.interval_secs;
+            if !config.heartbeat.enabled {
+                self.state.heartbeat.next_beat_at = None;
+            }
+        }
     }
 
     fn set_worker_config(

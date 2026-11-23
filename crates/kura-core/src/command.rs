@@ -11,6 +11,8 @@ pub enum Command {
     StartParentIssue { issue_id: IssueId },
     /// 親 Issue を強いモデルで分析し、Sub Issue に分割して実行する
     DecomposeParentIssue { issue_id: IssueId },
+    /// Backlog / Ready の親 Issue に対して実装を進めず仕様検討のみを開始する
+    RefineParentIssue { issue_id: IssueId },
     /// Sub Issue を InProgress にして親エージェントを起動（または再評価キューに追加）する
     StartSubIssue { issue_id: IssueId },
     /// 親エージェントを明示的に短命起動して進捗確認・次手判断させる
@@ -50,6 +52,12 @@ pub enum Command {
     },
     /// Sub Worker のランタイム上書きを解除して config.toml のデフォルトに戻す
     ResetWorkerConfig,
+    /// 統括エージェント（ハートビート）を手動でワンショット実行する
+    TriggerHeartbeat,
+    /// 統括エージェント（ハートビート）の自動実行をランタイムで有効/無効切替する
+    SetHeartbeatEnabled { enabled: bool },
+    /// 待機中 Worker キューの優先順位を変更する
+    ReorderWorkerQueue { issue_ids: Vec<IssueId> },
     /// バックグラウンドイベントを処理し、デモモードでは 1 ステップ進める
     Tick,
 }

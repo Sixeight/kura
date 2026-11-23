@@ -112,6 +112,10 @@ impl Text {
         self.pick("start", "開始")
     }
 
+    pub const fn action_refine(self) -> &'static str {
+        self.pick("refine", "仕様検討")
+    }
+
     pub const fn action_todo(self) -> &'static str {
         self.pick("todo", "Todo化")
     }

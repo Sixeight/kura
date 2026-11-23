@@ -2,21 +2,27 @@ use super::*;
 
 impl KuraEngine {
     /// 前回の判定以降に kura 側で変わった状態のうち、Linear に反映するものを返す。
+    /// AI レビュー実行中の `InReview` はレビュー完了まで Linear への反映を保留する。
     pub(super) fn take_linear_status_changes(
         &mut self,
     ) -> Vec<(IssueId, RepoId, String, IssueStatus)> {
-        let changes =
-            self.state
-                .issues
-                .iter()
-                .filter(|i| {
-                    self.linear_status.baseline.get(&i.id).is_some_and(|prev| {
-                        *prev != i.status && is_pushed_to_linear(*prev, i.status)
-                    })
-                })
-                .map(|i| (i.id.clone(), i.repo_id.clone(), i.key.clone(), i.status))
-                .collect();
-        self.linear_status.baseline = status_baseline(&self.state);
+        let mut changes = Vec::new();
+        let mut next_baseline = HashMap::with_capacity(self.state.issues.len());
+        for i in &self.state.issues {
+            let prev = self.linear_status.baseline.get(&i.id).copied();
+            if i.status == IssueStatus::InReview && self.state.has_running_review(&i.id) {
+                next_baseline.insert(i.id.clone(), prev.unwrap_or(IssueStatus::InProgress));
+                continue;
+            }
+            if let Some(prev) = prev
+                && prev != i.status
+                && is_pushed_to_linear(prev, i.status)
+            {
+                changes.push((i.id.clone(), i.repo_id.clone(), i.key.clone(), i.status));
+            }
+            next_baseline.insert(i.id.clone(), i.status);
+        }
+        self.linear_status.baseline = next_baseline;
         changes
     }
 
@@ -55,11 +61,12 @@ impl KuraEngine {
         }
     }
 
-    pub(super) fn drain_linear_status_results(&mut self) {
+    pub(super) fn drain_linear_status_results(&mut self) -> bool {
         let results: Vec<StatusPushResult> = match &self.linear_status.pusher {
             Some(pusher) => pusher.results.try_iter().collect(),
-            None => return,
+            None => return false,
         };
+        let mut changed = false;
         for r in results {
             let message = match r.outcome {
                 Ok(StateChange::Update { state_name, .. }) => {
@@ -90,7 +97,9 @@ impl KuraEngine {
                 ),
             };
             self.push_event(None, Some(r.issue_key), message);
+            changed = true;
         }
+        changed
     }
 
     pub(super) fn reload_config_if_changed(&mut self) -> bool {
@@ -203,6 +212,7 @@ impl KuraEngine {
 
         self.state.repos = new_config.repositories();
         self.sync_worker_settings_snapshot();
+        self.sync_heartbeat_config();
         let note = if restart_notes.is_empty() {
             String::new()
         } else {

@@ -331,6 +331,7 @@ fn review_and_pr_draft_use_purpose_harnesses() {
                 updated_at: now,
                 logs: vec![],
                 final_report: None,
+                progress: SessionProgress::default(),
             }],
             ..Default::default()
         })
@@ -434,6 +435,7 @@ fn resolve_conflicts_starts_fresh_session_when_conflict_harness_differs_from_wor
                 updated_at: now,
                 logs: vec![],
                 final_report: None,
+                progress: SessionProgress::default(),
             }],
             ..Default::default()
         })
@@ -534,6 +536,7 @@ fn resolve_conflicts_resumes_existing_session_when_conflict_harness_matches() {
                 updated_at: now,
                 logs: vec![],
                 final_report: None,
+                progress: SessionProgress::default(),
             }],
             ..Default::default()
         })

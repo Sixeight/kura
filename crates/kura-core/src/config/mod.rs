@@ -1,4 +1,5 @@
 mod agents;
+mod heartbeat;
 mod linear;
 mod review;
 mod sandbox;
@@ -11,6 +12,7 @@ pub use agents::{
     AgentSettings, AntigravityConfig, ClaudeConfig, CodexConfig, GrokConfig, HarnessPurpose,
     HarnessesConfig,
 };
+pub use heartbeat::HeartbeatConfig;
 pub use linear::{LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace};
 pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
 pub use sandbox::{SandboxBackendKind, SandboxConfig};
@@ -59,6 +61,8 @@ pub struct KuraConfig {
     pub ui: UiConfig,
     #[serde(default)]
     pub sandbox: SandboxConfig,
+    #[serde(default)]
+    pub heartbeat: HeartbeatConfig,
     #[serde(default)]
     pub repos: Vec<RepoConfig>,
 }
@@ -643,6 +647,17 @@ impl KuraConfig {
             set_string_vec(t, "extra_args", &self.sandbox.extra_args, true);
         }
 
+        // [heartbeat]
+        if doc.contains_key("heartbeat") || self.heartbeat != HeartbeatConfig::default() {
+            let t = ensure_table(doc, "heartbeat");
+            t["enabled"] = value(self.heartbeat.enabled);
+            t["interval_secs"] = value(self.heartbeat.interval_secs as i64);
+            set_opt_string(t, "model", &self.heartbeat.model);
+            set_opt_string(t, "effort", &self.heartbeat.effort);
+            t["skip_when_idle"] = value(self.heartbeat.skip_when_idle);
+            t["max_history"] = value(self.heartbeat.max_history as i64);
+        }
+
         // [[repos]]
         let repos_changed = existing_cfg.is_none_or(|c| c.repos != self.repos);
         if repos_changed {
@@ -847,6 +862,16 @@ backend = "none"
 # allow_dirs = ["~/.cache"]   # extra read-write directories
 # extra_args = []             # inserted before `--`
 
+[heartbeat]
+# Enable periodic Supervisor heartbeat runs across all repositories
+enabled = false
+interval_secs = 300
+# model = "sonnet"            # optional override (defaults to the active harness's parent_model)
+# effort = "low"              # optional override (defaults to the active harness's parent_effort)
+# Skip automatic heartbeat when no parent, worker, or inbox item is active
+skip_when_idle = true
+max_history = 20
+
 # Add one [[repos]] block per local repository managed by kura.
 # Sub-issues are routed by `linear_label` first, then `linear_team`.
 [[repos]]
@@ -990,6 +1015,18 @@ pub(super) fn default_show_backlog() -> bool {
 
 pub(super) fn default_ui_language() -> String {
     "en".into()
+}
+
+pub(super) fn default_heartbeat_interval_secs() -> u64 {
+    300
+}
+
+pub(super) fn default_heartbeat_skip_when_idle() -> bool {
+    true
+}
+
+pub(super) fn default_heartbeat_max_history() -> usize {
+    20
 }
 
 /// Create `path` exclusively (never following a pre-existing file or symlink) with mode 0600,

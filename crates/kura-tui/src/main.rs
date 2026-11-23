@@ -210,6 +210,13 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     let mut needs_draw = true;
 
     loop {
+        if app.drain_async_updates() || ui::take_markdown_dirty() {
+            needs_draw = true;
+            if let Some(rex) = rex_status.as_mut() {
+                write_terminal_reports(terminal, &rex.update(app.state()));
+            }
+        }
+
         if needs_draw {
             app.ensure_diff_loaded();
             app.ensure_selected_conflicts_checked();
@@ -258,7 +265,12 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
             continue;
         }
 
-        let timeout = tick_rate.saturating_sub(last_tick.elapsed());
+        let until_tick = tick_rate.saturating_sub(last_tick.elapsed());
+        let timeout = if app.has_async_work_in_flight() || ui::has_pending_markdown() {
+            until_tick.min(Duration::from_millis(25))
+        } else {
+            until_tick
+        };
         if event::poll(timeout)? {
             // Drain all immediately-queued events (e.g. multi-character IME commits)
             // before redrawing so committed text renders cleanly in a single frame.
@@ -296,8 +308,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         }
 
         if last_tick.elapsed() >= tick_rate {
-            needs_draw = true;
-            app.on_tick();
+            if app.on_tick() {
+                needs_draw = true;
+            }
             if let Some(rex) = rex_status.as_mut() {
                 write_terminal_reports(terminal, &rex.update(app.state()));
             }

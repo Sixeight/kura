@@ -33,8 +33,8 @@ impl Text {
 
     pub const fn press_s_to_start_parent(self) -> &'static str {
         self.pick(
-            "→ Press s or Enter to start Parent Orchestrator",
-            "→ s または Enter で親オーケストレーターを開始",
+            "→ Press s or Enter to start Parent Orchestrator (f to refine spec)",
+            "→ s または Enter で親オーケストレーターを開始 (f で仕様検討)",
         )
     }
 

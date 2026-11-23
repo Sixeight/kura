@@ -284,7 +284,7 @@ impl Text {
         self.pick(" to close", " で閉じる")
     }
 
-    pub const fn help_bindings(self) -> [(&'static str, &'static str); 32] {
+    pub const fn help_bindings(self) -> [(&'static str, &'static str); 33] {
         match self.lang {
             Language::En => [
                 (
@@ -316,6 +316,7 @@ impl Text {
                 ("x", "Dismiss pending attention notification"),
                 ("T", "Move Backlog issue to Todo"),
                 ("s", "Start selected issue (parent or sub-issue)"),
+                ("f", "Refine spec for Backlog/Ready parent (no worker)"),
                 ("S", "Split parent issue into Sub Issues & run"),
                 ("w", "Wake parent orchestrator (one-shot)"),
                 ("c", "Message parent orchestrator agent"),
@@ -356,6 +357,7 @@ impl Text {
                 ("x", "確認待ち通知を消去"),
                 ("T", "Backlog イシューを Todo へ移動"),
                 ("s", "選択中のイシューを開始 (親・サブ)"),
+                ("f", "Backlog/Ready の親イシューの仕様検討を開始 (実装せず)"),
                 ("S", "親イシューをサブイシューに分割して実行"),
                 ("w", "親オーケストレーターを起動 (ワンショット)"),
                 ("c", "親オーケストレーターへメッセージ送信"),

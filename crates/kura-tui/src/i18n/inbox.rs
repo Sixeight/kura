@@ -96,13 +96,6 @@ impl Text {
 
     // ── Live progress ─────────────────────────────────────────────────────
 
-    pub fn live_activity_title(self, count: usize) -> String {
-        match self.lang {
-            Language::En => format!(" Live ({count}) "),
-            Language::Ja => format!(" 稼働中 ({count}) "),
-        }
-    }
-
     pub const fn live_badge(self) -> &'static str {
         "LIVE"
     }
@@ -135,11 +128,90 @@ impl Text {
         }
     }
 
-    pub const fn label_now(self) -> &'static str {
-        self.pick("Now       ", "実行中    ")
-    }
-
     pub const fn parent_running_stream(self) -> &'static str {
         self.pick("Parent Orchestrator Stream", "親オーケストレーター ログ")
+    }
+
+    pub const fn session_phase(self, phase: kura_core::SessionPhase) -> &'static str {
+        match phase {
+            kura_core::SessionPhase::Starting => self.pick("Starting", "起動中"),
+            kura_core::SessionPhase::Exploring => self.pick("Explore", "調査"),
+            kura_core::SessionPhase::Implementing => self.pick("Implement", "実装"),
+            kura_core::SessionPhase::Testing => self.pick("Test", "テスト"),
+            kura_core::SessionPhase::Reviewing => self.pick("Review", "レビュー"),
+            kura_core::SessionPhase::WrappingUp => self.pick("Finish", "仕上げ"),
+        }
+    }
+
+    pub const fn phase_steps(self) -> [&'static str; 4] {
+        match self.lang {
+            Language::En => ["Explore", "Implement", "Test", "Finish"],
+            Language::Ja => ["調査", "実装", "テスト", "完了"],
+        }
+    }
+
+    pub const fn intent_heading(self) -> &'static str {
+        self.pick("Focus     ", "方針・状況 ")
+    }
+
+    pub const fn artifacts_heading(self) -> &'static str {
+        self.pick("Artifacts ", "成果物    ")
+    }
+
+    pub const fn checklist_heading(self) -> &'static str {
+        self.pick("Checklist", "チェックリスト")
+    }
+
+    pub const fn milestones_title(self) -> &'static str {
+        self.pick("Milestones", "マイルストーン")
+    }
+
+    pub fn monitor_workers_title(self, count: usize) -> String {
+        match self.lang {
+            Language::En => format!("Parallel Workers ({count})"),
+            Language::Ja => format!("並列ワーカー ({count})"),
+        }
+    }
+
+    pub fn monitor_running_count(self, count: usize) -> String {
+        match self.lang {
+            Language::En => format!("{count} running"),
+            Language::Ja => format!("稼働中 {count}"),
+        }
+    }
+
+    pub fn monitor_waiting_count(self, count: usize) -> String {
+        match self.lang {
+            Language::En => format!("{count} waiting"),
+            Language::Ja => format!("待機 {count}"),
+        }
+    }
+
+    pub fn monitor_files_count(self, count: usize) -> String {
+        match self.lang {
+            Language::En => {
+                if count == 1 {
+                    "1 file".into()
+                } else {
+                    format!("{count} files")
+                }
+            }
+            Language::Ja => format!("{count} ファイル"),
+        }
+    }
+
+    pub const fn monitor_open_hint(self) -> &'static str {
+        self.pick("Enter: open in Tree", "Enter: ツリーで開く")
+    }
+
+    pub const fn monitor_empty(self) -> &'static str {
+        self.pick(
+            "No active or recent worker sessions yet.",
+            "稼働中または最近のワーカーセッションはまだありません。",
+        )
+    }
+
+    pub const fn monitor_no_milestones(self) -> &'static str {
+        self.pick("No milestones yet.", "マイルストーンはまだありません。")
     }
 }

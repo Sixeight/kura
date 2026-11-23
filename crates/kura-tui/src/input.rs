@@ -94,6 +94,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('3') => app.set_view(app::ViewMode::Board),
         KeyCode::Char('4') => app.set_view(app::ViewMode::Usage),
         KeyCode::Char('5') | KeyCode::Char(',') => app.set_view(app::ViewMode::Settings),
+        KeyCode::Char('6') => app.set_view(app::ViewMode::Monitor),
         KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => app.cycle_view_prev(),
         KeyCode::BackTab => app.cycle_view_prev(),
         KeyCode::Tab => app.cycle_view(),
@@ -162,6 +163,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         {
             app.decompose_selected_parent();
         }
+        KeyCode::Char('f')
+            if !matches!(app.view, app::ViewMode::Usage | app::ViewMode::Settings) =>
+        {
+            app.refine_selected_parent();
+        }
         KeyCode::Char('w') if app.view != app::ViewMode::Settings => app.wake_selected_parent(),
         KeyCode::Char('W') if app.view != app::ViewMode::Settings => app.open_worker_config_modal(),
         KeyCode::Char('n') if app.view != app::ViewMode::Settings => app.open_notifications_modal(),
@@ -185,6 +191,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Enter => {
             if app.view == app::ViewMode::Settings {
                 app.settings.activate_selected();
+            } else if app.view == app::ViewMode::Monitor {
+                app.open_selected_monitor_issue();
             } else {
                 app.open_attention_for_selection();
             }

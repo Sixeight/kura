@@ -16,6 +16,7 @@ impl App {
         self.backlog_visible = cfg.ui.show_backlog;
         self.language = cfg.ui.resolved_language();
         self.agent_binaries = AgentBinaries::from_config(cfg);
+        self.github_remote_cache.borrow_mut().clear();
     }
 
     pub fn save_settings(&mut self) {
@@ -191,7 +192,9 @@ impl App {
                     entry.worker_tokens = entry.worker_tokens.saturating_add(tok);
                     entry.worker_sessions += 1;
                 }
-                SessionRole::ParentOrchestrator | SessionRole::Reviewer => {
+                SessionRole::ParentOrchestrator
+                | SessionRole::Reviewer
+                | SessionRole::Supervisor => {
                     entry.parent_tokens = entry.parent_tokens.saturating_add(tok);
                     entry.parent_sessions += 1;
                 }

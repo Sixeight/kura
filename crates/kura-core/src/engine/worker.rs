@@ -320,6 +320,7 @@ impl KuraEngine {
                         ),
                     }],
                     final_report: None,
+                    progress: SessionProgress::default(),
                 };
                 (sid, p, None, Some(sess))
             }
@@ -368,6 +369,7 @@ impl KuraEngine {
                         message: format!("Spawned {} worker in worktree {wt_str}", backend.label()),
                     }],
                     final_report: None,
+                    progress: SessionProgress::default(),
                 };
                 (sid, p, None, Some(sess))
             }
@@ -483,6 +485,47 @@ impl KuraEngine {
             .map(|i| i + 1)
     }
 
+    /// Reorders queued Sub Worker sessions according to `issue_ids`, preserving the relative order
+    /// of any queued sessions not listed in `issue_ids`.
+    pub(super) fn reorder_worker_queue(&mut self, issue_ids: &[IssueId]) {
+        let queued_indices: Vec<usize> = self
+            .state
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                (s.role == SessionRole::SubWorker && s.status == SessionStatus::Queued)
+                    .then_some(idx)
+            })
+            .collect();
+        if queued_indices.len() <= 1 || issue_ids.is_empty() {
+            return;
+        }
+
+        let mut queued_sessions: Vec<AgentSession> = queued_indices
+            .iter()
+            .map(|&idx| self.state.sessions[idx].clone())
+            .collect();
+        let mut reordered = Vec::with_capacity(queued_sessions.len());
+
+        for target_id in issue_ids {
+            let mut i = 0;
+            while i < queued_sessions.len() {
+                if &queued_sessions[i].issue_id == target_id {
+                    reordered.push(queued_sessions.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        reordered.extend(queued_sessions);
+
+        for (slot, session) in queued_indices.into_iter().zip(reordered) {
+            self.state.sessions[slot] = session;
+        }
+        self.push_event(None, None, "Reordered queued worker sessions".into());
+    }
+
     /// A new dispatch also waits while others are queued, so it cannot overtake them.
     pub(super) fn must_queue_worker(&self) -> bool {
         self.running_worker_count() >= self.max_concurrent_workers()
@@ -549,6 +592,7 @@ impl KuraEngine {
                         ),
                     }],
                     final_report: None,
+                    progress: SessionProgress::default(),
                 });
                 sid
             }
@@ -577,11 +621,13 @@ impl KuraEngine {
     }
 
     /// Starts queued workers in FIFO order while worker slots are free.
-    pub(super) fn start_queued_workers(&mut self) {
+    pub(super) fn start_queued_workers(&mut self) -> bool {
+        let mut changed = false;
         while self.running_worker_count() < self.max_concurrent_workers() {
             let Some(queued) = self.queued_worker_sessions().next().cloned() else {
                 break;
             };
+            changed = true;
             let note = self.queued_worker_notes.remove(&queued.id);
             let issue = self.state.issue_by_id(&queued.issue_id).cloned();
             let startable = issue.as_ref().is_some_and(|i| {
@@ -628,6 +674,7 @@ impl KuraEngine {
                 format!("Started queued worker for {}", issue.key),
             );
         }
+        changed
     }
 
     /// Records a failed worker launch as a Failed session and asks the operator how to proceed.
@@ -672,6 +719,7 @@ impl KuraEngine {
                 message: format!("Failed to launch worker: {err_msg}"),
             }],
             final_report: None,
+            progress: SessionProgress::default(),
         });
         if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
             issue.status = IssueStatus::WaitingHuman;
@@ -787,6 +835,7 @@ impl KuraEngine {
                         message: format!("Parent message: {}", truncate_preview(&message, 120)),
                     }],
                     final_report: None,
+                    progress: SessionProgress::default(),
                 });
             }
             self.push_event(
@@ -955,6 +1004,19 @@ impl KuraEngine {
             .map(|i| (i.key.clone(), i.parent_id().cloned(), Some(i.status)))
             .unwrap_or_else(|| ("UNKNOWN".into(), None, None));
 
+        if role == SessionRole::Supervisor {
+            let note = format!("[Supervisor] {title} -> {answer}");
+            if !self.state.heartbeat.decisions.contains(&note) {
+                self.state.heartbeat.decisions.push(note);
+            }
+            self.push_event(
+                None,
+                None,
+                format!("Resolved Supervisor attention \"{title}\""),
+            );
+            return Ok(());
+        }
+
         let is_demo = self.is_demo();
         let (ext_session_id, prev_sess_status) = self
             .state
@@ -984,9 +1046,11 @@ impl KuraEngine {
                     self.launch_live_worker_session(&issue_id, None)
                 }
             } else {
-                self.wake_parent(
+                let mode = self.followup_parent_wake_mode(&target_parent);
+                self.wake_parent_with_mode(
                     &target_parent,
                     format!("Operator answered \"{title}\": {answer}"),
+                    mode,
                 )
             };
 
@@ -1028,7 +1092,10 @@ impl KuraEngine {
         if is_demo
             || (role == SessionRole::SubWorker && ext_session_id.is_some() && !escalate_to_parent)
         {
-            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                && (role == SessionRole::SubWorker
+                    || !matches!(issue.status, IssueStatus::Backlog | IssueStatus::Ready))
+            {
                 issue.status = IssueStatus::InProgress;
             }
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {

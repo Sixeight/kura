@@ -14,6 +14,7 @@ impl Text {
             ViewMode::Board => self.pick("Board", "ボード"),
             ViewMode::Usage => self.pick("Usage", "使用量"),
             ViewMode::Settings => self.pick("Settings", "設定"),
+            ViewMode::Monitor => self.pick("Monitor", "進捗"),
         }
     }
 
@@ -55,6 +56,7 @@ impl Text {
             SessionRole::ParentOrchestrator => self.pick("Parent", "親"),
             SessionRole::SubWorker => self.pick("Worker", "ワーカー"),
             SessionRole::Reviewer => self.pick("Reviewer", "レビュアー"),
+            SessionRole::Supervisor => self.pick("Supervisor", "統括"),
         }
     }
 

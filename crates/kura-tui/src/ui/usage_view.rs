@@ -460,6 +460,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
                 SessionRole::SubWorker => Color::Cyan,
                 SessionRole::ParentOrchestrator => Color::Magenta,
                 SessionRole::Reviewer => Color::Green,
+                SessionRole::Supervisor => Color::Yellow,
             };
             let model_cell = match s.display_effort() {
                 "-" => s.display_model().to_string(),

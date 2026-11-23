@@ -333,3 +333,53 @@ fn shift_s_decomposes_selected_parent_issue() {
     let subs_after = app.state().sub_issues(&parent_id, None).len();
     assert_eq!(subs_after, subs_before + 2);
 }
+
+#[test]
+fn f_key_refines_selected_backlog_or_ready_parent_without_starting_worker() {
+    let mut app = App::new(KuraEngine::with_demo_data());
+    // Select a Backlog or Ready parent in the tree.
+    let target_idx = app
+        .tree_rows()
+        .iter()
+        .position(|row| {
+            app.state().issue_by_id(row.issue_id()).is_some_and(|i| {
+                i.is_parent()
+                    && matches!(
+                        i.status,
+                        kura_core::IssueStatus::Backlog | kura_core::IssueStatus::Ready
+                    )
+            })
+        })
+        .expect("demo has a Backlog or Ready parent row");
+    app.tree_idx = target_idx;
+    let parent_id = app.selected_issue_id().unwrap();
+    let initial_status = app.state().issue_by_id(&parent_id).unwrap().status;
+
+    assert!(app.available_actions().refine_parent);
+
+    handle_key(&mut app, press(KeyCode::Char('f'), KeyModifiers::NONE));
+
+    assert_eq!(
+        app.state().issue_by_id(&parent_id).unwrap().status,
+        initial_status
+    );
+    assert!(
+        app.state()
+            .latest_worker_session_for_issue(&parent_id)
+            .is_none()
+    );
+    assert!(
+        app.state()
+            .pending_attention_for_issue(&parent_id)
+            .is_some()
+    );
+    assert!(app.toast.is_some());
+}
+
+#[test]
+fn help_bindings_include_refine_key_in_english_and_japanese() {
+    let en = crate::i18n::Text::new(kura_core::Language::En).help_bindings();
+    let ja = crate::i18n::Text::new(kura_core::Language::Ja).help_bindings();
+    assert!(en.iter().any(|(k, d)| *k == "f" && d.contains("Refine")));
+    assert!(ja.iter().any(|(k, d)| *k == "f" && d.contains("仕様検討")));
+}

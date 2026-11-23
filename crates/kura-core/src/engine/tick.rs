@@ -1,17 +1,21 @@
 use super::*;
 
 impl KuraEngine {
-    pub(super) fn tick(&mut self) {
+    pub(super) fn tick(&mut self) -> bool {
         self.state.tick_count += 1;
-        if self.is_demo() {
-            self.tick_demo();
+        let mut changed = if self.is_demo() {
+            self.tick_demo()
         } else {
-            self.tick_live();
+            self.tick_live()
+        };
+        if self.start_queued_workers() {
+            changed = true;
         }
-        self.start_queued_workers();
+        changed
     }
 
-    pub(super) fn tick_live(&mut self) {
+    pub(super) fn tick_live(&mut self) -> bool {
+        let mut changed = false;
         // 1) Drain Linear sync results
         let sync_result = if let EngineMode::Live {
             sync_rx,
@@ -31,6 +35,7 @@ impl KuraEngine {
         };
 
         if let Some(outcome) = sync_result {
+            changed = true;
             if !outcome.synced_repo_ids.is_empty() {
                 let fetched: Vec<(IssueId, IssueStatus)> = outcome
                     .issues
@@ -44,7 +49,9 @@ impl KuraEngine {
                 self.push_event(None, None, format!("Linear sync failed: {err}"));
             }
         }
-        self.drain_linear_status_results();
+        if self.drain_linear_status_results() {
+            changed = true;
+        }
 
         // If config changed while a sync was in flight, kick off a fresh sync immediately
         let run_pending_sync = match &mut self.mode {
@@ -61,11 +68,12 @@ impl KuraEngine {
         };
         if run_pending_sync {
             let _ = self.trigger_linear_sync();
+            changed = true;
         }
 
         // 2) Hot-reload config.toml on changes (~1s interval) so updated repos/labels take effect immediately
-        if self.state.tick_count.is_multiple_of(4) {
-            self.reload_config_if_changed();
+        if self.state.tick_count.is_multiple_of(4) && self.reload_config_if_changed() {
+            changed = true;
         }
 
         // 3) Periodic auto-sync based on config.linear.sync_interval_secs (4 ticks ≈ 1s)
@@ -91,8 +99,11 @@ impl KuraEngine {
             EngineMode::Demo => Vec::new(),
         };
 
-        for ev in events {
-            self.apply_runner_event(ev);
+        if !events.is_empty() {
+            changed = true;
+            for ev in events {
+                self.apply_runner_event(ev);
+            }
         }
 
         // 4) Drain background review/PR jobs
@@ -106,9 +117,65 @@ impl KuraEngine {
             }
             EngineMode::Demo => Vec::new(),
         };
-        for job in review_jobs {
-            self.apply_review_job_result(job);
+        if !review_jobs.is_empty() {
+            changed = true;
+            for job in review_jobs {
+                self.apply_review_job_result(job);
+            }
         }
+        // 5) Sample activity sparkline buckets (~2s) and probe live worktree diff stats (~5s)
+        if self.state.tick_count.is_multiple_of(8) {
+            for sess in &mut self.state.sessions {
+                if sess.status == SessionStatus::Running {
+                    sess.progress.push_activity_sample();
+                    changed = true;
+                }
+            }
+        }
+        if self.state.tick_count.is_multiple_of(20) {
+            self.spawn_live_worktree_summary_probes();
+        }
+        // 6) Periodic Supervisor heartbeat check
+        if self.maybe_tick_live_heartbeat() {
+            changed = true;
+        }
+        changed
+    }
+
+    fn spawn_live_worktree_summary_probes(&self) {
+        let EngineMode::Live { review_tx, .. } = &self.mode else {
+            return;
+        };
+        let targets: Vec<(IssueId, PathBuf, String)> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .filter_map(|s| {
+                let wt = s.worktree_path.as_deref()?;
+                let wt_path = PathBuf::from(wt);
+                if !wt_path.exists() {
+                    return None;
+                }
+                let default_branch = self
+                    .state
+                    .repo_by_id(&s.repo_id)
+                    .map(|r| r.default_branch.clone())
+                    .unwrap_or_else(|| "main".into());
+                Some((s.issue_id.clone(), wt_path, default_branch))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let tx = review_tx.clone();
+        std::thread::spawn(move || {
+            for (issue_id, wt_path, default_branch) in targets {
+                if let Ok(summary) = collect_review_summary(&wt_path, &default_branch) {
+                    let _ = tx.send(ReviewJobResult::LiveWorktreeSummary { issue_id, summary });
+                }
+            }
+        });
     }
 
     pub(super) fn apply_runner_event(&mut self, ev: RunnerEvent) {
@@ -142,6 +209,28 @@ impl KuraEngine {
                         sess.progress_pct
                     };
                     sess.progress_pct = next_pct;
+                    sess.progress.window_events = sess.progress.window_events.saturating_add(1);
+                    if sess.role == SessionRole::Reviewer {
+                        sess.progress
+                            .record_phase(SessionPhase::Reviewing, now, "Code review");
+                    } else if let Some(inferred) =
+                        SessionProgress::infer_phase_from_log(level, &message)
+                    {
+                        let label = match inferred {
+                            SessionPhase::Starting => "Started",
+                            SessionPhase::Exploring => "Exploring codebase",
+                            SessionPhase::Implementing => "Implementing changes",
+                            SessionPhase::Testing => "Running tests & checks",
+                            SessionPhase::Reviewing => "Reviewing changes",
+                            SessionPhase::WrappingUp => "Wrapping up",
+                        };
+                        sess.progress.record_phase(inferred, now, label);
+                    }
+                    if level == LogLevel::Warn {
+                        sess.progress.blocker_note = Some(message.clone());
+                    } else if level == LogLevel::Success {
+                        sess.progress.blocker_note = None;
+                    }
                     sess.logs.push(LogEntry {
                         timestamp: now,
                         level,
@@ -162,18 +251,36 @@ impl KuraEngine {
                     sess.progress_pct = progress_pct.min(95);
                 }
             }
+            RunnerEvent::TodoUpdated { session_id, todos } => {
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    sess.updated_at = now;
+                    sess.progress.todos = todos;
+                    if let Some(active) = sess.progress.active_todo_label() {
+                        sess.progress.current_summary = Some(active.to_string());
+                    }
+                }
+            }
+            RunnerEvent::Summary { session_id, text } => {
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    sess.updated_at = now;
+                    sess.progress.current_summary = Some(text);
+                }
+            }
             RunnerEvent::Tokens {
                 session_id,
                 tokens_used,
                 usage,
             } => {
                 let mut parent_update: Option<(IssueId, u64)> = None;
+                let mut supervisor_tokens: u64 = 0;
                 if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     sess.tokens_used += tokens_used;
                     sess.token_usage.add_assign(&usage);
                     sess.updated_at = now;
                     if sess.role == SessionRole::ParentOrchestrator {
                         parent_update = Some((sess.issue_id.clone(), tokens_used));
+                    } else if sess.role == SessionRole::Supervisor {
+                        supervisor_tokens = tokens_used;
                     }
                 }
                 if let Some((pid, tok)) = parent_update
@@ -184,6 +291,9 @@ impl KuraEngine {
                         .find(|c| c.issue_id == pid)
                 {
                     ctx.total_tokens += tok;
+                }
+                if supervisor_tokens > 0 {
+                    self.state.heartbeat.total_tokens += supervisor_tokens;
                 }
             }
             RunnerEvent::Finished {
@@ -253,18 +363,31 @@ impl KuraEngine {
                             error,
                         );
                     }
+                    SessionRole::Supervisor => {
+                        self.handle_live_heartbeat_finished(
+                            &session_id,
+                            &issue_id,
+                            &repo_id,
+                            success,
+                            &final_text,
+                            structured_output,
+                            error,
+                        );
+                    }
                 }
             }
         }
     }
 
-    pub(super) fn tick_demo(&mut self) {
+    pub(super) fn tick_demo(&mut self) -> bool {
         let now = Utc::now();
         let tick = self.state.tick_count;
+        let mut changed = false;
 
         let mut parent_sleep_actions: Vec<IssueId> = Vec::new();
         for ctx in &mut self.state.parent_contexts {
             if ctx.state == ParentState::Awake {
+                changed = true;
                 if ctx.awake_ticks_remaining > 1 {
                     ctx.awake_ticks_remaining -= 1;
                     ctx.total_tokens += 420;
@@ -279,8 +402,12 @@ impl KuraEngine {
             self.finish_demo_parent_wakeup(&parent_id);
         }
 
+        if self.maybe_tick_demo_heartbeat() {
+            changed = true;
+        }
+
         if !tick.is_multiple_of(8) {
-            return;
+            return changed;
         }
 
         let worker_log_samples = [
@@ -297,6 +424,7 @@ impl KuraEngine {
             if sess.role != SessionRole::SubWorker || sess.status != SessionStatus::Running {
                 continue;
             }
+            changed = true;
             let step = if (tick as usize + idx).is_multiple_of(2) {
                 7
             } else {
@@ -340,6 +468,27 @@ impl KuraEngine {
             } else {
                 let (lvl, msg) =
                     worker_log_samples[(tick as usize / 8 + idx) % worker_log_samples.len()];
+                sess.progress.window_events = sess.progress.window_events.saturating_add(2);
+                sess.progress.push_activity_sample();
+                let next_phase = if sess.progress_pct < 30 {
+                    SessionPhase::Exploring
+                } else if sess.progress_pct < 70 {
+                    SessionPhase::Implementing
+                } else if sess.progress_pct < 92 {
+                    SessionPhase::Testing
+                } else {
+                    SessionPhase::WrappingUp
+                };
+                let phase_label = match next_phase {
+                    SessionPhase::Starting => "Started",
+                    SessionPhase::Exploring => "Exploring codebase",
+                    SessionPhase::Implementing => "Implementing changes",
+                    SessionPhase::Testing => "Running tests & checks",
+                    SessionPhase::Reviewing => "Reviewing changes",
+                    SessionPhase::WrappingUp => "Wrapping up",
+                };
+                sess.progress.record_phase(next_phase, now, phase_label);
+                sess.progress.current_summary = Some(msg.to_string());
                 sess.logs.push(LogEntry {
                     timestamp: now,
                     level: lvl,
@@ -386,6 +535,7 @@ impl KuraEngine {
             if sess.role != SessionRole::Reviewer || sess.status != SessionStatus::Running {
                 continue;
             }
+            changed = true;
             sess.progress_pct = (sess.progress_pct + 25).min(100);
             sess.tokens_used += 900;
             sess.token_usage.add_assign(&TokenUsage {
@@ -436,6 +586,7 @@ impl KuraEngine {
                 format!("Review agent approved {key} (round 1) — ready for human approval"),
             );
         }
+        changed
     }
 
     pub(super) fn finish_demo_parent_wakeup(&mut self, parent_id: &IssueId) {
@@ -551,6 +702,7 @@ impl KuraEngine {
                     },
                 ],
                 final_report: None,
+                progress: SessionProgress::default(),
             });
             dispatched_key = Some(sub_key.clone());
             self.push_event(

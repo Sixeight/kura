@@ -1,9 +1,10 @@
 mod fallback;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -13,9 +14,61 @@ pub use fallback::render_inline;
 const MAT_BIN: &str = "mat";
 const MAX_CACHE_ENTRIES: usize = 256;
 
-type RenderCache = HashMap<(u16, String), Vec<Line<'static>>>;
+type RenderKey = (u16, String);
+type RenderCache = HashMap<RenderKey, Vec<Line<'static>>>;
 
 static RENDER_CACHE: OnceLock<Mutex<RenderCache>> = OnceLock::new();
+static MAT_AVAILABLE: OnceLock<bool> = OnceLock::new();
+static IN_FLIGHT: OnceLock<Mutex<HashSet<RenderKey>>> = OnceLock::new();
+static MAT_WORKER_TX: OnceLock<mpsc::Sender<RenderKey>> = OnceLock::new();
+static MARKDOWN_DIRTY: AtomicBool = AtomicBool::new(false);
+static PENDING_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+fn mat_available() -> bool {
+    *MAT_AVAILABLE.get_or_init(|| kura_core::binary_in_path(MAT_BIN))
+}
+
+fn cache_store() -> &'static Mutex<RenderCache> {
+    RENDER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn in_flight_store() -> &'static Mutex<HashSet<RenderKey>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mat_worker_sender() -> &'static mpsc::Sender<RenderKey> {
+    MAT_WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<RenderKey>();
+        std::thread::spawn(move || {
+            while let Ok(key) = rx.recv() {
+                let (width, ref input) = key;
+                let rendered = render_markdown_with_bin(MAT_BIN, input, width);
+                if let Ok(mut guard) = cache_store().lock() {
+                    if guard.len() >= MAX_CACHE_ENTRIES {
+                        guard.clear();
+                    }
+                    guard.insert(key.clone(), rendered);
+                }
+                if let Ok(mut guard) = in_flight_store().lock() {
+                    guard.remove(&key);
+                }
+                MARKDOWN_DIRTY.store(true, Ordering::Release);
+                PENDING_JOBS.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
+        tx
+    })
+}
+
+/// Returns `true` if a background `mat` render finished since the last check, clearing the flag.
+pub fn take_markdown_dirty() -> bool {
+    MARKDOWN_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+/// Returns `true` while any background `mat` render is still running.
+pub fn has_pending_markdown() -> bool {
+    PENDING_JOBS.load(Ordering::Acquire) > 0
+}
 
 /// Renders Markdown text into styled ratatui lines using the external `mat` CLI,
 /// falling back to the built-in renderer when `mat` is unavailable.
@@ -25,7 +78,7 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
     }
 
     let effective_width = width.max(1);
-    let cache = RENDER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = cache_store();
     let key = (effective_width, input.to_string());
 
     if let Ok(guard) = cache.lock()
@@ -34,7 +87,11 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
         return cached.clone();
     }
 
-    let rendered = render_markdown_with_bin(MAT_BIN, input, effective_width);
+    let rendered = if mat_available() {
+        render_markdown_with_bin(MAT_BIN, input, effective_width)
+    } else {
+        fallback::render_markdown_fallback(input)
+    };
 
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= MAX_CACHE_ENTRIES {
@@ -46,11 +103,69 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
     rendered
 }
 
+/// Non-blocking variant for TUI frame rendering: returns cached `mat` output immediately on hit,
+/// or renders via the built-in fallback immediately on miss while warming `mat` in the background.
+pub fn render_markdown_nonblocking(input: &str, width: u16) -> Vec<Line<'static>> {
+    if input.trim().is_empty() {
+        return vec![Line::from("")];
+    }
+
+    let effective_width = width.max(1);
+    let cache = cache_store();
+    let key = (effective_width, input.to_string());
+
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+
+    let fallback_lines = fallback::render_markdown_fallback(input);
+    if !mat_available() {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, fallback_lines.clone());
+        }
+        return fallback_lines;
+    }
+
+    if let Ok(mut inflight) = in_flight_store().lock()
+        && inflight.insert(key.clone())
+    {
+        PENDING_JOBS.fetch_add(1, Ordering::AcqRel);
+        if mat_worker_sender().send(key.clone()).is_err() {
+            inflight.remove(&key);
+            PENDING_JOBS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fallback_lines
+}
+
+/// Renders Markdown text with a fixed prefix prepended to every non-empty line (non-blocking).
+pub fn render_markdown_indented_nonblocking(
+    input: &str,
+    indent: &str,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let indent_width = indent.chars().count() as u16;
+    let content_width = width.saturating_sub(indent_width).max(1);
+    let lines = render_markdown_nonblocking(input, content_width);
+    indent_lines(lines, indent)
+}
+
 /// Renders Markdown text with a fixed prefix prepended to every non-empty line.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_markdown_indented(input: &str, indent: &str, width: u16) -> Vec<Line<'static>> {
     let indent_width = indent.chars().count() as u16;
     let content_width = width.saturating_sub(indent_width).max(1);
     let lines = render_markdown(input, content_width);
+    indent_lines(lines, indent)
+}
+
+fn indent_lines(lines: Vec<Line<'static>>, indent: &str) -> Vec<Line<'static>> {
     if indent.is_empty() {
         return lines;
     }
@@ -390,5 +505,25 @@ mod tests {
         assert!(line_text(&lines[0]).starts_with("  "));
         assert!(line_text(&lines[1]).is_empty());
         assert!(line_text(lines.last().unwrap()).starts_with("  "));
+    }
+
+    #[test]
+    fn nonblocking_markdown_returns_immediately_and_warms_cache() {
+        let input = "## Nonblocking\n\n- **fast** item `42`";
+        let lines = render_markdown_nonblocking(input, 68);
+        let joined: String = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("Nonblocking"), "{joined}");
+        assert!(joined.contains("fast"), "{joined}");
+
+        if mat_available() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline && has_pending_markdown() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!has_pending_markdown());
+            let _ = take_markdown_dirty();
+            let cached = render_markdown_nonblocking(input, 68);
+            assert!(!cached.is_empty());
+        }
     }
 }

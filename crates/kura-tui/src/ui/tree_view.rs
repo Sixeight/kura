@@ -2,16 +2,20 @@ use crate::app::{App, DetailTab, TreeRow};
 use crate::hyperlink::format_pr_label;
 use crate::i18n::Text;
 use crate::mouse::MouseTarget;
-use crate::ui::markdown::{render_inline, render_markdown, render_markdown_indented};
+use crate::ui::markdown::{
+    render_inline, render_markdown_indented_nonblocking as render_markdown_indented,
+    render_markdown_nonblocking as render_markdown,
+};
 use crate::ui::{
-    format_activity_age, format_elapsed, format_tokens, format_usd, latest_activity_text,
-    parent_state_color, progress_bar, push_hit, session_status_color, spinner_char, status_color,
-    sticky_scroll, tool_call_count, truncate_chars,
+    format_activity_age, format_elapsed, format_tokens, format_usd, human_summary_text,
+    latest_activity_text, parent_state_color, phase_color, phase_stepper_spans, progress_bar,
+    push_hit, session_status_color, sparkline_str, spinner_char, status_color, sticky_scroll,
+    tool_call_count, truncate_chars,
 };
 use chrono::Utc;
 use kura_core::{
-    AgentSession, Issue, IssueId, IssueStatus, LinearFields, LogLevel, ParentMessageSender,
-    ParentState, SessionRole, SessionStatus,
+    AgentSession, Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState,
+    ReviewSummary, SessionRole, SessionStatus, TodoStatus,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -28,122 +32,8 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Fill(46), Constraint::Fill(54)])
         .split(area);
 
-    let live_ids = app.active_live_issue_ids();
-    if !live_ids.is_empty() && panes[0].height >= 18 {
-        let visible_live = live_ids.len().min(4) as u16;
-        let left_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .spacing(1)
-            .constraints([Constraint::Min(8), Constraint::Length(visible_live + 2)])
-            .split(panes[0]);
-        render_tree(frame, app, left_chunks[0]);
-        render_live_activity(frame, app, &live_ids, left_chunks[1]);
-    } else {
-        render_tree(frame, app, panes[0]);
-    }
+    render_tree(frame, app, panes[0]);
     render_detail(frame, app, panes[1]);
-}
-
-fn render_live_activity(frame: &mut Frame, app: &App, live_ids: &[IssueId], area: Rect) {
-    let t = app.t();
-    let state = app.state();
-    let now = Utc::now();
-    let selected_id = app.selected_issue_id();
-
-    let block = Block::default()
-        .title(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                format!("{} ", spinner_char(state.tick_count)),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled(
-                t.live_activity_title(live_ids.len()).trim().to_string(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-        ]))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .padding(Padding::horizontal(1));
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let max_rows = usize::from(inner.height);
-    let mut lines: Vec<Line> = Vec::new();
-    for (idx, issue_id) in live_ids.iter().take(max_rows).enumerate() {
-        let Some(issue) = state.issue_by_id(issue_id) else {
-            continue;
-        };
-        let sess = state
-            .sessions
-            .iter()
-            .rev()
-            .find(|s| &s.issue_id == issue_id && s.status == SessionStatus::Running);
-        let is_parent_awake = sess.is_none_or(|s| s.role == SessionRole::ParentOrchestrator)
-            && state
-                .parent_context(issue_id)
-                .is_some_and(|c| c.state == ParentState::Awake);
-        let accent = if is_parent_awake {
-            parent_state_color(ParentState::Awake)
-        } else {
-            Color::Cyan
-        };
-        let elapsed = sess
-            .map(|s| format_elapsed(s.started_at, now))
-            .or_else(|| {
-                state
-                    .parent_context(issue_id)
-                    .and_then(|c| c.last_woke_at)
-                    .map(|at| format_elapsed(at, now))
-            })
-            .unwrap_or_else(|| "0s".into());
-        let activity = sess
-            .and_then(latest_activity_text)
-            .or_else(|| {
-                state
-                    .parent_context(issue_id)
-                    .and_then(|c| c.last_woke_reason.as_deref())
-            })
-            .unwrap_or(issue.title.as_str());
-
-        let is_selected = selected_id.as_ref() == Some(issue_id);
-        let key_style = if is_selected {
-            Style::default().fg(accent).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().add_modifier(Modifier::BOLD)
-        };
-        let prefix_w = 2 + 10 + 7 + 2; // spinner + key + elapsed + gap
-        let avail = usize::from(inner.width).saturating_sub(prefix_w).max(8);
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{} ", spinner_char(state.tick_count)),
-                Style::default().fg(accent),
-            ),
-            Span::styled(format!("{:<9} ", issue.key), key_style),
-            Span::styled(
-                format!("{elapsed:>6}  "),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(
-                truncate_chars(activity, avail),
-                if is_selected {
-                    Style::default()
-                } else {
-                    Style::default().add_modifier(Modifier::DIM)
-                },
-            ),
-        ]));
-
-        let row_rect = Rect::new(inner.x, inner.y + idx as u16, inner.width, 1);
-        push_hit(app, inner, row_rect, MouseTarget::LiveActivityRow(idx));
-    }
-
-    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
@@ -774,18 +664,23 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     } else if !state.has_sub_issues(&issue.id) && issue.status == IssueStatus::InReview {
         let conflicts = app.conflicts_for_issue(&issue.id);
         let actions = app.available_actions();
-        let accent = if conflicts.is_empty() {
-            Color::Green
-        } else {
+        let reviewing = state.has_running_review(&issue.id);
+        let accent = if !conflicts.is_empty() {
             Color::Red
+        } else if reviewing {
+            Color::Magenta
+        } else {
+            Color::Green
         };
         let mut header = vec![
             Span::styled("│ ", Style::default().fg(accent)),
             Span::styled(
-                if conflicts.is_empty() {
-                    t.ready_for_review()
-                } else {
+                if !conflicts.is_empty() {
                     t.merge_conflict_banner()
+                } else if reviewing {
+                    "◈ AI REVIEWING"
+                } else {
+                    t.ready_for_review()
                 },
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
@@ -896,7 +791,15 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         )
     });
     if worker_is_active && let Some(sess) = worker_sess {
-        push_worker_session_section(&mut lines, sess, state.tick_count, t, now, true);
+        push_worker_session_section(
+            &mut lines,
+            sess,
+            issue.review_summary.as_ref(),
+            state.tick_count,
+            t,
+            now,
+            true,
+        );
         lines.push(Line::from(""));
     }
 
@@ -1132,7 +1035,15 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     // Sub-issues run their own workers; a parent without sub-issues is implemented by one.
     if !state.has_sub_issues(&issue.id) && !worker_is_active {
         if let Some(sess) = worker_sess {
-            push_worker_session_section(&mut lines, sess, state.tick_count, t, now, false);
+            push_worker_session_section(
+                &mut lines,
+                sess,
+                issue.review_summary.as_ref(),
+                state.tick_count,
+                t,
+                now,
+                false,
+            );
         } else {
             let waiting = if issue.is_parent() {
                 t.waiting_parent_worker()
@@ -1156,6 +1067,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
 fn push_worker_session_section(
     lines: &mut Vec<Line<'static>>,
     sess: &AgentSession,
+    review_summary: Option<&ReviewSummary>,
     tick_count: u64,
     t: Text,
     now: chrono::DateTime<Utc>,
@@ -1175,6 +1087,14 @@ fn push_worker_session_section(
         Style::default().fg(Color::DarkGray),
     )));
 
+    // 1) Phase pipeline stepper
+    lines.push(Line::from(phase_stepper_spans(
+        sess.progress.phase,
+        sess.status,
+        t,
+    )));
+
+    // 2) Status + progress bar + elapsed + tokens + activity age
     let mut status_spans = Vec::new();
     if sess.status == SessionStatus::Running {
         status_spans.push(Span::styled(
@@ -1215,19 +1135,129 @@ fn push_worker_session_section(
     }
     lines.push(Line::from(status_spans));
 
-    if sess.status == SessionStatus::Running
-        && let Some(latest) = latest_activity_text(sess)
-    {
+    // 3) Live artifacts (diff stats) + activity velocity sparkline
+    let has_diff = review_summary.is_some_and(|s| {
+        s.files_changed > 0 || s.insertions > 0 || s.deletions > 0 || s.commits_ahead > 0
+    });
+    let has_spark = !sess.progress.activity_history.is_empty();
+    if has_diff || has_spark {
+        let mut art_spans = vec![Span::styled(
+            t.artifacts_heading(),
+            Style::default().fg(Color::DarkGray),
+        )];
+        if let Some(summary) = review_summary
+            && has_diff
+        {
+            art_spans.push(Span::raw(t.monitor_files_count(summary.files_changed)));
+            art_spans.push(Span::raw("  "));
+            art_spans.push(Span::styled(
+                format!("+{}", summary.insertions),
+                Style::default().fg(Color::Green),
+            ));
+            art_spans.push(Span::raw(" "));
+            art_spans.push(Span::styled(
+                format!("-{}", summary.deletions),
+                Style::default().fg(Color::Red),
+            ));
+            if summary.has_uncommitted_changes {
+                art_spans.push(Span::styled(" *", Style::default().fg(Color::Yellow)));
+            }
+            if has_spark {
+                art_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            }
+        }
+        if has_spark {
+            art_spans.push(Span::styled(
+                sparkline_str(&sess.progress.activity_history),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+        lines.push(Line::from(art_spans));
+    }
+
+    // 4) Human-readable intent / focus summary (and blocker note if present)
+    if let Some(blocker) = sess.progress.blocker_note.as_deref() {
         lines.push(Line::from(vec![
-            Span::styled(t.label_now(), Style::default().fg(Color::DarkGray)),
+            Span::styled("│ ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                "! ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(blocker.to_string(), Style::default().fg(Color::Yellow)),
+        ]));
+    } else if let Some(summary) = human_summary_text(sess) {
+        lines.push(Line::from(vec![
+            Span::styled(t.intent_heading(), Style::default().fg(Color::DarkGray)),
             Span::styled("▸ ", Style::default().fg(Color::Cyan)),
             Span::styled(
-                latest.to_string(),
+                summary.to_string(),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
+    }
+
+    // 5) Structured Todo checklist (when available)
+    if !sess.progress.todos.is_empty() {
+        let (done, total) = sess.progress.todo_counts();
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("{} ({done}/{total})", t.checklist_heading()),
+            Style::default().fg(Color::DarkGray),
+        )));
+        for item in &sess.progress.todos {
+            let (glyph, g_style, text_style) = match item.status {
+                TodoStatus::Completed => (
+                    "  ✓ ",
+                    Style::default().fg(Color::Green),
+                    Style::default().add_modifier(Modifier::DIM),
+                ),
+                TodoStatus::InProgress => (
+                    "  ● ",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                TodoStatus::Pending => (
+                    "  ☐ ",
+                    Style::default().fg(Color::DarkGray),
+                    Style::default(),
+                ),
+            };
+            let label = item
+                .active_form
+                .as_deref()
+                .filter(|_| item.status == TodoStatus::InProgress)
+                .unwrap_or(item.content.as_str());
+            lines.push(Line::from(vec![
+                Span::styled(glyph, g_style),
+                Span::styled(label.to_string(), text_style),
+            ]));
+        }
+    }
+
+    // 6) Compact milestone trail
+    if !sess.progress.milestones.is_empty() {
+        let mut trail = vec![Span::styled(
+            format!("{}  ", t.milestones_title()),
+            Style::default().fg(Color::DarkGray),
+        )];
+        for (idx, ms) in sess.progress.milestones.iter().rev().take(4).rev().enumerate() {
+            if idx > 0 {
+                trail.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
+            }
+            trail.push(Span::styled(
+                format!("{} ", ms.timestamp.format("%H:%M")),
+                Style::default().fg(Color::DarkGray),
+            ));
+            trail.push(Span::styled(
+                t.session_phase(ms.phase),
+                Style::default().fg(phase_color(ms.phase)),
+            ));
+        }
+        lines.push(Line::from(trail));
     }
 
     if !sess.token_usage.is_zero() {
@@ -1281,7 +1311,7 @@ fn push_worker_session_section(
             Style::default().add_modifier(Modifier::DIM),
         ),
     ]));
-    let log_count = if prominent { 6 } else { 4 };
+    let log_count = if prominent { 3 } else { 4 };
     for entry in sess.logs.iter().rev().take(log_count).rev() {
         lines.push(format_log_line(entry));
     }

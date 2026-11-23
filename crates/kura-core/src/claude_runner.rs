@@ -149,6 +149,77 @@ pub struct ReviewDecisionOutput {
     pub feedback_for_worker: Option<String>,
 }
 
+/// JSON Schema enforced on one-shot Supervisor heartbeat runs (`--json-schema`).
+pub const HEARTBEAT_DECISION_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "notes_to_record", "inbox_priorities", "actions_taken"],
+  "properties": {
+    "summary": { "type": "string" },
+    "notes_to_record": { "type": "array", "items": { "type": "string" } },
+    "inbox_priorities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target_type", "target_id", "level", "reason"],
+        "properties": {
+          "target_type": { "type": "string", "enum": ["attention", "review"] },
+          "target_id": { "type": "string" },
+          "level": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "actions_taken": { "type": "array", "items": { "type": "string" } },
+    "wake_parents": { "type": "array", "items": { "type": "string" } },
+    "pause_workers": { "type": "array", "items": { "type": "string" } },
+    "resume_workers": { "type": "array", "items": { "type": "string" } },
+    "reorder_queue": { "type": "array", "items": { "type": "string" } },
+    "attention_request": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["severity", "title", "question", "context", "options"],
+      "properties": {
+        "severity": { "type": "string", "enum": ["blocker", "approval", "decision"] },
+        "title": { "type": "string" },
+        "question": { "type": "string" },
+        "context": { "type": "string" },
+        "options": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxPriorityDraft {
+    pub target_type: String,
+    pub target_id: String,
+    pub level: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatDecisionOutput {
+    pub summary: String,
+    #[serde(default)]
+    pub notes_to_record: Vec<String>,
+    #[serde(default)]
+    pub inbox_priorities: Vec<InboxPriorityDraft>,
+    #[serde(default)]
+    pub actions_taken: Vec<String>,
+    #[serde(default)]
+    pub wake_parents: Vec<String>,
+    #[serde(default)]
+    pub pause_workers: Vec<String>,
+    #[serde(default)]
+    pub resume_workers: Vec<String>,
+    #[serde(default)]
+    pub reorder_queue: Vec<String>,
+    #[serde(default)]
+    pub attention_request: Option<AttentionPayload>,
+}
+
 /// Runs a CLI whose stdout is Claude Code `stream-json`: Claude Code itself, or Grok Build.
 /// Manages spawned child processes and streams structured events back via mpsc.
 pub struct ClaudeCodeRunner {
@@ -504,6 +575,12 @@ pub fn handle_stream_json_line_with_usage(
                             level: LogLevel::Tool,
                             message: summary,
                         });
+                        if let Some(todos) = extract_todo_items(name, input) {
+                            let _ = tx.send(RunnerEvent::TodoUpdated {
+                                session_id: session_id.clone(),
+                                todos,
+                            });
+                        }
                         if let Some(pct) = extract_todo_progress_pct(name, input) {
                             let _ = tx.send(RunnerEvent::Progress {
                                 session_id: session_id.clone(),
@@ -520,11 +597,18 @@ pub fn handle_stream_json_line_with_usage(
                             }
                             final_text.push_str(trimmed);
                             let first_line = trimmed.lines().next().unwrap_or(trimmed);
+                            let summary = truncate_line(first_line, 140);
                             let _ = tx.send(RunnerEvent::Log {
                                 session_id: session_id.clone(),
                                 level: LogLevel::Info,
-                                message: truncate_line(first_line, 140),
+                                message: summary.clone(),
                             });
+                            if !first_line.starts_with("<<<") && !first_line.starts_with("```") {
+                                let _ = tx.send(RunnerEvent::Summary {
+                                    session_id: session_id.clone(),
+                                    text: summary,
+                                });
+                            }
                         }
                     }
                 }
@@ -597,6 +681,39 @@ fn parse_usage_object(usage_json: &Value, cost_usd: f64) -> TokenUsage {
             .unwrap_or(0),
         cost_usd,
     }
+}
+
+fn extract_todo_items(name: &str, input: Option<&Value>) -> Option<Vec<crate::model::TodoItem>> {
+    if name != "TodoWrite" {
+        return None;
+    }
+    let todos = input?.get("todos")?.as_array()?;
+    let items: Vec<crate::model::TodoItem> = todos
+        .iter()
+        .filter_map(|t| {
+            let content = t.get("content")?.as_str()?.trim();
+            if content.is_empty() {
+                return None;
+            }
+            let status = match t.get("status").and_then(Value::as_str) {
+                Some("completed") => crate::model::TodoStatus::Completed,
+                Some("in_progress") => crate::model::TodoStatus::InProgress,
+                _ => crate::model::TodoStatus::Pending,
+            };
+            let active_form = t
+                .get("activeForm")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(crate::model::TodoItem {
+                content: content.to_string(),
+                status,
+                active_form,
+            })
+        })
+        .collect();
+    if items.is_empty() { None } else { Some(items) }
 }
 
 fn extract_todo_progress_pct(name: &str, input: Option<&Value>) -> Option<u8> {

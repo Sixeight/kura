@@ -108,6 +108,10 @@ impl App {
             } else {
                 can_start_sub
             };
+            actions.refine_parent = issue.is_parent()
+                && matches!(issue.status, IssueStatus::Backlog | IssueStatus::Ready)
+                && !has_active_or_queued_worker
+                && !matches!(parent_state, Some(ParentState::Awake));
             actions.wake_parent = !can_start_parent
                 && matches!(
                     parent_state,
@@ -364,6 +368,24 @@ impl App {
         }
     }
 
+    pub fn refine_selected_parent(&mut self) {
+        let t = self.t();
+        let Some(parent_id) = self.selected_parent_id() else {
+            return;
+        };
+        let key = self
+            .state()
+            .issue_by_id(&parent_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| parent_id.0.clone());
+        match self.backend.dispatch(Command::RefineParentIssue {
+            issue_id: parent_id,
+        }) {
+            Ok(()) => self.set_toast(t.toast_refining_spec(&key)),
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
     pub fn toggle_pause_selected_session(&mut self) {
         let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
@@ -497,7 +519,11 @@ impl App {
                 Some(InboxItem::Attention(att_id)) => Some(att_id),
                 _ => None,
             },
-            ViewMode::Tree | ViewMode::Board | ViewMode::Usage | ViewMode::Settings => {
+            ViewMode::Tree
+            | ViewMode::Board
+            | ViewMode::Usage
+            | ViewMode::Monitor
+            | ViewMode::Settings => {
                 if let Some(issue_id) = self.selected_issue_id() {
                     self.state()
                         .pending_attention_for_issue(&issue_id)
@@ -548,7 +574,7 @@ impl App {
                 Some(InboxItem::Attention(att_id)) => Some(att_id),
                 _ => None,
             },
-            ViewMode::Tree | ViewMode::Board | ViewMode::Usage => {
+            ViewMode::Tree | ViewMode::Board | ViewMode::Usage | ViewMode::Monitor => {
                 self.selected_issue_id().and_then(|issue_id| {
                     self.state()
                         .pending_attention_for_issue(&issue_id)

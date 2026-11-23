@@ -281,7 +281,7 @@ impl ActiveSessions {
                 SessionRole::SubWorker | SessionRole::Reviewer => {
                     workers.push((sess.id.clone(), key))
                 }
-                SessionRole::ParentOrchestrator => {
+                SessionRole::ParentOrchestrator | SessionRole::Supervisor => {
                     if !parents.iter().any(|(id, _)| id == &sess.issue_id) {
                         parents.push((sess.issue_id.clone(), key));
                     }

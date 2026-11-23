@@ -45,6 +45,9 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
             }
+            if actions.refine_parent {
+                pairs.push(("f", t.action_refine(), Some(Color::Cyan)));
+            }
             if actions.move_to_todo {
                 pairs.push(("T", t.action_todo(), None));
             }
@@ -162,6 +165,9 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
             }
+            if actions.refine_parent {
+                pairs.push(("f", t.action_refine(), Some(Color::Cyan)));
+            }
             if actions.move_to_todo {
                 pairs.push(("T", t.action_todo(), None));
             }
@@ -232,6 +238,14 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if app.settings.config_path.is_some() {
                 pairs.push(("e", "$EDITOR", None));
             }
+            pairs.push(("?", t.action_help(), None));
+            pairs.push(("Q", t.action_quit(), None));
+        }
+        ViewMode::Monitor => {
+            pairs.push(("1-6", t.action_view(), None));
+            pairs.push(("j/k", t.action_select(), None));
+            pairs.push(("⏎", t.monitor_open_hint(), Some(Color::Cyan)));
+            pairs.push(("r", t.action_repo(), None));
             pairs.push(("?", t.action_help(), None));
             pairs.push(("Q", t.action_quit(), None));
         }
