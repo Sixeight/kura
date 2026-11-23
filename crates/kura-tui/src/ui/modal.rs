@@ -228,6 +228,8 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
     );
 
     // 2) Conversation history
+    let history_area = sections[1];
+    let history_md_width = history_area.width.saturating_sub(2).max(1);
     let mut history_lines: Vec<Line> = Vec::new();
     let messages = ctx.map(|c| c.messages.as_slice()).unwrap_or(&[]);
     if messages.is_empty() && !is_awake {
@@ -267,7 +269,11 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
                 ));
             }
             history_lines.push(Line::from(meta_spans));
-            history_lines.extend(render_markdown_indented(&msg.content, "  "));
+            history_lines.extend(render_markdown_indented(
+                &msg.content,
+                "  ",
+                history_md_width,
+            ));
         }
         if is_awake {
             if !messages.is_empty() {
@@ -289,7 +295,6 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
     }
 
     let history_paragraph = Paragraph::new(history_lines).wrap(Wrap { trim: false });
-    let history_area = sections[1];
     let visible_height = history_area.height;
     let initial_lines = history_paragraph
         .line_count(history_area.width)
