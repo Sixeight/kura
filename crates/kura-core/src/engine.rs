@@ -1,15 +1,17 @@
+use crate::antigravity_runner::AntigravityRunner;
 use crate::claude_runner::{
     ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
     PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
     extract_attention_payload,
 };
+use crate::codex_runner::CodexRunner;
 use crate::command::Command;
 use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
 use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
 };
-use crate::mcp::build_parent_mcp_config_json;
+use crate::mcp::{build_parent_mcp_config_json, resolve_current_exe_for_mcp};
 use crate::model::*;
 use crate::review::{
     self, DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
@@ -103,6 +105,19 @@ struct ConfigWatcher {
     last_error: Option<String>,
 }
 
+fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
+    Ok(match config.harness {
+        AgentBackend::ClaudeCode => Box::new(ClaudeCodeRunner::new(&config.claude.binary)),
+        AgentBackend::Antigravity => Box::new(AntigravityRunner::new(
+            &config.antigravity.binary,
+            config.antigravity.dangerously_skip_permissions,
+        )),
+        AgentBackend::Codex => Box::new(CodexRunner::new(&config.codex.binary)),
+        AgentBackend::GrokBuild => Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary)),
+        AgentBackend::Simulated => bail!("harness \"Simulated\" is only available in demo mode"),
+    })
+}
+
 enum EngineMode {
     Demo,
     Live {
@@ -138,16 +153,6 @@ pub struct KuraEngine {
     linear_status: Box<LinearStatusSync>,
 }
 
-fn agent_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
-    Ok(match config.harness {
-        AgentBackend::ClaudeCode => Box::new(ClaudeCodeRunner::new(&config.claude.binary)),
-        AgentBackend::GrokBuild => Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary)),
-        AgentBackend::Simulated => {
-            bail!("harness \"Simulated\" is only available in demo mode")
-        }
-    })
-}
-
 impl KuraEngine {
     pub fn with_demo_data() -> Self {
         let initial = crate::seed::demo_snapshot();
@@ -167,7 +172,7 @@ impl KuraEngine {
     pub fn live(config: KuraConfig) -> Result<Self> {
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
-        let runner = agent_runner(&config)?;
+        let runner = build_runner(&config)?;
         Self::live_with_backends(config, Box::new(store), runner)
     }
 
@@ -179,7 +184,7 @@ impl KuraEngine {
         let canonical = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
-        let runner = agent_runner(&config)?;
+        let runner = build_runner(&config)?;
         Self::live_with_backends_and_config_path(
             config,
             Some((canonical, raw)),
@@ -753,11 +758,20 @@ impl KuraEngine {
             if config.storage.socket_path != new_config.storage.socket_path {
                 restart_notes.push("storage.socket_path");
             }
+            if config.claude.binary != new_config.claude.binary {
+                restart_notes.push("claude.binary");
+            }
             if config.harness != new_config.harness {
                 restart_notes.push("harness");
             }
-            if config.claude.binary != new_config.claude.binary {
-                restart_notes.push("claude.binary");
+            if config.antigravity.binary != new_config.antigravity.binary
+                || config.antigravity.dangerously_skip_permissions
+                    != new_config.antigravity.dangerously_skip_permissions
+            {
+                restart_notes.push("antigravity");
+            }
+            if config.codex.binary != new_config.codex.binary {
+                restart_notes.push("codex.binary");
             }
             if config.grok.binary != new_config.grok.binary {
                 restart_notes.push("grok.binary");
@@ -1170,7 +1184,7 @@ impl KuraEngine {
             }
         }
 
-        let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kura"));
+        let exe_path = resolve_current_exe_for_mcp();
         let mcp_config_json = build_parent_mcp_config_json(&exe_path, parent_id, &socket_path);
 
         let spec = AgentLaunchSpec {
@@ -3515,6 +3529,14 @@ impl KuraEngine {
         }
 
         if self.is_demo() {
+            if let Some(summary) = &issue.review_summary
+                && !summary.conflict_files.is_empty()
+            {
+                bail!(
+                    "Merge conflict in {} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)",
+                    summary.conflict_files.join(", ")
+                );
+            }
             if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 i.status = IssueStatus::Done;
             }
@@ -3547,6 +3569,23 @@ impl KuraEngine {
 
         // GitHub PR path (async merge via gh)
         if let Some(pr_url) = issue.pr_url.clone() {
+            if let Some(ref wt) = wt_path
+                && wt.exists()
+            {
+                let conflicts = detect_merge_conflicts(wt, &repo.default_branch, "HEAD");
+                if !conflicts.is_empty() {
+                    let preview = conflicts.join(", ");
+                    if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                        && let Some(summary) = &mut i.review_summary
+                    {
+                        summary.conflict_files = conflicts;
+                    }
+                    let _ = self.store.save(&self.state);
+                    bail!(
+                        "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
+                    );
+                }
+            }
             let work_dir = wt_path
                 .clone()
                 .filter(|p| p.exists())
@@ -3589,6 +3628,29 @@ impl KuraEngine {
             && wt.exists()
         {
             ensure_worktree_committed(wt, &issue.key, &issue.title)?;
+        }
+
+        let precheck_conflicts = detect_merge_conflicts(
+            Path::new(&repo.local_path),
+            &repo.default_branch,
+            &branch_name,
+        );
+        if !precheck_conflicts.is_empty() {
+            let preview = precheck_conflicts.join(", ");
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                if let Some(summary) = &mut i.review_summary {
+                    summary.conflict_files = precheck_conflicts;
+                } else if let Some(ref wt) = wt_path
+                    && wt.exists()
+                    && let Ok(summary) = collect_review_summary(wt, &repo.default_branch)
+                {
+                    i.review_summary = Some(summary);
+                }
+            }
+            let _ = self.store.save(&self.state);
+            bail!(
+                "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
+            );
         }
 
         let commit_msg = format!("{}: {}", issue.key, issue.title);
@@ -5274,6 +5336,8 @@ mod tests {
             },
             harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
+            codex: Default::default(),
             grok: Default::default(),
             storage: Default::default(),
             review: Default::default(),
@@ -5330,6 +5394,86 @@ mod tests {
         assert_eq!(ctx.total_tokens, 1_500);
         assert_eq!(ctx.summary, "Planned sub-issues and sleeping now");
         assert!(ctx.decisions.contains(&"Use SQLite WAL".to_string()));
+    }
+
+    #[test]
+    fn parent_wake_uses_selected_harness_settings() {
+        struct IdleRunner;
+        impl AgentRunner for IdleRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                Vec::new()
+            }
+        }
+
+        let mut cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "codex"
+
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[codex]
+parent_model = "gpt-5.5"
+
+[[repos]]
+id = "repo-1"
+name = "demo-repo"
+path = "."
+linear_team = "ENG"
+"#,
+        )
+        .unwrap();
+        cfg.storage = Default::default();
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-1".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![Issue {
+                    id: parent_id.clone(),
+                    key: "ENG-1".into(),
+                    title: "Parent task".into(),
+                    description: "Desc".into(),
+                    repo_id: RepoId("repo-1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/test/ENG-1".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(IdleRunner)).unwrap();
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+
+        let sess = engine
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.role == SessionRole::ParentOrchestrator)
+            .unwrap();
+        assert_eq!(sess.backend, AgentBackend::Codex);
+        assert_eq!(sess.model, "gpt-5.5");
     }
 
     #[test]
@@ -5401,6 +5545,8 @@ mod tests {
             },
             harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
+            codex: Default::default(),
             grok: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
@@ -5634,15 +5780,17 @@ mod tests {
         }
 
         let cfg = KuraConfig {
-            harness: Default::default(),
-            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
+            codex: Default::default(),
+            grok: Default::default(),
             storage: Default::default(),
             review: Default::default(),
             repos: vec![crate::config::RepoConfig {
@@ -5835,15 +5983,17 @@ mod tests {
         }
 
         let cfg = KuraConfig {
-            harness: Default::default(),
-            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
+            codex: Default::default(),
+            grok: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -6138,7 +6288,7 @@ mod tests {
         }
 
         let cfg = KuraConfig {
-            harness: Default::default(),
+            codex: Default::default(),
             grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
@@ -6146,7 +6296,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -6424,7 +6576,7 @@ mod tests {
         }
 
         let cfg = KuraConfig {
-            harness: Default::default(),
+            codex: Default::default(),
             grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
@@ -6432,7 +6584,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -6665,7 +6819,7 @@ mod tests {
             }
 
             let cfg = KuraConfig {
-                harness: Default::default(),
+                codex: Default::default(),
                 grok: Default::default(),
                 linear: crate::config::LinearConfig {
                     api_key: None,
@@ -6673,7 +6827,9 @@ mod tests {
                     label: None,
                     sync_interval_secs: 0,
                 },
+                harness: Default::default(),
                 claude: Default::default(),
+                antigravity: Default::default(),
                 review: Default::default(),
                 storage: crate::config::StorageConfig {
                     worktree_root: base.join("worktrees").to_string_lossy().to_string(),
@@ -6883,7 +7039,7 @@ mod tests {
         ensure_worktree_committed(&wt, "ENG-2", "トークン更新ヘルパーを追加").unwrap();
 
         let cfg = KuraConfig {
-            harness: Default::default(),
+            codex: Default::default(),
             grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
@@ -6891,7 +7047,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -7056,7 +7214,7 @@ mod tests {
         }
 
         let cfg = KuraConfig {
-            harness: Default::default(),
+            codex: Default::default(),
             grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
@@ -7064,7 +7222,9 @@ mod tests {
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            antigravity: Default::default(),
             storage: Default::default(),
             review: Default::default(),
             repos: vec![],
@@ -7459,7 +7619,7 @@ linear_team = "ENG"
         fs::create_dir_all(&repo_b).unwrap();
 
         let cfg = KuraConfig {
-            harness: Default::default(),
+            codex: Default::default(),
             grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
@@ -7467,7 +7627,9 @@ linear_team = "ENG"
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: crate::config::ClaudeConfig::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 db_path: ":memory:".into(),
                 worktree_root: base.join("wt").to_string_lossy().to_string(),
@@ -7613,7 +7775,7 @@ linear_team = "ENG"
         git(&["commit", "-m", "init"]);
 
         let cfg = KuraConfig {
-            harness: Default::default(),
+            codex: Default::default(),
             grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
@@ -7621,7 +7783,9 @@ linear_team = "ENG"
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: crate::config::ClaudeConfig::default(),
+            antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 db_path: ":memory:".into(),
                 worktree_root: base.join("wt").to_string_lossy().to_string(),
