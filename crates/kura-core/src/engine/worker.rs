@@ -1042,6 +1042,15 @@ impl KuraEngine {
         attention_id: &AttentionId,
         answer: String,
     ) -> Result<()> {
+        if self
+            .state
+            .pending_pr_feedback_attentions
+            .iter()
+            .any(|p| &p.attention_id == attention_id)
+        {
+            return self.resolve_pr_feedback_attention(attention_id, answer);
+        }
+
         let now = Utc::now();
         let (issue_id, session_id, repo_id, role, title) = {
             let Some(att) = self
@@ -1252,6 +1261,96 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn resolve_pr_feedback_attention(
+        &mut self,
+        attention_id: &AttentionId,
+        answer: String,
+    ) -> Result<()> {
+        let now = Utc::now();
+        let Some(pending) = self
+            .state
+            .pending_pr_feedback_attentions
+            .iter()
+            .find(|p| &p.attention_id == attention_id)
+            .cloned()
+        else {
+            bail!("PR feedback attention metadata not found");
+        };
+        let (repo_id, title) = {
+            let Some(att) = self.state.attentions.iter().find(|a| &a.id == attention_id) else {
+                bail!("Attention request not found");
+            };
+            (att.repo_id.clone(), att.title.clone())
+        };
+        let issue_key = self
+            .state
+            .issue_by_id(&pending.issue_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| "UNKNOWN".into());
+
+        if is_pr_feedback_ignore_answer(&answer) {
+            if let Some(att) = self
+                .state
+                .attentions
+                .iter_mut()
+                .find(|a| &a.id == attention_id)
+            {
+                att.status = AttentionStatus::Resolved {
+                    answer,
+                    resolved_at: now,
+                };
+            }
+            self.state
+                .pending_pr_feedback_attentions
+                .retain(|p| &p.attention_id != attention_id);
+            self.record_pr_poll_processed_ids(&pending.issue_id, &pending.event_ids);
+            self.push_event(
+                Some(repo_id),
+                Some(issue_key.clone()),
+                format!(
+                    "Ignored GitHub PR feedback for {issue_key} (marked {} item(s) as read)",
+                    pending.event_ids.len()
+                ),
+            );
+            return Ok(());
+        }
+
+        let trimmed_answer = answer.trim();
+        let feedback = if trimmed_answer.is_empty() || trimmed_answer == PR_FEEDBACK_APPROVE_OPTION
+        {
+            pending.formatted_feedback.clone()
+        } else {
+            format!(
+                "{}\n\nOperator note:\n{trimmed_answer}",
+                pending.formatted_feedback
+            )
+        };
+
+        self.request_changes(&pending.issue_id, feedback)?;
+
+        if let Some(att) = self
+            .state
+            .attentions
+            .iter_mut()
+            .find(|a| &a.id == attention_id)
+        {
+            att.status = AttentionStatus::Resolved {
+                answer,
+                resolved_at: now,
+            };
+        }
+        self.state
+            .pending_pr_feedback_attentions
+            .retain(|p| &p.attention_id != attention_id);
+        self.record_pr_poll_processed_ids(&pending.issue_id, &pending.event_ids);
+        self.push_event(
+            Some(repo_id),
+            Some(issue_key),
+            format!("Approved \"{title}\" -> forwarded GitHub PR feedback to worker"),
+        );
+        Ok(())
+    }
+
     pub(super) fn dismiss_attention(&mut self, attention_id: &AttentionId) -> Result<()> {
         let now = Utc::now();
         let (issue_id, session_id, repo_id, role, title) = {
@@ -1322,6 +1421,16 @@ impl KuraEngine {
             });
         }
 
+        if let Some(pos) = self
+            .state
+            .pending_pr_feedback_attentions
+            .iter()
+            .position(|p| &p.attention_id == attention_id)
+        {
+            let removed = self.state.pending_pr_feedback_attentions.remove(pos);
+            self.record_pr_poll_processed_ids(&removed.issue_id, &removed.event_ids);
+        }
+
         self.push_event(
             Some(repo_id),
             Some(issue_key),
@@ -1337,6 +1446,7 @@ impl KuraEngine {
         answer: &str,
     ) {
         let now = Utc::now();
+        let mut resolved_ids = Vec::new();
         for att in &mut self.state.attentions {
             if att.is_pending()
                 && &att.issue_id == issue_id
@@ -1346,7 +1456,13 @@ impl KuraEngine {
                     answer: answer.to_string(),
                     resolved_at: now,
                 };
+                resolved_ids.push(att.id.clone());
             }
+        }
+        if !resolved_ids.is_empty() {
+            self.state
+                .pending_pr_feedback_attentions
+                .retain(|p| !resolved_ids.contains(&p.attention_id));
         }
     }
 

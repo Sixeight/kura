@@ -1905,7 +1905,7 @@ impl KuraEngine {
         });
     }
 
-    pub(super) fn apply_review_job_result(&mut self, job: ReviewJobResult) {
+    pub(super) fn apply_review_job_result(&mut self, job: ReviewJobResult) -> bool {
         let now = Utc::now();
         match job {
             ReviewJobResult::PrCreated {
@@ -1974,6 +1974,7 @@ impl KuraEngine {
                         );
                     }
                 }
+                true
             }
             ReviewJobResult::BranchPushed {
                 issue_id,
@@ -2026,6 +2027,7 @@ impl KuraEngine {
                         );
                     }
                 }
+                true
             }
             ReviewJobResult::PrMerged {
                 issue_id,
@@ -2034,72 +2036,354 @@ impl KuraEngine {
                 worktree_path,
                 branch_name,
                 result,
-            } => match result {
-                Ok(()) => {
-                    let cleanup = match &self.mode {
-                        EngineMode::Live { config, .. } => {
-                            config.review.cleanup_worktree_on_approve
+            } => {
+                match result {
+                    Ok(()) => {
+                        let cleanup = match &self.mode {
+                            EngineMode::Live { config, .. } => {
+                                config.review.cleanup_worktree_on_approve
+                            }
+                            EngineMode::Demo => false,
+                        };
+                        if cleanup && let Some(repo) = self.state.repo_by_id(&repo_id).cloned() {
+                            let wt = worktree_path.as_deref().map(Path::new);
+                            let _ = remove_worktree_and_branch(
+                                Path::new(&repo.local_path),
+                                wt,
+                                branch_name.as_deref(),
+                            );
                         }
-                        EngineMode::Demo => false,
-                    };
-                    if cleanup && let Some(repo) = self.state.repo_by_id(&repo_id).cloned() {
-                        let wt = worktree_path.as_deref().map(Path::new);
-                        let _ = remove_worktree_and_branch(
-                            Path::new(&repo.local_path),
-                            wt,
-                            branch_name.as_deref(),
+                        let parent_id = self
+                            .state
+                            .issue_by_id(&issue_id)
+                            .and_then(|i| i.parent_id().cloned());
+                        if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                        {
+                            issue.status = IssueStatus::Done;
+                        }
+                        self.active_conflict_resolutions.remove(&issue_id);
+                        self.resolve_pending_attentions_for_issue(
+                            &issue_id,
+                            None,
+                            "Superseded by PR merge",
+                        );
+                        if let Some(pid) = parent_id {
+                            self.maybe_complete_parent(&pid);
+                        }
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("Approved & merged PR for {issue_key} -> Done"),
                         );
                     }
-                    let parent_id = self
-                        .state
-                        .issue_by_id(&issue_id)
-                        .and_then(|i| i.parent_id().cloned());
-                    if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
-                        issue.status = IssueStatus::Done;
+                    Err(err) => {
+                        if let Some(sess) =
+                            self.state.sessions.iter_mut().rev().find(|s| {
+                                s.issue_id == issue_id && s.role == SessionRole::SubWorker
+                            })
+                        {
+                            sess.updated_at = now;
+                            sess.logs.push(LogEntry {
+                                timestamp: now,
+                                level: LogLevel::Warn,
+                                message: format!("PR merge failed: {err}"),
+                            });
+                        }
+                        self.push_event(
+                            Some(repo_id),
+                            Some(issue_key.clone()),
+                            format!("Failed to merge PR for {issue_key}: {err}"),
+                        );
                     }
-                    self.active_conflict_resolutions.remove(&issue_id);
-                    self.resolve_pending_attentions_for_issue(
-                        &issue_id,
-                        None,
-                        "Superseded by PR merge",
-                    );
-                    if let Some(pid) = parent_id {
-                        self.maybe_complete_parent(&pid);
-                    }
-                    self.push_event(
-                        Some(repo_id),
-                        Some(issue_key.clone()),
-                        format!("Approved & merged PR for {issue_key} -> Done"),
-                    );
                 }
-                Err(err) => {
-                    if let Some(sess) = self
-                        .state
-                        .sessions
-                        .iter_mut()
-                        .rev()
-                        .find(|s| s.issue_id == issue_id && s.role == SessionRole::SubWorker)
-                    {
-                        sess.updated_at = now;
-                        sess.logs.push(LogEntry {
-                            timestamp: now,
-                            level: LogLevel::Warn,
-                            message: format!("PR merge failed: {err}"),
-                        });
-                    }
-                    self.push_event(
-                        Some(repo_id),
-                        Some(issue_key.clone()),
-                        format!("Failed to merge PR for {issue_key}: {err}"),
-                    );
-                }
-            },
+                true
+            }
             ReviewJobResult::LiveWorktreeSummary { issue_id, summary } => {
                 if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
                     && issue.status == IssueStatus::InProgress
                 {
                     issue.review_summary = Some(summary);
                 }
+                true
+            }
+            ReviewJobResult::PrPollCompleted { results } => {
+                if let EngineMode::Live {
+                    pr_poll_in_flight, ..
+                } = &mut self.mode
+                {
+                    *pr_poll_in_flight = false;
+                }
+                let mut any_changed = false;
+                for item in results {
+                    if let Ok(snapshot) = item.result
+                        && self.apply_pr_poll_snapshot(
+                            &item.issue_id,
+                            &item.repo_id,
+                            &item.issue_key,
+                            &item.pr_url,
+                            snapshot,
+                        )
+                    {
+                        any_changed = true;
+                    }
+                }
+                any_changed
+            }
+        }
+    }
+
+    pub(super) fn record_pr_poll_processed_ids(&mut self, issue_id: &IssueId, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let entry = self.pr_poll_state_mut(issue_id);
+        for id in ids {
+            if !entry.processed_event_ids.contains(id) {
+                entry.processed_event_ids.push(id.clone());
+            }
+        }
+    }
+
+    fn pr_poll_state_mut(&mut self, issue_id: &IssueId) -> &mut PrPollState {
+        if let Some(idx) = self
+            .state
+            .pr_poll_states
+            .iter()
+            .position(|s| &s.issue_id == issue_id)
+        {
+            return &mut self.state.pr_poll_states[idx];
+        }
+        self.state.pr_poll_states.push(PrPollState {
+            issue_id: issue_id.clone(),
+            processed_event_ids: Vec::new(),
+            closed_notified: false,
+        });
+        self.state
+            .pr_poll_states
+            .last_mut()
+            .expect("pr_poll_state inserted above")
+    }
+
+    pub(super) fn apply_pr_poll_snapshot(
+        &mut self,
+        issue_id: &IssueId,
+        repo_id: &RepoId,
+        issue_key: &str,
+        pr_url: &str,
+        snapshot: GhPrSnapshot,
+    ) -> bool {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            return false;
+        };
+        if issue.status != IssueStatus::InReview {
+            return false;
+        }
+
+        let now = Utc::now();
+        let effective_url = if snapshot.url.trim().is_empty() {
+            pr_url
+        } else {
+            snapshot.url.trim()
+        };
+
+        match snapshot.state {
+            GhPrState::Merged => {
+                self.stop_running_reviews(issue_id);
+                let cleanup = match &self.mode {
+                    EngineMode::Live { config, .. } => config.review.cleanup_worktree_on_approve,
+                    EngineMode::Demo => false,
+                };
+                if cleanup && let Some(repo) = self.state.repo_by_id(repo_id).cloned() {
+                    let wt = self.resolve_issue_worktree_path(&issue);
+                    let _ = remove_worktree_and_branch(
+                        Path::new(&repo.local_path),
+                        wt.as_deref(),
+                        issue.branch_name.as_deref(),
+                    );
+                }
+                if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                    i.status = IssueStatus::Done;
+                }
+                self.active_conflict_resolutions.remove(issue_id);
+                self.resolve_pending_attentions_for_issue(
+                    issue_id,
+                    None,
+                    "Superseded by GitHub PR merge",
+                );
+                self.state
+                    .pending_pr_feedback_attentions
+                    .retain(|p| &p.issue_id != issue_id);
+                if let Some(sess) = self
+                    .state
+                    .sessions
+                    .iter_mut()
+                    .rev()
+                    .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+                {
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Success,
+                        message: format!("GitHub PR merged -> Done ({effective_url})"),
+                    });
+                }
+                if let Some(pid) = issue.parent_id() {
+                    self.maybe_complete_parent(pid);
+                }
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(issue_key.to_string()),
+                    format!("GitHub PR merged for {issue_key} -> Done ({effective_url})"),
+                );
+                crate::desktop_notification::notify(
+                    format!("kura [MERGED] {issue_key}"),
+                    format!("PR merged -> Done: {effective_url}"),
+                );
+                true
+            }
+            GhPrState::Closed => {
+                let already_notified = self
+                    .state
+                    .pr_poll_states
+                    .iter()
+                    .find(|s| &s.issue_id == issue_id)
+                    .is_some_and(|s| s.closed_notified);
+                if already_notified {
+                    return false;
+                }
+                self.pr_poll_state_mut(issue_id).closed_notified = true;
+                if let Some(sess) = self
+                    .state
+                    .sessions
+                    .iter_mut()
+                    .rev()
+                    .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+                {
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Warn,
+                        message: format!("GitHub PR closed without merge ({effective_url})"),
+                    });
+                }
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(issue_key.to_string()),
+                    format!("GitHub PR for {issue_key} was closed without merge ({effective_url})"),
+                );
+                crate::desktop_notification::notify(
+                    format!("kura [PR CLOSED] {issue_key}"),
+                    format!("PR closed without merge: {effective_url}"),
+                );
+                true
+            }
+            GhPrState::Open => {
+                let mut reopened = false;
+                if let Some(poll_state) = self
+                    .state
+                    .pr_poll_states
+                    .iter_mut()
+                    .find(|s| &s.issue_id == issue_id)
+                    && poll_state.closed_notified
+                {
+                    poll_state.closed_notified = false;
+                    reopened = true;
+                }
+
+                let mut known_ids: HashSet<String> = self
+                    .state
+                    .pr_poll_states
+                    .iter()
+                    .find(|s| &s.issue_id == issue_id)
+                    .map(|s| s.processed_event_ids.iter().cloned().collect())
+                    .unwrap_or_default();
+
+                for pending in self
+                    .state
+                    .pending_pr_feedback_attentions
+                    .iter()
+                    .filter(|p| &p.issue_id == issue_id)
+                {
+                    let still_pending = self
+                        .state
+                        .attentions
+                        .iter()
+                        .any(|a| a.id == pending.attention_id && a.is_pending());
+                    if still_pending {
+                        known_ids.extend(pending.event_ids.iter().cloned());
+                    }
+                }
+
+                let new_items: Vec<_> = snapshot
+                    .feedback
+                    .into_iter()
+                    .filter(|item| !known_ids.contains(&item.id))
+                    .collect();
+
+                if new_items.is_empty() {
+                    return reopened;
+                }
+
+                let has_changes_requested = new_items
+                    .iter()
+                    .any(|item| item.kind == GhPrFeedbackKind::ChangesRequested);
+                let title = if has_changes_requested {
+                    format!("PR レビューで変更要求 (CHANGES_REQUESTED): {issue_key}")
+                } else {
+                    format!(
+                        "PR に新着レビューコメント ({}件): {issue_key}",
+                        new_items.len()
+                    )
+                };
+                let context = format_pr_feedback_attention_context(effective_url, &new_items);
+                let formatted_feedback =
+                    format_pr_feedback_for_worker(issue_key, effective_url, &new_items);
+                let event_ids: Vec<String> = new_items.iter().map(|i| i.id.clone()).collect();
+                let session_id = self
+                    .state
+                    .latest_worker_session_for_issue(issue_id)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| SessionId(format!("pr-poll-{}", issue_id.0)));
+
+                let att_id = AttentionId(self.next_id("att"));
+                self.state.attentions.push(AttentionRequest {
+                    id: att_id.clone(),
+                    issue_id: issue_id.clone(),
+                    session_id,
+                    repo_id: repo_id.clone(),
+                    role: SessionRole::SubWorker,
+                    severity: AttentionSeverity::Approval,
+                    title: title.clone(),
+                    question: "GitHub PR のレビュー内容を Worker に渡して修正を再開しますか？"
+                        .into(),
+                    context,
+                    options: vec![
+                        PR_FEEDBACK_APPROVE_OPTION.to_string(),
+                        PR_FEEDBACK_IGNORE_OPTION.to_string(),
+                    ],
+                    created_at: now,
+                    status: AttentionStatus::Pending,
+                });
+                self.state
+                    .pending_pr_feedback_attentions
+                    .push(PendingPrFeedbackAttention {
+                        attention_id: att_id,
+                        issue_id: issue_id.clone(),
+                        pr_url: effective_url.to_string(),
+                        event_ids,
+                        formatted_feedback,
+                    });
+
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(issue_key.to_string()),
+                    format!(
+                        "Detected {} new GitHub PR review item(s) on {issue_key} -> awaiting operator confirmation",
+                        new_items.len()
+                    ),
+                );
+                crate::desktop_notification::notify(format!("kura [PR REVIEW] {issue_key}"), title);
+                true
             }
         }
     }

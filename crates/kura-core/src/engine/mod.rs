@@ -30,6 +30,11 @@ use crate::mcp::{
     build_parent_mcp_config_json, build_supervisor_mcp_config_json, resolve_current_exe_for_mcp,
 };
 use crate::model::*;
+use crate::pr_poll::{
+    GhPrFeedbackKind, GhPrSnapshot, GhPrState, PR_FEEDBACK_APPROVE_OPTION,
+    PR_FEEDBACK_IGNORE_OPTION, format_pr_feedback_attention_context, format_pr_feedback_for_worker,
+    is_pr_feedback_ignore_answer, poll_github_pr,
+};
 use crate::review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
     collect_pr_draft_context, collect_review_summary, create_github_pr_with_content,
@@ -90,6 +95,14 @@ enum WorkerResumePrompt {
     },
 }
 
+pub(super) struct PrPollIssueResult {
+    pub issue_id: IssueId,
+    pub repo_id: RepoId,
+    pub issue_key: String,
+    pub pr_url: String,
+    pub result: Result<GhPrSnapshot, String>,
+}
+
 enum ReviewJobResult {
     PrCreated {
         issue_id: IssueId,
@@ -114,6 +127,9 @@ enum ReviewJobResult {
     LiveWorktreeSummary {
         issue_id: IssueId,
         summary: ReviewSummary,
+    },
+    PrPollCompleted {
+        results: Vec<PrPollIssueResult>,
     },
 }
 
@@ -418,6 +434,7 @@ enum EngineMode {
         sync_pending_after_inflight: bool,
         review_rx: mpsc::Receiver<ReviewJobResult>,
         review_tx: mpsc::Sender<ReviewJobResult>,
+        pr_poll_in_flight: bool,
         pending_pr_drafts: HashMap<SessionId, PendingPrDraft>,
     },
 }
@@ -638,6 +655,7 @@ impl KuraEngine {
                 sync_pending_after_inflight: false,
                 review_rx,
                 review_tx,
+                pr_poll_in_flight: false,
                 pending_pr_drafts: HashMap::new(),
             },
             next_seq: Utc::now().timestamp_millis() as u64,

@@ -166,6 +166,20 @@ impl SqliteStore {
                 sort_order INTEGER NOT NULL,
                 PRIMARY KEY (target_kind, target_id)
             );
+
+            CREATE TABLE IF NOT EXISTS pr_poll_states (
+                issue_id TEXT PRIMARY KEY,
+                processed_event_ids_json TEXT NOT NULL,
+                closed_notified INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_pr_feedback_attentions (
+                attention_id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL,
+                pr_url TEXT NOT NULL,
+                event_ids_json TEXT NOT NULL,
+                formatted_feedback TEXT NOT NULL
+            );
             "#,
         )?;
 
@@ -666,6 +680,56 @@ impl StateStore for SqliteStore {
             }
         }
 
+        let mut pr_poll_states = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT issue_id, processed_event_ids_json, closed_notified
+                 FROM pr_poll_states ORDER BY issue_id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (issue_id, processed_event_ids_json, closed_notified) = r?;
+                pr_poll_states.push(PrPollState {
+                    issue_id: IssueId(issue_id),
+                    processed_event_ids: serde_json::from_str(&processed_event_ids_json)?,
+                    closed_notified: closed_notified != 0,
+                });
+            }
+        }
+
+        let mut pending_pr_feedback_attentions = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT attention_id, issue_id, pr_url, event_ids_json, formatted_feedback
+                 FROM pending_pr_feedback_attentions ORDER BY attention_id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for r in rows {
+                let (attention_id, issue_id, pr_url, event_ids_json, formatted_feedback) = r?;
+                pending_pr_feedback_attentions.push(PendingPrFeedbackAttention {
+                    attention_id: AttentionId(attention_id),
+                    issue_id: IssueId(issue_id),
+                    pr_url,
+                    event_ids: serde_json::from_str(&event_ids_json)?,
+                    formatted_feedback,
+                });
+            }
+        }
+
         Ok(StateSnapshot {
             repos,
             issues,
@@ -677,6 +741,8 @@ impl StateStore for SqliteStore {
             worker_settings: Default::default(),
             heartbeat,
             inbox_priorities,
+            pr_poll_states,
+            pending_pr_feedback_attentions,
         })
     }
 
@@ -939,6 +1005,39 @@ impl StateStore for SqliteStore {
             }
         }
 
+        tx.execute("DELETE FROM pr_poll_states", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pr_poll_states (issue_id, processed_event_ids_json, closed_notified)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for poll_state in &state.pr_poll_states {
+                stmt.execute(params![
+                    poll_state.issue_id.0,
+                    serde_json::to_string(&poll_state.processed_event_ids)?,
+                    i64::from(poll_state.closed_notified),
+                ])?;
+            }
+        }
+
+        tx.execute("DELETE FROM pending_pr_feedback_attentions", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pending_pr_feedback_attentions (
+                    attention_id, issue_id, pr_url, event_ids_json, formatted_feedback
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for item in &state.pending_pr_feedback_attentions {
+                stmt.execute(params![
+                    item.attention_id.0,
+                    item.issue_id.0,
+                    item.pr_url,
+                    serde_json::to_string(&item.event_ids)?,
+                    item.formatted_feedback,
+                ])?;
+            }
+        }
+
         tx.commit()?;
         Ok(())
     }
@@ -1170,5 +1269,36 @@ mod tests {
         assert_eq!(loaded.repos.len(), 1);
         assert_eq!(loaded.heartbeat, HeartbeatContext::default());
         assert!(loaded.inbox_priorities.is_empty());
+        assert!(loaded.pr_poll_states.is_empty());
+        assert!(loaded.pending_pr_feedback_attentions.is_empty());
+    }
+
+    #[test]
+    fn sqlite_store_round_trips_pr_poll_state_and_pending_attentions() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let snapshot = StateSnapshot {
+            pr_poll_states: vec![PrPollState {
+                issue_id: IssueId("iss-1".into()),
+                processed_event_ids: vec!["review:PRR_1".into(), "comment:IC_2".into()],
+                closed_notified: true,
+            }],
+            pending_pr_feedback_attentions: vec![PendingPrFeedbackAttention {
+                attention_id: AttentionId("att-9".into()),
+                issue_id: IssueId("iss-1".into()),
+                pr_url: "https://github.com/Sixeight/kura/pull/42".into(),
+                event_ids: vec!["inline:PRRC_3".into()],
+                formatted_feedback: "Please fix line 10".into(),
+            }],
+            ..Default::default()
+        };
+
+        store.save(&snapshot).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert_eq!(loaded.pr_poll_states, snapshot.pr_poll_states);
+        assert_eq!(
+            loaded.pending_pr_feedback_attentions,
+            snapshot.pending_pr_feedback_attentions
+        );
     }
 }
