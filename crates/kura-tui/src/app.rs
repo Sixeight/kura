@@ -7,10 +7,11 @@ use crate::notification::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
-    AgentBackend, AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId,
-    IssueStatus, KuraConfig, Language, ParentState, RepoId, ReviewConfig, ReviewMode, SessionId,
-    SessionRole, SessionStatus, StateSnapshot, TokenUsage, UiConfig, binary_in_path,
-    collect_issue_diff, detect_github_remote, detect_merge_conflicts,
+    AgentBackend, AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES,
+    HarnessWorkerDefaults, IssueDiff, IssueId, IssueStatus, KuraConfig, Language, ParentState,
+    RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
+    TokenUsage, UiConfig, WorkerSettingsState, binary_in_path, collect_issue_diff,
+    detect_github_remote, detect_merge_conflicts,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -309,10 +310,117 @@ impl ParentMessageModal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerConfigField {
+    Harness,
+    Model,
+    Effort,
+}
+
+impl WorkerConfigField {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Harness => Self::Model,
+            Self::Model => Self::Effort,
+            Self::Effort => Self::Harness,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Harness => Self::Effort,
+            Self::Model => Self::Harness,
+            Self::Effort => Self::Model,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerConfigModal {
+    pub field: WorkerConfigField,
+    pub harness_idx: usize,
+    pub model_input: TextInput,
+    pub effort_options: Vec<Option<String>>,
+    pub effort_idx: usize,
+    pub harness_defaults: Vec<HarnessWorkerDefaults>,
+}
+
+impl WorkerConfigModal {
+    pub fn from_state(settings: &WorkerSettingsState) -> Self {
+        let harness_idx = AgentBackend::LIVE_HARNESSES
+            .iter()
+            .position(|&h| h == settings.harness)
+            .unwrap_or(0);
+        let mut model_input = TextInput::new();
+        model_input.insert_str(&settings.model);
+
+        let mut effort_options: Vec<Option<String>> = vec![
+            None,
+            Some("low".into()),
+            Some("medium".into()),
+            Some("high".into()),
+            Some("xhigh".into()),
+            Some("max".into()),
+        ];
+        let normalized_effort = settings
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let effort_idx = Self::resolve_effort_idx(&mut effort_options, &normalized_effort);
+
+        Self {
+            field: WorkerConfigField::Harness,
+            harness_idx,
+            model_input,
+            effort_options,
+            effort_idx,
+            harness_defaults: settings.harness_defaults.clone(),
+        }
+    }
+
+    fn resolve_effort_idx(options: &mut Vec<Option<String>>, target: &Option<String>) -> usize {
+        if let Some(pos) = options.iter().position(|opt| opt == target) {
+            return pos;
+        }
+        options.push(target.clone());
+        options.len() - 1
+    }
+
+    pub fn selected_harness(&self) -> AgentBackend {
+        AgentBackend::LIVE_HARNESSES
+            .get(self.harness_idx)
+            .copied()
+            .unwrap_or(AgentBackend::ClaudeCode)
+    }
+
+    pub fn selected_effort(&self) -> Option<String> {
+        self.effort_options.get(self.effort_idx).cloned().flatten()
+    }
+
+    pub fn select_harness(&mut self, idx: usize) {
+        let len = AgentBackend::LIVE_HARNESSES.len();
+        self.harness_idx = idx % len;
+        let harness = self.selected_harness();
+        if let Some(defaults) = self
+            .harness_defaults
+            .iter()
+            .find(|d| d.harness == harness)
+            .cloned()
+        {
+            self.model_input.clear();
+            self.model_input.insert_str(&defaults.model);
+            self.effort_idx = Self::resolve_effort_idx(&mut self.effort_options, &defaults.effort);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveModal {
     Attention(AttentionModal),
     ParentMessage(ParentMessageModal),
+    WorkerConfig(WorkerConfigModal),
 }
 
 #[derive(Debug, Clone)]
@@ -1937,11 +2045,17 @@ impl App {
         )));
     }
 
+    pub fn open_worker_config_modal(&mut self) {
+        let modal = WorkerConfigModal::from_state(&self.backend.state().worker_settings);
+        self.modal = Some(ActiveModal::WorkerConfig(modal));
+    }
+
     /// True while a modal is capturing typed characters, so letter keys must not act as shortcuts.
     pub fn is_text_input_active(&self) -> bool {
         self.search_editing
             || matches!(self.modal, Some(ActiveModal::ParentMessage(_)))
             || matches!(&self.modal, Some(ActiveModal::Attention(m)) if m.custom_mode)
+            || matches!(&self.modal, Some(ActiveModal::WorkerConfig(m)) if m.field == WorkerConfigField::Model)
             || matches!(self.review_modal, Some(ReviewModal::RequestChanges { .. }))
     }
 
@@ -1949,6 +2063,7 @@ impl App {
         match self.modal {
             Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),
             Some(ActiveModal::ParentMessage(_)) => self.handle_parent_message_modal_key(key),
+            Some(ActiveModal::WorkerConfig(_)) => self.handle_worker_config_modal_key(key),
             None => {}
         }
     }
@@ -1960,6 +2075,9 @@ impl App {
             }
             Some(ActiveModal::Attention(modal)) if modal.custom_mode => {
                 modal.custom_input.insert_str(text);
+            }
+            Some(ActiveModal::WorkerConfig(modal)) if modal.field == WorkerConfigField::Model => {
+                modal.model_input.insert_str(text);
             }
             _ if self.search_editing => {
                 self.search.insert_str(text);
@@ -2127,6 +2245,99 @@ impl App {
             KeyCode::PageUp => modal.scroll_up(modal.page_step()),
             KeyCode::PageDown => modal.scroll_down(modal.page_step()),
             _ => {}
+        }
+    }
+
+    fn handle_worker_config_modal_key(&mut self, key: KeyEvent) {
+        let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal else {
+            return;
+        };
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
+            self.modal = None;
+            match self.backend.dispatch(Command::ResetWorkerConfig) {
+                Ok(()) => {
+                    let label = self.backend.state().worker_settings.compact_label();
+                    self.set_toast(format!("Worker reset to config defaults ({label})"));
+                }
+                Err(e) => self.set_toast(format!("Error: {e}")),
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = None;
+                return;
+            }
+            KeyCode::Enter => {
+                let harness = modal.selected_harness();
+                let model = modal.model_input.value.trim().to_string();
+                let effort = modal.selected_effort();
+                self.modal = None;
+                match self.backend.dispatch(Command::SetWorkerConfig {
+                    harness,
+                    model,
+                    effort,
+                }) {
+                    Ok(()) => {
+                        let settings = &self.backend.state().worker_settings;
+                        let label = settings.compact_label();
+                        if settings.overridden {
+                            self.set_toast(format!("Worker override: {label}"));
+                        } else {
+                            self.set_toast(format!("Worker matches config defaults ({label})"));
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Error: {e}")),
+                }
+                return;
+            }
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                modal.field = modal.field.prev();
+                return;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                modal.field = modal.field.prev();
+                return;
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                modal.field = modal.field.next();
+                return;
+            }
+            _ => {}
+        }
+
+        match modal.field {
+            WorkerConfigField::Harness => match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    let len = AgentBackend::LIVE_HARNESSES.len();
+                    let prev = (modal.harness_idx + len - 1) % len;
+                    modal.select_harness(prev);
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                    let next = (modal.harness_idx + 1) % AgentBackend::LIVE_HARNESSES.len();
+                    modal.select_harness(next);
+                }
+                KeyCode::Char('j') => modal.field = modal.field.next(),
+                KeyCode::Char('k') => modal.field = modal.field.prev(),
+                _ => {}
+            },
+            WorkerConfigField::Model => {
+                modal.model_input.handle_edit_key(key);
+            }
+            WorkerConfigField::Effort => match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    let len = modal.effort_options.len();
+                    modal.effort_idx = (modal.effort_idx + len - 1) % len;
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                    modal.effort_idx = (modal.effort_idx + 1) % modal.effort_options.len();
+                }
+                KeyCode::Char('j') => modal.field = modal.field.next(),
+                KeyCode::Char('k') => modal.field = modal.field.prev(),
+                _ => {}
+            },
         }
     }
 

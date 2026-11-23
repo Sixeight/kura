@@ -1,4 +1,4 @@
-use crate::model::{AttentionId, IssueId, SessionId};
+use crate::model::{AgentBackend, AttentionId, IssueId, SessionId};
 use serde::{Deserialize, Serialize};
 
 /// UI 層から kura-core に対して発行できる操作コマンド。
@@ -38,6 +38,14 @@ pub enum Command {
     MoveIssueToTodo { issue_id: IssueId },
     /// Sub Issue の worktree / ブランチを破棄して Ready に戻す
     DiscardWorktree { issue_id: IssueId },
+    /// config.toml を書き換えずに Sub Worker のハーネス・モデル・effort をランタイム上書きする
+    SetWorkerConfig {
+        harness: AgentBackend,
+        model: String,
+        effort: Option<String>,
+    },
+    /// Sub Worker のランタイム上書きを解除して config.toml のデフォルトに戻す
+    ResetWorkerConfig,
     /// バックグラウンドイベントを処理し、デモモードでは 1 ステップ進める
     Tick,
 }

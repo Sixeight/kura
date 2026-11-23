@@ -311,6 +311,10 @@ impl Text {
         self.pick("archived", "アーカイブ")
     }
 
+    pub const fn action_worker(self) -> &'static str {
+        self.pick("worker", "ワーカー")
+    }
+
     pub const fn action_help(self) -> &'static str {
         self.pick("help", "ヘルプ")
     }
@@ -1303,7 +1307,7 @@ impl Text {
         self.pick(" to close", " で閉じる")
     }
 
-    pub const fn help_bindings(self) -> [(&'static str, &'static str); 29] {
+    pub const fn help_bindings(self) -> [(&'static str, &'static str); 30] {
         match self.lang {
             Language::En => [
                 (
@@ -1339,6 +1343,7 @@ impl Text {
                 ("c", "Message parent orchestrator agent"),
                 ("p", "Pause / resume selected worker"),
                 ("t", "Attach to worker's agent session"),
+                ("W", "Switch worker harness, model, and effort"),
                 ("Q / Ctrl+C", "Quit"),
                 ("?", "Toggle this help"),
             ],
@@ -1376,6 +1381,7 @@ impl Text {
                 ("c", "親オーケストレーターへメッセージ送信"),
                 ("p", "選択中のワーカーを一時停止・再開"),
                 ("t", "ワーカーのエージェントセッションに接続"),
+                ("W", "ワーカーのハーネス・モデル・強度を切替"),
                 ("Q / Ctrl+C", "終了"),
                 ("?", "このヘルプを表示・閉じる"),
             ],

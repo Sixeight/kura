@@ -10,8 +10,8 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, Language,
-    ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
+    AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine,
+    Language, ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
     StateSnapshot, UiConfig, diagnose_repo_review, run_daemon_from_config_path, run_mcp_server,
     spawn_detached_daemon,
 };
@@ -81,6 +81,11 @@ enum CliCommand {
         #[arg(required = true, num_args = 1..)]
         message: Vec<String>,
     },
+    /// Inspect or switch Sub Worker harness, model, and effort at runtime (without editing config.toml)
+    Worker {
+        #[command(subcommand)]
+        action: Option<WorkerAction>,
+    },
     /// Run the stdio MCP server for Parent Orchestrator tool calls (used internally by kura)
     Mcp {
         /// Linear Parent Issue ID this MCP server is scoped to
@@ -108,6 +113,26 @@ enum DaemonAction {
     Status,
     /// Run the daemon in the foreground (used internally by auto-spawn or systemd)
     Run,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerAction {
+    /// Show the effective Sub Worker harness, model, and effort
+    Status,
+    /// Override Sub Worker harness, model, and/or effort without modifying config.toml
+    Set {
+        /// Agent harness: claude-code, antigravity, codex, or grok-build
+        #[arg(long)]
+        harness: Option<String>,
+        /// Worker model name (use "" or "default" for the CLI default)
+        #[arg(long)]
+        model: Option<String>,
+        /// Worker effort level (e.g. low, medium, high, xhigh, max; "" or "default" to clear)
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Reset Sub Worker overrides back to config.toml defaults
+    Reset,
 }
 
 fn main() -> Result<()> {
@@ -141,6 +166,9 @@ fn main() -> Result<()> {
             CliCommand::Daemon { action } => return handle_daemon_command(&config_path, action),
             CliCommand::Message { issue_key, message } => {
                 return handle_message_command(&config_path, &issue_key, &message.join(" "));
+            }
+            CliCommand::Worker { action } => {
+                return handle_worker_command(&config_path, action.unwrap_or(WorkerAction::Status));
             }
             CliCommand::Mcp {
                 parent_issue,
@@ -367,6 +395,12 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                             "  warning:         outdated daemon (current binary expects v{IPC_PROTOCOL_VERSION}; run `kura daemon restart`)"
                         );
                     }
+                    let ws = &status.state.worker_settings;
+                    println!(
+                        "  worker:          {} ({})",
+                        ws.compact_label(),
+                        if ws.overridden { "override" } else { "config" }
+                    );
                     println!("  issues synced:   {}", status.state.issues.len());
                     println!("  running workers: {workers}");
                     println!("  needs human:     {pending}");
@@ -579,6 +613,126 @@ fn handle_message_command(config_path: &Path, issue_key: &str, message: &str) ->
         );
     }
     Ok(())
+}
+
+fn handle_worker_command(config_path: &Path, action: WorkerAction) -> Result<()> {
+    if !config_path.exists() {
+        eprintln!(
+            "Config file not found at {}. Run `kura init` first.",
+            config_path.display()
+        );
+        return Ok(());
+    }
+    let cfg = KuraConfig::load(config_path)?;
+    let socket_path = cfg.socket_path();
+    let client = IpcClient::new(&socket_path);
+    let status = client.fetch_status().with_context(|| {
+        format!(
+            "kura daemon is not running (socket {}). Start it with `kura` or `kura daemon start`.",
+            socket_path.display()
+        )
+    })?;
+
+    match action {
+        WorkerAction::Status => {
+            let ws = &status.state.worker_settings;
+            println!("worker harness: {}", ws.harness.label());
+            println!("worker model:   {}", ws.display_model());
+            println!(
+                "worker effort:  {}",
+                ws.display_effort().unwrap_or("default")
+            );
+            println!(
+                "source:         {}",
+                if ws.overridden {
+                    "runtime override (config.toml unchanged)"
+                } else {
+                    "config.toml"
+                }
+            );
+            Ok(())
+        }
+        WorkerAction::Reset => {
+            client.dispatch(Command::ResetWorkerConfig)?;
+            let updated = client.fetch_status()?;
+            println!(
+                "Reset worker settings to config defaults: {}",
+                updated.state.worker_settings.compact_label()
+            );
+            Ok(())
+        }
+        WorkerAction::Set {
+            harness,
+            model,
+            effort,
+        } => {
+            if harness.is_none() && model.is_none() && effort.is_none() {
+                anyhow::bail!(
+                    "Specify at least one of --harness, --model, or --effort (or run `kura worker reset`)."
+                );
+            }
+            let current = &status.state.worker_settings;
+            let target_harness = match harness {
+                Some(raw) => AgentBackend::parse_harness_name(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unknown harness `{raw}`. Expected one of: claude-code, antigravity, codex, grok-build."
+                    )
+                })?,
+                None => current.harness,
+            };
+            let harness_changed = target_harness != current.harness;
+            let defaults = current.default_for(target_harness);
+
+            let target_model = match model {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.eq_ignore_ascii_case("default") {
+                        String::new()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                None if harness_changed => defaults.map(|d| d.model.clone()).unwrap_or_default(),
+                None => current.model.clone(),
+            };
+
+            let target_effort = match effort {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("default")
+                        || trimmed.eq_ignore_ascii_case("none")
+                    {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                None if harness_changed => defaults.and_then(|d| d.effort.clone()),
+                None => current.effort.clone(),
+            };
+
+            client.dispatch(Command::SetWorkerConfig {
+                harness: target_harness,
+                model: target_model,
+                effort: target_effort,
+            })?;
+            let updated = client.fetch_status()?;
+            let ws = &updated.state.worker_settings;
+            if ws.overridden {
+                println!(
+                    "Updated worker settings (runtime override): {}",
+                    ws.compact_label()
+                );
+            } else {
+                println!(
+                    "Worker settings match config defaults: {}",
+                    ws.compact_label()
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 fn restore_terminal() -> Result<()> {
@@ -1116,6 +1270,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             }
         }
         KeyCode::Char('w') => app.wake_selected_parent(),
+        KeyCode::Char('W') => app.open_worker_config_modal(),
         KeyCode::Char('c') => app.open_parent_message_modal(),
         KeyCode::Char('p') => app.toggle_pause_selected_session(),
         KeyCode::Char('t') => app.attach_selected_worker(),

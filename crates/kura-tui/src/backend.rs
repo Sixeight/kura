@@ -9,7 +9,7 @@ pub enum KuraBackend {
     Local(Box<KuraEngine>),
     Daemon {
         client: IpcClient,
-        cached_state: StateSnapshot,
+        cached_state: Box<StateSnapshot>,
         is_syncing: bool,
         daemon_pid: u32,
         protocol_version: u32,
@@ -26,7 +26,7 @@ impl KuraBackend {
         let status = client.fetch_status()?;
         Ok(Self::Daemon {
             client,
-            cached_state: status.state,
+            cached_state: Box::new(status.state),
             is_syncing: status.is_syncing,
             daemon_pid: status.pid,
             protocol_version: status.protocol_version,
@@ -37,7 +37,7 @@ impl KuraBackend {
     pub fn state(&self) -> &StateSnapshot {
         match self {
             Self::Local(engine) => engine.state(),
-            Self::Daemon { cached_state, .. } => cached_state,
+            Self::Daemon { cached_state, .. } => cached_state.as_ref(),
         }
     }
 
@@ -103,7 +103,7 @@ impl KuraBackend {
             } => {
                 client.dispatch(cmd)?;
                 if let Ok(status) = client.fetch_status() {
-                    *cached_state = status.state;
+                    **cached_state = status.state;
                     *is_syncing = status.is_syncing;
                     *daemon_pid = status.pid;
                     *protocol_version = status.protocol_version;
@@ -128,7 +128,7 @@ impl KuraBackend {
                 disconnected,
             } => match client.fetch_status() {
                 Ok(status) => {
-                    *cached_state = status.state;
+                    **cached_state = status.state;
                     *is_syncing = status.is_syncing;
                     *daemon_pid = status.pid;
                     *protocol_version = status.protocol_version;
