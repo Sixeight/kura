@@ -797,6 +797,7 @@ pub fn render_help_modal(frame: &mut Frame) {
     let bindings = [
         ("1-3 / Tab / S-Tab", "Switch view (Tree / Inbox / Board)"),
         ("r / R", "Cycle repo filter / Sync Linear issues"),
+        ("b", "Show / hide Backlog issues"),
         ("j / k  (↑ / ↓)", "Move selection"),
         ("gg / G", "Jump to top / bottom"),
         ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
@@ -812,6 +813,7 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("M", "Ask worker to resolve merge conflicts"),
         ("A", "Approve & merge Sub Issue (PR or local)"),
         ("Enter / a", "Resolve decision (or start Ready parent)"),
+        ("T", "Move Backlog issue to Todo"),
         ("s", "Start selected Linear parent issue"),
         ("w", "Wake parent orchestrator (one-shot)"),
         ("c", "Message parent orchestrator agent"),
