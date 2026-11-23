@@ -44,6 +44,12 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
                 let issue = state.issue_by_id(id).expect("parent exists");
                 let (done, total) = state.parent_progress(id);
+                // A parent without sub-issues has no progress to count; show its status instead.
+                let progress = if total == 0 {
+                    issue.status.label().to_string()
+                } else {
+                    format!("{done}/{total}")
+                };
                 let repos = state.parent_repo_names(id).join("+");
                 let parent_ctx = state.parent_context(id);
 
@@ -78,7 +84,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("({done}/{total})  "),
+                        format!("({progress})  "),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::styled(
@@ -418,9 +424,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             ),
         ]));
         lines.push(Line::from(""));
-    } else if (!issue.is_parent() || app.state().sub_issues(&issue.id, None).is_empty())
-        && issue.status == IssueStatus::InReview
-    {
+    } else if !state.has_sub_issues(&issue.id) && issue.status == IssueStatus::InReview {
         let mut header = vec![
             Span::styled("│ ", Style::default().fg(Color::Green)),
             Span::styled(
@@ -466,116 +470,122 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     lines.push(Line::from(issue.description.clone()));
     lines.push(Line::from(""));
 
-    if issue.is_parent() {
-        if let Some(ctx) = state.parent_context(&issue.id) {
+    if issue.is_parent()
+        && let Some(ctx) = state.parent_context(&issue.id)
+    {
+        lines.push(Line::from(Span::styled(
+            "Parent Orchestrator",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled(
+                ctx.state.label(),
+                Style::default()
+                    .fg(parent_state_color(ctx.state))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{} wakes", ctx.wake_count)),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{} tok total", ctx.total_tokens)),
+        ]));
+        if let Some(reason) = &ctx.last_woke_reason {
+            lines.push(Line::from(vec![
+                Span::styled("Last wake  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(reason.clone()),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Latest Summary",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(ctx.summary.clone()));
+        if let Some(last_msg) = ctx.messages.last() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Latest Message  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "(press c to chat with parent)",
+                    Style::default().add_modifier(Modifier::DIM),
+                ),
+            ]));
+            let sender_color = match last_msg.sender {
+                ParentMessageSender::Operator => Color::Cyan,
+                ParentMessageSender::Parent => Color::Magenta,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", last_msg.sender.label()),
+                    Style::default()
+                        .fg(sender_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(last_msg.content.clone()),
+            ]));
+        } else {
+            lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Parent Orchestrator",
+                "Press c to send a message to the Parent Orchestrator",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
+
+    // Sub-issues run their own workers; a parent without sub-issues is implemented by one.
+    if !state.has_sub_issues(&issue.id) {
+        if let Some(sess) = state.latest_worker_session_for_issue(&issue.id) {
+            let s_color = session_status_color(sess.status);
+            let (filled, track) = progress_bar(sess.progress_pct, 16);
+
+            lines.push(Line::from(Span::styled(
+                "Worker Session",
                 Style::default().fg(Color::DarkGray),
             )));
             lines.push(Line::from(vec![
                 Span::styled(
-                    ctx.state.label(),
-                    Style::default()
-                        .fg(parent_state_color(ctx.state))
-                        .add_modifier(Modifier::BOLD),
+                    sess.status.label(),
+                    Style::default().fg(s_color).add_modifier(Modifier::BOLD),
                 ),
+                Span::raw("   "),
+                Span::styled(filled, Style::default().fg(s_color)),
+                Span::styled(track, Style::default().fg(Color::DarkGray)),
+                Span::raw(format!(" {:>3}%", sess.progress_pct)),
                 Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{} wakes", ctx.wake_count)),
-                Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{} tok total", ctx.total_tokens)),
+                Span::raw(format!("{}k tok", sess.tokens_used / 1000)),
             ]));
-            if let Some(reason) = &ctx.last_woke_reason {
+            lines.push(Line::from(vec![
+                Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
+                Span::raw(format!("{} ({})", sess.model, sess.backend.label())),
+            ]));
+            if let Some(wt) = &sess.worktree_path {
                 lines.push(Line::from(vec![
-                    Span::styled("Last wake  ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(reason.clone()),
+                    Span::styled("Worktree  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(wt.clone(), Style::default().fg(Color::Green)),
                 ]));
             }
             lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Recent Logs  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "(press L for full stream)",
+                    Style::default().add_modifier(Modifier::DIM),
+                ),
+            ]));
+            for entry in sess.logs.iter().rev().take(4).rev() {
+                lines.push(format_log_line(entry));
+            }
+        } else {
             lines.push(Line::from(Span::styled(
-                "Latest Summary",
+                "Worker Session",
                 Style::default().fg(Color::DarkGray),
             )));
-            lines.push(Line::from(ctx.summary.clone()));
-            if let Some(last_msg) = ctx.messages.last() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(vec![
-                    Span::styled("Latest Message  ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        "(press c to chat with parent)",
-                        Style::default().add_modifier(Modifier::DIM),
-                    ),
-                ]));
-                let sender_color = match last_msg.sender {
-                    ParentMessageSender::Operator => Color::Cyan,
-                    ParentMessageSender::Parent => Color::Magenta,
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{}: ", last_msg.sender.label()),
-                        Style::default()
-                            .fg(sender_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(last_msg.content.clone()),
-                ]));
-            } else {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "Press c to send a message to the Parent Orchestrator",
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
+            lines.push(Line::from(Span::styled(
+                "Queued — waiting for the parent orchestrator to dispatch once dependencies clear.",
+                Style::default().fg(Color::DarkGray),
+            )));
         }
-    } else if let Some(sess) = state.latest_session_for_issue(&issue.id) {
-        let s_color = session_status_color(sess.status);
-        let (filled, track) = progress_bar(sess.progress_pct, 16);
-
-        lines.push(Line::from(Span::styled(
-            "Worker Session",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled(
-                sess.status.label(),
-                Style::default().fg(s_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(filled, Style::default().fg(s_color)),
-            Span::styled(track, Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(" {:>3}%", sess.progress_pct)),
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{}k tok", sess.tokens_used / 1000)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{} ({})", sess.model, sess.backend.label())),
-        ]));
-        if let Some(wt) = &sess.worktree_path {
-            lines.push(Line::from(vec![
-                Span::styled("Worktree  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(wt.clone(), Style::default().fg(Color::Green)),
-            ]));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("Recent Logs  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "(press L for full stream)",
-                Style::default().add_modifier(Modifier::DIM),
-            ),
-        ]));
-        for entry in sess.logs.iter().rev().take(4).rev() {
-            lines.push(format_log_line(entry));
-        }
-    } else {
-        lines.push(Line::from(Span::styled(
-            "Worker Session",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(Span::styled(
-            "Queued — waiting for the parent orchestrator to dispatch once dependencies clear.",
-            Style::default().fg(Color::DarkGray),
-        )));
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
@@ -791,7 +801,7 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
 fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
 
-    if issue.is_parent() {
+    if app.state().has_sub_issues(&issue.id) {
         lines.push(Line::from(Span::styled(
             "Select a Sub Issue to inspect its git diff, open an external viewer, create a PR, or approve.",
             Style::default().fg(Color::DarkGray),

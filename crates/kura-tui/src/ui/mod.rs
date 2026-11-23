@@ -418,6 +418,100 @@ mod tests {
         terminal.draw(|f| render(f, &app)).unwrap();
     }
 
+    fn screen_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let area = buf.area;
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn issue_id_by_key(app: &App, key: &str) -> kura_core::IssueId {
+        app.state()
+            .issues
+            .iter()
+            .find(|i| i.key == key)
+            .map(|i| i.id.clone())
+            .unwrap()
+    }
+
+    fn wait_for_worker(app: &mut App, issue_id: &kura_core::IssueId) {
+        for _ in 0..30 {
+            if app
+                .state()
+                .sessions
+                .iter()
+                .any(|s| &s.issue_id == issue_id && s.role == kura_core::SessionRole::SubWorker)
+            {
+                return;
+            }
+            app.on_tick();
+        }
+        panic!("no worker session was dispatched for the issue");
+    }
+
+    #[test]
+    fn board_shows_parent_without_sub_issues_and_starts_it() {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let childless = issue_id_by_key(&app, "CLI-50");
+        app.set_view(ViewMode::Board);
+
+        let cols = app.board_columns();
+        for key in ["CORE-100", "CORE-120", "CLI-42"] {
+            let id = issue_id_by_key(&app, key);
+            assert!(
+                cols.iter().flatten().all(|c| c != &id),
+                "{key} has sub-issues"
+            );
+        }
+        app.board_col = 1;
+        app.board_row = cols[1]
+            .iter()
+            .position(|id| id == &childless)
+            .expect("Ready parent without sub-issues is Queued");
+        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(screen_text(&terminal).contains("CLI-50"));
+
+        app.open_attention_for_selection();
+        assert_eq!(
+            app.state().issue_by_id(&childless).unwrap().status,
+            kura_core::IssueStatus::InProgress
+        );
+        wait_for_worker(&mut app, &childless);
+        assert!(app.board_columns()[2].contains(&childless));
+    }
+
+    #[test]
+    fn tree_detail_of_parent_without_sub_issues_shows_its_worker() {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let childless = issue_id_by_key(&app, "CLI-50");
+        app.set_view(ViewMode::Tree);
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == &childless)
+            .unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(!screen_text(&terminal).contains("(0/0)"));
+
+        app.start_selected_parent();
+        wait_for_worker(&mut app, &childless);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(screen_text(&terminal).contains("Worker Session"));
+
+        app.detail_tab = DetailTab::Diff;
+        app.ensure_diff_loaded();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(!screen_text(&terminal).contains("Select a Sub Issue"));
+    }
+
     #[test]
     fn text_input_modals_position_hardware_cursor_accurately_for_ime() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

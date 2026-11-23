@@ -404,6 +404,17 @@ impl StateSnapshot {
             .collect()
     }
 
+    pub fn has_sub_issues(&self, parent_id: &IssueId) -> bool {
+        self.issues.iter().any(|i| i.parent_id() == Some(parent_id))
+    }
+
+    pub fn latest_worker_session_for_issue(&self, issue_id: &IssueId) -> Option<&AgentSession> {
+        self.sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+    }
+
     pub fn parent_context(&self, parent_id: &IssueId) -> Option<&ParentContext> {
         self.parent_contexts
             .iter()

@@ -1337,7 +1337,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
+        if self.state.has_sub_issues(&issue.id) {
             bail!("Pull requests are created per Sub Issue, not Parent Issue");
         }
         if self.has_active_worker(issue_id) {
@@ -1794,7 +1794,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
+        if self.state.has_sub_issues(&issue.id) {
             bail!("Request changes applies to a Sub Issue");
         }
         if self.has_active_worker(issue_id) {
@@ -1899,7 +1899,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
+        if self.state.has_sub_issues(&issue.id) {
             bail!("Approve applies to individual Sub Issues");
         }
         if issue.status == IssueStatus::Done {
@@ -2042,7 +2042,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
+        if self.state.has_sub_issues(&issue.id) {
             bail!("Discard applies to Sub Issues");
         }
         if self.has_active_worker(issue_id) {
@@ -2544,7 +2544,7 @@ impl KuraEngine {
         // A parent without sub-issues is implemented by its own worker; "all sub-issues done"
         // is vacuously true for it, so require the worker to have finished first.
         if dec.all_done
-            && self.state.sub_issues(parent_id, None).is_empty()
+            && !self.state.has_sub_issues(parent_id)
             && !self
                 .state
                 .issue_by_id(parent_id)
@@ -2635,7 +2635,7 @@ impl KuraEngine {
             .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
             .count();
         let mut slots = max_workers.saturating_sub(active_workers);
-        let has_sub_issues = !self.state.sub_issues(parent_id, None).is_empty();
+        let has_sub_issues = self.state.has_sub_issues(parent_id);
         let mut dispatched_any = false;
 
         for raw_sub_key in dec.dispatch_sub_keys {
@@ -3188,7 +3188,19 @@ impl KuraEngine {
             })
             .count();
 
-        let next_ready_sub: Option<(IssueId, String, RepoId)> = if running_subs < 2 {
+        let has_sub_issues = self.state.has_sub_issues(parent_id);
+        let next_ready_sub: Option<(IssueId, String, RepoId)> = if !has_sub_issues {
+            // A parent without sub-issues is implemented by its own worker.
+            self.state
+                .issue_by_id(parent_id)
+                .filter(|p| p.status == IssueStatus::InProgress)
+                .filter(|_| {
+                    self.state
+                        .latest_worker_session_for_issue(parent_id)
+                        .is_none()
+                })
+                .map(|i| (i.id.clone(), i.key.clone(), i.repo_id.clone()))
+        } else if running_subs < 2 {
             self.state
                 .issues
                 .iter()

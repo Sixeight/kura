@@ -584,7 +584,7 @@ impl App {
         let rf = self.repo_filter.as_ref();
         let mut cols: [Vec<IssueId>; 4] = Default::default();
         for issue in &state.issues {
-            if issue.is_parent() {
+            if state.has_sub_issues(&issue.id) {
                 continue;
             }
             if let Some(f) = rf
@@ -927,8 +927,8 @@ impl App {
             return;
         }
 
-        // If on a Ready/Backlog/Idle parent in Tree view and user pressed Enter, start it!
-        if self.view == ViewMode::Tree
+        // If on a Ready/Backlog/Idle parent and user pressed Enter, start it!
+        if matches!(self.view, ViewMode::Tree | ViewMode::Board)
             && let Some(issue_id) = self.selected_issue_id()
             && let Some(issue) = self.state().issue_by_id(&issue_id)
             && issue.is_parent()
@@ -1138,7 +1138,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id) else {
             return;
         };
-        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
+        if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to create a Pull Request");
             return;
         }
@@ -1159,7 +1159,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
-        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
+        if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to approve");
             return;
         }
@@ -1211,7 +1211,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id) else {
             return;
         };
-        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
+        if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to request changes");
             return;
         }
@@ -1232,7 +1232,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
-        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
+        if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to open in review viewer");
             return;
         }
@@ -1240,7 +1240,7 @@ impl App {
         let repo = self.state().repo_by_id(&issue.repo_id).cloned();
         let wt_path = self
             .state()
-            .latest_session_for_issue(&issue_id)
+            .latest_worker_session_for_issue(&issue_id)
             .and_then(|s| s.worktree_path.clone());
         let base_branch = repo
             .as_ref()

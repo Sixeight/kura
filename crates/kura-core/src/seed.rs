@@ -51,6 +51,9 @@ pub fn demo_snapshot() -> StateSnapshot {
     let p3_s1 = IssueId("issue-cli-43".into());
     let p3_s2 = IssueId("issue-cli-44".into());
 
+    // Parent 4: no sub-issues; its own worker implements it
+    let p4 = IssueId("issue-cli-50".into());
+
     let issues = vec![
         // --- Parent 1 ---
         Issue {
@@ -205,6 +208,20 @@ pub fn demo_snapshot() -> StateSnapshot {
             kind: IssueKind::Sub { parent_id: p3.clone() },
             status: IssueStatus::Ready,
             linear_url: "https://linear.app/acme/issue/CLI-44".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+        },
+        // --- Parent 4 (no sub-issues) ---
+        Issue {
+            id: p4.clone(),
+            key: "CLI-50".into(),
+            title: "README に kura.toml の設定例を追記する".into(),
+            description: "Sub Issue を持たない小さなタスク。[s] キーで開始すると、この Issue 自体をワーカーが実装する。".into(),
+            repo_id: repo_cli.clone(),
+            kind: IssueKind::Parent,
+            status: IssueStatus::Ready,
+            linear_url: "https://linear.app/acme/issue/CLI-50".into(),
             branch_name: None,
             pr_url: None,
             review_summary: None,

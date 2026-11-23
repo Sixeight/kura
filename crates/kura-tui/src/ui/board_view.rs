@@ -113,7 +113,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 .repo_by_id(&issue.repo_id)
                 .map(|r| r.name.as_str())
                 .unwrap_or("?");
-            let sess = state.latest_session_for_issue(&issue.id);
+            let sess = state.latest_worker_session_for_issue(&issue.id);
             let progress_badge = if issue.status == IssueStatus::Done {
                 "  done".into()
             } else if issue.status == IssueStatus::InReview {
