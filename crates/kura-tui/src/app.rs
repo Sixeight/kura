@@ -14,11 +14,127 @@ use kura_core::{
     TokenUsage, UiConfig, WorkerSettingsState, binary_in_path, collect_issue_diff,
     detect_github_remote, detect_merge_conflicts,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::thread;
+
+struct ConflictCheckJob {
+    issue_id: IssueId,
+    worktree_path: Option<PathBuf>,
+    repo_path: Option<PathBuf>,
+    branch_name: Option<String>,
+    base_branch: String,
+    fallback_conflicts: Vec<String>,
+    tick: u64,
+}
+
+struct ConflictCheckResult {
+    issue_id: IssueId,
+    conflicts: Vec<String>,
+    tick: u64,
+}
+
+struct ConflictWorker {
+    req_tx: mpsc::Sender<ConflictCheckJob>,
+    res_rx: mpsc::Receiver<ConflictCheckResult>,
+    in_flight: Option<IssueId>,
+}
+
+impl ConflictWorker {
+    fn spawn() -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<ConflictCheckJob>();
+        let (res_tx, res_rx) = mpsc::channel::<ConflictCheckResult>();
+        thread::spawn(move || {
+            while let Ok(mut job) = req_rx.recv() {
+                // Coalesce rapid selection changes: only run git for the latest selected issue.
+                while let Ok(newer) = req_rx.try_recv() {
+                    job = newer;
+                }
+                let mut conflicts = Vec::new();
+                if let Some(wt) = job.worktree_path.as_deref().filter(|p| p.exists()) {
+                    conflicts = detect_merge_conflicts(wt, &job.base_branch, "HEAD");
+                }
+                if conflicts.is_empty()
+                    && let (Some(repo), Some(branch)) =
+                        (job.repo_path.as_deref(), job.branch_name.as_deref())
+                {
+                    conflicts = detect_merge_conflicts(repo, &job.base_branch, branch);
+                }
+                if conflicts.is_empty() && !job.fallback_conflicts.is_empty() {
+                    conflicts = job.fallback_conflicts;
+                }
+                if res_tx
+                    .send(ConflictCheckResult {
+                        issue_id: job.issue_id,
+                        conflicts,
+                        tick: job.tick,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            req_tx,
+            res_rx,
+            in_flight: None,
+        }
+    }
+}
+
+struct DiffFetchJob {
+    issue_id: IssueId,
+    tick: u64,
+}
+
+struct DiffFetchResult {
+    issue_id: IssueId,
+    tick: u64,
+    result: Result<IssueDiff, String>,
+}
+
+struct DiffWorker {
+    req_tx: mpsc::Sender<DiffFetchJob>,
+    res_rx: mpsc::Receiver<DiffFetchResult>,
+    in_flight: Option<IssueId>,
+}
+
+impl DiffWorker {
+    fn spawn(client: kura_core::IpcClient) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<DiffFetchJob>();
+        let (res_tx, res_rx) = mpsc::channel::<DiffFetchResult>();
+        thread::spawn(move || {
+            while let Ok(mut job) = req_rx.recv() {
+                // Coalesce rapid selection changes on the Diff tab.
+                while let Ok(newer) = req_rx.try_recv() {
+                    job = newer;
+                }
+                let result = client
+                    .fetch_issue_diff(&job.issue_id)
+                    .map_err(|e| format!("{e:#}"));
+                if res_tx
+                    .send(DiffFetchResult {
+                        issue_id: job.issue_id,
+                        tick: job.tick,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            req_tx,
+            res_rx,
+            in_flight: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -527,6 +643,12 @@ pub struct App {
     diff_cache_tick: u64,
     /// Cached live merge-conflict probe for the currently selected reviewable issue.
     conflict_cache: Option<(IssueId, Vec<String>, u64)>,
+    /// Cached `detect_github_remote` result per repository local path so rendering never spawns git.
+    github_remote_cache: RefCell<HashMap<String, bool>>,
+    /// Background worker for non-blocking merge-conflict checks on selection change.
+    conflict_worker: Option<ConflictWorker>,
+    /// Background worker for non-blocking daemon `GetIssueDiff` fetches.
+    diff_worker: Option<DiffWorker>,
     pub pending_viewer: Option<ExternalViewerLaunch>,
     /// Set when the user presses `e` in Settings to open `config.toml` in `$EDITOR`.
     pub pending_config_editor: Option<PathBuf>,
@@ -572,6 +694,8 @@ impl App {
         ui_config: UiConfig,
     ) -> Self {
         let (attach_resume_tx, attach_resume_rx) = mpsc::channel();
+        let diff_worker = backend.ipc_client().map(DiffWorker::spawn);
+        let conflict_worker = (!backend.is_demo()).then(ConflictWorker::spawn);
         Self {
             backend,
             review_config,
@@ -600,6 +724,9 @@ impl App {
             diff_daemon_fallback: false,
             diff_cache_tick: 0,
             conflict_cache: None,
+            github_remote_cache: RefCell::new(HashMap::new()),
+            conflict_worker,
+            diff_worker,
             pending_viewer: None,
             pending_config_editor: None,
             settings: SettingsState::new(None, KuraConfig::default()),
@@ -624,11 +751,18 @@ impl App {
         self.diff_error = None;
         self.diff_daemon_fallback = false;
         self.conflict_cache = None;
+        self.github_remote_cache.borrow_mut().clear();
+        if let Some(worker) = self.conflict_worker.as_mut() {
+            worker.in_flight = None;
+        }
+        if let Some(worker) = self.diff_worker.as_mut() {
+            worker.in_flight = None;
+        }
     }
 
     /// Refresh live merge-conflict detection for the currently selected reviewable issue
-    /// at most once every ~3 seconds (12 ticks) or whenever selection changes, so Overview
-    /// and Board reflect conflicts against the latest base branch without stalling rendering.
+    /// at most once every ~3 seconds (12 ticks) or whenever selection changes, running
+    /// git on a background thread so rendering and keypresses never stall.
     pub fn ensure_selected_conflicts_checked(&mut self) {
         if self.backend.is_demo() {
             return;
@@ -667,8 +801,52 @@ impl App {
         if cache_fresh {
             return;
         }
-        let (_, conflicts) = self.detect_issue_conflicts(&issue_id);
-        self.conflict_cache = Some((issue_id, conflicts, current_tick));
+        if self
+            .conflict_worker
+            .as_ref()
+            .is_some_and(|w| w.in_flight.as_ref() == Some(&issue_id))
+        {
+            return;
+        }
+
+        let repo = state.repo_by_id(&issue.repo_id);
+        let base_branch = repo
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+        let worktree_path = state
+            .latest_worker_session_for_issue(&issue_id)
+            .and_then(|s| s.worktree_path.as_deref())
+            .map(PathBuf::from);
+        let repo_path = repo.map(|r| PathBuf::from(&r.local_path));
+        let branch_name = issue.branch_name.clone();
+        let fallback_conflicts = self
+            .cached_diff
+            .as_ref()
+            .filter(|d| d.issue_id == issue_id && !d.conflict_files.is_empty())
+            .map(|d| d.conflict_files.clone())
+            .or_else(|| {
+                issue
+                    .review_summary
+                    .as_ref()
+                    .filter(|s| !s.conflict_files.is_empty())
+                    .map(|s| s.conflict_files.clone())
+            })
+            .unwrap_or_default();
+
+        if let Some(worker) = self.conflict_worker.as_mut() {
+            let job = ConflictCheckJob {
+                issue_id: issue_id.clone(),
+                worktree_path,
+                repo_path,
+                branch_name,
+                base_branch,
+                fallback_conflicts,
+                tick: current_tick,
+            };
+            if worker.req_tx.send(job).is_ok() {
+                worker.in_flight = Some(issue_id);
+            }
+        }
     }
 
     /// Return currently known merge-conflict files for `issue_id` without spawning git.
@@ -705,9 +883,17 @@ impl App {
                 if self.backend.is_demo() {
                     true
                 } else {
-                    self.state()
-                        .repo_by_id(&issue.repo_id)
-                        .is_some_and(|r| detect_github_remote(Path::new(&r.local_path)).is_some())
+                    let Some(repo) = self.state().repo_by_id(&issue.repo_id) else {
+                        return false;
+                    };
+                    if let Some(&cached) = self.github_remote_cache.borrow().get(&repo.local_path) {
+                        return cached;
+                    }
+                    let available = detect_github_remote(Path::new(&repo.local_path)).is_some();
+                    self.github_remote_cache
+                        .borrow_mut()
+                        .insert(repo.local_path.clone(), available);
+                    available
                 }
             }
         }
@@ -905,6 +1091,22 @@ impl App {
         if cache_fresh {
             return;
         }
+        if let Some(worker) = self.diff_worker.as_mut() {
+            if worker.in_flight.as_ref() == Some(&issue_id) {
+                return;
+            }
+            if worker
+                .req_tx
+                .send(DiffFetchJob {
+                    issue_id: issue_id.clone(),
+                    tick: current_tick,
+                })
+                .is_ok()
+            {
+                worker.in_flight = Some(issue_id);
+            }
+            return;
+        }
         match self.backend.fetch_issue_diff(&issue_id) {
             Ok(diff) => {
                 self.cached_diff = Some(diff);
@@ -1026,19 +1228,136 @@ impl App {
         Ok(true)
     }
 
-    fn drain_attach_resumes(&mut self) {
+    fn drain_attach_resumes(&mut self) -> bool {
+        let mut changed = false;
         while let Ok((session_id, label)) = self.attach_resume_rx.try_recv() {
+            changed = true;
             match self.resume_session_if_paused(&session_id) {
                 Ok(true) => self.set_toast(format!("Closed {label} — resumed worker")),
                 Ok(false) => {}
                 Err(e) => self.set_toast(format!("Failed to resume worker: {e}")),
             }
         }
+        changed
     }
 
-    pub fn on_tick(&mut self) {
+    fn drain_conflict_results(&mut self) -> bool {
+        let mut latest: Option<ConflictCheckResult> = None;
+        if let Some(worker) = self.conflict_worker.as_mut() {
+            while let Ok(res) = worker.res_rx.try_recv() {
+                if worker.in_flight.as_ref() == Some(&res.issue_id) {
+                    worker.in_flight = None;
+                }
+                latest = Some(res);
+            }
+        }
+        let Some(res) = latest else {
+            return false;
+        };
+        let changed = self
+            .conflict_cache
+            .as_ref()
+            .is_none_or(|(id, files, _)| id != &res.issue_id || files != &res.conflicts);
+        self.conflict_cache = Some((res.issue_id, res.conflicts, res.tick));
+        changed
+    }
+
+    fn drain_diff_results(&mut self) -> bool {
+        let mut latest: Option<DiffFetchResult> = None;
+        if let Some(worker) = self.diff_worker.as_mut() {
+            while let Ok(res) = worker.res_rx.try_recv() {
+                if worker.in_flight.as_ref() == Some(&res.issue_id) {
+                    worker.in_flight = None;
+                }
+                latest = Some(res);
+            }
+        }
+        let Some(res) = latest else {
+            return false;
+        };
+        match res.result {
+            Ok(diff) => {
+                self.cached_diff = Some(diff);
+                self.diff_error = None;
+                self.diff_daemon_fallback = false;
+                self.diff_cache_tick = res.tick;
+            }
+            Err(err_str) => {
+                if err_str.contains("Malformed IPC request")
+                    && let Some(fallback) = self.compute_local_diff_fallback(&res.issue_id)
+                {
+                    self.cached_diff = Some(fallback);
+                    self.diff_error = None;
+                    self.diff_daemon_fallback = true;
+                    self.diff_cache_tick = res.tick;
+                    return true;
+                }
+                self.cached_diff = None;
+                self.diff_error = Some((res.issue_id, err_str));
+                self.diff_daemon_fallback = false;
+                self.diff_cache_tick = res.tick;
+            }
+        }
+        true
+    }
+
+    /// Drains completed background daemon polls, conflict probes, diff fetches, and Rex attach
+    /// resumes without blocking the UI thread. Returns `true` if a redraw is warranted.
+    pub fn drain_async_updates(&mut self) -> bool {
+        let state_changed = self.backend.drain_poll_results();
+        let attach_changed = self.drain_attach_resumes();
+        let conflict_changed = self.drain_conflict_results();
+        let diff_changed = self.drain_diff_results();
+
+        if state_changed {
+            let text = self.t();
+            let new = self
+                .notification_tracker
+                .observe_in(self.backend.state(), text);
+            push_notifications(&mut self.notifications, new);
+            self.clamp_selections();
+        }
+
+        state_changed || attach_changed || conflict_changed || diff_changed
+    }
+
+    /// Returns `true` when any background worker has an in-flight request whose completion should
+    /// be picked up promptly by the event loop.
+    pub fn has_async_work_in_flight(&self) -> bool {
+        self.backend.has_poll_in_flight()
+            || self
+                .conflict_worker
+                .as_ref()
+                .is_some_and(|w| w.in_flight.is_some())
+            || self
+                .diff_worker
+                .as_ref()
+                .is_some_and(|w| w.in_flight.is_some())
+    }
+
+    /// Returns `true` when spinners or transient banners are visible on screen and need periodic redraws.
+    pub fn has_active_animation(&self) -> bool {
+        if self.backend.is_syncing() || self.toast.is_some() || !self.notifications.is_empty() {
+            return true;
+        }
+        let state = self.state();
+        state
+            .parent_contexts
+            .iter()
+            .any(|c| c.state == ParentState::Awake)
+            || state
+                .sessions
+                .iter()
+                .any(|s| s.status == SessionStatus::Running)
+    }
+
+    /// Advances periodic timers and triggers a non-blocking daemon poll.
+    /// Returns `true` if the frame should be redrawn.
+    pub fn on_tick(&mut self) -> bool {
+        let mut needs_draw = false;
         if self.pending_g_ttl > 0 {
             self.pending_g_ttl -= 1;
+            needs_draw = true;
         }
         if let Some((_, ttl)) = &mut self.toast {
             if *ttl <= 1 {
@@ -1046,16 +1365,37 @@ impl App {
             } else {
                 *ttl -= 1;
             }
+            needs_draw = true;
         }
+        let notif_before = self.notifications.len();
         expire_notifications(&mut self.notifications);
-        self.backend.poll_tick();
-        self.drain_attach_resumes();
-        let text = self.t();
-        let new = self
-            .notification_tracker
-            .observe_in(self.backend.state(), text);
-        push_notifications(&mut self.notifications, new);
-        self.clamp_selections();
+        if self.notifications.len() != notif_before {
+            needs_draw = true;
+        }
+
+        let state_changed = self.backend.poll_tick();
+        let attach_changed = self.drain_attach_resumes();
+        let conflict_changed = self.drain_conflict_results();
+        let diff_changed = self.drain_diff_results();
+
+        if state_changed || self.backend.is_demo() {
+            let text = self.t();
+            let new = self
+                .notification_tracker
+                .observe_in(self.backend.state(), text);
+            if !new.is_empty() {
+                needs_draw = true;
+            }
+            push_notifications(&mut self.notifications, new);
+            self.clamp_selections();
+        }
+
+        needs_draw
+            || state_changed
+            || attach_changed
+            || conflict_changed
+            || diff_changed
+            || self.has_active_animation()
     }
 
     pub fn set_view(&mut self, view: ViewMode) {
@@ -1100,6 +1440,7 @@ impl App {
         self.backlog_visible = cfg.ui.show_backlog;
         self.language = cfg.ui.resolved_language();
         self.agent_binaries = AgentBinaries::from_config(cfg);
+        self.github_remote_cache.borrow_mut().clear();
     }
 
     pub fn save_settings(&mut self) {

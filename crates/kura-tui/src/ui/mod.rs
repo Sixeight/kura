@@ -16,6 +16,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
+pub use markdown::{has_pending_markdown, take_markdown_dirty};
+
 pub fn render(frame: &mut Frame, app: &App) {
     app.hit_map.clear();
     app.link_map.clear();

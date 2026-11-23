@@ -1,7 +1,7 @@
 use crate::app::{App, InboxItem};
 use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
-use crate::ui::markdown::render_markdown;
+use crate::ui::markdown::render_markdown_nonblocking as render_markdown;
 use crate::ui::{push_hit, session_status_color, sticky_scroll};
 use kura_core::{AttentionRequest, AttentionSeverity, Issue};
 use ratatui::Frame;

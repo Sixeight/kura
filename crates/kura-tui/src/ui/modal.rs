@@ -2,7 +2,7 @@ use crate::app::{
     App, AttentionModal, ParentMessageModal, ReviewModal, TextInput, WorkerConfigField,
     WorkerConfigModal,
 };
-use crate::ui::markdown::render_markdown_indented;
+use crate::ui::markdown::render_markdown_indented_nonblocking as render_markdown_indented;
 use crate::ui::{parent_state_color, spinner_char};
 use kura_core::{AgentBackend, ParentMessageSender, ParentState};
 use ratatui::Frame;
