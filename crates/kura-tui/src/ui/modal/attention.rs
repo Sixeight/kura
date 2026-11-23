@@ -7,7 +7,7 @@ use crate::app::{
 use crate::notification::NotificationLevel;
 use crate::ui::markdown::render_markdown_indented;
 use crate::ui::{parent_state_color, spinner_char};
-use kura_core::{AgentBackend, ParentMessageSender, ParentState};
+use kura_core::{AgentBackend, ParentMessageSender, ParentState, SessionRole};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -29,11 +29,23 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
     let issue_key = state
         .issue_by_id(&att.issue_id)
         .map(|i| i.key.as_str())
-        .unwrap_or("?");
+        .unwrap_or_else(|| {
+            if att.role == SessionRole::Supervisor || att.issue_id.0.is_empty() {
+                "SUPERVISOR"
+            } else {
+                "?"
+            }
+        });
     let repo_name = state
         .repo_by_id(&att.repo_id)
         .map(|r| r.name.as_str())
-        .unwrap_or("?");
+        .unwrap_or_else(|| {
+            if att.role == SessionRole::Supervisor {
+                t.supervisor_global_scope()
+            } else {
+                "?"
+            }
+        });
 
     let mut lines = vec![
         Line::from(vec![

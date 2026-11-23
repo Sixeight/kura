@@ -1,7 +1,8 @@
 use super::Text;
 use crate::app::{DetailTab, UsageSortMode, ViewMode};
 use kura_core::{
-    AttentionSeverity, IssueStatus, ParentMessageSender, ParentState, SessionRole, SessionStatus,
+    AttentionSeverity, HeartbeatState, InboxPriorityLevel, IssueStatus, ParentMessageSender,
+    ParentState, SessionRole, SessionStatus,
 };
 
 impl Text {
@@ -100,6 +101,24 @@ impl Text {
             UsageSortMode::Tokens => self.pick("tokens", "トークン"),
             UsageSortMode::Cost => self.pick("cost", "コスト"),
             UsageSortMode::Sessions => self.pick("sessions", "セッション"),
+        }
+    }
+
+    pub const fn heartbeat_state(self, state: HeartbeatState) -> &'static str {
+        match state {
+            HeartbeatState::Idle => self.pick("Idle", "待機中"),
+            HeartbeatState::Running => self.pick("Running", "実行中"),
+            HeartbeatState::Paused => self.pick("Paused", "一時停止"),
+            HeartbeatState::Error => self.pick("Error", "エラー"),
+        }
+    }
+
+    pub const fn inbox_priority_badge(self, level: InboxPriorityLevel) -> &'static str {
+        match level {
+            InboxPriorityLevel::Critical => "CRITICAL",
+            InboxPriorityLevel::High => "HIGH",
+            InboxPriorityLevel::Medium => "MED",
+            InboxPriorityLevel::Low => "LOW",
         }
     }
 }

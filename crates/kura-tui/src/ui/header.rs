@@ -2,7 +2,7 @@ use super::push_hit;
 use crate::app::{App, ViewMode};
 use crate::mouse::MouseTarget;
 use crate::notification::NotificationLevel;
-use kura_core::{ParentState, SessionStatus};
+use kura_core::{HeartbeatState, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -86,6 +86,22 @@ pub(super) fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::DarkGray)
         },
     ));
+    right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+    let (hb_label, hb_style) = match state.heartbeat.state {
+        HeartbeatState::Running => (
+            t.header_hb_run(),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ),
+        HeartbeatState::Error => (
+            t.header_hb_err(),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        _ if state.heartbeat.enabled => (t.header_hb_on(), Style::default().fg(Color::Green)),
+        _ => (t.header_hb_off(), Style::default().fg(Color::DarkGray)),
+    };
+    right.push(Span::styled(hb_label, hb_style));
     right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
 
     if pending_count > 0 {

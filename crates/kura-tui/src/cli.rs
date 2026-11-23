@@ -57,15 +57,43 @@ pub(crate) enum CliCommand {
         #[command(subcommand)]
         action: Option<WorkerAction>,
     },
-    /// Run the stdio MCP server for Parent Orchestrator tool calls (used internally by kura)
+    /// Inspect or control the global Supervisor heartbeat loop (via running daemon)
+    Heartbeat {
+        #[command(subcommand)]
+        action: Option<HeartbeatAction>,
+    },
+    /// Run the stdio MCP server for Parent Orchestrator or global Supervisor tool calls (used internally by kura)
     Mcp {
-        /// Linear Parent Issue ID this MCP server is scoped to
-        #[arg(long)]
-        parent_issue: String,
+        /// Linear Parent Issue ID this MCP server is scoped to (mutually exclusive with --supervisor)
+        #[arg(
+            long,
+            conflicts_with = "supervisor",
+            required_unless_present = "supervisor"
+        )]
+        parent_issue: Option<String>,
+        /// Run the global Supervisor MCP server instead of a parent-scoped server
+        #[arg(
+            long,
+            conflicts_with = "parent_issue",
+            required_unless_present = "parent_issue"
+        )]
+        supervisor: bool,
         /// Path to the kura daemon Unix socket (defaults to config storage.socket_path)
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum HeartbeatAction {
+    /// Show supervisor heartbeat status, schedule, and latest summary
+    Status,
+    /// Trigger a supervisor heartbeat run immediately
+    Run,
+    /// Enable periodic supervisor heartbeats
+    Enable,
+    /// Disable periodic supervisor heartbeats
+    Disable,
 }
 
 #[derive(Debug, Subcommand)]
@@ -248,6 +276,18 @@ pub(crate) fn handle_daemon_command(config_path: &Path, action: DaemonAction) ->
                     println!("  running workers: {workers}");
                     println!("  needs human:     {pending}");
                     println!("  in review:       {reviews}");
+                    let hb = &status.state.heartbeat;
+                    let hb_last = hb
+                        .last_beat_at
+                        .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                        .unwrap_or_else(|| "never".into());
+                    println!(
+                        "  heartbeat:       {} ({}), beats: {}, last: {}",
+                        if hb.enabled { "enabled" } else { "disabled" },
+                        hb.state.label(),
+                        hb.beat_count,
+                        hb_last
+                    );
                 }
                 Err(_) => {
                     println!("kura daemon: stopped");
@@ -579,6 +619,83 @@ pub(crate) fn handle_worker_command(config_path: &Path, action: WorkerAction) ->
                     ws.compact_label()
                 );
             }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn handle_heartbeat_command(config_path: &Path, action: HeartbeatAction) -> Result<()> {
+    if !config_path.exists() {
+        eprintln!(
+            "Config file not found at {}. Run `kura init` first.",
+            config_path.display()
+        );
+        return Ok(());
+    }
+    let cfg = KuraConfig::load(config_path)?;
+    let socket_path = cfg.socket_path();
+    let client = IpcClient::new(&socket_path);
+    let status = client.fetch_status().with_context(|| {
+        format!(
+            "kura daemon is not running (socket {}). Start it with `kura` or `kura daemon start`.",
+            socket_path.display()
+        )
+    })?;
+
+    match action {
+        HeartbeatAction::Status => {
+            let hb = &status.state.heartbeat;
+            let last_beat = hb
+                .last_beat_at
+                .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .unwrap_or_else(|| "never".into());
+            let next_beat = hb
+                .next_beat_at
+                .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .unwrap_or_else(|| "-".into());
+            println!(
+                "heartbeat:       {} ({})",
+                if hb.enabled { "enabled" } else { "disabled" },
+                hb.state.label()
+            );
+            println!("interval:        {}s", hb.interval_secs);
+            println!("beat count:      {}", hb.beat_count);
+            println!("total tokens:    {}", hb.total_tokens);
+            println!("last beat:       {last_beat}");
+            println!("next beat:       {next_beat}");
+            if let Some(summary) = hb
+                .last_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                println!("last summary:    {summary}");
+            }
+            if !hb.decisions.is_empty() {
+                println!("handoff notes:   {}", hb.decisions.len());
+                for note in hb.decisions.iter().rev().take(5) {
+                    println!("  - {note}");
+                }
+            }
+            Ok(())
+        }
+        HeartbeatAction::Run => {
+            client.dispatch(Command::TriggerHeartbeat)?;
+            println!("Triggered supervisor heartbeat.");
+            Ok(())
+        }
+        HeartbeatAction::Enable => {
+            client.dispatch(Command::SetHeartbeatEnabled { enabled: true })?;
+            let updated = client.fetch_status()?;
+            println!(
+                "Enabled supervisor heartbeat (interval: {}s).",
+                updated.state.heartbeat.interval_secs
+            );
+            Ok(())
+        }
+        HeartbeatAction::Disable => {
+            client.dispatch(Command::SetHeartbeatEnabled { enabled: false })?;
+            println!("Disabled supervisor heartbeat.");
             Ok(())
         }
     }

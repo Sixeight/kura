@@ -405,11 +405,18 @@ pub enum ActiveModal {
     ParentMessage(ParentMessageModal),
     WorkerConfig(WorkerConfigModal),
     Notifications(NotificationsModal),
+    Heartbeat(HeartbeatModal),
 }
 
 /// Scrollable history of past notifications; `scroll` counts entries skipped from the newest.
 #[derive(Debug, Clone, Default)]
 pub struct NotificationsModal {
+    pub scroll: usize,
+}
+
+/// Supervisor heartbeat status, summary, handoff notes, and scrollable run history.
+#[derive(Debug, Clone, Default)]
+pub struct HeartbeatModal {
     pub scroll: usize,
 }
 

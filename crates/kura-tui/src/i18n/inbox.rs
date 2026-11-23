@@ -64,6 +64,14 @@ impl Text {
         self.pick(" Review Details ", " レビュー詳細 ")
     }
 
+    pub const fn inbox_priority_heading(self) -> &'static str {
+        self.pick("Supervisor Priority", "統括エージェント優先度")
+    }
+
+    pub const fn supervisor_global_scope(self) -> &'static str {
+        self.pick("global", "全体")
+    }
+
     pub const fn sessions_title(self) -> &'static str {
         self.pick(" Sessions ", " セッション ")
     }

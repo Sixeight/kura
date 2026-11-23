@@ -26,12 +26,49 @@ impl App {
             || matches!(self.review_modal, Some(ReviewModal::RequestChanges { .. }))
     }
 
+    pub(super) fn handle_heartbeat_modal_key(&mut self, key: KeyEvent) {
+        let last = self
+            .backend
+            .state()
+            .heartbeat
+            .recent_reports
+            .len()
+            .saturating_sub(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('H') => self.modal = None,
+            KeyCode::Char('r') | KeyCode::Enter => self.trigger_heartbeat(),
+            KeyCode::Char('e') | KeyCode::Char(' ') => self.toggle_heartbeat_enabled(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(ActiveModal::Heartbeat(modal)) = &mut self.modal {
+                    modal.scroll = (modal.scroll + 1).min(last);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(ActiveModal::Heartbeat(modal)) = &mut self.modal {
+                    modal.scroll = modal.scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                if let Some(ActiveModal::Heartbeat(modal)) = &mut self.modal {
+                    modal.scroll = 0;
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                if let Some(ActiveModal::Heartbeat(modal)) = &mut self.modal {
+                    modal.scroll = last;
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_modal_key(&mut self, key: KeyEvent) {
         match self.modal {
             Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),
             Some(ActiveModal::ParentMessage(_)) => self.handle_parent_message_modal_key(key),
             Some(ActiveModal::WorkerConfig(_)) => self.handle_worker_config_modal_key(key),
             Some(ActiveModal::Notifications(_)) => self.handle_notifications_modal_key(key),
+            Some(ActiveModal::Heartbeat(_)) => self.handle_heartbeat_modal_key(key),
             None => {}
         }
     }

@@ -99,6 +99,9 @@ pub fn render(frame: &mut Frame, app: &App) {
             ActiveModal::Notifications(notif_modal) => {
                 modal::render_notifications_modal(frame, app, notif_modal);
             }
+            ActiveModal::Heartbeat(hb_modal) => {
+                modal::render_heartbeat_modal(frame, app, hb_modal);
+            }
         }
     } else if let Some(rev_modal) = &app.review_modal {
         modal::render_review_modal(frame, app, rev_modal);
