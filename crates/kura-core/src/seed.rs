@@ -97,7 +97,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             linear_fields: Some(LinearFields {
                 state_name: "In Review".into(),
                 priority: 2,
-                assignee: Some("Tomohiro".into()),
+                assignee: Some("Alice".into()),
                 labels: vec!["backend".into(), "auth".into()],
             }),
         },

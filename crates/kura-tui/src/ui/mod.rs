@@ -601,7 +601,7 @@ mod tests {
             .find(|r| r.contains("Linear: In Review"))
             .expect("Linear fields line is drawn");
         assert!(row.contains("High"), "{row}");
-        assert!(row.contains("Tomohiro"), "{row}");
+        assert!(row.contains("Alice"), "{row}");
         assert!(row.contains("backend, auth"), "{row}");
     }
 
