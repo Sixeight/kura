@@ -929,6 +929,27 @@ pub struct InboxPriority {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Per-issue tracking state for GitHub PR polling to avoid duplicate notifications across ticks and restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrPollState {
+    pub issue_id: IssueId,
+    #[serde(default)]
+    pub processed_event_ids: Vec<String>,
+    #[serde(default)]
+    pub closed_notified: bool,
+}
+
+/// Metadata linking a pending confirmation `AttentionRequest` to newly detected GitHub PR feedback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPrFeedbackAttention {
+    pub attention_id: AttentionId,
+    pub issue_id: IssueId,
+    pub pr_url: String,
+    #[serde(default)]
+    pub event_ids: Vec<String>,
+    pub formatted_feedback: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StateSnapshot {
     pub repos: Vec<Repository>,
@@ -944,6 +965,10 @@ pub struct StateSnapshot {
     pub heartbeat: HeartbeatContext,
     #[serde(default)]
     pub inbox_priorities: Vec<InboxPriority>,
+    #[serde(default)]
+    pub pr_poll_states: Vec<PrPollState>,
+    #[serde(default)]
+    pub pending_pr_feedback_attentions: Vec<PendingPrFeedbackAttention>,
 }
 
 impl StateSnapshot {
