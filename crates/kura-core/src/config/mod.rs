@@ -13,7 +13,9 @@ pub use agents::{
     HarnessesConfig,
 };
 pub use heartbeat::HeartbeatConfig;
-pub use linear::{LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace};
+pub use linear::{
+    LinearCommentsConfig, LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace,
+};
 pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
 pub use sandbox::{HyperlightConfig, SandboxBackendKind, SandboxConfig};
 pub use ui::{Language, UiConfig, format_language_for_prompt};
@@ -560,6 +562,22 @@ impl KuraConfig {
                 set_string_vec(t, "assignee", &owned, true);
             }
             t["sync_interval_secs"] = value(self.linear.sync_interval_secs as i64);
+
+            let comments = &self.linear.comments;
+            if t.contains_key("comments") || *comments != LinearCommentsConfig::default() {
+                if !t.get("comments").is_some_and(Item::is_table) {
+                    let mut sub = Table::new();
+                    sub.set_implicit(false);
+                    t["comments"] = Item::Table(sub);
+                }
+                if let Some(sub) = t["comments"].as_table_mut() {
+                    sub["enabled"] = value(comments.enabled);
+                    sub["on_worker_completed"] = value(comments.on_worker_completed);
+                    sub["on_pr_created"] = value(comments.on_pr_created);
+                    sub["on_review_completed"] = value(comments.on_review_completed);
+                    sub["on_approved"] = value(comments.on_approved);
+                }
+            }
         }
 
         // [claude]
@@ -856,6 +874,14 @@ api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to specific assignee(s): "me", email, display name, or name
 # assignee = "me"
 sync_interval_secs = 60
+
+# Optional: control automatic lifecycle summary comments posted to Linear issues
+# [linear.comments]
+# enabled = true
+# on_worker_completed = true
+# on_pr_created = true
+# on_review_completed = true
+# on_approved = true
 
 # Optional: define additional Linear workspaces (referenced by `[[repos]] linear_workspace`)
 # [linear.workspaces.work]

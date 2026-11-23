@@ -52,6 +52,9 @@ impl KuraEngine {
         if self.drain_linear_status_results() {
             changed = true;
         }
+        if self.drain_linear_comment_results() {
+            changed = true;
+        }
 
         // If config changed while a sync was in flight, kick off a fresh sync immediately
         let run_pending_sync = match &mut self.mode {

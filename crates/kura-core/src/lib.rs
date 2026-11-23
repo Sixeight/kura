@@ -9,6 +9,7 @@ pub mod engine;
 pub mod grok_runner;
 pub mod ipc;
 pub mod linear;
+pub mod linear_comment;
 pub mod linear_status;
 pub mod mcp;
 pub mod model;
@@ -28,8 +29,8 @@ pub use codex_runner::CodexRunner;
 pub use command::Command;
 pub use config::{
     HarnessPurpose, HarnessesConfig, HeartbeatConfig, HyperlightConfig, KuraConfig, Language,
-    LocalMergeStrategy, PrCreationMode, RepoConfig, ReviewConfig, ReviewMode, SandboxBackendKind,
-    SandboxConfig, UiConfig,
+    LinearCommentsConfig, LocalMergeStrategy, PrCreationMode, RepoConfig, ReviewConfig, ReviewMode,
+    SandboxBackendKind, SandboxConfig, UiConfig,
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::KuraEngine;
