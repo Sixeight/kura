@@ -1,6 +1,10 @@
 use super::centered_rect;
 use crate::app::{App, HeartbeatModal};
 use crate::ui::format_tokens;
+use crate::ui::markdown::{
+    render_markdown_nonblocking as render_markdown,
+    render_markdown_prefixed_nonblocking as render_markdown_prefixed,
+};
 use kura_core::HeartbeatState;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -129,13 +133,15 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
         )),
     ];
 
+    let content_width = parts[0].width.max(1);
+
     if let Some(summary) = hb
         .last_summary
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        lines.push(Line::from(summary.to_string()));
+        lines.extend(render_markdown(summary, content_width));
     } else {
         lines.push(Line::from(Span::styled(
             t.modal_heartbeat_no_summary(),
@@ -157,10 +163,12 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
                 .add_modifier(Modifier::BOLD),
         )));
         for action in latest_actions.iter().take(5) {
-            lines.push(Line::from(vec![
-                Span::styled("  • ", Style::default().fg(Color::Green)),
-                Span::raw(action.clone()),
-            ]));
+            lines.extend(render_markdown_prefixed(
+                action,
+                vec![Span::styled("  • ", Style::default().fg(Color::Green))],
+                vec![Span::raw("    ")],
+                content_width,
+            ));
         }
     }
 
@@ -173,10 +181,12 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
                 .add_modifier(Modifier::BOLD),
         )));
         for note in hb.decisions.iter().rev().take(6) {
-            lines.push(Line::from(vec![
-                Span::styled("  - ", Style::default().fg(Color::Yellow)),
-                Span::raw(note.clone()),
-            ]));
+            lines.extend(render_markdown_prefixed(
+                note,
+                vec![Span::styled("  - ", Style::default().fg(Color::Yellow))],
+                vec![Span::raw("    ")],
+                content_width,
+            ));
         }
     }
 
@@ -204,7 +214,7 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
             } else {
                 ("!", Color::Red)
             };
-            let mut spans = vec![
+            let prefix = vec![
                 Span::styled(
                     format!("{} ", report.timestamp.format("%H:%M:%S")),
                     Style::default().fg(Color::DarkGray),
@@ -217,15 +227,22 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
                     format!("[{}] ", report.trigger_reason),
                     Style::default().fg(Color::DarkGray),
                 ),
-                Span::raw(report.summary.clone()),
             ];
-            if report.tokens_used > 0 {
-                spans.push(Span::styled(
+            let mut rendered = render_markdown_prefixed(
+                &report.summary,
+                prefix,
+                vec![Span::raw("    ")],
+                content_width,
+            );
+            if report.tokens_used > 0
+                && let Some(last) = rendered.last_mut()
+            {
+                last.spans.push(Span::styled(
                     format!("  ({})", format_tokens(report.tokens_used)),
                     Style::default().fg(Color::DarkGray),
                 ));
             }
-            lines.push(Line::from(spans));
+            lines.extend(rendered);
             if let Some(err) = report
                 .error
                 .as_deref()
