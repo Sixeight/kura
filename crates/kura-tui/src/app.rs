@@ -342,8 +342,8 @@ impl App {
             }
             let col_idx = match issue.status {
                 IssueStatus::WaitingHuman | IssueStatus::Failed => 0,
-                IssueStatus::InProgress => 1,
-                IssueStatus::Ready | IssueStatus::Backlog => 2,
+                IssueStatus::Ready | IssueStatus::Backlog => 1,
+                IssueStatus::InProgress => 2,
                 IssueStatus::Done | IssueStatus::InReview => 3,
             };
             cols[col_idx].push(issue.id.clone());
