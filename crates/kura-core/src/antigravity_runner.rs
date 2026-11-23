@@ -56,7 +56,12 @@ fn parent_settings(spec: &AgentLaunchSpec) -> String {
         .and_then(|v| {
             v.get("mcpServers")
                 .and_then(Value::as_object)
-                .map(|servers| servers.keys().map(|name| format!("mcp({name}/*)")).collect())
+                .map(|servers| {
+                    servers
+                        .keys()
+                        .map(|name| format!("mcp({name}/*)"))
+                        .collect()
+                })
         })
         .unwrap_or_default();
     allow_rules.sort();
@@ -341,7 +346,7 @@ fn summarize_tool(name: &str, params: Option<&Value>) -> String {
 /// Creates an isolated temporary workspace for this run so the managed repository stays clean.
 fn write_mcp_workspace(spec: &AgentLaunchSpec) -> Result<Option<PathBuf>> {
     #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     let Some(mcp_json) = spec.mcp_config_json.as_deref() else {
         return Ok(None);
@@ -351,9 +356,19 @@ fn write_mcp_workspace(spec: &AgentLaunchSpec) -> Result<Option<PathBuf>> {
         std::process::id(),
         spec.session_id.0
     ));
+    // The path is predictable, so create it ourselves, owner-only: a non-recursive mkdir fails
+    // on a directory or symlink another user planted there instead of reusing it.
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .create(&dir)
+        .with_context(|| format!("Failed to create {}", dir.display()))?;
     let agents_dir = dir.join(".agents");
-    fs::create_dir_all(&agents_dir)
-        .with_context(|| format!("Failed to create {}", agents_dir.display()))?;
+    if let Err(err) = builder.create(&agents_dir) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err).with_context(|| format!("Failed to create {}", agents_dir.display()));
+    }
     let config_path = agents_dir.join("mcp_config.json");
     let mut options = fs::OpenOptions::new();
     // `create_new` refuses an existing file or symlink planted at the path.
@@ -617,11 +632,35 @@ mod tests {
             .position(|a| a == "--settings")
             .expect("--settings flag");
         let parsed: Value = serde_json::from_str(&args[idx + 1]).unwrap();
-        assert_eq!(parsed["permissions"]["allow"], serde_json::json!(["mcp(kura/*)"]));
+        assert_eq!(
+            parsed["permissions"]["allow"],
+            serde_json::json!(["mcp(kura/*)"])
+        );
         assert_eq!(
             parsed["permissions"]["deny"],
             serde_json::json!(["write_file(*)", "command(*)"])
         );
+    }
+
+    /// Another local user could pre-create the predictable temp path and read or swap the config.
+    #[test]
+    fn mcp_workspace_is_owner_only_and_refuses_a_pre_created_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut s = spec();
+        s.session_id = SessionId(format!("mcp-perm-{}", std::process::id()));
+        s.mcp_config_json = Some(r#"{"mcpServers":{}}"#.into());
+
+        let dir = write_mcp_workspace(&s).unwrap().unwrap();
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let modes = (mode(&dir), mode(&dir.join(".agents")));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(modes, (0o700, 0o700));
+
+        fs::create_dir_all(dir.join(".agents")).unwrap();
+        let reused = write_mcp_workspace(&s);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(reused.is_err(), "reused a pre-created workspace");
     }
 
     #[test]
