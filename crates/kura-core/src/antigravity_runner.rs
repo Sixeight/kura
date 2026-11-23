@@ -6,7 +6,9 @@ use crate::sandbox::{AgentSandbox, kill_process_group};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::Child;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -44,6 +46,32 @@ impl AntigravityRunner {
 /// Parent runs get these deny rules in place of Claude Code's `--restricted`.
 const PARENT_SETTINGS: &str = r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#;
 
+/// Builds the inline `--settings` JSON for one-shot parent runs.
+/// When MCP servers are configured, allows `mcp(<server>/*)` so headless mode does not auto-deny them.
+fn parent_settings(spec: &AgentLaunchSpec) -> String {
+    let mut allow_rules: Vec<String> = spec
+        .mcp_config_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| {
+            v.get("mcpServers")
+                .and_then(Value::as_object)
+                .map(|servers| servers.keys().map(|name| format!("mcp({name}/*)")).collect())
+        })
+        .unwrap_or_default();
+    allow_rules.sort();
+    if allow_rules.is_empty() {
+        return PARENT_SETTINGS.to_string();
+    }
+    serde_json::json!({
+        "permissions": {
+            "allow": allow_rules,
+            "deny": ["write_file(*)", "command(*)"],
+        }
+    })
+    .to_string()
+}
+
 /// Builds CLI arguments. Antigravity has no `--append-system-prompt`, so the system prompt is prepended.
 /// `--mode` and `--dangerously-skip-permissions` apply only to Sub Workers, never to one-shot parents.
 pub fn build_args(spec: &AgentLaunchSpec, skip_permissions: bool) -> Vec<String> {
@@ -61,7 +89,7 @@ pub fn build_args(spec: &AgentLaunchSpec, skip_permissions: bool) -> Vec<String>
         args.extend(["--model".into(), spec.model.clone()]);
     }
     if spec.one_shot {
-        args.extend(["--settings".into(), PARENT_SETTINGS.into()]);
+        args.extend(["--settings".into(), parent_settings(spec)]);
         if let Some(schema) = &spec.json_schema {
             args.extend(["--json-schema".into(), schema.clone()]);
         }
@@ -282,9 +310,19 @@ impl StreamState {
 }
 
 fn summarize_tool(name: &str, params: Option<&Value>) -> String {
+    let display_name = name
+        .strip_prefix("mcp__kura__")
+        .or_else(|| name.strip_prefix("mcp_kura_"))
+        .unwrap_or(name);
     let Some(obj) = params.and_then(Value::as_object) else {
-        return name.to_string();
+        return display_name.to_string();
     };
+    if let Some(issue_key) = obj.get("issue_key").and_then(Value::as_str) {
+        return format!("{display_name} ({issue_key})");
+    }
+    if let Some(title) = obj.get("title").and_then(Value::as_str) {
+        return format!("{display_name}: {}", truncate_line(title, 70));
+    }
     for key in [
         "CommandLine",
         "TargetFile",
@@ -293,26 +331,82 @@ fn summarize_tool(name: &str, params: Option<&Value>) -> String {
         "DirectoryPath",
     ] {
         if let Some(v) = obj.get(key).and_then(Value::as_str) {
-            return format!("{name}: {}", truncate_line(v, 90));
+            return format!("{display_name}: {}", truncate_line(v, 90));
         }
     }
-    name.to_string()
+    display_name.to_string()
+}
+
+/// Antigravity CLI discovers workspace MCP servers from `<workspace>/.agents/mcp_config.json`.
+/// Creates an isolated temporary workspace for this run so the managed repository stays clean.
+fn write_mcp_workspace(spec: &AgentLaunchSpec) -> Result<Option<PathBuf>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(mcp_json) = spec.mcp_config_json.as_deref() else {
+        return Ok(None);
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "kura-antigravity-mcp-{}-{}",
+        std::process::id(),
+        spec.session_id.0
+    ));
+    let agents_dir = dir.join(".agents");
+    fs::create_dir_all(&agents_dir)
+        .with_context(|| format!("Failed to create {}", agents_dir.display()))?;
+    let config_path = agents_dir.join("mcp_config.json");
+    let mut options = fs::OpenOptions::new();
+    // `create_new` refuses an existing file or symlink planted at the path.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let write_res = options
+        .open(&config_path)
+        .and_then(|mut file| file.write_all(mcp_json.as_bytes()));
+    if let Err(err) = write_res {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err).with_context(|| format!("Failed to write {}", config_path.display()));
+    }
+    Ok(Some(dir))
 }
 
 impl AgentRunner for AntigravityRunner {
     fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
-        let mut cmd =
-            self.sandbox
-                .command(&self.binary, build_args(spec, self.skip_permissions), spec);
+        let mcp_workspace = write_mcp_workspace(spec)?;
+        let effective_spec = if let Some(ref dir) = mcp_workspace {
+            let mut s = spec.clone();
+            let orig_working_dir = spec.working_dir.clone();
+            s.working_dir = dir.to_string_lossy().into_owned();
+            if !orig_working_dir.is_empty() && !s.add_dirs.contains(&orig_working_dir) {
+                s.add_dirs.insert(0, orig_working_dir);
+            }
+            s
+        } else {
+            spec.clone()
+        };
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to spawn `{}` (sandbox: {}) in {}",
-                self.binary,
-                self.sandbox.name(),
-                spec.working_dir
-            )
-        })?;
+        let mut cmd = self.sandbox.command(
+            &self.binary,
+            build_args(&effective_spec, self.skip_permissions),
+            &effective_spec,
+        );
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(dir) = &mcp_workspace {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to spawn `{}` (sandbox: {}) in {}",
+                        self.binary,
+                        self.sandbox.name(),
+                        effective_spec.working_dir
+                    )
+                });
+            }
+        };
 
         let pid = child.id();
         let stdout = child.stdout.take();
@@ -369,6 +463,9 @@ impl AgentRunner for AntigravityRunner {
             children_map.lock().unwrap().remove(&session_id);
             if let Some(handle) = stderr_thread {
                 let _ = handle.join();
+            }
+            if let Some(dir) = mcp_workspace {
+                let _ = fs::remove_dir_all(dir);
             }
 
             let stderr_text = stderr_lines.lock().unwrap().join(" | ");
@@ -504,6 +601,102 @@ mod tests {
                 "--settings",
                 r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#
             ]));
+    }
+
+    #[test]
+    fn parent_args_allow_configured_mcp_servers() {
+        let mut s = spec();
+        s.one_shot = true;
+        s.mcp_config_json = Some(
+            r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp","--parent-issue","p-1"]}}}"#
+                .into(),
+        );
+        let args = build_args(&s, false);
+        let idx = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("--settings flag");
+        let parsed: Value = serde_json::from_str(&args[idx + 1]).unwrap();
+        assert_eq!(parsed["permissions"]["allow"], serde_json::json!(["mcp(kura/*)"]));
+        assert_eq!(
+            parsed["permissions"]["deny"],
+            serde_json::json!(["write_file(*)", "command(*)"])
+        );
+    }
+
+    #[test]
+    fn launch_with_mcp_writes_temp_workspace_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir =
+            std::env::temp_dir().join(format!("kura-antigravity-mcp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fake = dir.join("fake-agy");
+        let captured_cfg = dir.join("captured_mcp_config.json");
+        let captured_args = dir.join("captured_args.txt");
+        let captured_cwd = dir.join("captured_cwd.txt");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\npwd > \"{}\"\ncp .agents/mcp_config.json \"{}\"\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                captured_cwd.display(),
+                captured_cfg.display(),
+                captured_args.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let repo_dir = dir.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let mcp_json = r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp","--parent-issue","p-1"]}}}"#;
+        let mut s = spec();
+        s.session_id = SessionId("s-mcp-ws".into());
+        s.one_shot = true;
+        s.working_dir = repo_dir.to_string_lossy().into_owned();
+        s.repo_dir = repo_dir.to_string_lossy().into_owned();
+        s.mcp_config_json = Some(mcp_json.into());
+
+        let runner = AntigravityRunner::new(fake.to_string_lossy(), false);
+        runner.launch(&s).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished = false;
+        while Instant::now() < deadline {
+            if runner
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, RunnerEvent::Finished { success: true, .. }))
+            {
+                finished = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(finished, "fake antigravity did not finish");
+
+        // The temporary workspace held `.agents/mcp_config.json`, original repo stayed clean,
+        // original repo was passed via `--add-dir`, and the temp workspace was cleaned up.
+        assert_eq!(fs::read_to_string(&captured_cfg).unwrap(), mcp_json);
+        assert!(!repo_dir.join(".agents").exists());
+        let args: Vec<String> = fs::read_to_string(&captured_args)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--add-dir", repo_dir.to_str().unwrap()]),
+            "{args:?}"
+        );
+        let temp_ws = PathBuf::from(fs::read_to_string(&captured_cwd).unwrap().trim());
+        assert!(!temp_ws.exists(), "temp workspace was not cleaned up");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
