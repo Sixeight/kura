@@ -1307,6 +1307,13 @@ impl App {
         )));
     }
 
+    /// True while a modal is capturing typed characters, so letter keys must not act as shortcuts.
+    pub fn is_text_input_active(&self) -> bool {
+        matches!(self.modal, Some(ActiveModal::ParentMessage(_)))
+            || matches!(&self.modal, Some(ActiveModal::Attention(m)) if m.custom_mode)
+            || matches!(self.review_modal, Some(ReviewModal::RequestChanges { .. }))
+    }
+
     pub fn handle_modal_key(&mut self, key: KeyEvent) {
         match self.modal {
             Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),

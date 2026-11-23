@@ -860,9 +860,14 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    if key.code == KeyCode::Char('q') && key.modifiers.is_empty() && !app.is_text_input_active() {
+        app.should_quit = true;
+        return;
+    }
+
     if app.show_help {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => app.show_help = false,
+            KeyCode::Esc | KeyCode::Char('?') => app.show_help = false,
             _ => {}
         }
         return;
@@ -907,7 +912,6 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     match key.code {
-        KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.show_help = true,
         KeyCode::Char('1') => app.set_view(app::ViewMode::Tree),
         KeyCode::Char('2') => app.set_view(app::ViewMode::Inbox),
@@ -964,6 +968,86 @@ mod tests {
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    fn press_q(app: &mut App) {
+        handle_key(app, press(KeyCode::Char('q'), KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn q_quits_from_help_and_selection_modals() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.show_help = true;
+        press_q(&mut app);
+        assert!(app.should_quit);
+
+        let issue_id = app.selected_issue_id().unwrap();
+        let selection_modals = [
+            app::ReviewModal::CreatePr {
+                issue_id: issue_id.clone(),
+                selected_option: 0,
+            },
+            app::ReviewModal::Approve {
+                issue_id: issue_id.clone(),
+                selected_option: 0,
+                warn_no_pr_on_github: true,
+            },
+        ];
+        for modal in selection_modals {
+            let mut app = App::new(KuraEngine::with_demo_data());
+            app.review_modal = Some(modal);
+            press_q(&mut app);
+            assert!(app.should_quit);
+        }
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.modal = Some(app::ActiveModal::Attention(app::AttentionModal {
+            attention_id: kura_core::AttentionId("att".into()),
+            selected_option: 0,
+            custom_mode: false,
+            custom_input: app::TextInput::new(),
+        }));
+        press_q(&mut app);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn q_is_typed_into_text_inputs() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let issue_id = app.selected_issue_id().unwrap();
+        app.review_modal = Some(app::ReviewModal::RequestChanges {
+            issue_id,
+            feedback: String::new(),
+        });
+        press_q(&mut app);
+        assert!(!app.should_quit);
+        assert!(matches!(
+            &app.review_modal,
+            Some(app::ReviewModal::RequestChanges { feedback, .. }) if feedback == "q"
+        ));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.open_parent_message_modal();
+        press_q(&mut app);
+        assert!(!app.should_quit);
+        assert!(matches!(
+            &app.modal,
+            Some(app::ActiveModal::ParentMessage(m)) if m.input.value == "q"
+        ));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.modal = Some(app::ActiveModal::Attention(app::AttentionModal {
+            attention_id: kura_core::AttentionId("att".into()),
+            selected_option: 0,
+            custom_mode: true,
+            custom_input: app::TextInput::new(),
+        }));
+        press_q(&mut app);
+        assert!(!app.should_quit);
+        assert!(matches!(
+            &app.modal,
+            Some(app::ActiveModal::Attention(m)) if m.custom_input.value == "q"
+        ));
     }
 
     #[test]
