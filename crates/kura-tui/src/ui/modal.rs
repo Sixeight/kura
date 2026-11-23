@@ -599,11 +599,157 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             );
             frame.render_widget(p, area);
         }
+        ReviewModal::ResolveConflicts {
+            issue_id,
+            base_branch,
+            conflict_files,
+            trigger_error,
+            selected_option,
+        } => {
+            let has_conflicts = !conflict_files.is_empty() || trigger_error.is_some();
+            let area = centered_rect(68, if has_conflicts { 62 } else { 52 }, frame.area());
+            frame.render_widget(Clear, area);
+
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let repo = state.repo_by_id(&issue.repo_id);
+            let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
+            let branch = issue.branch_name.as_deref().unwrap_or("(worktree branch)");
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{repo_name}  ·  {branch} ← {base_branch}"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    issue.title.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+
+            if !conflict_files.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Red)),
+                    Span::styled(
+                        format!(
+                            "! Merge conflict with `{base_branch}` in {} file(s):",
+                            conflict_files.len()
+                        ),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                for file in conflict_files.iter().take(6) {
+                    lines.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(Color::Red)),
+                        Span::styled(format!("  · {file}"), Style::default().fg(Color::Yellow)),
+                    ]));
+                }
+                if conflict_files.len() > 6 {
+                    lines.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(Color::Red)),
+                        Span::styled(
+                            format!("  … (+{} more)", conflict_files.len() - 6),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]));
+                }
+                lines.push(Line::from(""));
+            } else if let Some(err) = trigger_error {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Red)),
+                    Span::styled(
+                        err.clone(),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "No local conflict detected against `{base_branch}` right now (useful if the remote PR has conflicts with `origin/{base_branch}`)."
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                )));
+                lines.push(Line::from(""));
+            }
+
+            let target_ref = if issue.pr_url.is_some() {
+                format!("origin/{base_branch}")
+            } else {
+                base_branch.clone()
+            };
+            lines.push(Line::from(format!(
+                "Resume the worker (`claude --resume`) to merge `{target_ref}` into `{branch}`, resolve conflicts cleanly, run tests, and commit?"
+            )));
+            lines.push(Line::from(""));
+
+            let options = [
+                format!("Ask worker to resolve conflicts against `{target_ref}`"),
+                "Cancel".into(),
+            ];
+            for (idx, opt) in options.iter().enumerate() {
+                if *selected_option == idx {
+                    let color = if idx == 0 { Color::Yellow } else { Color::Cyan };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("❯ {}. ", idx + 1),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            opt.clone(),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {}. ", idx + 1),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::raw(opt.clone()),
+                    ]));
+                }
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("1-2 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" confirm   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+            ]));
+
+            let (title, border_color) = if has_conflicts {
+                (" Merge Conflict — Ask Worker to Resolve ", Color::Red)
+            } else {
+                (" Sync Base / Resolve Conflicts ", Color::Yellow)
+            };
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(border_color))
+                    .padding(Padding::new(3, 3, 1, 1)),
+            );
+            frame.render_widget(p, area);
+        }
     }
 }
 
 pub fn render_help_modal(frame: &mut Frame) {
-    let area = centered_rect(64, 80, frame.area());
+    let area = centered_rect(64, 82, frame.area());
     frame.render_widget(Clear, area);
 
     let bindings = [
@@ -620,6 +766,7 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("v", "Open external review viewer"),
         ("P", "Create GitHub PR for Sub Issue (manual)"),
         ("C", "Request changes (resume worker with feedback)"),
+        ("M", "Ask worker to resolve merge conflicts"),
         ("A", "Approve & merge Sub Issue (PR or local)"),
         ("Enter / a", "Resolve decision (or start Ready parent)"),
         ("s", "Start selected Linear parent issue"),

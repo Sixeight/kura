@@ -91,6 +91,7 @@ pub fn demo_snapshot() -> StateSnapshot {
                     "a3f1c2e CORE-101: Add OIDC discovery & JWKS verifier".into(),
                     "9d84b10 CORE-101: Add unit tests for kid rotation & TTL cache".into(),
                 ],
+                conflict_files: vec![],
             }),
         },
         Issue {

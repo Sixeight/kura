@@ -23,7 +23,7 @@ pub use linear::LinearClient;
 pub use model::*;
 pub use review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, ReviewDiagnosis, binary_in_path,
-    collect_issue_diff, detect_github_remote, diagnose_repo_review,
+    collect_issue_diff, detect_github_remote, detect_merge_conflicts, diagnose_repo_review,
 };
 pub use runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
 pub use sqlite_store::SqliteStore;

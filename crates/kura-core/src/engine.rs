@@ -10,8 +10,9 @@ use crate::model::*;
 use crate::review::{
     self, DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
     collect_pr_draft_context, collect_review_summary, create_github_pr_with_content,
-    detect_github_remote, ensure_linear_url_in_body, ensure_worktree_committed, merge_github_pr,
-    merge_local_branch, push_branch, remove_worktree_and_branch, resolve_effective_review_mode,
+    detect_github_remote, detect_merge_conflicts, ensure_linear_url_in_body,
+    ensure_worktree_committed, merge_github_pr, merge_local_branch, push_branch,
+    remove_worktree_and_branch, resolve_effective_review_mode,
 };
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent};
 use crate::sqlite_store::SqliteStore;
@@ -40,6 +41,13 @@ enum WorkerResumePrompt {
         session_id: SessionId,
         external_session_id: String,
         feedback: String,
+    },
+    ResolveConflicts {
+        session_id: SessionId,
+        external_session_id: String,
+        base_branch: String,
+        conflict_files: Vec<String>,
+        has_pr: bool,
     },
     RestartInWorktree {
         session_id: SessionId,
@@ -314,6 +322,7 @@ impl KuraEngine {
             Command::RequestChanges { issue_id, feedback } => {
                 self.request_changes(&issue_id, feedback)?
             }
+            Command::ResolveConflicts { issue_id } => self.resolve_conflicts(&issue_id)?,
             Command::ApproveIssue { issue_id } => self.approve_issue(&issue_id)?,
             Command::DiscardWorktree { issue_id } => self.discard_worktree(&issue_id)?,
             Command::Tick => self.tick(),
@@ -366,6 +375,11 @@ impl KuraEngine {
                 truncated: false,
                 pr_url: issue.pr_url.clone(),
                 github_pr_available,
+                conflict_files: issue
+                    .review_summary
+                    .as_ref()
+                    .map(|s| s.conflict_files.clone())
+                    .unwrap_or_default(),
             });
         };
 
@@ -468,6 +482,7 @@ impl KuraEngine {
             truncated: false,
             pr_url: issue.pr_url.clone(),
             github_pr_available: true,
+            conflict_files: summary.conflict_files.clone(),
         }
     }
 
@@ -1141,6 +1156,21 @@ impl KuraEngine {
                     "The operator reviewed your changes for {} and requested changes:\n\n{feedback}\n\n\
                      Please address this feedback in the worktree, verify tests, and commit your updates cleanly.",
                     sub.key
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ResolveConflicts {
+                session_id,
+                external_session_id,
+                base_branch,
+                conflict_files,
+                has_pr,
+            }) => {
+                let p = build_conflict_resolution_prompt(
+                    &sub.key,
+                    &base_branch,
+                    &conflict_files,
+                    has_pr,
                 );
                 (session_id, p, Some(external_session_id), None)
             }
@@ -2103,6 +2133,170 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn resolve_conflicts(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!("Resolve conflicts applies to an individual Sub Issue");
+        }
+        if issue.status == IssueStatus::Done {
+            bail!("{} is already Done", issue.key);
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Worker for {} is already active", issue.key);
+        }
+
+        let now = Utc::now();
+        let parent_id = issue.parent_id().cloned();
+        let repo = self.state.repo_by_id(&issue.repo_id).cloned();
+        let base_branch = repo
+            .as_ref()
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+        let has_pr = issue.pr_url.is_some();
+
+        if self.is_demo() {
+            let conflict_files = issue
+                .review_summary
+                .as_ref()
+                .map(|s| s.conflict_files.clone())
+                .unwrap_or_default();
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::InProgress;
+                if let Some(s) = &mut i.review_summary {
+                    s.conflict_files.clear();
+                }
+            }
+            let detail = if conflict_files.is_empty() {
+                format!("Resolve merge conflicts against `{base_branch}`")
+            } else {
+                format!(
+                    "Resolve merge conflicts against `{base_branch}` ({})",
+                    conflict_files.join(", ")
+                )
+            };
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .rev()
+                .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            {
+                sess.status = SessionStatus::Running;
+                sess.progress_pct = 65;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: detail.clone(),
+                });
+            }
+            if let Some(pid) = parent_id
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| c.issue_id == pid)
+            {
+                ctx.decisions.push(format!("[{}] {detail}", issue.key));
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!(
+                    "Requested conflict resolution on {} against `{base_branch}` -> worker resumed",
+                    issue.key
+                ),
+            );
+            return Ok(());
+        }
+
+        let wt_path = self.resolve_issue_worktree_path(&issue);
+        let conflict_files = if let Some(ref wt) = wt_path
+            && wt.exists()
+        {
+            detect_merge_conflicts(wt, &base_branch, "HEAD")
+        } else if let (Some(repo_ref), Some(branch)) = (&repo, issue.branch_name.as_deref()) {
+            detect_merge_conflicts(Path::new(&repo_ref.local_path), &base_branch, branch)
+        } else {
+            issue
+                .review_summary
+                .as_ref()
+                .map(|s| s.conflict_files.clone())
+                .unwrap_or_default()
+        };
+
+        let log_summary = if conflict_files.is_empty() {
+            format!("Requested conflict resolution against `{base_branch}`")
+        } else {
+            format!(
+                "Requested conflict resolution against `{base_branch}` ({})",
+                conflict_files.join(", ")
+            )
+        };
+
+        let latest_worker = self
+            .state
+            .sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            .map(|s| (s.id.clone(), s.external_session_id.clone()));
+
+        match latest_worker {
+            Some((sid, Some(ext_id))) => {
+                self.launch_live_worker_session(
+                    issue_id,
+                    Some(WorkerResumePrompt::ResolveConflicts {
+                        session_id: sid.clone(),
+                        external_session_id: ext_id,
+                        base_branch: base_branch.clone(),
+                        conflict_files: conflict_files.clone(),
+                        has_pr,
+                    }),
+                )?;
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                    sess.status = SessionStatus::Running;
+                    sess.progress_pct = 65;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: log_summary.clone(),
+                    });
+                }
+            }
+            _ => {
+                let prompt_note = build_conflict_resolution_prompt(
+                    &issue.key,
+                    &base_branch,
+                    &conflict_files,
+                    has_pr,
+                );
+                self.launch_live_worker_session_with_note(issue_id, None, Some(prompt_note))?;
+            }
+        }
+
+        if let Some(pid) = parent_id
+            && let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| c.issue_id == pid)
+        {
+            ctx.decisions
+                .push(format!("[{}] {log_summary}", issue.key));
+        }
+
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("{log_summary} on {} -> worker resumed", issue.key),
+        );
+        Ok(())
+    }
+
     fn approve_issue(&mut self, issue_id: &IssueId) -> Result<()> {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
@@ -2195,13 +2389,30 @@ impl KuraEngine {
         }
 
         let commit_msg = format!("{}: {}", issue.key, issue.title);
-        merge_local_branch(
+        if let Err(err) = merge_local_branch(
             Path::new(&repo.local_path),
             &repo.default_branch,
             &branch_name,
             strategy,
             &commit_msg,
-        )?;
+        ) {
+            let conflicts =
+                detect_merge_conflicts(Path::new(&repo.local_path), &repo.default_branch, &branch_name);
+            if !conflicts.is_empty() {
+                if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                    if let Some(summary) = &mut i.review_summary {
+                        summary.conflict_files = conflicts;
+                    } else if let Some(ref wt) = wt_path
+                        && wt.exists()
+                        && let Ok(summary) = collect_review_summary(wt, &repo.default_branch)
+                    {
+                        i.review_summary = Some(summary);
+                    }
+                }
+                let _ = self.store.save(&self.state);
+            }
+            return Err(err);
+        }
 
         if cleanup {
             let _ = remove_worktree_and_branch(
@@ -2450,6 +2661,18 @@ impl KuraEngine {
                     );
                 }
                 Err(err) => {
+                    if let Some(sess) =
+                        self.state.sessions.iter_mut().rev().find(|s| {
+                            s.issue_id == issue_id && s.role == SessionRole::SubWorker
+                        })
+                    {
+                        sess.updated_at = now;
+                        sess.logs.push(LogEntry {
+                            timestamp: now,
+                            level: LogLevel::Warn,
+                            message: format!("PR merge failed: {err}"),
+                        });
+                    }
                     self.push_event(
                         Some(repo_id),
                         Some(issue_key.clone()),
@@ -3391,6 +3614,7 @@ impl KuraEngine {
                     deletions: 12,
                     has_uncommitted_changes: false,
                     commit_subjects: vec![format!("f1c0a21 {}: {}", issue.key, issue.title)],
+                    conflict_files: vec![],
                 });
             }
             self.push_event(
@@ -3650,6 +3874,41 @@ fn insert_parent_reply(
         messages.push(reply);
     }
     trim_parent_messages(messages);
+}
+
+fn build_conflict_resolution_prompt(
+    issue_key: &str,
+    base_branch: &str,
+    conflict_files: &[String],
+    has_pr: bool,
+) -> String {
+    let files_section = if conflict_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nDetected conflicting file(s):\n- {}",
+            conflict_files.join("\n- ")
+        )
+    };
+
+    let git_instructions = if has_pr {
+        format!(
+            "1. Fetch the latest base branch (`git fetch origin {base_branch}`) and merge it into your current worktree branch (`git merge origin/{base_branch}`). Do NOT rebase or force-push published PR history."
+        )
+    } else {
+        format!(
+            "1. Merge the latest local `{base_branch}` into your current worktree branch (`git merge {base_branch}`)."
+        )
+    };
+
+    format!(
+        "Merging your branch for {issue_key} into `{base_branch}` hit merge conflicts.{files_section}\n\n\
+         Please resolve all conflicts cleanly inside this worktree:\n\
+         {git_instructions}\n\
+         2. Resolve every conflict carefully so both the latest `{base_branch}` changes and your {issue_key} changes are preserved correctly.\n\
+         3. Run the project's build/tests to confirm everything compiles and passes.\n\
+         4. Commit the resolved merge cleanly with no remaining conflict markers or uncommitted files."
+    )
 }
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
@@ -4771,6 +5030,308 @@ mod tests {
                 .contains("hello world")
         );
         assert!(!Path::new(&wt_before).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_conflicts_resumes_worker_and_unblocks_local_approve() {
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        type RecordedLaunch = (SessionRole, Option<String>, String);
+
+        struct ConflictResolvingRunner {
+            prompts: Arc<Mutex<Vec<RecordedLaunch>>>,
+            events: Mutex<Vec<RunnerEvent>>,
+            worker_runs: Mutex<usize>,
+        }
+
+        impl AgentRunner for ConflictResolvingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.prompts.lock().unwrap().push((
+                    spec.role,
+                    spec.resume_session_id.clone(),
+                    spec.prompt.clone(),
+                ));
+                let mut evs = self.events.lock().unwrap();
+                match spec.role {
+                    SessionRole::ParentOrchestrator => {
+                        let runs = *self.worker_runs.lock().unwrap();
+                        let dispatch = if runs == 0 {
+                            vec!["ENG-2".to_string()]
+                        } else {
+                            vec![]
+                        };
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: String::new(),
+                            structured_output: Some(serde_json::json!({
+                                "summary": "Dispatch ENG-2",
+                                "plan": ["Implement ENG-2"],
+                                "decisions_to_record": [],
+                                "dispatch_sub_keys": dispatch,
+                                "all_done": false,
+                                "attention_request": null
+                            })),
+                            error: None,
+                        });
+                    }
+                    SessionRole::SubWorker => {
+                        let mut runs = self.worker_runs.lock().unwrap();
+                        *runs += 1;
+                        let wt = Path::new(&spec.working_dir);
+                        if *runs == 1 {
+                            fs::write(wt.join("shared.txt"), "worker line\n").unwrap();
+                            for args in [
+                                &["add", "shared.txt"][..],
+                                &["commit", "-m", "ENG-2: worker edit"][..],
+                            ] {
+                                let out = ProcessCommand::new("git")
+                                    .current_dir(wt)
+                                    .args(args)
+                                    .output()
+                                    .unwrap();
+                                assert!(out.status.success());
+                            }
+                        } else {
+                            // Worker resolves merge conflict with main and commits cleanly
+                            let _ = ProcessCommand::new("git")
+                                .current_dir(wt)
+                                .args(["merge", "main"])
+                                .output()
+                                .unwrap();
+                            fs::write(wt.join("shared.txt"), "main line\nworker line\n").unwrap();
+                            for args in [
+                                &["add", "shared.txt"][..],
+                                &["commit", "-m", "Merge main and resolve shared.txt"][..],
+                            ] {
+                                let out = ProcessCommand::new("git")
+                                    .current_dir(wt)
+                                    .args(args)
+                                    .output()
+                                    .unwrap();
+                                assert!(out.status.success());
+                            }
+                        }
+                        evs.push(RunnerEvent::SessionBound {
+                            session_id: spec.session_id.clone(),
+                            external_session_id: "ext-worker-cf".into(),
+                        });
+                        evs.push(RunnerEvent::Finished {
+                            session_id: spec.session_id.clone(),
+                            success: true,
+                            final_text: "done".into(),
+                            structured_output: None,
+                            error: None,
+                        });
+                    }
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-engine-conflict-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        fs::write(repo.join("shared.txt"), "initial\n").unwrap();
+        for args in [&["add", "shared.txt"][..], &["commit", "-m", "Init"][..]] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let cfg = KuraConfig {
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            review: crate::config::ReviewConfig::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-cf".into());
+        let sub_id = IssueId("lin-sub-cf".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "Parent".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                    Issue {
+                        id: sub_id.clone(),
+                        key: "ENG-2".into(),
+                        title: "Edit shared.txt".into(),
+                        description: "Update shared.txt".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let runner = ConflictResolvingRunner {
+            prompts: prompts.clone(),
+            events: Mutex::new(Vec::new()),
+            worker_runs: Mutex::new(0),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // 1) Start parent -> worker edits shared.txt -> InReview
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        assert_eq!(
+            engine.state().issue_by_id(&sub_id).unwrap().status,
+            IssueStatus::InReview
+        );
+
+        // 2) Conflicting commit lands on main
+        fs::write(repo.join("shared.txt"), "main line\n").unwrap();
+        for args in [
+            &["add", "shared.txt"][..],
+            &["commit", "-m", "Main edit to shared.txt"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        // 3) Approve fails with clear conflict message and records conflict_files on issue
+        let err = engine
+            .dispatch(Command::ApproveIssue {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Merge conflict in shared.txt"));
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&sub_id)
+                .unwrap()
+                .review_summary
+                .as_ref()
+                .unwrap()
+                .conflict_files,
+            vec!["shared.txt".to_string()]
+        );
+        let diff_before = engine.get_issue_diff(&sub_id).unwrap();
+        assert_eq!(diff_before.conflict_files, vec!["shared.txt".to_string()]);
+
+        // 4) Request conflict resolution -> worker resumes with conflict prompt & resolves
+        engine
+            .dispatch(Command::ResolveConflicts {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        let recorded = prompts.lock().unwrap();
+        let (_, resume_id, conflict_prompt) = recorded
+            .iter()
+            .rev()
+            .find(|(role, _, _)| *role == SessionRole::SubWorker)
+            .expect("worker launch recorded");
+        assert_eq!(resume_id.as_deref(), Some("ext-worker-cf"));
+        assert!(conflict_prompt.contains("shared.txt"));
+        assert!(conflict_prompt.contains("git merge main"));
+        drop(recorded);
+
+        let diff_after = engine.get_issue_diff(&sub_id).unwrap();
+        assert!(diff_after.conflict_files.is_empty());
+
+        // 5) Approve now succeeds cleanly and merges resolved content into main
+        engine
+            .dispatch(Command::ApproveIssue {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            engine.state().issue_by_id(&sub_id).unwrap().status,
+            IssueStatus::Done
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("shared.txt")).unwrap(),
+            "main line\nworker line\n"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -923,6 +923,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('P') => app.open_create_pr_modal(),
         KeyCode::Char('A') => app.open_approve_modal(),
         KeyCode::Char('C') => app.open_request_changes_modal(),
+        KeyCode::Char('M') => app.open_resolve_conflicts_modal(),
         KeyCode::Char('s') => app.start_selected_parent(),
         KeyCode::Char('w') => app.wake_selected_parent(),
         KeyCode::Char('c') => app.open_parent_message_modal(),
