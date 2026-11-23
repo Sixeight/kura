@@ -193,6 +193,7 @@ mod tests {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         }
     }
 

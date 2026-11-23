@@ -582,6 +582,30 @@ mod tests {
     }
 
     #[test]
+    fn issue_header_shows_linear_state_priority_assignee_and_labels() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(ViewMode::Tree);
+
+        // CORE-100 has no Linear fields yet (e.g. before the first sync)
+        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(!buffer_rows(&terminal).iter().any(|r| r.contains("Linear:")));
+
+        // CORE-101 carries Linear fields in the demo data
+        app.move_down();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let rows = buffer_rows(&terminal);
+        let row = rows
+            .iter()
+            .find(|r| r.contains("Linear: In Review"))
+            .expect("Linear fields line is drawn");
+        assert!(row.contains("High"), "{row}");
+        assert!(row.contains("Alice"), "{row}");
+        assert!(row.contains("backend, auth"), "{row}");
+    }
+
+    #[test]
     fn renders_all_views_and_modals_without_panic() {
         let backend = TestBackend::new(140, 40);
         let mut terminal = Terminal::new(backend).unwrap();

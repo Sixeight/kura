@@ -109,6 +109,29 @@ pub struct IssueDiff {
     pub conflict_files: Vec<String>,
 }
 
+/// Linear 上の state・priority・担当者・ラベル。kura の `IssueStatus` は作業中の状態を
+/// 優先して Linear とずれるので、Linear 側の値は別に持って表示する。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearFields {
+    pub state_name: String,
+    /// Linear の priority。0 = なし、1 = Urgent、2 = High、3 = Medium、4 = Low。
+    pub priority: i32,
+    pub assignee: Option<String>,
+    pub labels: Vec<String>,
+}
+
+impl LinearFields {
+    pub fn priority_label(&self) -> Option<&'static str> {
+        match self.priority {
+            1 => Some("Urgent"),
+            2 => Some("High"),
+            3 => Some("Medium"),
+            4 => Some("Low"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Issue {
     pub id: IssueId,
@@ -123,6 +146,8 @@ pub struct Issue {
     pub pr_url: Option<String>,
     #[serde(default)]
     pub review_summary: Option<ReviewSummary>,
+    #[serde(default)]
+    pub linear_fields: Option<LinearFields>,
 }
 
 impl Issue {
