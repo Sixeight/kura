@@ -73,3 +73,10 @@ pub struct SandboxConfig {
     #[serde(default)]
     pub hyperlight: HyperlightConfig,
 }
+
+impl SandboxConfig {
+    /// Returns `profile` trimmed and tilde-expanded (when path-like), or `None` if unset/blank.
+    pub fn normalized_profile(&self) -> Option<String> {
+        super::normalize_sandbox_profile(self.profile.as_deref())
+    }
+}
