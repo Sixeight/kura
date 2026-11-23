@@ -85,14 +85,39 @@ fn restart_required_changes_flags_only_restart_bound_fields() {
     hot.linear.sync_interval_secs = 30;
     hot.review.mode = ReviewMode::Local;
     hot.ui.show_backlog = false;
-    assert!(base.restart_required_changes(&hot).is_empty());
+    hot.sandbox.backend = SandboxBackendKind::Nono;
+    hot.sandbox.binary = Some("/usr/local/bin/nono".into());
+    hot.sandbox.profile = Some("default-profile".into());
+    hot.sandbox.allow_dirs = vec!["~/extra".into()];
+    hot.sandbox.extra_args = vec!["--verbose".into()];
+    hot.claude.binary = "/custom/claude".into();
+    hot.claude.sandbox_profile = Some("claude-profile".into());
+    hot.antigravity.binary = "/custom/agy".into();
+    hot.antigravity.dangerously_skip_permissions = true;
+    hot.antigravity.sandbox_profile = Some("agy-profile".into());
+    hot.codex.binary = "/custom/codex".into();
+    hot.codex.sandbox_profile = Some("codex-profile".into());
+    hot.grok.binary = "/custom/grok".into();
+    hot.grok.sandbox_profile = Some("grok-profile".into());
+    assert!(
+        base.restart_required_changes(&hot).is_empty(),
+        "hot-reloadable fields should not require restart: {:?}",
+        base.restart_required_changes(&hot)
+    );
 
     let mut needs_restart = base.clone();
-    needs_restart.claude.binary = "/custom/claude".into();
+    needs_restart.storage.db_path = "/tmp/other.db".into();
     needs_restart.storage.socket_path = "/tmp/other.sock".into();
+    needs_restart.storage.daemon_log_path = "/tmp/other.log".into();
     let notes = base.restart_required_changes(&needs_restart);
-    assert!(notes.contains(&"claude.binary"));
-    assert!(notes.contains(&"storage.socket_path"));
+    assert_eq!(
+        notes,
+        vec![
+            "storage.db_path",
+            "storage.socket_path",
+            "storage.daemon_log_path"
+        ]
+    );
 }
 
 #[cfg(unix)]

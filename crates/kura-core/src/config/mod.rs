@@ -395,20 +395,8 @@ impl KuraConfig {
         if self.storage.socket_path != new_config.storage.socket_path {
             restart_notes.push("storage.socket_path");
         }
-        if self.claude.binary != new_config.claude.binary {
-            restart_notes.push("claude.binary");
-        }
-        if self.antigravity.binary != new_config.antigravity.binary
-            || self.antigravity.dangerously_skip_permissions
-                != new_config.antigravity.dangerously_skip_permissions
-        {
-            restart_notes.push("antigravity");
-        }
-        if self.codex.binary != new_config.codex.binary {
-            restart_notes.push("codex.binary");
-        }
-        if self.grok.binary != new_config.grok.binary {
-            restart_notes.push("grok.binary");
+        if self.storage.daemon_log_path != new_config.storage.daemon_log_path {
+            restart_notes.push("storage.daemon_log_path");
         }
         restart_notes
     }
