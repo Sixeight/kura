@@ -45,6 +45,9 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
             }
+            if actions.refine_parent {
+                pairs.push(("f", t.action_refine(), Some(Color::Cyan)));
+            }
             if actions.move_to_todo {
                 pairs.push(("T", t.action_todo(), None));
             }
@@ -161,6 +164,9 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
+            }
+            if actions.refine_parent {
+                pairs.push(("f", t.action_refine(), Some(Color::Cyan)));
             }
             if actions.move_to_todo {
                 pairs.push(("T", t.action_todo(), None));

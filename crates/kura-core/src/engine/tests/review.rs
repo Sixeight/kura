@@ -957,6 +957,38 @@ mod childless_parent {
     }
 
     #[test]
+    fn refine_parent_issue_can_dispatch_self_via_dispatch_sub_keys_after_approval() {
+        let (mut engine, runner, parent_id, base) = setup(decision(&["ENG-1"], false));
+
+        // Keep parent in Ready while refining, then parent dispatches itself via dispatch_sub_keys.
+        engine
+            .dispatch(Command::RefineParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            engine.state().issue_by_id(&parent_id).unwrap().status,
+            IssueStatus::Ready
+        );
+
+        engine.dispatch(Command::Tick).unwrap();
+
+        assert_eq!(
+            engine.state().issue_by_id(&parent_id).unwrap().status,
+            IssueStatus::InProgress
+        );
+        assert!(
+            runner
+                .launched
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.role == SessionRole::SubWorker && s.issue_id == parent_id)
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn all_done_is_ignored_before_childless_parent_is_implemented() {
         let (mut engine, _runner, parent_id, base) = setup(decision(&[], true));
 

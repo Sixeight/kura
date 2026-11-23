@@ -934,9 +934,11 @@ impl KuraEngine {
                     self.launch_live_worker_session(&issue_id, None)
                 }
             } else {
-                self.wake_parent(
+                let mode = self.followup_parent_wake_mode(&target_parent);
+                self.wake_parent_with_mode(
                     &target_parent,
                     format!("Operator answered \"{title}\": {answer}"),
+                    mode,
                 )
             };
 
@@ -978,7 +980,10 @@ impl KuraEngine {
         if is_demo
             || (role == SessionRole::SubWorker && ext_session_id.is_some() && !escalate_to_parent)
         {
-            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                && (role == SessionRole::SubWorker
+                    || !matches!(issue.status, IssueStatus::Backlog | IssueStatus::Ready))
+            {
                 issue.status = IssueStatus::InProgress;
             }
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {

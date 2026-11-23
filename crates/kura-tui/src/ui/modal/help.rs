@@ -62,7 +62,7 @@ pub fn render_help_modal(frame: &mut Frame, app: &App) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Cyan))
-            .padding(Padding::new(3, 3, 1, 1)),
+            .padding(Padding::new(3, 3, 0, 0)),
     );
     frame.render_widget(p, area);
 }

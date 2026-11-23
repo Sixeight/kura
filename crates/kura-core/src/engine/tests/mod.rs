@@ -2,6 +2,7 @@ mod linear;
 mod mcp;
 mod parent;
 mod review;
+mod spec_refinement;
 mod worker;
 
 use super::*;

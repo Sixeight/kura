@@ -464,6 +464,7 @@ pub struct ExternalViewerLaunch {
 pub struct AvailableActions {
     pub resolve_attention: bool,
     pub start_parent: bool,
+    pub refine_parent: bool,
     pub wake_parent: bool,
     pub message_parent: bool,
     /// `Some("pause")` when Running, `Some("resume")` when Paused.

@@ -183,6 +183,100 @@ impl KuraEngine {
         Ok(())
     }
 
+    pub(super) fn refine_parent_issue(&mut self, issue_id: &IssueId) -> Result<()> {
+        let (key, title, repo_id, is_parent, is_archived, status) =
+            match self.state.issue_by_id(issue_id) {
+                Some(i) => (
+                    i.key.clone(),
+                    i.title.clone(),
+                    i.repo_id.clone(),
+                    i.is_parent(),
+                    i.is_archived(),
+                    i.status,
+                ),
+                None => bail!("Issue not found"),
+            };
+        if !is_parent {
+            bail!("Only Linear parent issues can start spec refinement");
+        }
+        if is_archived {
+            bail!("{key} is archived");
+        }
+        if !matches!(status, IssueStatus::Backlog | IssueStatus::Ready) {
+            bail!(
+                "{key} must be in Backlog or Ready to start spec refinement (current status: {})",
+                status.label()
+            );
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("{key} already has an active worker");
+        }
+        let parent_awake = self
+            .state
+            .parent_context(issue_id)
+            .is_some_and(|c| c.state == ParentState::Awake);
+        if parent_awake && !self.is_demo() {
+            bail!("Parent {key} is already awake");
+        }
+
+        if self.is_demo() {
+            self.wake_parent_with_mode(
+                issue_id,
+                format!("Refine specification for parent issue {key}"),
+                ParentWakeMode::RefineSpec,
+            )?;
+            if let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| &c.issue_id == issue_id)
+            {
+                ctx.state = ParentState::WaitingHuman;
+                ctx.awake_ticks_remaining = 0;
+                ctx.summary = format!(
+                    "Refining specification for {key} ({title}) — awaiting operator input before implementation."
+                );
+            }
+            let session_id = SessionId(self.next_id("parent"));
+            self.raise_attention(
+                issue_id,
+                &session_id,
+                &repo_id,
+                SessionRole::ParentOrchestrator,
+                AttentionPayload {
+                    severity: "decision".into(),
+                    title: format!("{key}: 仕様・受け入れ条件の確認"),
+                    question: format!(
+                        "{key} ({title}) の仕様検討を開始しました。スコープや受け入れ条件の方針を選んでください。"
+                    ),
+                    context: "Backlog / Ready のまま仕様を詰めています（承認されるまで実装 Worker は起動しません）。".into(),
+                    options: vec![
+                        "最小スコープで仕様確定し Linear description を更新".into(),
+                        "Sub Issue 分割案も含めて仕様を整理する".into(),
+                    ],
+                },
+            );
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!("Demo: Parent {key} entered spec refinement (no worker started)"),
+            );
+            return Ok(());
+        }
+
+        self.wake_parent_with_mode(
+            issue_id,
+            format!("Refine specification for parent issue {key}"),
+            ParentWakeMode::RefineSpec,
+        )?;
+        self.push_event(
+            Some(repo_id),
+            Some(key.clone()),
+            format!("Parent {key} spec refinement requested -> waking planner (one-shot)"),
+        );
+        Ok(())
+    }
+
     pub(super) fn send_parent_message(
         &mut self,
         parent_id: &IssueId,
@@ -253,7 +347,10 @@ impl KuraEngine {
             return Ok(());
         }
 
-        if let Err(e) = self.wake_parent(parent_id, format!("Operator message: {preview}")) {
+        let mode = self.followup_parent_wake_mode(parent_id);
+        if let Err(e) =
+            self.wake_parent_with_mode(parent_id, format!("Operator message: {preview}"), mode)
+        {
             if created_ctx {
                 self.state
                     .parent_contexts
@@ -275,6 +372,27 @@ impl KuraEngine {
         }
 
         Ok(())
+    }
+
+    pub(super) fn followup_parent_wake_mode(&self, parent_id: &IssueId) -> ParentWakeMode {
+        let Some(parent) = self.state.issue_by_id(parent_id) else {
+            return ParentWakeMode::Standard;
+        };
+        if matches!(parent.status, IssueStatus::Backlog | IssueStatus::Ready)
+            && !self.has_active_worker(parent_id)
+        {
+            ParentWakeMode::RefineSpec
+        } else if parent.status == IssueStatus::InProgress
+            && !self.state.has_sub_issues(parent_id)
+            && self
+                .state
+                .latest_worker_session_for_issue(parent_id)
+                .is_none()
+        {
+            ParentWakeMode::AutoPlan
+        } else {
+            ParentWakeMode::Standard
+        }
     }
 
     pub(super) fn wake_parent(&mut self, parent_id: &IssueId, reason: String) -> Result<()> {
@@ -342,10 +460,14 @@ impl KuraEngine {
             return Err(e);
         }
 
-        let event_msg = if mode.uses_planner_model() {
-            format!("Parent woken for planning (one-shot): {reason}")
-        } else {
-            format!("Parent woken (one-shot): {reason}")
+        let event_msg = match mode {
+            ParentWakeMode::RefineSpec => {
+                format!("Parent woken for spec refinement (one-shot): {reason}")
+            }
+            ParentWakeMode::AutoPlan | ParentWakeMode::ForcePlan => {
+                format!("Parent woken for planning (one-shot): {reason}")
+            }
+            ParentWakeMode::Standard => format!("Parent woken (one-shot): {reason}"),
         };
         self.push_event(Some(repo_id), Some(key), event_msg);
         Ok(())
@@ -473,6 +595,9 @@ impl KuraEngine {
             ParentWakeMode::Standard => format!("One-shot parent wake: {reason}"),
             ParentWakeMode::AutoPlan => format!("One-shot parent planning wake: {reason}"),
             ParentWakeMode::ForcePlan => format!("One-shot parent decompose wake: {reason}"),
+            ParentWakeMode::RefineSpec => {
+                format!("One-shot parent spec refinement wake: {reason}")
+            }
         };
 
         self.state.sessions.push(AgentSession {
@@ -586,12 +711,34 @@ impl KuraEngine {
                 ParentWakeMode::AutoPlan => {
                     out.push_str(&format!(
                         "(none) This parent has no sub-issues yet. Current status: {}.\n\
-                         Planning Mode (Auto): Inspect the codebase and this parent issue's scope.\n\
-                         - If the task is small, cohesive, and fits cleanly in a single PR/worktree, \
-                           implement it directly by dispatching the parent key {} in `dispatch_sub_keys`.\n\
-                         - If the task is large, spans multiple repositories/components, or naturally \
-                           breaks into independent or staged subtasks, decompose it into focused Linear \
-                           Sub Issues and execute them right away.\n",
+                         Spec Clarity Check & Planning Mode (Auto):\n\
+                         1. First, evaluate whether the specification (title, description, recorded \
+                            decisions, and conversation history) is clear and concrete enough to \
+                            implement:\n\
+                            - If the description is empty, extremely short, or key requirements, \
+                              scope, preconditions, or acceptance criteria are ambiguous or missing, \
+                              do NOT dispatch any worker yet (`dispatch_sub_keys: []`, do not call \
+                              `kura_dispatch_worker`, and do not create `In Progress` sub-issues).\n\
+                            - Inspect the codebase to gather concrete context, then enter Spec \
+                              Refinement: raise an `attention_request` (`severity: \"decision\"`) \
+                              with concise clarifying questions and concrete options (or reply in \
+                              `reply` when answering an operator message).\n\
+                            - Once requirements are settled, update the Linear issue description \
+                              via `kura_linear_update_issue` (organizing overview, approach, \
+                              acceptance criteria, and any planned sub-issue split).\n\
+                            - After updating the description, before starting implementation, raise \
+                              a final `attention_request` with `severity: \"approval\"` summarizing \
+                              the finalized spec and asking the operator to approve starting \
+                              implementation. Only dispatch workers after the operator approves.\n\
+                         2. If the specification is already clear and actionable (or the operator \
+                            has approved the finalized spec):\n\
+                            - Inspect the codebase and this parent issue's scope.\n\
+                            - If the task is small, cohesive, and fits cleanly in a single \
+                              PR/worktree, implement it directly by dispatching the parent key {} \
+                              in `dispatch_sub_keys`.\n\
+                            - If the task is large, spans multiple repositories/components, or \
+                              naturally breaks into independent or staged subtasks, decompose it \
+                              into focused Linear Sub Issues and execute them right away.\n",
                         p.status.label(),
                         p.key,
                     ));
@@ -603,6 +750,39 @@ impl KuraEngine {
                          decomposing {} into Sub Issues and executing them. Inspect the codebase, \
                          break the work into focused, actionable Linear Sub Issues, and start the \
                          immediately runnable ones right away.\n",
+                        p.status.label(),
+                        p.key,
+                    ));
+                }
+                ParentWakeMode::RefineSpec => {
+                    out.push_str(&format!(
+                        "(none) Current status: {}.\n\
+                         Spec Refinement Mode (Explicit): The operator requested refining the \
+                         specification for {} before starting implementation.\n\
+                         - Do NOT launch or dispatch any implementation worker while refining \
+                           (`dispatch_sub_keys: []`, do not call `kura_dispatch_worker`, and do not \
+                           create `In Progress` or `dispatch_now: true` sub-issues until the \
+                           operator explicitly approves starting implementation).\n\
+                         - Inspect the codebase to understand existing architecture, constraints, \
+                           and affected files.\n\
+                         - Use `attention_request` (`severity: \"decision\"`) with concrete options \
+                           (or `reply` when responding to an operator chat message) to clarify \
+                           ambiguous requirements, scope, preconditions, and acceptance criteria.\n\
+                         - Once the specification is agreed upon, update the Linear issue \
+                           description using `kura_linear_update_issue` (including overview, \
+                           approach, acceptance criteria, and any Sub Issue breakdown).\n\
+                         - After updating the description, raise a final `attention_request` with \
+                           `severity: \"approval\"` asking the operator to confirm the finalized \
+                           spec. Provide options to both (1) approve and start implementation now, \
+                           and (2) finalize the spec only without starting implementation yet.\n\
+                         - If the operator approves starting implementation, start the worker via \
+                           `kura_dispatch_worker` or `dispatch_sub_keys` (for direct implementation) \
+                           or create and dispatch Sub Issues (`kura_linear_create_sub_issue` with \
+                           `state_name: \"In Progress\"` + `kura_dispatch_worker`, or \
+                           `sub_issues_to_create` with `dispatch_now: true`).\n\
+                         - If the operator chooses to finalize the spec only without starting \
+                           implementation, record the decision, leave `dispatch_sub_keys: []` and \
+                           `attention_request: null`, and go to sleep without starting any worker.\n",
                         p.status.label(),
                         p.key,
                     ));
@@ -626,6 +806,20 @@ impl KuraEngine {
                  duplicates, create any needed additional Sub Issues, and start immediately runnable \
                  ones.\n",
                 p.key,
+            ));
+        } else if mode == ParentWakeMode::RefineSpec
+            && let Some(p) = parent
+        {
+            out.push_str(&format!(
+                "Spec Refinement Mode (Explicit): The operator requested refining the \
+                 specification for {} (current status: {}) before starting implementation. Do NOT \
+                 dispatch workers until the operator approves starting implementation. Inspect the \
+                 codebase and existing sub-issues, clarify requirements via `attention_request` or \
+                 `reply`, update Linear descriptions via `kura_linear_update_issue`, and ask for \
+                 final `severity: \"approval\"` (with options to either start implementation or \
+                 finalize the spec only).\n",
+                p.key,
+                p.status.label(),
             ));
         }
         for s in subs {
@@ -942,7 +1136,11 @@ impl KuraEngine {
             };
 
             // Only issues moved to In Progress (in Linear or by kura) run; Backlog / Todo wait.
-            if matches!(sub_status, IssueStatus::Backlog | IssueStatus::Ready) {
+            // A childless parent itself may be dispatched directly once approved after spec
+            // refinement (matching `kura_dispatch_worker`), which transitions it to InProgress.
+            let is_direct_parent = !has_sub_issues && &sid == parent_id;
+            if matches!(sub_status, IssueStatus::Backlog | IssueStatus::Ready) && !is_direct_parent
+            {
                 self.push_event(
                     Some(sub_repo_id),
                     Some(sub_key),
@@ -953,8 +1151,10 @@ impl KuraEngine {
                 );
                 continue;
             }
-            let dispatchable =
-                sub_status == IssueStatus::InProgress && !self.has_active_worker(&sid);
+            let dispatchable = (sub_status == IssueStatus::InProgress
+                || (is_direct_parent
+                    && matches!(sub_status, IssueStatus::Backlog | IssueStatus::Ready)))
+                && !self.has_active_worker(&sid);
 
             if !dispatchable {
                 self.push_event(
@@ -1091,6 +1291,11 @@ impl KuraEngine {
                 );
                 return false;
             }
+            if let Some(p) = self.state.issues.iter_mut().find(|i| i.id == parent.id)
+                && matches!(p.status, IssueStatus::Ready | IssueStatus::Backlog)
+            {
+                p.status = IssueStatus::InProgress;
+            }
             return true;
         }
 
@@ -1102,6 +1307,11 @@ impl KuraEngine {
                 format!("{e:#}"),
             );
             return false;
+        }
+        if let Some(p) = self.state.issues.iter_mut().find(|i| i.id == parent.id)
+            && matches!(p.status, IssueStatus::Ready | IssueStatus::Backlog)
+        {
+            p.status = IssueStatus::InProgress;
         }
         true
     }
@@ -1127,7 +1337,12 @@ impl KuraEngine {
             .map(|m| truncate_preview(&m.content, 80));
 
         if let Some(preview) = queued_preview {
-            let _ = self.wake_parent(parent_id, format!("Queued operator message: {preview}"));
+            let mode = self.followup_parent_wake_mode(parent_id);
+            let _ = self.wake_parent_with_mode(
+                parent_id,
+                format!("Queued operator message: {preview}"),
+                mode,
+            );
         }
     }
 }

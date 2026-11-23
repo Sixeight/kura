@@ -162,6 +162,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         {
             app.decompose_selected_parent();
         }
+        KeyCode::Char('f')
+            if !matches!(app.view, app::ViewMode::Usage | app::ViewMode::Settings) =>
+        {
+            app.refine_selected_parent();
+        }
         KeyCode::Char('w') if app.view != app::ViewMode::Settings => app.wake_selected_parent(),
         KeyCode::Char('W') if app.view != app::ViewMode::Settings => app.open_worker_config_modal(),
         KeyCode::Char('n') if app.view != app::ViewMode::Settings => app.open_notifications_modal(),

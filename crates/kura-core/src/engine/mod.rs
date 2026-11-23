@@ -129,11 +129,15 @@ enum ParentWakeMode {
     /// Explicit operator request to split the parent issue into Sub Issues and execute them.
     /// Uses the stronger `planner_model` / `planner_effort`.
     ForcePlan,
+    /// Explicit operator request to refine the specification of a Backlog/Ready parent issue
+    /// without starting any implementation worker until approved.
+    /// Uses the stronger `planner_model` / `planner_effort`.
+    RefineSpec,
 }
 
 impl ParentWakeMode {
     fn uses_planner_model(self) -> bool {
-        matches!(self, Self::AutoPlan | Self::ForcePlan)
+        matches!(self, Self::AutoPlan | Self::ForcePlan | Self::RefineSpec)
     }
 }
 
@@ -633,6 +637,7 @@ impl KuraEngine {
             }
             Command::StartParentIssue { issue_id } => self.start_parent_issue(&issue_id)?,
             Command::DecomposeParentIssue { issue_id } => self.decompose_parent_issue(&issue_id)?,
+            Command::RefineParentIssue { issue_id } => self.refine_parent_issue(&issue_id)?,
             Command::StartSubIssue { issue_id } => self.start_sub_issue(&issue_id)?,
             Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
             Command::SendParentMessage { issue_id, message } => {
