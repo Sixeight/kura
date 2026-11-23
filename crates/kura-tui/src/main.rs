@@ -993,16 +993,21 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
     match key.code {
         KeyCode::Char('?') => app.show_help = true,
-        KeyCode::Char('/') if app.view != app::ViewMode::Inbox => app.start_search(),
+        KeyCode::Char('/') if matches!(app.view, app::ViewMode::Tree | app::ViewMode::Board) => {
+            app.start_search()
+        }
         KeyCode::Esc if app.is_searching() => app.clear_search(),
         KeyCode::Char('1') => app.set_view(app::ViewMode::Tree),
         KeyCode::Char('2') => app.set_view(app::ViewMode::Inbox),
         KeyCode::Char('3') => app.set_view(app::ViewMode::Board),
+        KeyCode::Char('4') => app.set_view(app::ViewMode::Usage),
         KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => app.cycle_view_prev(),
         KeyCode::BackTab => app.cycle_view_prev(),
         KeyCode::Tab => app.cycle_view(),
         KeyCode::Char('r') => app.cycle_repo_filter(),
         KeyCode::Char('R') => app.sync_linear(),
+        KeyCode::Char('b') => app.toggle_backlog_visible(),
+        KeyCode::Char('T') => app.move_selected_issue_to_todo(),
         KeyCode::Char(' ') => app.toggle_fold_selected_parent(),
         KeyCode::Char('j') | KeyCode::Down => app.move_down(),
         KeyCode::Char('k') | KeyCode::Up => app.move_up(),
@@ -1030,16 +1035,30 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('J') => app.scroll_diff_down(),
         KeyCode::Char('K') => app.scroll_diff_up(),
         KeyCode::Char('v') => app.open_external_viewer(),
+        KeyCode::Char('O') => app.open_selected_in_linear(),
         KeyCode::Char('P') => app.open_create_pr_modal(),
         KeyCode::Char('A') => app.open_approve_modal(),
         KeyCode::Char('C') => app.open_request_changes_modal(),
         KeyCode::Char('M') => app.open_resolve_conflicts_modal(),
-        KeyCode::Char('s') => app.start_selected_parent(),
+        KeyCode::Char('s') => {
+            if app.view == app::ViewMode::Usage {
+                app.cycle_usage_sort();
+            } else {
+                app.start_selected_parent();
+            }
+        }
         KeyCode::Char('w') => app.wake_selected_parent(),
         KeyCode::Char('c') => app.open_parent_message_modal(),
         KeyCode::Char('p') => app.toggle_pause_selected_session(),
         KeyCode::Char('t') => app.attach_selected_worker(),
-        KeyCode::Char('a') | KeyCode::Enter => app.open_attention_for_selection(),
+        KeyCode::Char('a') => {
+            if app.view == app::ViewMode::Usage {
+                app.toggle_usage_archived();
+            } else {
+                app.open_attention_for_selection();
+            }
+        }
+        KeyCode::Enter => app.open_attention_for_selection(),
         _ => {}
     }
 }
@@ -1229,6 +1248,72 @@ mod tests {
             .collect()
     }
 
+    fn select_tree_key(app: &mut App, key: &str) {
+        app.tree_idx = tree_keys(app).iter().position(|k| k == key).unwrap();
+    }
+
+    fn issue_status(app: &App, key: &str) -> kura_core::IssueStatus {
+        app.state()
+            .issues
+            .iter()
+            .find(|i| i.key == key)
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn b_toggles_backlog_issues_in_tree_and_board() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        assert!(tree_keys(&app).contains(&"CORE-123".to_string()));
+        app.set_view(app::ViewMode::Board);
+        assert!(board_keys(&app).contains(&"CORE-123".to_string()));
+
+        handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(!board_keys(&app).contains(&"CORE-123".to_string()));
+        app.set_view(app::ViewMode::Tree);
+        let keys = tree_keys(&app);
+        assert!(!keys.contains(&"CORE-123".to_string()));
+        assert!(keys.contains(&"CORE-122".to_string()));
+
+        handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(tree_keys(&app).contains(&"CORE-123".to_string()));
+    }
+
+    #[test]
+    fn hidden_backlog_parent_stays_while_it_has_a_non_backlog_sub_issue() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
+
+        let keys = tree_keys(&app);
+        assert!(keys.contains(&"CLI-60".to_string()));
+        assert!(keys.contains(&"CLI-61".to_string()));
+        app.set_view(app::ViewMode::Board);
+        assert!(board_keys(&app).contains(&"CLI-61".to_string()));
+    }
+
+    #[test]
+    fn shift_t_moves_selected_backlog_issue_to_todo() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        select_tree_key(&mut app, "CLI-60");
+        assert!(app.available_actions().move_to_todo);
+
+        handle_key(&mut app, press(KeyCode::Char('T'), KeyModifiers::SHIFT));
+
+        assert_eq!(issue_status(&app, "CLI-60"), kura_core::IssueStatus::Ready);
+        assert!(!app.available_actions().move_to_todo);
+    }
+
+    #[test]
+    fn shift_t_ignores_non_backlog_issue() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        select_tree_key(&mut app, "CLI-50");
+        assert!(!app.available_actions().move_to_todo);
+
+        handle_key(&mut app, press(KeyCode::Char('T'), KeyModifiers::SHIFT));
+
+        assert_eq!(issue_status(&app, "CLI-50"), kura_core::IssueStatus::Ready);
+    }
+
     #[test]
     fn slash_search_filters_tree_by_title_live() {
         let mut app = App::new(KuraEngine::with_demo_data());
@@ -1243,7 +1328,10 @@ mod tests {
         let mut app = App::new(KuraEngine::with_demo_data());
         handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
         type_text(&mut app, "core-120");
-        assert_eq!(tree_keys(&app), vec!["CORE-120", "CORE-121", "CORE-122"]);
+        assert_eq!(
+            tree_keys(&app),
+            vec!["CORE-120", "CORE-121", "CORE-122", "CORE-123"]
+        );
     }
 
     #[test]
@@ -1431,6 +1519,26 @@ mod tests {
         assert!(app.pending_viewer.is_none());
         let (toast, _) = app.toast.clone().unwrap();
         assert!(toast.contains("--resume"), "{toast}");
+    }
+
+    #[test]
+    fn shift_o_opens_selected_issue_in_linear() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.tree_idx = 0;
+        let issue_id = app.selected_issue_id().unwrap();
+        let url = app
+            .state()
+            .issue_by_id(&issue_id)
+            .unwrap()
+            .linear_url
+            .clone();
+        assert!(!url.is_empty());
+
+        handle_key(&mut app, press(KeyCode::Char('O'), KeyModifiers::SHIFT));
+
+        assert!(app.pending_viewer.is_none());
+        let (toast, _) = app.toast.clone().unwrap();
+        assert!(toast.contains(&url), "{toast}");
     }
 
     #[test]

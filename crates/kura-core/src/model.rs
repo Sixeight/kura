@@ -109,6 +109,29 @@ pub struct IssueDiff {
     pub conflict_files: Vec<String>,
 }
 
+/// Linear 上の state・priority・担当者・ラベル。kura の `IssueStatus` は作業中の状態を
+/// 優先して Linear とずれるので、Linear 側の値は別に持って表示する。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearFields {
+    pub state_name: String,
+    /// Linear の priority。0 = なし、1 = Urgent、2 = High、3 = Medium、4 = Low。
+    pub priority: i32,
+    pub assignee: Option<String>,
+    pub labels: Vec<String>,
+}
+
+impl LinearFields {
+    pub fn priority_label(&self) -> Option<&'static str> {
+        match self.priority {
+            1 => Some("Urgent"),
+            2 => Some("High"),
+            3 => Some("Medium"),
+            4 => Some("Low"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Issue {
     pub id: IssueId,
@@ -123,6 +146,8 @@ pub struct Issue {
     pub pr_url: Option<String>,
     #[serde(default)]
     pub review_summary: Option<ReviewSummary>,
+    #[serde(default)]
+    pub linear_fields: Option<LinearFields>,
 }
 
 impl Issue {
@@ -303,6 +328,69 @@ pub struct LogEntry {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+impl TokenUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            + self.output_tokens
+            + self.cache_creation_input_tokens
+            + self.cache_read_input_tokens
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.total_tokens() == 0 && self.cost_usd == 0.0
+    }
+
+    pub fn add_assign(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .saturating_add(other.cache_creation_input_tokens);
+        self.cache_read_input_tokens = self
+            .cache_read_input_tokens
+            .saturating_add(other.cache_read_input_tokens);
+        self.cost_usd += other.cost_usd;
+    }
+
+    /// Returns reported USD cost if present, or an approximate Claude API list-price estimate.
+    pub fn estimated_cost_usd(&self, model: &str) -> f64 {
+        if self.cost_usd > 0.0 {
+            return self.cost_usd;
+        }
+        if self.total_tokens() == 0 {
+            return 0.0;
+        }
+        let m = model.to_ascii_lowercase();
+        let (in_rate, out_rate, cw_rate, cr_rate) = if m.contains("opus") {
+            (15.0, 75.0, 18.75, 1.50)
+        } else if m.contains("haiku") {
+            (0.80, 4.0, 1.0, 0.08)
+        } else {
+            // Sonnet / default
+            (3.0, 15.0, 3.75, 0.30)
+        };
+        (self.input_tokens as f64 * in_rate
+            + self.output_tokens as f64 * out_rate
+            + self.cache_creation_input_tokens as f64 * cw_rate
+            + self.cache_read_input_tokens as f64 * cr_rate)
+            / 1_000_000.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSession {
     pub id: SessionId,
@@ -316,12 +404,24 @@ pub struct AgentSession {
     pub worktree_path: Option<String>,
     pub progress_pct: u8,
     pub tokens_used: u64,
+    #[serde(default)]
+    pub token_usage: TokenUsage,
     pub started_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub logs: Vec<LogEntry>,
     /// The agent's closing message from its last successful run.
     #[serde(default)]
     pub final_report: Option<String>,
+}
+
+impl AgentSession {
+    pub fn effective_total_tokens(&self) -> u64 {
+        self.token_usage.total_tokens().max(self.tokens_used)
+    }
+
+    pub fn effective_cost_usd(&self) -> f64 {
+        self.token_usage.estimated_cost_usd(&self.model)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

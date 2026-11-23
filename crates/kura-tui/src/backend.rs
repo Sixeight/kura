@@ -6,7 +6,7 @@ use kura_core::{
 /// Abstracts whether `kura-tui` talks to an in-process engine (`--demo` / tests)
 /// or to the resident background `kura` daemon over a Unix Domain Socket (live mode).
 pub enum KuraBackend {
-    Local(KuraEngine),
+    Local(Box<KuraEngine>),
     Daemon {
         client: IpcClient,
         cached_state: StateSnapshot,
@@ -19,7 +19,7 @@ pub enum KuraBackend {
 
 impl KuraBackend {
     pub fn local(engine: KuraEngine) -> Self {
-        Self::Local(engine)
+        Self::Local(Box::new(engine))
     }
 
     pub fn connect_daemon(client: IpcClient) -> Result<Self> {

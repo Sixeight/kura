@@ -1,6 +1,6 @@
 use crate::config::SandboxConfig;
 use crate::grok_runner::grok_build_command;
-use crate::model::{AgentBackend, LogLevel, SessionId};
+use crate::model::{AgentBackend, LogLevel, SessionId, TokenUsage};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
 use crate::sandbox::{CommandLine, SandboxBackend, build_sandbox, sandbox_context};
 use anyhow::{Context, Result};
@@ -187,6 +187,20 @@ fn claude_code_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
 
     if let Some(resume_id) = &spec.resume_session_id {
         cmd.arg("--resume").arg(resume_id);
+    }
+
+    if let Some(effort) = &spec.effort {
+        let trimmed = effort.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("--effort").arg(trimmed);
+        }
+    }
+
+    if let Some(budget) = spec.max_budget_usd
+        && budget.is_finite()
+        && budget > 0.0
+    {
+        cmd.arg("--max-budget-usd").arg(format!("{budget:.2}"));
     }
 
     cmd
@@ -449,24 +463,40 @@ pub fn handle_stream_json_line(
             {
                 *structured_output = Some(so.clone());
             }
-            if let Some(usage) = json.get("usage") {
-                let input = usage
+            if let Some(usage_json) = json.get("usage") {
+                let input = usage_json
                     .get("input_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let output = usage
+                let output = usage_json
                     .get("output_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let cache_read = usage
+                let cache_creation = usage_json
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cache_read = usage_json
                     .get("cache_read_input_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let total = input + output + cache_read;
-                if total > 0 {
+                let cost_usd = json
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let usage = TokenUsage {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cache_creation_input_tokens: cache_creation,
+                    cache_read_input_tokens: cache_read,
+                    cost_usd,
+                };
+                let total = usage.total_tokens();
+                if total > 0 || cost_usd > 0.0 {
                     let _ = tx.send(RunnerEvent::Tokens {
                         session_id: session_id.clone(),
                         tokens_used: total,
+                        usage,
                     });
                 }
             }
@@ -546,7 +576,7 @@ mod tests {
         handle_stream_json_line(&sid, &assistant_json, &tx, &mut final_text, &mut structured);
 
         let result_json: Value = serde_json::from_str(
-            r#"{"type":"result","result":"Need choice\n<<<KURA_ATTENTION_JSON>>>{\"severity\":\"decision\",\"title\":\"API\",\"question\":\"REST or gRPC?\",\"context\":\"Both work\",\"options\":[\"REST\",\"gRPC\"]}<<<END_KURA_ATTENTION_JSON>>>","usage":{"input_tokens":1200,"output_tokens":300}}"#,
+            r#"{"type":"result","result":"Need choice\n<<<KURA_ATTENTION_JSON>>>{\"severity\":\"decision\",\"title\":\"API\",\"question\":\"REST or gRPC?\",\"context\":\"Both work\",\"options\":[\"REST\",\"gRPC\"]}<<<END_KURA_ATTENTION_JSON>>>","total_cost_usd":0.1234,"usage":{"input_tokens":1200,"output_tokens":300,"cache_creation_input_tokens":4000,"cache_read_input_tokens":10000}}"#,
         )
         .unwrap();
         handle_stream_json_line(&sid, &result_json, &tx, &mut final_text, &mut structured);
@@ -559,9 +589,14 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             RunnerEvent::Tokens {
-                tokens_used: 1500,
+                tokens_used: 15_500,
+                usage,
                 ..
-            }
+            } if usage.input_tokens == 1200
+                && usage.output_tokens == 300
+                && usage.cache_creation_input_tokens == 4000
+                && usage.cache_read_input_tokens == 10000
+                && (usage.cost_usd - 0.1234).abs() < 1e-6
         )));
 
         let att = extract_attention_payload(&final_text).unwrap();
@@ -610,6 +645,8 @@ mod tests {
                 allowed_tools: vec![],
                 add_dirs: vec![],
                 permission_prompts: None,
+                effort: None,
+                max_budget_usd: None,
             })
             .unwrap();
 
@@ -662,6 +699,8 @@ mod tests {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: None,
+            effort: None,
+            max_budget_usd: None,
         };
         let output_format = |backend| {
             let cmd = build_command(backend, "bin", &spec);

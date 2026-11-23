@@ -1,5 +1,5 @@
 use crate::config::{KuraConfig, RepoConfig};
-use crate::model::{Issue, IssueId, IssueKind, IssueStatus, RepoId};
+use crate::model::{Issue, IssueId, IssueKind, IssueStatus, LinearFields, RepoId};
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -27,8 +27,10 @@ query KuraSyncIssues($teamKeys: [String!]!, $labelName: String) {
       description
       url
       branchName
+      priority
+      assignee { name }
       team { key }
-      state { type }
+      state { name type }
       labels { nodes { name } }
       children(first: 30) {
         nodes {
@@ -38,8 +40,10 @@ query KuraSyncIssues($teamKeys: [String!]!, $labelName: String) {
           description
           url
           branchName
+          priority
+          assignee { name }
           team { key }
-          state { type }
+          state { name type }
           labels { nodes { name } }
         }
       }
@@ -66,8 +70,10 @@ query KuraSyncIssuesAll($teamKeys: [String!]!) {
       description
       url
       branchName
+      priority
+      assignee { name }
       team { key }
-      state { type }
+      state { name type }
       labels { nodes { name } }
       children(first: 30) {
         nodes {
@@ -77,8 +83,10 @@ query KuraSyncIssuesAll($teamKeys: [String!]!) {
           description
           url
           branchName
+          priority
+          assignee { name }
           team { key }
-          state { type }
+          state { name type }
           labels { nodes { name } }
         }
       }
@@ -748,6 +756,9 @@ struct LinearParentNode {
     description: Option<String>,
     url: String,
     branch_name: Option<String>,
+    #[serde(default)]
+    priority: f64,
+    assignee: Option<LinearUser>,
     team: LinearTeam,
     state: LinearState,
     labels: LabelConnection,
@@ -768,6 +779,9 @@ struct LinearChildNode {
     description: Option<String>,
     url: String,
     branch_name: Option<String>,
+    #[serde(default)]
+    priority: f64,
+    assignee: Option<LinearUser>,
     team: LinearTeam,
     state: LinearState,
     labels: LabelConnection,
@@ -780,8 +794,29 @@ struct LinearTeam {
 
 #[derive(Debug, Deserialize)]
 struct LinearState {
+    #[serde(default)]
+    name: String,
     #[serde(rename = "type")]
     state_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearUser {
+    name: String,
+}
+
+fn linear_fields(
+    state: &LinearState,
+    priority: f64,
+    assignee: Option<LinearUser>,
+    labels: &[String],
+) -> LinearFields {
+    LinearFields {
+        state_name: state.name.clone(),
+        priority: priority as i32,
+        assignee: assignee.map(|u| u.name),
+        labels: labels.to_vec(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -808,11 +843,17 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
             description: parent.description.unwrap_or_default(),
             repo_id: parent_repo.clone(),
             kind: IssueKind::Parent,
-            status: map_linear_state(&parent.state.state_type),
+            status: map_linear_state(&parent.state.state_type, &parent.state.name),
             linear_url: parent.url,
             branch_name: parent.branch_name.filter(|s| !s.is_empty()),
             pr_url: None,
             review_summary: None,
+            linear_fields: Some(linear_fields(
+                &parent.state,
+                parent.priority,
+                parent.assignee,
+                &parent_labels,
+            )),
         });
 
         for child in parent.children.nodes {
@@ -835,11 +876,17 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
                 kind: IssueKind::Sub {
                     parent_id: parent_id.clone(),
                 },
-                status: map_linear_state(&child.state.state_type),
+                status: map_linear_state(&child.state.state_type, &child.state.name),
                 linear_url: child.url,
                 branch_name: child.branch_name.filter(|s| !s.is_empty()),
                 pr_url: None,
                 review_summary: None,
+                linear_fields: Some(linear_fields(
+                    &child.state,
+                    child.priority,
+                    child.assignee,
+                    &child_labels,
+                )),
             });
         }
     }
@@ -878,8 +925,8 @@ fn resolve_repo_id(team_key: &str, labels: &[String], repos: &[RepoConfig]) -> R
     )
 }
 
-fn map_linear_state(state_type: &str) -> IssueStatus {
-    crate::linear_status::classify_linear_state(state_type, "")
+fn map_linear_state(state_type: &str, state_name: &str) -> IssueStatus {
+    crate::linear_status::classify_linear_state(state_type, state_name)
 }
 
 fn resolve_state_id(states: &[LinearWorkflowState], name_or_type: &str) -> Result<String> {
@@ -1202,11 +1249,12 @@ fn parse_created_sub_issue(
         kind: IssueKind::Sub {
             parent_id: IssueId(parent_issue_id.to_string()),
         },
-        status: map_linear_state(state_type),
+        status: map_linear_state(state_type, ""),
         linear_url: url,
         branch_name,
         pr_url: None,
         review_summary: None,
+        linear_fields: None,
     })
 }
 
@@ -1285,6 +1333,7 @@ fn parse_updated_issue(data: &Value, repos: &[RepoConfig]) -> Result<LinearUpdat
         .unwrap_or_default();
 
     let repo_id = resolve_repo_id(team_key, &labels, repos);
+    let status = map_linear_state(state_type, &state_name);
 
     Ok(LinearUpdatedIssue {
         id,
@@ -1294,7 +1343,7 @@ fn parse_updated_issue(data: &Value, repos: &[RepoConfig]) -> Result<LinearUpdat
         url,
         priority,
         state_name,
-        status: map_linear_state(state_type),
+        status,
         labels,
         repo_id,
         branch_name,
@@ -1379,6 +1428,39 @@ mod tests {
         assert_eq!(issues[1].repo_id, RepoId("api".into()));
         assert_eq!(issues[2].repo_id, RepoId("web".into()));
         assert_eq!(issues[2].status, IssueStatus::Archived);
+    }
+
+    #[test]
+    fn sync_reads_state_name_to_tell_in_review_from_in_progress() {
+        let node = |id: &str, name: &str| {
+            serde_json::json!({
+                "id": id, "identifier": id, "title": id, "description": null,
+                "url": "https://linear.app/x", "branchName": null,
+                "team": { "key": "CORE" },
+                "state": { "type": "started", "name": name },
+                "labels": { "nodes": [] },
+                "children": { "nodes": [] }
+            })
+        };
+        let nodes: Vec<LinearParentNode> = serde_json::from_value(serde_json::json!([
+            node("p-1", "In Progress"),
+            node("p-2", "In Review"),
+        ]))
+        .unwrap();
+        let repos = vec![RepoConfig {
+            id: "api".into(),
+            name: "api".into(),
+            path: "/tmp/api".into(),
+            default_branch: "main".into(),
+            linear_team: "CORE".into(),
+            linear_label: None,
+            review_mode: None,
+        }];
+        let issues = convert_nodes_to_issues(nodes, &repos);
+        assert_eq!(issues[0].status, IssueStatus::InProgress);
+        assert_eq!(issues[1].status, IssueStatus::InReview);
+        assert!(SYNC_QUERY.contains("state { name type }"));
+        assert!(SYNC_QUERY_NO_LABEL.contains("state { name type }"));
     }
 
     #[test]
@@ -1509,6 +1591,84 @@ mod tests {
         assert_eq!(updated.title, "Add PKCE verifier (v2)");
         assert_eq!(updated.priority, 1);
         assert_eq!(updated.status, IssueStatus::Archived);
+    }
+
+    #[test]
+    fn sync_keeps_linear_state_priority_assignee_and_labels() {
+        let repos = vec![RepoConfig {
+            id: "api".into(),
+            name: "api-server".into(),
+            path: "/tmp/api".into(),
+            default_branch: "main".into(),
+            linear_team: "CORE".into(),
+            linear_label: None,
+            review_mode: None,
+        }];
+        let raw = r#"{
+          "data": {
+            "issues": {
+              "nodes": [{
+                "id": "p-1",
+                "identifier": "CORE-100",
+                "title": "SSO",
+                "description": null,
+                "url": "https://linear.app/x/CORE-100",
+                "branchName": null,
+                "priority": 2.0,
+                "assignee": { "name": "Alice" },
+                "team": { "key": "CORE" },
+                "state": { "name": "In Progress", "type": "started" },
+                "labels": { "nodes": [{ "name": "kura" }, { "name": "auth" }] },
+                "children": {
+                  "nodes": [{
+                    "id": "c-1",
+                    "identifier": "CORE-101",
+                    "title": "API part",
+                    "description": null,
+                    "url": "https://linear.app/x/CORE-101",
+                    "branchName": null,
+                    "priority": 0,
+                    "assignee": null,
+                    "team": { "key": "CORE" },
+                    "state": { "name": "Todo", "type": "unstarted" },
+                    "labels": { "nodes": [] }
+                  }]
+                }
+              }]
+            }
+          }
+        }"#;
+
+        let parsed: GraphQlResponse = serde_json::from_str(raw).unwrap();
+        let issues = convert_nodes_to_issues(parsed.data.unwrap().issues.nodes, &repos);
+
+        assert_eq!(
+            issues[0].linear_fields,
+            Some(LinearFields {
+                state_name: "In Progress".into(),
+                priority: 2,
+                assignee: Some("Alice".into()),
+                labels: vec!["kura".into(), "auth".into()],
+            })
+        );
+        assert_eq!(
+            issues[1].linear_fields,
+            Some(LinearFields {
+                state_name: "Todo".into(),
+                priority: 0,
+                assignee: None,
+                labels: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn sync_queries_request_fields_shown_in_tui() {
+        for query in [SYNC_QUERY, SYNC_QUERY_NO_LABEL] {
+            assert_eq!(query.matches("state { name type }").count(), 2);
+            assert_eq!(query.matches("priority").count(), 2);
+            assert_eq!(query.matches("assignee { name }").count(), 2);
+        }
     }
 
     #[test]

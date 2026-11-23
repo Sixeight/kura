@@ -193,6 +193,7 @@ mod tests {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         }
     }
 
@@ -227,6 +228,7 @@ mod tests {
             worktree_path: None,
             progress_pct: 0,
             tokens_used: 0,
+            token_usage: kura_core::TokenUsage::default(),
             started_at: now,
             updated_at: now,
             logs: vec![],

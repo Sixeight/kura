@@ -1197,6 +1197,7 @@ mod tests {
             branch_name: Some(branch.clone()),
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         };
         let diff = collect_issue_diff(
             &dummy_issue,

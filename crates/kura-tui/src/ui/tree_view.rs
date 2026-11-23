@@ -1,10 +1,12 @@
 use crate::app::{App, DetailTab, TreeRow};
 use crate::mouse::MouseTarget;
 use crate::ui::{
-    parent_state_color, progress_bar, push_hit, session_status_color, spinner_char, status_color,
-    sticky_scroll,
+    format_tokens, format_usd, parent_state_color, progress_bar, push_hit, session_status_color,
+    spinner_char, status_color, sticky_scroll,
 };
-use kura_core::{Issue, IssueStatus, LogLevel, ParentMessageSender, ParentState, SessionStatus};
+use kura_core::{
+    Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState, SessionStatus,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -118,7 +120,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     let title_style = if !is_selected && issue.status == IssueStatus::Done {
                         Style::default().add_modifier(Modifier::DIM)
                     } else {
-                        Style::default().add_modifier(Modifier::BOLD)
+                        Style::default()
                     };
                     spans.push(Span::styled(issue.title.clone(), title_style));
                     spans.push(Span::styled(
@@ -145,7 +147,11 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         None => ("·", Color::DarkGray),
                     };
 
-                    let visible_subs = state.visible_sub_issues(id, app.repo_filter.as_ref()).len();
+                    let visible_subs = state
+                        .visible_sub_issues(id, app.repo_filter.as_ref())
+                        .into_iter()
+                        .filter(|sub| !app.is_hidden_backlog(sub))
+                        .count();
                     let fold_glyph = if visible_subs == 0 {
                         "  "
                     } else if app.collapsed_parents.contains(id) {
@@ -166,10 +172,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                             format!("({done}/{total})  "),
                             Style::default().fg(Color::DarkGray),
                         ),
-                        Span::styled(
-                            issue.title.clone(),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
+                        Span::raw(issue.title.clone()),
                         Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
                     ]);
                     items.push(ListItem::new(line));
@@ -251,9 +254,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     }
                 }
 
-                let title_style = if is_selected {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else if issue.status == IssueStatus::Done {
+                let title_style = if !is_selected && issue.status == IssueStatus::Done {
                     Style::default().add_modifier(Modifier::DIM)
                 } else {
                     Style::default()
@@ -365,7 +366,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(if issue.linear_fields.is_some() { 5 } else { 4 }),
             Constraint::Length(2), // clean divider + breathing room
             Constraint::Min(4),
         ])
@@ -461,6 +462,10 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         )),
     ];
 
+    if let Some(fields) = &issue.linear_fields {
+        lines.push(linear_fields_line(fields));
+    }
+
     let mut meta = vec![Span::styled(
         issue.linear_url.clone(),
         Style::default().fg(Color::DarkGray),
@@ -504,6 +509,34 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+}
+
+/// kura の状態とは別に、Linear 上の state・priority・担当者・ラベルを 1 行で見せる。
+fn linear_fields_line(fields: &LinearFields) -> Line<'static> {
+    let sep = || Span::styled("  ·  ", Style::default().fg(Color::DarkGray));
+    let mut spans = vec![
+        Span::styled("Linear: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            fields.state_name.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(priority) = fields.priority_label() {
+        spans.push(sep());
+        spans.push(Span::styled(priority, Style::default().fg(Color::Yellow)));
+    }
+    if let Some(assignee) = &fields.assignee {
+        spans.push(sep());
+        spans.push(Span::raw(assignee.clone()));
+    }
+    if !fields.labels.is_empty() {
+        spans.push(sep());
+        spans.push(Span::styled(
+            fields.labels.join(", "),
+            Style::default().fg(Color::Magenta),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
@@ -745,8 +778,35 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 Span::styled(track, Style::default().fg(Color::DarkGray)),
                 Span::raw(format!(" {:>3}%", sess.progress_pct)),
                 Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{}k tok", sess.tokens_used / 1000)),
+                Span::raw(format!(
+                    "{} tok",
+                    format_tokens(sess.effective_total_tokens())
+                )),
             ]));
+            if !sess.token_usage.is_zero() {
+                lines.push(Line::from(vec![
+                    Span::styled("Usage     ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("cr ", Style::default().fg(Color::Cyan)),
+                    Span::raw(format!(
+                        "{}  ",
+                        format_tokens(sess.token_usage.cache_read_input_tokens)
+                    )),
+                    Span::styled("cw ", Style::default().fg(Color::Yellow)),
+                    Span::raw(format!(
+                        "{}  ",
+                        format_tokens(sess.token_usage.cache_creation_input_tokens)
+                    )),
+                    Span::styled("out ", Style::default().fg(Color::Green)),
+                    Span::raw(format!(
+                        "{}  ",
+                        format_tokens(sess.token_usage.output_tokens)
+                    )),
+                    Span::styled(
+                        format_usd(sess.effective_cost_usd()),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]));
+            }
             lines.push(Line::from(vec![
                 Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
                 Span::raw(format!("{} ({})", sess.model, sess.backend.label())),

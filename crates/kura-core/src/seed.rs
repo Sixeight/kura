@@ -53,6 +53,9 @@ pub fn demo_snapshot() -> StateSnapshot {
 
     // Parent 4: no sub-issues; its own worker implements it
     let p4 = IssueId("issue-cli-50".into());
+    let p5 = IssueId("issue-cli-60".into());
+    let p5_s1 = IssueId("issue-cli-61".into());
+    let p2_s3 = IssueId("issue-core-123".into());
 
     let issues = vec![
         // --- Parent 1 ---
@@ -68,6 +71,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p1_s1.clone(),
@@ -93,6 +97,12 @@ pub fn demo_snapshot() -> StateSnapshot {
                 ],
                 conflict_files: vec![],
             }),
+            linear_fields: Some(LinearFields {
+                state_name: "In Review".into(),
+                priority: 2,
+                assignee: Some("Alice".into()),
+                labels: vec!["backend".into(), "auth".into()],
+            }),
         },
         Issue {
             id: p1_s2.clone(),
@@ -106,6 +116,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-102".into()),
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p1_s3.clone(),
@@ -119,6 +130,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-103".into()),
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p1_s4.clone(),
@@ -132,6 +144,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         // --- Parent 2 ---
         Issue {
@@ -146,6 +159,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p2_s1.clone(),
@@ -159,6 +173,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-121".into()),
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p2_s2.clone(),
@@ -172,6 +187,21 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-122".into()),
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
+        },
+        Issue {
+            id: p2_s3.clone(),
+            key: "CORE-123".into(),
+            title: "Webhook 再送のメトリクスをダッシュボードに出す".into(),
+            description: "Backlog の Sub Issue。今回のスコープ外で後回し。".into(),
+            repo_id: repo_api.clone(),
+            kind: IssueKind::Sub { parent_id: p2.clone() },
+            status: IssueStatus::Backlog,
+            linear_url: "https://linear.app/acme/issue/CORE-123".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+            linear_fields: None,
         },
         // --- Parent 3 (Idle / Ready to launch!) ---
         Issue {
@@ -186,6 +216,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p3_s1.clone(),
@@ -199,6 +230,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p3_s2.clone(),
@@ -212,6 +244,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         // --- Parent 4 (no sub-issues) ---
         Issue {
@@ -226,6 +259,36 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
+        },
+        // --- Parent 5 (Backlog) ---
+        Issue {
+            id: p5.clone(),
+            key: "CLI-60".into(),
+            title: "kura status コマンドの JSON 出力".into(),
+            description: "Backlog のタスク。[b] で表示を切り替え、[T] で Todo に変更できる。".into(),
+            repo_id: repo_cli.clone(),
+            kind: IssueKind::Parent,
+            status: IssueStatus::Backlog,
+            linear_url: "https://linear.app/acme/issue/CLI-60".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+            linear_fields: None,
+        },
+        Issue {
+            id: p5_s1.clone(),
+            key: "CLI-61".into(),
+            title: "status の JSON スキーマを決める".into(),
+            description: "親は Backlog だが、この Sub Issue は先に Todo になっている。".into(),
+            repo_id: repo_cli.clone(),
+            kind: IssueKind::Sub { parent_id: p5.clone() },
+            status: IssueStatus::Ready,
+            linear_url: "https://linear.app/acme/issue/CLI-61".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+            linear_fields: None,
         },
     ];
 
@@ -319,6 +382,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/api-server/core-101".into()),
             progress_pct: 100,
             tokens_used: 42_180,
+            token_usage: TokenUsage {
+                input_tokens: 480,
+                output_tokens: 2_900,
+                cache_creation_input_tokens: 6_800,
+                cache_read_input_tokens: 32_000,
+                cost_usd: 0.40,
+            },
             started_at: now - Duration::minutes(18),
             updated_at: now - Duration::minutes(5),
             logs: vec![
@@ -363,6 +433,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/api-server/core-102".into()),
             progress_pct: 55,
             tokens_used: 29_800,
+            token_usage: TokenUsage {
+                input_tokens: 320,
+                output_tokens: 1_980,
+                cache_creation_input_tokens: 5_500,
+                cache_read_input_tokens: 22_000,
+                cost_usd: 0.29,
+            },
             started_at: now - Duration::minutes(12),
             updated_at: now - Duration::minutes(2),
             logs: vec![
@@ -397,6 +474,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/web-console/core-103".into()),
             progress_pct: 68,
             tokens_used: 31_450,
+            token_usage: TokenUsage {
+                input_tokens: 350,
+                output_tokens: 2_100,
+                cache_creation_input_tokens: 5_200,
+                cache_read_input_tokens: 23_800,
+                cost_usd: 0.30,
+            },
             started_at: now - Duration::minutes(10),
             updated_at: now - Duration::seconds(15),
             logs: vec![
@@ -431,6 +515,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/api-server/core-121".into()),
             progress_pct: 40,
             tokens_used: 19_600,
+            token_usage: TokenUsage {
+                input_tokens: 200,
+                output_tokens: 1_200,
+                cache_creation_input_tokens: 4_200,
+                cache_read_input_tokens: 14_000,
+                cost_usd: 0.19,
+            },
             started_at: now - Duration::minutes(9),
             updated_at: now - Duration::minutes(3),
             logs: vec![
@@ -461,6 +552,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/api-server/core-122".into()),
             progress_pct: 42,
             tokens_used: 22_900,
+            token_usage: TokenUsage {
+                input_tokens: 250,
+                output_tokens: 1_450,
+                cache_creation_input_tokens: 4_700,
+                cache_read_input_tokens: 16_500,
+                cost_usd: 0.22,
+            },
             started_at: now - Duration::minutes(8),
             updated_at: now - Duration::seconds(20),
             logs: vec![

@@ -16,7 +16,7 @@ kura/
 │  │     ├─ store.rs        # StateStore trait + InMemoryStore
 │  │     ├─ sqlite_store.rs # SQLite (WAL) implementation of StateStore
 │  │     ├─ linear.rs       # Linear GraphQL client & multi-repo routing
-│  │     ├─ linear_status.rs# kura ↔ Linear status mapping & ordered status push (In Progress / In Review / Done)
+│  │     ├─ linear_status.rs# kura ↔ Linear status mapping & ordered status push (Todo / In Progress / In Review / Done)
 │  │     ├─ mcp.rs          # Stdio JSON-RPC 2.0 MCP server bridging Parent tool calls to daemon IPC
 │  │     ├─ worktree.rs     # Isolated git worktree manager
 │  │     ├─ review.rs       # Git diff/commit/merge helpers, GitHub PR (gh) integration & auto-detection
@@ -56,7 +56,7 @@ kura/
   - `ApproveIssue { issue_id }`
   - `DiscardWorktree { issue_id }`
   - `Tick` (run every 250ms inside the daemon to drain Linear sync, review jobs & Claude runner events)
-- **Core → Linear status**: after every `dispatch`, kura compares each issue's status with the previous dispatch. A kura-side change to `InProgress`, `InReview`, or `Done` is pushed to Linear in order on one background thread. Before writing, it reads the issue's current Linear state and skips the write if it already maps to the same status. Status changes that come from a Linear sync are never written back.
+- **Core → Linear status**: after every `dispatch`, kura compares each issue's status with the previous dispatch. A kura-side change to `InProgress`, `InReview`, or `Done`, and a `Backlog` → `Ready` change (moving an issue to Todo), is pushed to Linear in order on one background thread. Before writing, it reads the issue's current Linear state and skips the write if it already maps to the same status. Status changes that come from a Linear sync are never written back.
 - **Core → UI**: `IpcRequest::GetStatus` → `IpcResponse::Status { state: StateSnapshot, is_syncing, pid }`, and `IpcRequest::GetIssueDiff { issue_id }` → `IpcResponse::IssueDiff(IssueDiff)` (fetched on demand for the TUI Diff tab)
 
 In live mode, `kura` spawns `kura daemon run` in a detached POSIX session (`setsid`) with stdio redirected to `~/.local/share/kura/daemon.log`. Closing the TUI (`q`) or closing the terminal window only disconnects the UI client while the daemon and all Claude Code child processes keep running. Future UIs (Web UI, CLI scripts) can connect to the same `kura.sock` simultaneously.
@@ -72,6 +72,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
 1. `kura-core` stays resident in Rust (0 LLM tokens/sec).
 2. A parent agent wakes **only on concrete triggers**:
    - Operator starts a Parent Issue (`s`)
+   - Linear sync sees a Parent Issue move from Backlog/Todo to In Progress (a `started` state whose name does not contain "review") while its parent is still `Idle` (auto-start), or a Sub Issue make the same move while its parent is `Sleeping` (if the parent is `Awake`, it is woken again right after the current run). Only In Progress Sub Issues are dispatched; Backlog and Todo ones wait. Issues first seen already In Progress, and the sync echo of kura's own In Progress push, do not trigger a start
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent
    - Operator manually wakes the parent (`w`)

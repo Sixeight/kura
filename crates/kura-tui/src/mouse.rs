@@ -395,19 +395,22 @@ mod tests {
     }
     #[test]
     fn tree_refills_viewport_after_list_shrinks() {
-        // 8 visible lines: the full tree scrolls, the collapsed one (7 lines) fits.
-        let mut terminal = Terminal::new(TestBackend::new(140, 18)).unwrap();
         let mut app = App::new(KuraEngine::with_demo_data());
-        app.tree_idx = app.tree_rows().len() - 1;
-        draw(&mut terminal, &app);
-        assert!(app.tree_scroll.get() > 0, "the full tree is scrolled");
-
         let parents: Vec<_> = app
             .tree_rows()
             .iter()
             .filter(|r| matches!(r, TreeRow::Parent(_)))
             .map(|r| r.issue_id().clone())
             .collect();
+        // Size the terminal so the full tree scrolls, while all collapsed parents (plus spacers) fit.
+        let collapsed_lines = parents.len() * 2 - 1;
+        let term_height = (collapsed_lines + 11) as u16;
+        let mut terminal = Terminal::new(TestBackend::new(140, term_height)).unwrap();
+
+        app.tree_idx = app.tree_rows().len() - 1;
+        draw(&mut terminal, &app);
+        assert!(app.tree_scroll.get() > 0, "the full tree is scrolled");
+
         app.collapsed_parents.extend(parents);
         app.clamp_selections();
         draw(&mut terminal, &app);

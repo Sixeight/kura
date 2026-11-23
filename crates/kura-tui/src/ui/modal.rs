@@ -791,12 +791,16 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
 }
 
 pub fn render_help_modal(frame: &mut Frame) {
-    let area = centered_rect(64, 82, frame.area());
+    let area = centered_rect(64, 92, frame.area());
     frame.render_widget(Clear, area);
 
     let bindings = [
-        ("1-3 / Tab / S-Tab", "Switch view (Tree / Inbox / Board)"),
+        (
+            "1-4 / Tab / S-Tab",
+            "Switch view (Tree / Inbox / Board / Usage)",
+        ),
         ("r / R", "Cycle repo filter / Sync Linear issues"),
+        ("b", "Show / hide Backlog issues"),
         ("j / k  (↑ / ↓)", "Move selection"),
         ("gg / G", "Jump to top / bottom"),
         ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
@@ -811,11 +815,13 @@ pub fn render_help_modal(frame: &mut Frame) {
             "Select row, view, or tab / Move or scroll Diff",
         ),
         ("v", "Open external review viewer"),
+        ("O", "Open issue in Linear (browser)"),
         ("P", "Create GitHub PR for Sub Issue (manual)"),
         ("C", "Request changes (resume worker with feedback)"),
         ("M", "Ask worker to resolve merge conflicts"),
         ("A", "Approve & merge Sub Issue (PR or local)"),
         ("Enter / a", "Resolve decision (or start Ready parent)"),
+        ("T", "Move Backlog issue to Todo"),
         ("s", "Start selected Linear parent issue"),
         ("w", "Wake parent orchestrator (one-shot)"),
         ("c", "Message parent orchestrator agent"),

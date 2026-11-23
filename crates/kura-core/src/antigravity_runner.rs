@@ -1,5 +1,5 @@
 use crate::claude_runner::truncate_line;
-use crate::model::{LogLevel, SessionId};
+use crate::model::{LogLevel, SessionId, TokenUsage};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -175,15 +175,42 @@ impl StreamState {
                 {
                     self.structured_output = Some(so.clone());
                 }
-                if let Some(total) = result
-                    .pointer("/usage/total_tokens")
-                    .and_then(Value::as_u64)
-                    && total > 0
-                {
-                    let _ = tx.send(RunnerEvent::Tokens {
-                        session_id: session_id.clone(),
-                        tokens_used: total,
-                    });
+                if let Some(usage_json) = result.get("usage") {
+                    let input = usage_json
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output = usage_json
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        + usage_json
+                            .get("thinking_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                    let cache_read = usage_json
+                        .get("cache_read_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let usage = TokenUsage {
+                        input_tokens: input,
+                        output_tokens: output,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: cache_read,
+                        cost_usd: 0.0,
+                    };
+                    let total = usage_json
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| usage.total_tokens())
+                        .max(usage.total_tokens());
+                    if total > 0 {
+                        let _ = tx.send(RunnerEvent::Tokens {
+                            session_id: session_id.clone(),
+                            tokens_used: total,
+                            usage,
+                        });
+                    }
                 }
                 if let Some(denied) = result.get("denied_actions").and_then(Value::as_array) {
                     self.denied_actions = denied
@@ -394,6 +421,8 @@ mod tests {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: None,
+            effort: None,
+            max_budget_usd: None,
         }
     }
 

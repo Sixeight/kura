@@ -6,8 +6,8 @@ use crate::notification::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
-    ParentState, RepoId, ReviewConfig, ReviewMode, SessionStatus, StateSnapshot, binary_in_path,
-    collect_issue_diff, detect_github_remote, detect_merge_conflicts,
+    ParentState, RepoId, ReviewConfig, ReviewMode, SessionRole, SessionStatus, StateSnapshot,
+    TokenUsage, binary_in_path, collect_issue_diff, detect_github_remote, detect_merge_conflicts,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +18,7 @@ pub enum ViewMode {
     Tree,
     Inbox,
     Board,
+    Usage,
 }
 
 impl ViewMode {
@@ -26,8 +27,32 @@ impl ViewMode {
             Self::Tree => "Tree",
             Self::Inbox => "Inbox",
             Self::Board => "Board",
+            Self::Usage => "Usage",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageSortMode {
+    Tokens,
+    Cost,
+    Sessions,
+}
+
+#[derive(Debug, Clone)]
+pub struct IssueUsageRow {
+    pub issue_id: IssueId,
+    pub issue_key: String,
+    pub title: String,
+    pub repo_name: String,
+    pub status: IssueStatus,
+    pub total_tokens: u64,
+    pub worker_tokens: u64,
+    pub parent_tokens: u64,
+    pub worker_sessions: usize,
+    pub parent_sessions: usize,
+    pub cost_usd: f64,
+    pub usage: TokenUsage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +374,7 @@ pub struct AvailableActions {
     pub request_changes: bool,
     pub resolve_conflicts: bool,
     pub approve: bool,
+    pub move_to_todo: bool,
     pub has_pr: bool,
 }
 
@@ -363,11 +389,17 @@ pub struct App {
     pub inbox_idx: usize,
     pub board_col: usize,
     pub board_row: usize,
+    pub usage_idx: usize,
+    pub usage_include_archived: bool,
+    pub usage_sort: UsageSortMode,
     pub collapsed_parents: HashSet<IssueId>,
     /// Query that narrows Tree rows and Board cards; empty means no filter.
     pub search: TextInput,
     /// True while `/` search input has keyboard focus.
     pub search_editing: bool,
+    /// False hides Backlog issues from Tree and Board. A Backlog parent stays while it has a
+    /// non-Backlog Sub Issue.
+    pub backlog_visible: bool,
     pub show_help: bool,
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
@@ -422,9 +454,13 @@ impl App {
             inbox_idx: 0,
             board_col: 0,
             board_row: 0,
+            usage_idx: 0,
+            usage_include_archived: true,
+            usage_sort: UsageSortMode::Tokens,
             collapsed_parents: HashSet::new(),
             search: TextInput::new(),
             search_editing: false,
+            backlog_visible: true,
             show_help: false,
             modal: None,
             review_modal: None,
@@ -574,6 +610,7 @@ impl App {
         let has_conflicts = !self.conflicts_for_issue(&issue_id).is_empty();
 
         actions.has_pr = issue.pr_url.is_some();
+        actions.move_to_todo = issue.status == IssueStatus::Backlog;
         actions.resolve_attention = state.pending_attention_for_issue(&issue_id).is_some();
         actions.fold_parent = self.view == ViewMode::Tree && is_container && !self.is_searching();
 
@@ -795,18 +832,174 @@ impl App {
         self.view = match self.view {
             ViewMode::Tree => ViewMode::Inbox,
             ViewMode::Inbox => ViewMode::Board,
-            ViewMode::Board => ViewMode::Tree,
+            ViewMode::Board => ViewMode::Usage,
+            ViewMode::Usage => ViewMode::Tree,
         };
         self.clamp_selections();
     }
 
     pub fn cycle_view_prev(&mut self) {
         self.view = match self.view {
-            ViewMode::Tree => ViewMode::Board,
+            ViewMode::Tree => ViewMode::Usage,
             ViewMode::Inbox => ViewMode::Tree,
             ViewMode::Board => ViewMode::Inbox,
+            ViewMode::Usage => ViewMode::Board,
         };
         self.clamp_selections();
+    }
+
+    pub fn cycle_usage_sort(&mut self) {
+        self.usage_sort = match self.usage_sort {
+            UsageSortMode::Tokens => UsageSortMode::Cost,
+            UsageSortMode::Cost => UsageSortMode::Sessions,
+            UsageSortMode::Sessions => UsageSortMode::Tokens,
+        };
+        let label = match self.usage_sort {
+            UsageSortMode::Tokens => "tokens",
+            UsageSortMode::Cost => "cost",
+            UsageSortMode::Sessions => "sessions",
+        };
+        self.set_toast(format!("Usage sort: {label}"));
+        self.clamp_selections();
+    }
+
+    pub fn toggle_usage_archived(&mut self) {
+        self.usage_include_archived = !self.usage_include_archived;
+        let label = if self.usage_include_archived {
+            "all issues (incl. archived)"
+        } else {
+            "active issues only"
+        };
+        self.set_toast(format!("Usage scope: {label}"));
+        self.clamp_selections();
+    }
+
+    pub fn usage_rows(&self) -> Vec<IssueUsageRow> {
+        let state = self.state();
+        let rf = self.repo_filter.as_ref();
+        let mut by_issue: HashMap<IssueId, IssueUsageRow> = HashMap::new();
+
+        for sess in &state.sessions {
+            if let Some(f) = rf
+                && &sess.repo_id != f
+            {
+                continue;
+            }
+            if !self.usage_include_archived && state.is_issue_id_archived(&sess.issue_id) {
+                continue;
+            }
+            let (issue_key, title, status, repo_id) = match state.issue_by_id(&sess.issue_id) {
+                Some(i) => (i.key.clone(), i.title.clone(), i.status, i.repo_id.clone()),
+                None => (
+                    sess.issue_id.0.clone(),
+                    String::new(),
+                    IssueStatus::Done,
+                    sess.repo_id.clone(),
+                ),
+            };
+            let repo_name = state
+                .repo_by_id(&repo_id)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| repo_id.0.clone());
+
+            let entry = by_issue
+                .entry(sess.issue_id.clone())
+                .or_insert_with(|| IssueUsageRow {
+                    issue_id: sess.issue_id.clone(),
+                    issue_key,
+                    title,
+                    repo_name,
+                    status,
+                    total_tokens: 0,
+                    worker_tokens: 0,
+                    parent_tokens: 0,
+                    worker_sessions: 0,
+                    parent_sessions: 0,
+                    cost_usd: 0.0,
+                    usage: TokenUsage::default(),
+                });
+
+            let tok = sess.effective_total_tokens();
+            entry.total_tokens = entry.total_tokens.saturating_add(tok);
+            entry.cost_usd += sess.effective_cost_usd();
+            entry.usage.add_assign(&sess.token_usage);
+            match sess.role {
+                SessionRole::SubWorker => {
+                    entry.worker_tokens = entry.worker_tokens.saturating_add(tok);
+                    entry.worker_sessions += 1;
+                }
+                SessionRole::ParentOrchestrator => {
+                    entry.parent_tokens = entry.parent_tokens.saturating_add(tok);
+                    entry.parent_sessions += 1;
+                }
+            }
+        }
+
+        // Also include parent contexts with recorded tokens (e.g. demo data) that have no session rows
+        for ctx in &state.parent_contexts {
+            if ctx.total_tokens == 0 {
+                continue;
+            }
+            if !self.usage_include_archived && state.is_issue_id_archived(&ctx.issue_id) {
+                continue;
+            }
+            let Some(issue) = state.issue_by_id(&ctx.issue_id) else {
+                continue;
+            };
+            if let Some(f) = rf
+                && &issue.repo_id != f
+            {
+                continue;
+            }
+            let repo_name = state
+                .repo_by_id(&issue.repo_id)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| issue.repo_id.0.clone());
+
+            let entry = by_issue
+                .entry(ctx.issue_id.clone())
+                .or_insert_with(|| IssueUsageRow {
+                    issue_id: ctx.issue_id.clone(),
+                    issue_key: issue.key.clone(),
+                    title: issue.title.clone(),
+                    repo_name,
+                    status: issue.status,
+                    total_tokens: 0,
+                    worker_tokens: 0,
+                    parent_tokens: 0,
+                    worker_sessions: 0,
+                    parent_sessions: 0,
+                    cost_usd: 0.0,
+                    usage: TokenUsage::default(),
+                });
+            if entry.parent_sessions == 0 && entry.parent_tokens == 0 {
+                entry.parent_tokens = ctx.total_tokens;
+                entry.parent_sessions = ctx.wake_count as usize;
+                entry.total_tokens = entry.total_tokens.saturating_add(ctx.total_tokens);
+            }
+        }
+
+        let mut rows: Vec<IssueUsageRow> = by_issue.into_values().collect();
+        match self.usage_sort {
+            UsageSortMode::Tokens => rows.sort_by(|a, b| {
+                b.total_tokens
+                    .cmp(&a.total_tokens)
+                    .then_with(|| a.issue_key.cmp(&b.issue_key))
+            }),
+            UsageSortMode::Cost => rows.sort_by(|a, b| {
+                b.cost_usd
+                    .total_cmp(&a.cost_usd)
+                    .then_with(|| b.total_tokens.cmp(&a.total_tokens))
+                    .then_with(|| a.issue_key.cmp(&b.issue_key))
+            }),
+            UsageSortMode::Sessions => rows.sort_by(|a, b| {
+                (b.worker_sessions + b.parent_sessions)
+                    .cmp(&(a.worker_sessions + a.parent_sessions))
+                    .then_with(|| b.total_tokens.cmp(&a.total_tokens))
+                    .then_with(|| a.issue_key.cmp(&b.issue_key))
+            }),
+        }
+        rows
     }
 
     pub fn cycle_repo_filter(&mut self) {
@@ -859,6 +1052,38 @@ impl App {
             }
         }
         self.clamp_selections();
+    }
+
+    pub fn toggle_backlog_visible(&mut self) {
+        self.backlog_visible = !self.backlog_visible;
+        self.set_toast(if self.backlog_visible {
+            "Backlog: shown"
+        } else {
+            "Backlog: hidden"
+        });
+        self.clamp_selections();
+    }
+
+    pub fn move_selected_issue_to_todo(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id) else {
+            return;
+        };
+        if issue.status != IssueStatus::Backlog {
+            self.set_toast("Only Backlog issues can move to Todo");
+            return;
+        }
+        let key = issue.key.clone();
+        match self.backend.dispatch(Command::MoveIssueToTodo { issue_id }) {
+            Ok(()) => self.set_toast(format!("Moved {key} to Todo")),
+            Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
+    pub fn is_hidden_backlog(&self, issue: &kura_core::Issue) -> bool {
+        !self.backlog_visible && issue.status == IssueStatus::Backlog
     }
 
     pub fn sync_linear(&mut self) {
@@ -941,9 +1166,10 @@ impl App {
             let subs: Vec<_> = state
                 .visible_sub_issues(&parent.id, rf)
                 .into_iter()
+                .filter(|sub| !self.is_hidden_backlog(sub))
                 .filter(|sub| parent_hit || self.issue_matches_search(sub))
                 .collect();
-            if !parent_hit && subs.is_empty() {
+            if (!parent_hit || self.is_hidden_backlog(parent)) && subs.is_empty() {
                 continue;
             }
             rows.push(TreeRow::Parent(parent.id.clone()));
@@ -972,6 +1198,9 @@ impl App {
                 continue;
             }
             if self.is_searching() && !self.issue_or_parent_matches_search(issue) {
+                continue;
+            }
+            if self.is_hidden_backlog(issue) {
                 continue;
             }
             let col_idx = match issue.status {
@@ -1003,6 +1232,10 @@ impl App {
                     .and_then(|c| c.get(self.board_row))
                     .cloned()
             }
+            ViewMode::Usage => self
+                .usage_rows()
+                .get(self.usage_idx)
+                .map(|r| r.issue_id.clone()),
         }
     }
 
@@ -1048,6 +1281,13 @@ impl App {
         } else if self.board_row >= col_len {
             self.board_row = col_len - 1;
         }
+
+        let usage_len = self.usage_rows().len();
+        if usage_len == 0 {
+            self.usage_idx = 0;
+        } else if self.usage_idx >= usage_len {
+            self.usage_idx = usage_len - 1;
+        }
     }
 
     pub fn move_down(&mut self) {
@@ -1074,6 +1314,12 @@ impl App {
                     self.board_row = (self.board_row + 1).min(len - 1);
                 }
             }
+            ViewMode::Usage => {
+                let len = self.usage_rows().len();
+                if len > 0 {
+                    self.usage_idx = (self.usage_idx + 1).min(len - 1);
+                }
+            }
         }
     }
 
@@ -1083,6 +1329,7 @@ impl App {
             ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(1),
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(1),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(1),
+            ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(1),
         }
     }
 
@@ -1092,6 +1339,7 @@ impl App {
             ViewMode::Tree => self.tree_idx = 0,
             ViewMode::Inbox => self.inbox_idx = 0,
             ViewMode::Board => self.board_row = 0,
+            ViewMode::Usage => self.usage_idx = 0,
         }
     }
 
@@ -1117,6 +1365,12 @@ impl App {
                 let len = self.board_columns()[self.board_col].len();
                 if len > 0 {
                     self.board_row = len - 1;
+                }
+            }
+            ViewMode::Usage => {
+                let len = self.usage_rows().len();
+                if len > 0 {
+                    self.usage_idx = len - 1;
                 }
             }
         }
@@ -1147,6 +1401,12 @@ impl App {
                     self.board_row = (self.board_row + STEP).min(len - 1);
                 }
             }
+            ViewMode::Usage => {
+                let len = self.usage_rows().len();
+                if len > 0 {
+                    self.usage_idx = (self.usage_idx + STEP).min(len - 1);
+                }
+            }
         }
     }
 
@@ -1157,6 +1417,7 @@ impl App {
             ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(STEP),
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(STEP),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(STEP),
+            ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(STEP),
         }
     }
 
@@ -1205,7 +1466,7 @@ impl App {
                     DetailTab::Diff => DetailTab::ParentMemo,
                 };
             }
-            ViewMode::Inbox => {}
+            ViewMode::Inbox | ViewMode::Usage => {}
         }
     }
 
@@ -1224,7 +1485,7 @@ impl App {
                     DetailTab::Diff => DetailTab::Overview,
                 };
             }
-            ViewMode::Inbox => {}
+            ViewMode::Inbox | ViewMode::Usage => {}
         }
     }
 
@@ -1338,7 +1599,7 @@ impl App {
                 .pending_attentions(self.repo_filter.as_ref())
                 .get(self.inbox_idx)
                 .map(|a| a.id.clone()),
-            ViewMode::Tree | ViewMode::Board => {
+            ViewMode::Tree | ViewMode::Board | ViewMode::Usage => {
                 if let Some(issue_id) = self.selected_issue_id() {
                     self.state()
                         .pending_attention_for_issue(&issue_id)
@@ -1817,6 +2078,38 @@ impl App {
         (base_branch, Vec::new())
     }
 
+    pub fn open_selected_in_linear(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            return;
+        };
+        if issue.linear_url.trim().is_empty() {
+            self.set_toast(format!("{}: no Linear URL", issue.key));
+            return;
+        }
+        if self.backend.is_demo() {
+            self.set_toast(format!("Demo mode: would open {}", issue.linear_url));
+            return;
+        }
+        let Some((program, args)) = browser_open_command(&issue.linear_url) else {
+            self.set_toast(format!(
+                "No browser opener found in PATH ({})",
+                issue.linear_url
+            ));
+            return;
+        };
+        self.pending_viewer = Some(ExternalViewerLaunch {
+            working_dir: ".".into(),
+            program,
+            args,
+            label: format!("{} in Linear", issue.key),
+            interactive: false,
+            exit_note: None,
+        });
+    }
+
     pub fn open_external_viewer(&mut self) {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
@@ -2276,6 +2569,7 @@ mod tests {
             worktree_path: wt,
             progress_pct: 40,
             tokens_used: 0,
+            token_usage: TokenUsage::default(),
             started_at: now,
             updated_at: now,
             logs: vec![],

@@ -1,5 +1,5 @@
 use crate::claude_runner::truncate_line;
-use crate::model::{LogLevel, SessionId};
+use crate::model::{LogLevel, SessionId, TokenUsage};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -18,7 +18,7 @@ pub struct CodexRunner {
     rx: Mutex<mpsc::Receiver<RunnerEvent>>,
     children: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Child>>>>>,
     /// Last cumulative thread usage per session, so a resume adds only its own tokens.
-    token_totals: Arc<Mutex<HashMap<SessionId, u64>>>,
+    token_totals: Arc<Mutex<HashMap<SessionId, (u64, TokenUsage)>>>,
 }
 
 impl CodexRunner {
@@ -131,6 +131,7 @@ pub struct StreamState {
     turn_error: Option<String>,
     stream_error: Option<String>,
     cumulative_tokens: u64,
+    cumulative_usage: TokenUsage,
 }
 
 impl StreamState {
@@ -142,8 +143,20 @@ impl StreamState {
         }
     }
 
+    pub fn with_usage_baseline(baseline_tokens: u64, baseline_usage: TokenUsage) -> Self {
+        Self {
+            cumulative_tokens: baseline_tokens,
+            cumulative_usage: baseline_usage,
+            ..Self::default()
+        }
+    }
+
     pub fn cumulative_tokens(&self) -> u64 {
         self.cumulative_tokens
+    }
+
+    pub fn cumulative_usage(&self) -> TokenUsage {
+        self.cumulative_usage
     }
 
     pub fn handle_line(
@@ -219,13 +232,65 @@ impl StreamState {
                 if let Some(usage) = json.get("usage") {
                     let get = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
                     // Usage is cumulative per thread, and `cached_input_tokens` is part of `input_tokens`.
-                    let total = get("input_tokens") + get("output_tokens");
+                    let raw_input = get("input_tokens");
+                    let output = get("output_tokens");
+                    let total = raw_input + output;
                     let added = total.saturating_sub(self.cumulative_tokens);
                     self.cumulative_tokens = self.cumulative_tokens.max(total);
                     if added > 0 {
+                        let cache_read = get("cached_input_tokens").min(raw_input);
+                        let cache_write = get("cache_write_input_tokens")
+                            .min(raw_input.saturating_sub(cache_read));
+                        let uncached_input = raw_input.saturating_sub(cache_read + cache_write);
+                        let delta_usage = if self.cumulative_usage.total_tokens() == 0
+                            && added < total
+                        {
+                            let out_delta = output.min(added);
+                            let in_delta = added.saturating_sub(out_delta);
+                            let cr_delta = cache_read.min(in_delta);
+                            TokenUsage {
+                                input_tokens: in_delta.saturating_sub(cr_delta),
+                                output_tokens: out_delta,
+                                cache_creation_input_tokens: 0,
+                                cache_read_input_tokens: cr_delta,
+                                cost_usd: 0.0,
+                            }
+                        } else {
+                            let mut d_in =
+                                uncached_input.saturating_sub(self.cumulative_usage.input_tokens);
+                            let d_out = output.saturating_sub(self.cumulative_usage.output_tokens);
+                            let d_cw = cache_write
+                                .saturating_sub(self.cumulative_usage.cache_creation_input_tokens);
+                            let d_cr = cache_read
+                                .saturating_sub(self.cumulative_usage.cache_read_input_tokens);
+                            let sum = d_in + d_out + d_cw + d_cr;
+                            if sum < added {
+                                d_in += added - sum;
+                            }
+                            TokenUsage {
+                                input_tokens: d_in,
+                                output_tokens: d_out,
+                                cache_creation_input_tokens: d_cw,
+                                cache_read_input_tokens: d_cr,
+                                cost_usd: 0.0,
+                            }
+                        };
+                        self.cumulative_usage.input_tokens =
+                            self.cumulative_usage.input_tokens.max(uncached_input);
+                        self.cumulative_usage.output_tokens =
+                            self.cumulative_usage.output_tokens.max(output);
+                        self.cumulative_usage.cache_creation_input_tokens = self
+                            .cumulative_usage
+                            .cache_creation_input_tokens
+                            .max(cache_write);
+                        self.cumulative_usage.cache_read_input_tokens = self
+                            .cumulative_usage
+                            .cache_read_input_tokens
+                            .max(cache_read);
                         let _ = tx.send(RunnerEvent::Tokens {
                             session_id: session_id.clone(),
                             tokens_used: added,
+                            usage: delta_usage,
                         });
                     }
                 }
@@ -331,12 +396,12 @@ impl AgentRunner for CodexRunner {
         let tx = self.tx.clone();
         let children_map = Arc::clone(&self.children);
         let token_totals = Arc::clone(&self.token_totals);
-        let token_baseline = token_totals
+        let (token_baseline, usage_baseline) = token_totals
             .lock()
             .unwrap()
             .get(&spec.session_id)
             .copied()
-            .unwrap_or(0);
+            .unwrap_or((0, TokenUsage::default()));
 
         // Drain stderr in background so pipes never block
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -356,7 +421,7 @@ impl AgentRunner for CodexRunner {
         });
 
         thread::spawn(move || {
-            let mut state = StreamState::with_token_baseline(token_baseline);
+            let mut state = StreamState::with_usage_baseline(token_baseline, usage_baseline);
             if let Some(out_stream) = stdout {
                 let reader = BufReader::new(out_stream);
                 for line in reader.lines().map_while(Result::ok) {
@@ -378,10 +443,10 @@ impl AgentRunner for CodexRunner {
 
             let exit_ok = child_arc.lock().unwrap().wait().is_ok_and(|s| s.success());
             children_map.lock().unwrap().remove(&session_id);
-            token_totals
-                .lock()
-                .unwrap()
-                .insert(session_id.clone(), state.cumulative_tokens());
+            token_totals.lock().unwrap().insert(
+                session_id.clone(),
+                (state.cumulative_tokens(), state.cumulative_usage()),
+            );
             if let Some(handle) = stderr_thread {
                 let _ = handle.join();
             }
@@ -465,6 +530,8 @@ mod tests {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: None,
+            effort: None,
+            max_budget_usd: None,
         }
     }
 

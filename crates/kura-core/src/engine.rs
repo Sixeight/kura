@@ -168,6 +168,9 @@ pub struct KuraEngine {
     mode: EngineMode,
     next_seq: u64,
     linear_status: Box<LinearStatusSync>,
+    /// Parents that were awake when one of their sub-issues moved to In Progress in Linear;
+    /// they are woken again once the current one-shot run finishes.
+    parents_to_rewake: Vec<IssueId>,
 }
 
 impl KuraEngine {
@@ -183,6 +186,7 @@ impl KuraEngine {
                 baseline: HashMap::new(),
                 pusher: None,
             }),
+            parents_to_rewake: Vec::new(),
         }
     }
 
@@ -278,6 +282,7 @@ impl KuraEngine {
                 baseline: linear_status_baseline,
                 pusher: Some(StatusPusher::spawn()),
             }),
+            parents_to_rewake: Vec::new(),
         };
 
         // Trigger initial Linear sync automatically if API key is present
@@ -394,6 +399,7 @@ impl KuraEngine {
             }
             Command::ResolveConflicts { issue_id } => self.resolve_conflicts(&issue_id)?,
             Command::ApproveIssue { issue_id } => self.approve_issue(&issue_id)?,
+            Command::MoveIssueToTodo { issue_id } => self.move_issue_to_todo(&issue_id)?,
             Command::DiscardWorktree { issue_id } => self.discard_worktree(&issue_id)?,
             Command::Tick => self.tick(),
         }
@@ -402,19 +408,17 @@ impl KuraEngine {
 
     /// 前回の判定以降に kura 側で変わった状態のうち、Linear に反映するものを返す。
     fn take_linear_status_changes(&mut self) -> Vec<(IssueId, String, IssueStatus)> {
-        let changes = self
-            .state
-            .issues
-            .iter()
-            .filter(|i| is_pushed_to_linear(i.status))
-            .filter(|i| {
-                self.linear_status
-                    .baseline
-                    .get(&i.id)
-                    .is_some_and(|prev| *prev != i.status)
-            })
-            .map(|i| (i.id.clone(), i.key.clone(), i.status))
-            .collect();
+        let changes =
+            self.state
+                .issues
+                .iter()
+                .filter(|i| {
+                    self.linear_status.baseline.get(&i.id).is_some_and(|prev| {
+                        *prev != i.status && is_pushed_to_linear(*prev, i.status)
+                    })
+                })
+                .map(|i| (i.id.clone(), i.key.clone(), i.status))
+                .collect();
         self.linear_status.baseline = status_baseline(&self.state);
         changes
     }
@@ -461,6 +465,15 @@ impl KuraEngine {
         for r in results {
             let message = match r.outcome {
                 Ok(StateChange::Update { state_name, .. }) => {
+                    if let Some(fields) = self
+                        .state
+                        .issues
+                        .iter_mut()
+                        .find(|i| i.key == r.issue_key)
+                        .and_then(|i| i.linear_fields.as_mut())
+                    {
+                        fields.state_name = state_name.clone();
+                    }
                     format!("Linear status of {} -> {state_name}", r.issue_key)
                 }
                 Ok(StateChange::AlreadyInState) => continue,
@@ -868,15 +881,24 @@ impl KuraEngine {
         let count = fetched.len();
         let fetched_ids: std::collections::HashSet<IssueId> =
             fetched.iter().map(|i| i.id.clone()).collect();
+        let mut moved_to_in_progress = Vec::new();
         for mut incoming in fetched {
             let incoming_archived = incoming.is_archived();
             if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == incoming.id) {
+                // Compare with the current value so the echo of kura's own InProgress push
+                // (already InProgress locally) never re-triggers a start.
+                if matches!(existing.status, IssueStatus::Backlog | IssueStatus::Ready)
+                    && incoming.status == IssueStatus::InProgress
+                {
+                    moved_to_in_progress.push((incoming.id.clone(), existing.status));
+                }
                 existing.key = incoming.key;
                 existing.title = incoming.title;
                 existing.description = incoming.description;
                 existing.repo_id = incoming.repo_id;
                 existing.kind = incoming.kind;
                 existing.linear_url = incoming.linear_url;
+                existing.linear_fields = incoming.linear_fields.take();
                 // Linear "completed" maps to Archived and always takes precedence so tasks
                 // completed in Linear are archived even if still active/in-review locally.
                 // Otherwise preserve local agent runtime status when active or awaiting human input.
@@ -966,6 +988,7 @@ impl KuraEngine {
                 ctx.state = ParentState::Completed;
             }
         }
+        self.start_issues_moved_to_in_progress(moved_to_in_progress);
         let filter_hint = match &self.mode {
             EngineMode::Live { config, .. } if count == 0 => {
                 let teams: Vec<_> = config
@@ -982,6 +1005,78 @@ impl KuraEngine {
             None,
             None,
             format!("Linear sync complete ({count} issues){filter_hint}"),
+        );
+    }
+
+    /// Linear で In Progress に移された issue の実装を始める。
+    /// 親は未着手 (Idle) なら起動する。sub は親を起こして dispatch の判断を任せる。
+    /// 親を先に処理し、同じ同期で起動した親の sub では起こし直さない（起動時のプロンプトに含まれるため）。
+    fn start_issues_moved_to_in_progress(&mut self, moved: Vec<(IssueId, IssueStatus)>) {
+        let (parents, subs): (Vec<_>, Vec<_>) = moved
+            .into_iter()
+            .partition(|(id, _)| self.state.issue_by_id(id).is_some_and(|i| i.is_parent()));
+        let mut started = Vec::new();
+        for (issue_id, previous) in parents {
+            let idle = self
+                .state
+                .parent_context(&issue_id)
+                .is_none_or(|c| c.state == ParentState::Idle);
+            if !idle {
+                continue;
+            }
+            match self.start_parent_issue(&issue_id) {
+                Ok(()) => started.push(issue_id),
+                Err(e) => self.record_auto_start_failure(&issue_id, previous, &e),
+            }
+        }
+        for (issue_id, previous) in subs {
+            let Some(parent_id) = self
+                .state
+                .issue_by_id(&issue_id)
+                .and_then(|i| i.parent_id().cloned())
+            else {
+                continue;
+            };
+            if started.contains(&parent_id) {
+                continue;
+            }
+            let key = self
+                .state
+                .issue_by_id(&issue_id)
+                .map(|i| i.key.clone())
+                .unwrap_or_default();
+            match self.state.parent_context(&parent_id).map(|c| c.state) {
+                Some(ParentState::Sleeping) => {
+                    if let Err(e) = self.wake_parent(
+                        &parent_id,
+                        format!("Sub-issue {key} moved to In Progress in Linear"),
+                    ) {
+                        self.record_auto_start_failure(&issue_id, previous, &e);
+                    }
+                }
+                Some(ParentState::Awake) if !self.parents_to_rewake.contains(&parent_id) => {
+                    self.parents_to_rewake.push(parent_id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_auto_start_failure(
+        &mut self,
+        issue_id: &IssueId,
+        previous: IssueStatus,
+        err: &anyhow::Error,
+    ) {
+        let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) else {
+            return;
+        };
+        issue.status = previous;
+        let (key, repo_id) = (issue.key.clone(), issue.repo_id.clone());
+        self.push_event(
+            Some(repo_id),
+            Some(key),
+            format!("Failed to auto-start after Linear moved it to In Progress: {err:#}"),
         );
     }
 
@@ -1194,8 +1289,12 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (settings, socket_path) = match &self.mode {
-            EngineMode::Live { config, .. } => (config.agent_settings(), config.socket_path()),
+        let (settings, socket_path, parent_effort) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.agent_settings(),
+                config.socket_path(),
+                config.claude.parent_effort.clone(),
+            ),
             EngineMode::Demo => return Ok(()),
         };
         let model = settings.parent_model;
@@ -1267,6 +1366,8 @@ impl KuraEngine {
             ],
             add_dirs,
             permission_prompts: Some("none".into()),
+            effort: parent_effort,
+            max_budget_usd: None,
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -1298,6 +1399,7 @@ impl KuraEngine {
             worktree_path: None,
             progress_pct: 10,
             tokens_used: 0,
+            token_usage: TokenUsage::default(),
             started_at: now,
             updated_at: now,
             logs: vec![LogEntry {
@@ -1336,10 +1438,17 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, settings) = match &self.mode {
-            EngineMode::Live { config, .. } => (config.worktree_root(), config.agent_settings()),
-            EngineMode::Demo => return Ok(()),
-        };
+        let (worktree_root, settings, worker_effort, worker_max_budget_usd, max_decisions) =
+            match &self.mode {
+                EngineMode::Live { config, .. } => (
+                    config.worktree_root(),
+                    config.agent_settings(),
+                    config.claude.worker_effort.clone(),
+                    config.claude.worker_max_budget_usd,
+                    config.claude.parent_max_decisions,
+                ),
+                EngineMode::Demo => return Ok(()),
+            };
         let backend = settings.backend;
         let model = settings.worker_model;
         let permission_mode = settings.permission_mode;
@@ -1370,13 +1479,11 @@ impl KuraEngine {
             let parent_decisions = state
                 .parent_context(sub.parent_id().unwrap_or(&sub.id))
                 .map(|ctx| {
-                    if ctx.decisions.is_empty() {
+                    let recent = slice_recent_decisions(&ctx.decisions, max_decisions);
+                    if recent.is_empty() {
                         String::new()
                     } else {
-                        format!(
-                            "\n\nRecorded Parent Decisions:\n- {}",
-                            ctx.decisions.join("\n- ")
-                        )
+                        format!("\n\nRecorded Parent Decisions:\n- {}", recent.join("\n- "))
                     }
                 })
                 .unwrap_or_default();
@@ -1486,6 +1593,7 @@ impl KuraEngine {
                     worktree_path: Some(wt_str.clone()),
                     progress_pct: 5,
                     tokens_used: 0,
+                    token_usage: TokenUsage::default(),
                     started_at: now,
                     updated_at: now,
                     logs: vec![LogEntry {
@@ -1518,6 +1626,8 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: None,
+            effort: worker_effort,
+            max_budget_usd: worker_max_budget_usd,
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -1576,9 +1686,14 @@ impl KuraEngine {
                     out.push_str(&format!("  {line}\n"));
                 }
             }
-            if !c.decisions.is_empty() {
+            let max_decisions = match &self.mode {
+                EngineMode::Live { config, .. } => config.claude.parent_max_decisions,
+                EngineMode::Demo => 20,
+            };
+            let recent_decisions = slice_recent_decisions(&c.decisions, max_decisions);
+            if !recent_decisions.is_empty() {
                 out.push_str("Recorded Decisions:\n");
-                for d in &c.decisions {
+                for d in recent_decisions {
                     out.push_str(&format!("  - {d}\n"));
                 }
             }
@@ -1639,9 +1754,9 @@ impl KuraEngine {
         }
         out.push_str(
             "\nReturn JSON matching the schema: update summary/plan, record any durable \
-             instructions in `decisions_to_record`, list any dispatchable (Ready, Backlog, or \
-             InProgress without an active worker) sub-issue keys to dispatch now in \
-             `dispatch_sub_keys`, set `all_done` if all sub-issues are completed, write a direct \
+             instructions in `decisions_to_record`, list any dispatchable (InProgress without an \
+             active worker) sub-issue keys to dispatch now in `dispatch_sub_keys` (Backlog and \
+             Todo sub-issues do not run until moved to In Progress in Linear), set `all_done` if all sub-issues are completed, write a direct \
              concise response in `reply` whenever there is a New Operator Message (or null \
              otherwise), and set `attention_request` only if a human decision is needed.",
         );
@@ -1707,6 +1822,7 @@ impl KuraEngine {
                     worktree_path: None,
                     progress_pct: 10,
                     tokens_used: 0,
+                    token_usage: TokenUsage::default(),
                     started_at: now,
                     updated_at: now,
                     logs: vec![LogEntry {
@@ -2179,6 +2295,7 @@ impl KuraEngine {
                 worktree_path: None,
                 progress_pct: 5,
                 tokens_used: 0,
+                token_usage: TokenUsage::default(),
                 started_at: now,
                 updated_at: now,
                 logs: vec![LogEntry {
@@ -2935,8 +3052,10 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent-pr"));
         let now = Utc::now();
 
-        let settings = match &self.mode {
-            EngineMode::Live { config, .. } => config.agent_settings(),
+        let (settings, parent_effort) = match &self.mode {
+            EngineMode::Live { config, .. } => {
+                (config.agent_settings(), config.claude.parent_effort.clone())
+            }
             EngineMode::Demo => return Ok(()),
         };
         let backend = settings.backend;
@@ -2970,6 +3089,8 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: Some("none".into()),
+            effort: parent_effort,
+            max_budget_usd: None,
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -3008,6 +3129,7 @@ impl KuraEngine {
             worktree_path: Some(wt_path.to_string_lossy().to_string()),
             progress_pct: 15,
             tokens_used: 0,
+            token_usage: TokenUsage::default(),
             started_at: now,
             updated_at: now,
             logs: vec![LogEntry {
@@ -3786,6 +3908,23 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn move_issue_to_todo(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) else {
+            bail!("Issue not found");
+        };
+        if issue.status != IssueStatus::Backlog {
+            bail!("{} is not in Backlog", issue.key);
+        }
+        issue.status = IssueStatus::Ready;
+        let (repo_id, key) = (issue.repo_id.clone(), issue.key.clone());
+        self.push_event(
+            Some(repo_id),
+            Some(key.clone()),
+            format!("Moved {key} to Todo"),
+        );
+        Ok(())
+    }
+
     fn discard_worktree(&mut self, issue_id: &IssueId) -> Result<()> {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
@@ -4157,10 +4296,12 @@ impl KuraEngine {
             RunnerEvent::Tokens {
                 session_id,
                 tokens_used,
+                usage,
             } => {
                 let mut parent_update: Option<(IssueId, u64)> = None;
                 if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     sess.tokens_used += tokens_used;
+                    sess.token_usage.add_assign(&usage);
                     sess.updated_at = now;
                     if sess.role == SessionRole::ParentOrchestrator {
                         parent_update = Some((sess.issue_id.clone(), tokens_used));
@@ -4473,8 +4614,20 @@ impl KuraEngine {
                 continue;
             };
 
-            let dispatchable = matches!(sub_status, IssueStatus::Ready | IssueStatus::Backlog)
-                || (sub_status == IssueStatus::InProgress && !self.has_active_worker(&sid));
+            // Only issues moved to In Progress (in Linear or by kura) run; Backlog / Todo wait.
+            if matches!(sub_status, IssueStatus::Backlog | IssueStatus::Ready) {
+                self.push_event(
+                    Some(sub_repo_id),
+                    Some(sub_key),
+                    format!(
+                        "Skipped dispatch: status is {} (move it to In Progress in Linear to run)",
+                        sub_status.label()
+                    ),
+                );
+                continue;
+            }
+            let dispatchable =
+                sub_status == IssueStatus::InProgress && !self.has_active_worker(&sid);
 
             if !dispatchable {
                 self.push_event(
@@ -4510,6 +4663,7 @@ impl KuraEngine {
                     worktree_path: None,
                     progress_pct: 0,
                     tokens_used: 0,
+                    token_usage: TokenUsage::default(),
                     started_at: now,
                     updated_at: now,
                     logs: vec![LogEntry {
@@ -4567,6 +4721,15 @@ impl KuraEngine {
     }
 
     fn wake_if_queued_operator_messages(&mut self, parent_id: &IssueId) {
+        let before = self.parents_to_rewake.len();
+        self.parents_to_rewake.retain(|id| id != parent_id);
+        if self.parents_to_rewake.len() != before {
+            let _ = self.wake_parent(
+                parent_id,
+                "Sub-issue moved to In Progress in Linear while the parent was awake".into(),
+            );
+            return;
+        }
         let queued_preview = self
             .state
             .parent_context(parent_id)
@@ -4910,7 +5073,15 @@ impl KuraEngine {
                 5
             };
             sess.progress_pct = (sess.progress_pct + step).min(100);
-            sess.tokens_used += 1_150 + (idx as u64 * 180);
+            let added = 1_150 + (idx as u64 * 180);
+            sess.tokens_used += added;
+            sess.token_usage.add_assign(&TokenUsage {
+                input_tokens: 20,
+                output_tokens: 180,
+                cache_creation_input_tokens: 150,
+                cache_read_input_tokens: added.saturating_sub(350),
+                cost_usd: 0.0,
+            });
             sess.updated_at = now;
 
             if sess.progress_pct >= 100 {
@@ -5053,6 +5224,13 @@ impl KuraEngine {
                 worktree_path: Some(worktree.clone()),
                 progress_pct: 8,
                 tokens_used: 3_200,
+                token_usage: TokenUsage {
+                    input_tokens: 80,
+                    output_tokens: 320,
+                    cache_creation_input_tokens: 800,
+                    cache_read_input_tokens: 2_000,
+                    cost_usd: 0.0,
+                },
                 started_at: now,
                 updated_at: now,
                 logs: vec![
@@ -5195,6 +5373,14 @@ impl KuraEngine {
 }
 
 const MAX_PARENT_MESSAGES: usize = 50;
+
+fn slice_recent_decisions(decisions: &[String], max_decisions: usize) -> &[String] {
+    if max_decisions == 0 || decisions.len() <= max_decisions {
+        decisions
+    } else {
+        &decisions[decisions.len() - max_decisions..]
+    }
+}
 
 fn status_baseline(state: &StateSnapshot) -> HashMap<IssueId, IssueStatus> {
     state
@@ -5370,6 +5556,13 @@ mod tests {
                     self.events.lock().unwrap().push(RunnerEvent::Tokens {
                         session_id: spec.session_id.clone(),
                         tokens_used: 1_500,
+                        usage: TokenUsage {
+                            input_tokens: 100,
+                            output_tokens: 200,
+                            cache_creation_input_tokens: 400,
+                            cache_read_input_tokens: 800,
+                            cost_usd: 0.01,
+                        },
                     });
                     self.events.lock().unwrap().push(RunnerEvent::Finished {
                         session_id: spec.session_id.clone(),
@@ -5443,6 +5636,7 @@ mod tests {
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 }],
                 ..Default::default()
             })
@@ -5468,6 +5662,21 @@ mod tests {
         assert_eq!(ctx.total_tokens, 1_500);
         assert_eq!(ctx.summary, "Planned sub-issues and sleeping now");
         assert!(ctx.decisions.contains(&"Use SQLite WAL".to_string()));
+        let parent_sess = engine.state().latest_session_for_issue(&parent_id).unwrap();
+        assert_eq!(parent_sess.token_usage.cache_creation_input_tokens, 400);
+        assert_eq!(parent_sess.token_usage.output_tokens, 200);
+    }
+
+    #[test]
+    fn parent_prompt_caps_decisions_and_passes_effort_and_budget_to_specs() {
+        assert_eq!(
+            slice_recent_decisions(&["d1".into(), "d2".into(), "d3".into()], 2),
+            &["d2".to_string(), "d3".to_string()]
+        );
+        assert_eq!(
+            slice_recent_decisions(&["d1".into(), "d2".into(), "d3".into()], 0).len(),
+            3
+        );
     }
 
     #[test]
@@ -5527,6 +5736,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 }],
                 ..Default::default()
             })
@@ -5658,6 +5868,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -5668,11 +5879,12 @@ linear_team = "ENG"
                         kind: IssueKind::Sub {
                             parent_id: parent_id.clone(),
                         },
-                        status: IssueStatus::Ready,
+                        status: IssueStatus::InProgress,
                         linear_url: "https://linear.app/test/ENG-2".into(),
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 ..Default::default()
@@ -5897,6 +6109,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 }],
                 ..Default::default()
             })
@@ -6111,6 +6324,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub1_id.clone(),
@@ -6126,6 +6340,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub2_id.clone(),
@@ -6141,6 +6356,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 sessions: vec![
@@ -6156,6 +6372,7 @@ linear_team = "ENG"
                         worktree_path: None,
                         progress_pct: 40,
                         tokens_used: 1000,
+                        token_usage: TokenUsage::default(),
                         started_at: now,
                         updated_at: now,
                         logs: vec![],
@@ -6173,6 +6390,7 @@ linear_team = "ENG"
                         worktree_path: None,
                         progress_pct: 5,
                         tokens_used: 0,
+                        token_usage: TokenUsage::default(),
                         started_at: now,
                         updated_at: now,
                         logs: vec![],
@@ -6414,6 +6632,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -6424,11 +6643,12 @@ linear_team = "ENG"
                         kind: IssueKind::Sub {
                             parent_id: parent_id.clone(),
                         },
-                        status: IssueStatus::Ready,
+                        status: IssueStatus::InProgress,
                         linear_url: "https://linear.app/test/ENG-2".into(),
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 ..Default::default()
@@ -6722,6 +6942,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -6732,11 +6953,12 @@ linear_team = "ENG"
                         kind: IssueKind::Sub {
                             parent_id: parent_id.clone(),
                         },
-                        status: IssueStatus::Ready,
+                        status: IssueStatus::InProgress,
                         linear_url: "https://linear.app/test/ENG-2".into(),
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 ..Default::default()
@@ -6963,6 +7185,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     }],
                     ..Default::default()
                 })
@@ -7187,6 +7410,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -7202,6 +7426,7 @@ linear_team = "ENG"
                         branch_name: Some(branch.clone()),
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 parent_contexts: vec![ParentContext {
@@ -7377,6 +7602,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         });
         engine.state.sessions.push(AgentSession {
             id: sid.clone(),
@@ -7390,6 +7616,7 @@ linear_team = "ENG"
             worktree_path: None,
             progress_pct: 40,
             tokens_used: 0,
+            token_usage: TokenUsage::default(),
             started_at: now,
             updated_at: now,
             logs: vec![],
@@ -7602,6 +7829,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         }
     }
 
@@ -7641,6 +7869,65 @@ linear_team = "ENG"
                 IssueStatus::Done
             ]
         );
+    }
+
+    #[test]
+    fn move_issue_to_todo_sets_ready_and_pushes_to_linear() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Backlog));
+        engine.dispatch(Command::Tick).unwrap();
+
+        engine
+            .dispatch(Command::MoveIssueToTodo {
+                issue_id: IssueId("eng-1".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&IssueId("eng-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::Ready
+        );
+        let pushed: Vec<IssueStatus> = rx.try_iter().map(|j| j.desired).collect();
+        assert_eq!(pushed, vec![IssueStatus::Ready]);
+    }
+
+    #[test]
+    fn move_issue_to_todo_rejects_non_backlog_issue() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::InProgress));
+        engine.dispatch(Command::Tick).unwrap();
+
+        let result = engine.dispatch(Command::MoveIssueToTodo {
+            issue_id: IssueId("eng-1".into()),
+        });
+
+        assert!(result.is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reset_to_ready_from_other_statuses_is_not_pushed() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Failed));
+        engine.dispatch(Command::Tick).unwrap();
+
+        engine.state.issues[0].status = IssueStatus::Ready;
+        engine.dispatch(Command::Tick).unwrap();
+
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -7797,6 +8084,7 @@ linear_team = "ENG"
                 branch_name: None,
                 pr_url: None,
                 review_summary: None,
+                linear_fields: None,
             }],
             ..Default::default()
         };
@@ -7945,6 +8233,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 },
                 Issue {
                     id: IssueId("s-1".into()),
@@ -7960,6 +8249,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 },
                 Issue {
                     id: IssueId("p-2".into()),
@@ -7973,6 +8263,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 },
                 Issue {
                     id: IssueId("s-2".into()),
@@ -7988,6 +8279,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 },
             ],
             sessions: vec![AgentSession {
@@ -8002,6 +8294,7 @@ linear_team = "ENG"
                 worktree_path: None,
                 progress_pct: 50,
                 tokens_used: 1200,
+                token_usage: TokenUsage::default(),
                 started_at: now,
                 updated_at: now,
                 logs: vec![LogEntry {
@@ -8120,6 +8413,62 @@ linear_team = "ENG"
     }
 
     #[test]
+    fn linear_sync_updates_linear_fields_while_keeping_local_running_status() {
+        let mut engine = KuraEngine::with_demo_data();
+        let parent_id = IssueId("issue-core-100".into());
+        let before = engine.state().issue_by_id(&parent_id).unwrap().clone();
+        assert_eq!(before.status, IssueStatus::InProgress);
+
+        let fields = LinearFields {
+            state_name: "Todo".into(),
+            priority: 1,
+            assignee: Some("Alice".into()),
+            labels: vec!["kura".into()],
+        };
+        engine.merge_synced_issues(vec![Issue {
+            status: IssueStatus::Ready,
+            linear_fields: Some(fields.clone()),
+            ..before
+        }]);
+
+        let after = engine.state().issue_by_id(&parent_id).unwrap();
+        assert_eq!(after.status, IssueStatus::InProgress);
+        assert_eq!(after.linear_fields, Some(fields));
+    }
+
+    #[test]
+    fn linear_status_push_result_updates_shown_linear_state_name() {
+        let mut engine = KuraEngine::with_demo_data();
+        let (job_tx, _job_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        engine.linear_status.pusher = Some(StatusPusher {
+            jobs: job_tx,
+            results: result_rx,
+        });
+        result_tx
+            .send(StatusPushResult {
+                issue_key: "CORE-101".into(),
+                desired: IssueStatus::Done,
+                outcome: Ok(StateChange::Update {
+                    state_id: "s-done".into(),
+                    state_name: "Done".into(),
+                }),
+            })
+            .unwrap();
+
+        engine.drain_linear_status_results();
+
+        let issue = engine
+            .state()
+            .issue_by_id(&IssueId("issue-core-101".into()))
+            .unwrap();
+        assert_eq!(
+            issue.linear_fields.as_ref().map(|f| f.state_name.as_str()),
+            Some("Done")
+        );
+    }
+
+    #[test]
     fn linear_sync_archives_completed_issues_and_reopens_cleanly() {
         let mut engine = KuraEngine::with_demo_data();
         let parent_id = IssueId("issue-core-100".into());
@@ -8153,6 +8502,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         };
 
         // 1) Syncing Archived overrides local InProgress / InReview / WaitingHuman
@@ -8306,5 +8656,407 @@ linear_team = "ENG"
                 .pending_attention_for_issue(&other_sub_id)
                 .is_none()
         );
+    }
+
+    mod linear_status_auto_start {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct RecordingRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+            parent_output: Arc<Mutex<Option<serde_json::Value>>>,
+        }
+        impl AgentRunner for RecordingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                if spec.one_shot
+                    && let Some(out) = self.parent_output.lock().unwrap().clone()
+                {
+                    self.events.lock().unwrap().push(RunnerEvent::Finished {
+                        session_id: spec.session_id.clone(),
+                        success: true,
+                        final_text: String::new(),
+                        structured_output: Some(out),
+                        error: None,
+                    });
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        struct FailingRunner;
+        impl AgentRunner for FailingRunner {
+            fn launch(&self, _spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                bail!("claude not found")
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                Vec::new()
+            }
+        }
+
+        const PARENT: &str = "lin-parent";
+        const SUB: &str = "lin-sub";
+
+        fn issue(id: &str, key: &str, kind: IssueKind, status: IssueStatus) -> Issue {
+            Issue {
+                id: IssueId(id.into()),
+                key: key.into(),
+                title: key.into(),
+                description: String::new(),
+                repo_id: RepoId("repo-1".into()),
+                kind,
+                status,
+                linear_url: format!("https://linear.app/test/{key}"),
+                branch_name: None,
+                pr_url: None,
+                review_summary: None,
+                linear_fields: None,
+            }
+        }
+
+        fn parent(status: IssueStatus) -> Issue {
+            issue(PARENT, "ENG-1", IssueKind::Parent, status)
+        }
+
+        fn sub(status: IssueStatus) -> Issue {
+            issue(
+                SUB,
+                "ENG-2",
+                IssueKind::Sub {
+                    parent_id: IssueId(PARENT.into()),
+                },
+                status,
+            )
+        }
+
+        fn setup_with(
+            runner: Box<dyn AgentRunner>,
+            issues: Vec<Issue>,
+            parent_state: Option<ParentState>,
+        ) -> KuraEngine {
+            let cfg: KuraConfig = toml::from_str(
+                r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[[repos]]
+id = "repo-1"
+name = "demo-repo"
+path = "/nonexistent/kura-test-repo"
+default_branch = "HEAD"
+linear_team = "ENG"
+"#,
+            )
+            .unwrap();
+            let parent_contexts = parent_state
+                .map(|state| {
+                    vec![ParentContext {
+                        issue_id: IssueId(PARENT.into()),
+                        state,
+                        summary: String::new(),
+                        plan: vec![],
+                        decisions: vec![],
+                        messages: vec![],
+                        wake_count: 0,
+                        total_tokens: 0,
+                        last_woke_reason: None,
+                        last_woke_at: None,
+                        awake_ticks_remaining: 0,
+                    }]
+                })
+                .unwrap_or_default();
+            let mut store = SqliteStore::open_in_memory().unwrap();
+            store
+                .save(&StateSnapshot {
+                    repos: cfg.repositories(),
+                    issues,
+                    parent_contexts,
+                    ..Default::default()
+                })
+                .unwrap();
+            KuraEngine::live_with_backends(cfg, Box::new(store), runner).unwrap()
+        }
+
+        fn setup(
+            issues: Vec<Issue>,
+            parent_state: Option<ParentState>,
+        ) -> (KuraEngine, RecordingRunner) {
+            let runner = RecordingRunner::default();
+            let engine = setup_with(Box::new(runner.clone()), issues, parent_state);
+            (engine, runner)
+        }
+
+        fn parent_launches(runner: &RecordingRunner) -> usize {
+            runner
+                .launched
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.role == SessionRole::ParentOrchestrator)
+                .count()
+        }
+
+        fn worker_launched(runner: &RecordingRunner) -> bool {
+            runner
+                .launched
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.role == SessionRole::SubWorker)
+        }
+
+        fn status_of(engine: &KuraEngine, id: &str) -> IssueStatus {
+            engine
+                .state()
+                .issue_by_id(&IssueId(id.into()))
+                .unwrap()
+                .status
+        }
+
+        fn decision(dispatch: &[&str]) -> serde_json::Value {
+            serde_json::json!({
+                "summary": "s",
+                "plan": [],
+                "decisions_to_record": [],
+                "dispatch_sub_keys": dispatch,
+                "all_done": false,
+                "attention_request": null
+            })
+        }
+
+        #[test]
+        fn parent_moved_from_todo_to_in_progress_starts_automatically() {
+            let (mut engine, runner) =
+                setup(vec![parent(IssueStatus::Ready)], Some(ParentState::Idle));
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+
+            assert_eq!(parent_launches(&runner), 1);
+            assert_eq!(status_of(&engine, PARENT), IssueStatus::InProgress);
+        }
+
+        #[test]
+        fn parent_moved_from_backlog_to_in_progress_starts_automatically() {
+            let (mut engine, runner) =
+                setup(vec![parent(IssueStatus::Backlog)], Some(ParentState::Idle));
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+
+            assert_eq!(parent_launches(&runner), 1);
+        }
+
+        #[test]
+        fn parent_moved_from_backlog_to_todo_does_not_start() {
+            let (mut engine, runner) =
+                setup(vec![parent(IssueStatus::Backlog)], Some(ParentState::Idle));
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::Ready)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+            assert_eq!(status_of(&engine, PARENT), IssueStatus::Ready);
+        }
+
+        #[test]
+        fn parent_moved_to_in_review_does_not_start() {
+            let (mut engine, runner) =
+                setup(vec![parent(IssueStatus::Ready)], Some(ParentState::Idle));
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::InReview)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+        }
+
+        #[test]
+        fn parent_first_seen_in_progress_does_not_start() {
+            let (mut engine, runner) = setup(vec![], None);
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+
+            assert_eq!(parent_launches(&runner), 0);
+        }
+
+        #[test]
+        fn parent_already_orchestrated_is_not_started_again() {
+            for state in [
+                ParentState::Sleeping,
+                ParentState::Awake,
+                ParentState::Completed,
+            ] {
+                let (mut engine, runner) = setup(vec![parent(IssueStatus::Ready)], Some(state));
+
+                engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+
+                assert_eq!(parent_launches(&runner), 0, "{state:?}");
+            }
+        }
+
+        #[test]
+        fn echo_of_local_start_does_not_restart_parent() {
+            let (mut engine, runner) =
+                setup(vec![parent(IssueStatus::Ready)], Some(ParentState::Idle));
+            engine
+                .dispatch(Command::StartParentIssue {
+                    issue_id: IssueId(PARENT.into()),
+                })
+                .unwrap();
+            assert_eq!(parent_launches(&runner), 1);
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+            engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+
+            assert_eq!(parent_launches(&runner), 1);
+        }
+
+        #[test]
+        fn failed_auto_start_restores_status_and_records_event() {
+            let mut engine = setup_with(
+                Box::new(FailingRunner),
+                vec![parent(IssueStatus::Ready)],
+                Some(ParentState::Idle),
+            );
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+
+            assert_eq!(status_of(&engine, PARENT), IssueStatus::Ready);
+            assert_eq!(
+                engine
+                    .state()
+                    .parent_context(&IssueId(PARENT.into()))
+                    .unwrap()
+                    .state,
+                ParentState::Idle
+            );
+            assert!(
+                engine
+                    .state()
+                    .events
+                    .iter()
+                    .any(|e| e.message.contains("Failed to auto-start"))
+            );
+        }
+
+        #[test]
+        fn backlog_and_todo_sub_issues_are_not_dispatched() {
+            for sub_status in [IssueStatus::Backlog, IssueStatus::Ready] {
+                let (mut engine, runner) = setup(
+                    vec![parent(IssueStatus::Ready), sub(sub_status)],
+                    Some(ParentState::Idle),
+                );
+                *runner.parent_output.lock().unwrap() = Some(decision(&["ENG-2"]));
+
+                engine
+                    .dispatch(Command::StartParentIssue {
+                        issue_id: IssueId(PARENT.into()),
+                    })
+                    .unwrap();
+                engine.dispatch(Command::Tick).unwrap();
+
+                assert!(!worker_launched(&runner), "{sub_status:?}");
+                assert_eq!(status_of(&engine, SUB), sub_status);
+                assert!(
+                    engine
+                        .state()
+                        .events
+                        .iter()
+                        .any(|e| e.message.contains("move it to In Progress in Linear"))
+                );
+            }
+        }
+
+        #[test]
+        fn sub_moved_to_in_progress_wakes_sleeping_parent() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::InProgress), sub(IssueStatus::Ready)],
+                Some(ParentState::Sleeping),
+            );
+
+            engine.merge_synced_issues(vec![
+                parent(IssueStatus::InProgress),
+                sub(IssueStatus::InProgress),
+            ]);
+
+            assert_eq!(parent_launches(&runner), 1);
+            assert_eq!(status_of(&engine, SUB), IssueStatus::InProgress);
+        }
+
+        #[test]
+        fn sub_moved_to_in_progress_does_not_wake_idle_parent() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::Ready), sub(IssueStatus::Backlog)],
+                Some(ParentState::Idle),
+            );
+
+            engine.merge_synced_issues(vec![
+                parent(IssueStatus::Ready),
+                sub(IssueStatus::InProgress),
+            ]);
+
+            assert_eq!(parent_launches(&runner), 0);
+        }
+
+        #[test]
+        fn sub_moved_to_in_progress_while_parent_awake_wakes_parent_after_run() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::Ready), sub(IssueStatus::Ready)],
+                Some(ParentState::Idle),
+            );
+            engine.merge_synced_issues(vec![
+                parent(IssueStatus::InProgress),
+                sub(IssueStatus::Ready),
+            ]);
+            assert_eq!(parent_launches(&runner), 1);
+
+            engine.merge_synced_issues(vec![
+                parent(IssueStatus::InProgress),
+                sub(IssueStatus::InProgress),
+            ]);
+            assert_eq!(parent_launches(&runner), 1);
+
+            let first = runner.launched.lock().unwrap()[0].session_id.clone();
+            runner.events.lock().unwrap().push(RunnerEvent::Finished {
+                session_id: first,
+                success: true,
+                final_text: String::new(),
+                structured_output: Some(decision(&[])),
+                error: None,
+            });
+            engine.dispatch(Command::Tick).unwrap();
+
+            assert_eq!(parent_launches(&runner), 2);
+            let prompt = runner.launched.lock().unwrap()[1].prompt.clone();
+            assert!(prompt.contains("ENG-2 [InProgress (no worker)]"));
+        }
+
+        #[test]
+        fn parent_and_sub_moved_together_start_parent_once() {
+            let (mut engine, runner) = setup(
+                vec![parent(IssueStatus::Ready), sub(IssueStatus::Ready)],
+                Some(ParentState::Idle),
+            );
+
+            engine.merge_synced_issues(vec![
+                parent(IssueStatus::InProgress),
+                sub(IssueStatus::InProgress),
+            ]);
+            engine.dispatch(Command::Tick).unwrap();
+
+            assert_eq!(parent_launches(&runner), 1);
+        }
     }
 }

@@ -163,6 +163,10 @@ linear_label = "repo:web"
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
 | `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. |
+| `parent_effort` | `"low"` | Effort level passed to `--effort` for Parent Orchestrator & PR draft runs (`low`, `medium`, `high`). Set `""` to use CLI default. |
+| `worker_effort` | *(unset)* | Optional effort level passed to `--effort` for Sub Workers. |
+| `worker_max_budget_usd` | *(unset)* | Optional per-run USD budget cap passed to `--max-budget-usd` for Sub Workers. |
+| `parent_max_decisions` | `20` | Maximum number of recent `Recorded Decisions` injected into parent/worker prompts (`0` = unlimited). |
 
 ### `harness`
 
@@ -260,17 +264,18 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 
 ## TUI Views & Keybindings
 
-`kura` provides three switchable views over the same live state:
+`kura` provides four switchable views over the same live state:
 
 1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`, `Diff`). When a worker finishes, `Overview` shows its final report.
 2. **Inbox (`2`)** — Prioritized human attention cards (`Blocker`, `Approval`, `Decision`), active sessions table, and orchestrator event log.
 3. **Board (`3`)** — 4-column status board (`Needs Human`, `Queued`, `Running`, `Done / Review`) with card navigation.
+4. **Usage (`4`)** — Token consumption & cost dashboard: Worker vs Parent split, `cache_read` / `cache_write` / `output` / `input` stacked breakdown, sortable per-issue bar chart (`s`: tokens / cost / sessions, `a`: all vs active), and per-session history.
 
 ### Keybindings
 
 | Key | Action |
 |---|---|
-| `1` / `2` / `3` | Jump to Tree / Inbox / Board view |
+| `1` / `2` / `3` / `4` | Jump to Tree / Inbox / Board / Usage view |
 | `Tab` / `Shift+Tab` | Cycle views forward / backward |
 | `j` / `k` (`↑` / `↓`) | Move selection down / up |
 | `gg` / `G` | Jump to top / bottom of list |
@@ -282,11 +287,14 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `o` / `L` / `m` / `d` | Jump directly to Overview / Logs / Parent Memo / Diff tab (Tree) |
 | `J` / `K` | Scroll Diff tab down / up |
 | `v` | Open external review viewer (`viewer_command` / `pr_viewer_command`, or default `git diff` / `gh pr view --web`) |
+| `O` | Open the selected issue's Linear URL in the browser (`open` / `xdg-open`) |
 | `P` | Create GitHub PR for selected Sub Issue (Draft or Ready) |
 | `C` | Request changes on selected Sub Issue (resumes worker via `claude --resume`) |
 | `A` | Approve & merge selected Sub Issue (GitHub PR or local branch) + cleanup worktree |
 | `r` | Cycle repository filter (`All Repos` → individual repos) |
 | `R` | Trigger immediate Linear sync |
+| `b` | Show / hide `Backlog` issues in Tree / Board (a `Backlog` parent stays while it has a non-`Backlog` Sub Issue) |
+| `T` | Move the selected `Backlog` issue to `Ready` and its Linear state to Todo |
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
 | `s` | Start orchestration for the selected Linear Parent Issue |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
