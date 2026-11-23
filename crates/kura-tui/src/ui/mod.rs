@@ -223,56 +223,129 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let pairs: &[(&str, &str)] = match app.view {
-        ViewMode::Tree => &[
-            ("1-3", "view"),
-            ("j/k", "move"),
-            ("h/l", "tab"),
-            ("d", "diff"),
-            ("v", "viewer"),
-            ("P", "PR"),
-            ("C", "changes"),
-            ("A", "approve"),
-            ("c", "msg"),
-            ("s", "start"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-        ViewMode::Inbox => &[
-            ("1-3", "view"),
-            ("j/k", "select"),
-            ("⏎", "resolve"),
-            ("c", "msg"),
-            ("r", "repo"),
-            ("R", "sync"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-        ViewMode::Board => &[
-            ("1-3", "view"),
-            ("h/l", "column"),
-            ("j/k", "card"),
-            ("v", "viewer"),
-            ("P", "PR"),
-            ("A", "approve"),
-            ("C", "changes"),
-            ("c", "msg"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-    };
+    let actions = app.available_actions();
+    let mut pairs: Vec<(&str, &str, Option<Color>)> = Vec::new();
+
+    match app.view {
+        ViewMode::Tree => {
+            pairs.push(("1-3", "view", None));
+            if !app.tree_rows().is_empty() {
+                pairs.push(("j/k", "move", None));
+                pairs.push(("h/l", "tab", None));
+            }
+            if actions.resolve_attention {
+                pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+            }
+            if actions.start_parent {
+                pairs.push(("s", "start", Some(Color::Green)));
+            }
+            if actions.resolve_conflicts {
+                pairs.push(("M", "conflicts", Some(Color::Yellow)));
+            }
+            if actions.view_diff {
+                pairs.push(("d", "diff", None));
+            }
+            if actions.scroll_diff {
+                pairs.push(("J/K", "scroll", None));
+            }
+            if actions.open_viewer {
+                pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+            }
+            if actions.create_pr {
+                pairs.push(("P", "PR", None));
+            }
+            if actions.request_changes {
+                pairs.push(("C", "changes", None));
+            }
+            if actions.approve {
+                pairs.push(("A", "approve", Some(Color::Green)));
+            }
+            if let Some(pause_label) = actions.toggle_pause_label {
+                pairs.push(("p", pause_label, None));
+            }
+            if actions.attach_worker {
+                pairs.push(("t", "attach", None));
+            }
+            if actions.message_parent {
+                pairs.push(("c", "msg", None));
+            }
+            if actions.fold_parent {
+                pairs.push(("Space", "fold", None));
+            }
+            pairs.push(("?", "help", None));
+            pairs.push(("q", "quit", None));
+        }
+        ViewMode::Inbox => {
+            pairs.push(("1-3", "view", None));
+            if actions.resolve_attention {
+                pairs.push(("j/k", "select", None));
+                pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+                if actions.message_parent {
+                    pairs.push(("c", "msg", None));
+                }
+            }
+            pairs.push(("r", "repo", None));
+            pairs.push(("R", "sync", None));
+            pairs.push(("?", "help", None));
+            pairs.push(("q", "quit", None));
+        }
+        ViewMode::Board => {
+            pairs.push(("1-3", "view", None));
+            pairs.push(("h/l", "column", None));
+            if app.selected_issue_id().is_some() {
+                pairs.push(("j/k", "card", None));
+            }
+            if actions.resolve_attention {
+                pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+            }
+            if actions.start_parent {
+                pairs.push(("s", "start", Some(Color::Green)));
+            }
+            if actions.resolve_conflicts {
+                pairs.push(("M", "conflicts", Some(Color::Yellow)));
+            }
+            if actions.open_viewer {
+                pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+            }
+            if actions.create_pr {
+                pairs.push(("P", "PR", None));
+            }
+            if actions.request_changes {
+                pairs.push(("C", "changes", None));
+            }
+            if actions.approve {
+                pairs.push(("A", "approve", Some(Color::Green)));
+            }
+            if let Some(pause_label) = actions.toggle_pause_label {
+                pairs.push(("p", pause_label, None));
+            }
+            if actions.attach_worker {
+                pairs.push(("t", "attach", None));
+            }
+            if actions.message_parent {
+                pairs.push(("c", "msg", None));
+            }
+            pairs.push(("?", "help", None));
+            pairs.push(("q", "quit", None));
+        }
+    }
 
     let mut spans = Vec::new();
-    for (idx, (k, label)) in pairs.iter().enumerate() {
+    for (idx, (k, label, highlight)) in pairs.iter().enumerate() {
         if idx > 0 {
             spans.push(Span::raw("   "));
         }
-        spans.push(Span::styled(
-            *k,
-            Style::default().add_modifier(Modifier::BOLD),
-        ));
+        let key_style = match highlight {
+            Some(c) => Style::default().fg(*c).add_modifier(Modifier::BOLD),
+            None => Style::default().add_modifier(Modifier::BOLD),
+        };
+        let label_style = match highlight {
+            Some(c) => Style::default().fg(*c),
+            None => Style::default().fg(Color::DarkGray),
+        };
+        spans.push(Span::styled(*k, key_style));
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(*label, Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(*label, label_style));
     }
 
     let mode_tag = if app.backend.is_demo() {
@@ -381,15 +454,15 @@ mod tests {
             terminal.draw(|f| render(f, &app)).unwrap();
         }
 
-        // Select CORE-101 (Sub Issue InReview) and test Diff tab & review modals
+        // Select CORE-101 (Sub Issue InReview with existing PR) and test Diff tab & review modals
         app.move_down();
         app.detail_tab = DetailTab::Diff;
         app.ensure_diff_loaded();
         terminal.draw(|f| render(f, &app)).unwrap();
 
+        // CORE-101 already has a PR -> P refuses cleanly instead of opening CreatePr modal
         app.open_create_pr_modal();
-        assert!(app.review_modal.is_some());
-        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(app.review_modal.is_none());
 
         app.open_approve_modal();
         assert!(matches!(
@@ -402,8 +475,15 @@ mod tests {
         ));
         terminal.draw(|f| render(f, &app)).unwrap();
 
-        // Select CORE-102 (no PR yet) -> Approve modal warns & defaults safely to Cancel (index 2)
+        // Select CORE-102 (no PR yet) -> CreatePr opens, and Approve warns & defaults safely to Cancel (index 2)
         app.move_down();
+        app.open_create_pr_modal();
+        assert!(matches!(
+            app.review_modal,
+            Some(crate::app::ReviewModal::CreatePr { .. })
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+
         app.open_approve_modal();
         assert!(matches!(
             app.review_modal,
@@ -458,6 +538,113 @@ mod tests {
         app.modal = None;
         app.show_help = true;
         terminal.draw(|f| render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+
+        // 1) Container parent (CORE-100) has no review actions in footer
+        app.set_view(ViewMode::Tree);
+        app.tree_idx = 0;
+        let parent_actions = app.available_actions();
+        assert!(!parent_actions.approve);
+        assert!(!parent_actions.create_pr);
+        assert!(!parent_actions.request_changes);
+        assert!(!parent_actions.resolve_conflicts);
+        assert!(parent_actions.fold_parent);
+
+        let footer_line = |s: &str| {
+            s.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .to_string()
+        };
+
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let screen = screen_text(&terminal);
+        let footer = footer_line(&screen);
+        assert!(!footer.contains("approve"), "footer: {footer}");
+        assert!(!footer.contains("changes"), "footer: {footer}");
+        assert!(footer.contains("fold"), "footer: {footer}");
+
+        // 2) Ready childless parent (CLI-50) shows `s start` and no review actions
+        let cli50 = issue_id_by_key(&app, "CLI-50");
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == &cli50)
+            .unwrap();
+        let ready_actions = app.available_actions();
+        assert!(ready_actions.start_parent);
+        assert!(!ready_actions.approve);
+        assert!(!ready_actions.create_pr);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let screen = screen_text(&terminal);
+        let footer = footer_line(&screen);
+        assert!(footer.contains("s start"), "footer: {footer}");
+        assert!(!footer.contains("approve"), "footer: {footer}");
+
+        // 3) CORE-101 (InReview, PR exists, no conflicts) -> Approve available, Create PR & Conflicts hidden
+        let core101 = issue_id_by_key(&app, "CORE-101");
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == &core101)
+            .unwrap();
+        app.detail_tab = DetailTab::Overview;
+        let clean_actions = app.available_actions();
+        assert!(clean_actions.approve);
+        assert!(!clean_actions.create_pr);
+        assert!(!clean_actions.resolve_conflicts);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let clean_screen = screen_text(&terminal);
+        assert!(clean_screen.contains("A Approve & merge"));
+        assert!(!clean_screen.contains("M Resolve conflicts"));
+        assert!(!clean_screen.contains("P Create PR"));
+
+        // 4) Simulate merge conflict on CORE-101 -> Approve is blocked and hidden everywhere; M is shown
+        app.detail_tab = DetailTab::Diff;
+        app.ensure_diff_loaded();
+        app.cached_diff
+            .as_mut()
+            .unwrap()
+            .conflict_files
+            .push("src/auth/mod.rs".into());
+
+        let conflict_actions = app.available_actions();
+        assert!(!conflict_actions.approve);
+        assert!(conflict_actions.resolve_conflicts);
+
+        // Pressing A refuses to open Approve modal and explains why
+        app.open_approve_modal();
+        assert!(app.review_modal.is_none());
+        let toast_msg = app.toast.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
+        assert!(
+            toast_msg.contains("Cannot approve") && toast_msg.contains("src/auth/mod.rs"),
+            "unexpected toast: {toast_msg}"
+        );
+
+        // Diff tab and Footer hide Approve and highlight Resolve conflicts
+        app.toast = None;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let diff_screen = screen_text(&terminal);
+        assert!(diff_screen.contains("M resolve conflicts"));
+        assert!(diff_screen.contains("Approve is disabled until conflicts are resolved"));
+        assert!(!diff_screen.contains("A approve"));
+        let diff_footer = footer_line(&diff_screen);
+        assert!(diff_footer.contains("M conflicts"), "footer: {diff_footer}");
+        assert!(!diff_footer.contains("A approve"), "footer: {diff_footer}");
+
+        // Overview tab also hides Approve and shows M Resolve conflicts
+        app.detail_tab = DetailTab::Overview;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let overview_screen = screen_text(&terminal);
+        assert!(overview_screen.contains("! MERGE CONFLICT"));
+        assert!(overview_screen.contains("M Resolve conflicts"));
+        assert!(!overview_screen.contains("A Approve"));
     }
 
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {

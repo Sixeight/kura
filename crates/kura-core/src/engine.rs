@@ -3520,6 +3520,14 @@ impl KuraEngine {
         }
 
         if self.is_demo() {
+            if let Some(summary) = &issue.review_summary
+                && !summary.conflict_files.is_empty()
+            {
+                bail!(
+                    "Merge conflict in {} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)",
+                    summary.conflict_files.join(", ")
+                );
+            }
             if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 i.status = IssueStatus::Done;
             }
@@ -3552,6 +3560,23 @@ impl KuraEngine {
 
         // GitHub PR path (async merge via gh)
         if let Some(pr_url) = issue.pr_url.clone() {
+            if let Some(ref wt) = wt_path
+                && wt.exists()
+            {
+                let conflicts = detect_merge_conflicts(wt, &repo.default_branch, "HEAD");
+                if !conflicts.is_empty() {
+                    let preview = conflicts.join(", ");
+                    if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                        && let Some(summary) = &mut i.review_summary
+                    {
+                        summary.conflict_files = conflicts;
+                    }
+                    let _ = self.store.save(&self.state);
+                    bail!(
+                        "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
+                    );
+                }
+            }
             let work_dir = wt_path
                 .clone()
                 .filter(|p| p.exists())
@@ -3594,6 +3619,29 @@ impl KuraEngine {
             && wt.exists()
         {
             ensure_worktree_committed(wt, &issue.key, &issue.title)?;
+        }
+
+        let precheck_conflicts = detect_merge_conflicts(
+            Path::new(&repo.local_path),
+            &repo.default_branch,
+            &branch_name,
+        );
+        if !precheck_conflicts.is_empty() {
+            let preview = precheck_conflicts.join(", ");
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                if let Some(summary) = &mut i.review_summary {
+                    summary.conflict_files = precheck_conflicts;
+                } else if let Some(ref wt) = wt_path
+                    && wt.exists()
+                    && let Ok(summary) = collect_review_summary(wt, &repo.default_branch)
+                {
+                    i.review_summary = Some(summary);
+                }
+            }
+            let _ = self.store.save(&self.state);
+            bail!(
+                "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
+            );
         }
 
         let commit_msg = format!("{}: {}", issue.key, issue.title);

@@ -754,6 +754,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
 
     loop {
         app.ensure_diff_loaded();
+        app.ensure_selected_conflicts_checked();
         // Wrap draw + hardware cursor placement in synchronized output (DEC mode 2026)
         // so background spinner redraws never flicker or shift the IME preedit anchor.
         let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
