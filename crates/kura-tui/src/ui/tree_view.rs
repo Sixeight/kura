@@ -1,6 +1,8 @@
 use crate::app::{App, DetailTab, TreeRow};
+use crate::mouse::MouseTarget;
 use crate::ui::{
-    parent_state_color, progress_bar, session_status_color, spinner_char, status_color,
+    format_tokens, format_usd, parent_state_color, progress_bar, push_hit, session_status_color,
+    spinner_char, status_color, sticky_scroll,
 };
 use kura_core::{
     Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState, SessionStatus,
@@ -29,6 +31,8 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
     let rows = app.tree_rows();
 
     let mut items: Vec<ListItem> = Vec::new();
+    // Logical row index of each visual item (`None` for the spacer between parents).
+    let mut item_rows: Vec<Option<usize>> = Vec::new();
     let mut visual_selected: Option<usize> = None;
 
     for (logical_idx, row) in rows.iter().enumerate() {
@@ -39,7 +43,9 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 // Breathing room between parent issue clusters
                 if logical_idx > 0 {
                     items.push(ListItem::new(Line::from("")));
+                    item_rows.push(None);
                 }
+                item_rows.push(Some(logical_idx));
                 if is_selected {
                     visual_selected = Some(items.len());
                 }
@@ -176,6 +182,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 if is_selected {
                     visual_selected = Some(items.len());
                 }
+                item_rows.push(Some(logical_idx));
 
                 let issue = state.issue_by_id(id).expect("sub exists");
                 let repo_name = state
@@ -263,9 +270,6 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    let mut list_state = ListState::default();
-    list_state.select(visual_selected);
-
     let block = Block::default()
         .title(Line::from(vec![
             Span::raw(" "),
@@ -276,6 +280,19 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
         .padding(Padding::new(1, 1, 1, 1));
+
+    let inner = block.inner(area);
+    // Every item is one line tall, so the inner height is the number of visible items.
+    let visible_items = usize::from(inner.height);
+    let offset = sticky_scroll(
+        app.tree_scroll.get(),
+        visual_selected.unwrap_or(0),
+        visible_items,
+        items.len(),
+    );
+    let mut list_state = ListState::default()
+        .with_offset(offset)
+        .with_selected(visual_selected);
 
     let selected_has_att = app
         .selected_issue_id()
@@ -293,15 +310,25 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         .block(block)
         .highlight_style(Style::default().bg(highlight_bg));
     frame.render_stateful_widget(list, area, &mut list_state);
+    app.tree_scroll.set(list_state.offset());
+
+    push_hit(app, area, area, MouseTarget::TreeList);
+    let visible_rows = item_rows.iter().skip(list_state.offset());
+    for (y, logical) in (inner.y..inner.bottom()).zip(visible_rows) {
+        if let Some(idx) = logical {
+            let row = Rect::new(inner.x, y, inner.width, 1);
+            push_hit(app, inner, row, MouseTarget::TreeRow(*idx));
+        }
+    }
 }
 
 fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
 
     // lazygit-style inline tabs in the panel title border — removes redundant nested boxes
-    let tab_title = build_detail_tab_title(app.detail_tab);
+    let (tab_title, span_tabs) = build_detail_tab_title(app.detail_tab);
     let block = Block::default()
-        .title(tab_title)
+        .title(tab_title.clone())
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray))
@@ -309,6 +336,17 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
+
+    push_hit(app, area, area, MouseTarget::DetailPane);
+    let mut tab_x = area.x + 1; // titles start after the left border
+    for (span, tab) in tab_title.spans.iter().zip(span_tabs) {
+        let width = span.width() as u16;
+        if let Some(tab) = tab {
+            let label = Rect::new(tab_x, area.y, width, 1);
+            push_hit(app, area, label, MouseTarget::DetailTab(tab));
+        }
+        tab_x += width;
+    }
 
     let Some(issue_id) = app.selected_issue_id() else {
         frame.render_widget(
@@ -349,7 +387,8 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn build_detail_tab_title(active: DetailTab) -> Line<'static> {
+/// The title line, and the tab each of its spans selects (`None` for padding and separators).
+fn build_detail_tab_title(active: DetailTab) -> (Line<'static>, Vec<Option<DetailTab>>) {
     let tabs = [
         (DetailTab::Overview, "o", "Overview"),
         (DetailTab::Logs, "L", "Logs"),
@@ -358,10 +397,13 @@ fn build_detail_tab_title(active: DetailTab) -> Line<'static> {
     ];
 
     let mut spans = vec![Span::raw(" ")];
+    let mut span_tabs = vec![None];
     for (idx, (tab, key, label)) in tabs.iter().enumerate() {
         if idx > 0 {
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            span_tabs.push(None);
         }
+        span_tabs.push(Some(*tab));
         if active == *tab {
             spans.push(Span::styled(
                 format!("{key} {label}"),
@@ -377,7 +419,8 @@ fn build_detail_tab_title(active: DetailTab) -> Line<'static> {
         }
     }
     spans.push(Span::raw(" "));
-    Line::from(spans)
+    span_tabs.push(None);
+    (Line::from(spans), span_tabs)
 }
 
 fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
@@ -735,8 +778,35 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 Span::styled(track, Style::default().fg(Color::DarkGray)),
                 Span::raw(format!(" {:>3}%", sess.progress_pct)),
                 Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{}k tok", sess.tokens_used / 1000)),
+                Span::raw(format!(
+                    "{} tok",
+                    format_tokens(sess.effective_total_tokens())
+                )),
             ]));
+            if !sess.token_usage.is_zero() {
+                lines.push(Line::from(vec![
+                    Span::styled("Usage     ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("cr ", Style::default().fg(Color::Cyan)),
+                    Span::raw(format!(
+                        "{}  ",
+                        format_tokens(sess.token_usage.cache_read_input_tokens)
+                    )),
+                    Span::styled("cw ", Style::default().fg(Color::Yellow)),
+                    Span::raw(format!(
+                        "{}  ",
+                        format_tokens(sess.token_usage.cache_creation_input_tokens)
+                    )),
+                    Span::styled("out ", Style::default().fg(Color::Green)),
+                    Span::raw(format!(
+                        "{}  ",
+                        format_tokens(sess.token_usage.output_tokens)
+                    )),
+                    Span::styled(
+                        format_usd(sess.effective_cost_usd()),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]));
+            }
             lines.push(Line::from(vec![
                 Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
                 Span::raw(format!("{} ({})", sess.model, sess.backend.label())),

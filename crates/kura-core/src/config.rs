@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KuraConfig {
     /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
     #[serde(default)]
@@ -181,7 +181,7 @@ impl LinearConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClaudeConfig {
     #[serde(default = "default_claude_bin")]
     pub binary: String,
@@ -193,6 +193,19 @@ pub struct ClaudeConfig {
     pub permission_mode: String,
     #[serde(default = "default_max_workers")]
     pub max_concurrent_workers: usize,
+    /// Effort level passed to `--effort` for Parent Orchestrator & PR draft one-shot runs (default: "low").
+    /// Set to "" to use Claude CLI's default.
+    #[serde(default = "default_parent_effort")]
+    pub parent_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for Sub Workers (e.g. "medium", "high").
+    #[serde(default)]
+    pub worker_effort: Option<String>,
+    /// Optional per-run USD budget cap passed to `--max-budget-usd` for Sub Workers.
+    #[serde(default)]
+    pub worker_max_budget_usd: Option<f64>,
+    /// Maximum number of recent `Recorded Decisions` injected into parent/worker prompts (0 = unlimited).
+    #[serde(default = "default_parent_max_decisions")]
+    pub parent_max_decisions: usize,
 }
 
 impl Default for ClaudeConfig {
@@ -203,6 +216,10 @@ impl Default for ClaudeConfig {
             worker_model: default_worker_model(),
             permission_mode: default_permission_mode(),
             max_concurrent_workers: default_max_workers(),
+            parent_effort: default_parent_effort(),
+            worker_effort: None,
+            worker_max_budget_usd: None,
+            parent_max_decisions: default_parent_max_decisions(),
         }
     }
 }
@@ -455,6 +472,10 @@ parent_model = "sonnet"
 worker_model = "opus"
 permission_mode = "acceptEdits"
 max_concurrent_workers = 3
+parent_effort = "low"
+# worker_effort = "high"
+# worker_max_budget_usd = 5.0
+parent_max_decisions = 20
 
 # Used when harness = "antigravity". Empty models use the CLI default.
 # [antigravity]
@@ -557,6 +578,14 @@ fn default_max_workers() -> usize {
     3
 }
 
+fn default_parent_effort() -> Option<String> {
+    Some("low".into())
+}
+
+fn default_parent_max_decisions() -> usize {
+    20
+}
+
 fn default_antigravity_bin() -> String {
     "antigravity".into()
 }
@@ -621,6 +650,28 @@ mod tests {
         assert_eq!(s.parent_model, "sonnet");
         assert_eq!(s.worker_model, "opus");
         assert_eq!(s.permission_mode, "acceptEdits");
+        assert_eq!(cfg.claude.parent_effort.as_deref(), Some("low"));
+        assert_eq!(cfg.claude.worker_effort, None);
+        assert_eq!(cfg.claude.worker_max_budget_usd, None);
+        assert_eq!(cfg.claude.parent_max_decisions, 20);
+    }
+
+    #[test]
+    fn claude_budget_and_effort_options_parse_from_toml() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+[claude]
+parent_effort = "medium"
+worker_effort = "high"
+worker_max_budget_usd = 7.5
+parent_max_decisions = 12
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.claude.parent_effort.as_deref(), Some("medium"));
+        assert_eq!(cfg.claude.worker_effort.as_deref(), Some("high"));
+        assert_eq!(cfg.claude.worker_max_budget_usd, Some(7.5));
+        assert_eq!(cfg.claude.parent_max_decisions, 12);
     }
 
     #[test]

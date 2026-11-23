@@ -66,6 +66,8 @@ mod tests {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: None,
+            effort: None,
+            max_budget_usd: None,
         }
     }
 

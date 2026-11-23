@@ -2,8 +2,10 @@ mod board_view;
 mod inbox_view;
 mod modal;
 mod tree_view;
+mod usage_view;
 
 use crate::app::{ActiveModal, App, ViewMode};
+use crate::mouse::MouseTarget;
 use crate::notification::NotificationLevel;
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
@@ -13,6 +15,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 pub fn render(frame: &mut Frame, app: &App) {
+    app.hit_map.clear();
+
     // Generous outer breathing room (Claude Code / yazi style)
     let outer = frame.area().inner(Margin {
         horizontal: 2,
@@ -47,6 +51,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         ViewMode::Tree => tree_view::render(frame, app, chunks[2]),
         ViewMode::Inbox => inbox_view::render(frame, app, chunks[2]),
         ViewMode::Board => board_view::render(frame, app, chunks[2]),
+        ViewMode::Usage => usage_view::render(frame, app, chunks[2]),
     }
 
     render_notifications(frame, app, chunks[2]);
@@ -195,26 +200,36 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw("    "),
     ];
 
-    for (idx, view) in [ViewMode::Tree, ViewMode::Inbox, ViewMode::Board]
-        .iter()
-        .enumerate()
+    for (idx, view) in [
+        ViewMode::Tree,
+        ViewMode::Inbox,
+        ViewMode::Board,
+        ViewMode::Usage,
+    ]
+    .iter()
+    .enumerate()
     {
         if idx > 0 {
             left.push(Span::raw("   "));
         }
         let num = idx + 1;
+        let label = format!("{num} {}", view.name());
+        let x = cols[0].x + Line::from(left.clone()).width() as u16;
+        push_hit(
+            app,
+            cols[0],
+            Rect::new(x, cols[0].y, label.len() as u16, 1),
+            MouseTarget::View(*view),
+        );
         if app.view == *view {
             left.push(Span::styled(
-                format!("{num} {}", view.name()),
+                label,
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             ));
         } else {
-            left.push(Span::styled(
-                format!("{num} {}", view.name()),
-                Style::default().fg(Color::DarkGray),
-            ));
+            left.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
         }
     }
 
@@ -223,6 +238,23 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(right_line).alignment(Alignment::Right),
         cols[1],
     );
+}
+
+/// Records `target` for the part of `area` that lies inside `bounds` (what is actually drawn).
+pub(crate) fn push_hit(app: &App, bounds: Rect, area: Rect, target: MouseTarget) {
+    let visible = area.intersection(bounds);
+    if !visible.is_empty() {
+        app.hit_map.push(visible, target);
+    }
+}
+
+/// First visible item of a `len`-item list with `visible` slots: keep the last render's
+/// position unless that would hide the selection or leave slots empty after the list shrank.
+pub(crate) fn sticky_scroll(prev: usize, selected: usize, visible: usize, len: usize) -> usize {
+    let visible = visible.max(1);
+    prev.min(len.saturating_sub(visible))
+        .min(selected)
+        .max((selected + 1).saturating_sub(visible))
 }
 
 /// Stacks recent notifications in the bottom-right corner of the body, inset so the
@@ -307,7 +339,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 
     match app.view {
         ViewMode::Tree => {
-            pairs.push(("1-3", "view", None));
+            pairs.push(("1-4", "view", None));
             if !app.tree_rows().is_empty() {
                 pairs.push(("j/k", "move", None));
                 pairs.push(("h/l", "tab", None));
@@ -358,7 +390,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("Q", "quit", None));
         }
         ViewMode::Inbox => {
-            pairs.push(("1-3", "view", None));
+            pairs.push(("1-4", "view", None));
             if actions.resolve_attention {
                 pairs.push(("j/k", "select", None));
                 pairs.push(("⏎", "resolve", Some(Color::Yellow)));
@@ -372,7 +404,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("Q", "quit", None));
         }
         ViewMode::Board => {
-            pairs.push(("1-3", "view", None));
+            pairs.push(("1-4", "view", None));
             pairs.push(("h/l", "column", None));
             if app.selected_issue_id().is_some() {
                 pairs.push(("j/k", "card", None));
@@ -412,6 +444,15 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             pairs.push(("?", "help", None));
             pairs.push(("Q", "quit", None));
+        }
+        ViewMode::Usage => {
+            pairs.push(("1-4", "view", None));
+            pairs.push(("j/k", "select", None));
+            pairs.push(("s", "sort", None));
+            pairs.push(("a", "archived", None));
+            pairs.push(("r", "repo", None));
+            pairs.push(("?", "help", None));
+            pairs.push(("q", "quit", None));
         }
     }
 
@@ -536,9 +577,67 @@ pub fn progress_bar(pct: u8, width: usize) -> (String, String) {
     ("━".repeat(filled), "─".repeat(width - filled))
 }
 
+pub fn format_tokens(n: u64) -> String {
+    if n >= 10_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 100_000 {
+        format!("{}k", n / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn format_usd(cost: f64) -> String {
+    if cost <= 0.0 || !cost.is_finite() {
+        "-".into()
+    } else if cost < 0.01 {
+        "<$0.01".into()
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_scroll_keeps_position_while_selection_is_visible() {
+        assert_eq!(sticky_scroll(2, 3, 3, 10), 2);
+        assert_eq!(
+            sticky_scroll(2, 1, 3, 10),
+            1,
+            "scrolls up to a selection above"
+        );
+        assert_eq!(
+            sticky_scroll(2, 6, 3, 10),
+            4,
+            "scrolls down to a selection below"
+        );
+    }
+
+    #[test]
+    fn sticky_scroll_refills_viewport_after_list_shrinks() {
+        assert_eq!(sticky_scroll(5, 5, 3, 6), 3);
+        assert_eq!(sticky_scroll(5, 1, 3, 2), 0);
+    }
+
+    #[test]
+    fn help_modal_shows_every_binding() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.show_help = true;
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let rows = buffer_rows(&terminal);
+        assert!(rows.iter().any(|r| r.contains("Click / Wheel")));
+        assert!(rows.iter().any(|r| r.contains("Q / Ctrl+C")));
+    }
     use crate::app::{DetailTab, ViewMode};
     use kura_core::KuraEngine;
     use ratatui::Terminal;
@@ -626,7 +725,12 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new(KuraEngine::with_demo_data());
 
-        for view in [ViewMode::Tree, ViewMode::Inbox, ViewMode::Board] {
+        for view in [
+            ViewMode::Tree,
+            ViewMode::Inbox,
+            ViewMode::Board,
+            ViewMode::Usage,
+        ] {
             app.set_view(view);
             terminal.draw(|f| render(f, &app)).unwrap();
         }
@@ -726,6 +830,32 @@ mod tests {
 
         app.modal = None;
         app.show_help = true;
+        terminal.draw(|f| render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn usage_view_sorts_and_filters_archived_issues() {
+        let backend = TestBackend::new(130, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+
+        app.set_view(ViewMode::Usage);
+        let initial_rows = app.usage_rows();
+        assert!(!initial_rows.is_empty());
+        // Sorted by total_tokens descending by default
+        assert!(
+            initial_rows
+                .windows(2)
+                .all(|w| w[0].total_tokens >= w[1].total_tokens)
+        );
+
+        app.cycle_usage_sort();
+        let cost_rows = app.usage_rows();
+        assert!(cost_rows.windows(2).all(|w| w[0].cost_usd >= w[1].cost_usd));
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.toggle_usage_archived();
+        assert!(!app.usage_include_archived);
         terminal.draw(|f| render(f, &app)).unwrap();
     }
 
@@ -1129,7 +1259,12 @@ mod tests {
             let mut terminal = Terminal::new(backend).unwrap();
             let mut app = App::new(KuraEngine::with_demo_data());
 
-            for view in [ViewMode::Tree, ViewMode::Inbox, ViewMode::Board] {
+            for view in [
+                ViewMode::Tree,
+                ViewMode::Inbox,
+                ViewMode::Board,
+                ViewMode::Usage,
+            ] {
                 app.set_view(view);
                 terminal.draw(|f| render(f, &app)).unwrap();
 

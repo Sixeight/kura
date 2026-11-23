@@ -89,6 +89,7 @@ impl SqliteStore {
                 worktree_path TEXT,
                 progress_pct INTEGER NOT NULL,
                 tokens_used INTEGER NOT NULL,
+                token_usage_json TEXT,
                 started_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 logs_json TEXT NOT NULL,
@@ -143,12 +144,16 @@ impl SqliteStore {
             }
         }
 
-        let has_final_report_col = {
+        // Backwards-compatible migrations for existing DBs
+        let session_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            cols.filter_map(Result::ok).any(|c| c == "final_report")
+            cols.filter_map(Result::ok).collect()
         };
-        if !has_final_report_col {
+        if !session_cols.iter().any(|c| c == "token_usage_json") {
+            conn.execute("ALTER TABLE sessions ADD COLUMN token_usage_json TEXT", [])?;
+        }
+        if !session_cols.iter().any(|c| c == "final_report") {
             conn.execute("ALTER TABLE sessions ADD COLUMN final_report TEXT", [])?;
         }
 
@@ -341,7 +346,7 @@ impl StateStore for SqliteStore {
             let mut stmt = conn.prepare(
                 "SELECT id, issue_id, repo_id, role_json, status_json, backend_json,
                         model, external_session_id, worktree_path, progress_pct,
-                        tokens_used, started_at, updated_at, logs_json, final_report
+                        tokens_used, token_usage_json, started_at, updated_at, logs_json, final_report
                  FROM sessions ORDER BY sort_order ASC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -357,10 +362,11 @@ impl StateStore for SqliteStore {
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, u8>(9)?,
                     row.get::<_, u64>(10)?,
-                    row.get::<_, String>(11)?,
+                    row.get::<_, Option<String>>(11)?,
                     row.get::<_, String>(12)?,
                     row.get::<_, String>(13)?,
-                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, Option<String>>(15)?,
                 ))
             })?;
             for r in rows {
@@ -376,11 +382,16 @@ impl StateStore for SqliteStore {
                     worktree_path,
                     progress_pct,
                     tokens_used,
+                    token_usage_json,
                     started_at,
                     updated_at,
                     logs_json,
                     final_report,
                 ) = r?;
+                let token_usage = match token_usage_json {
+                    Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                    None => TokenUsage::default(),
+                };
                 sessions.push(AgentSession {
                     id: SessionId(id),
                     issue_id: IssueId(issue_id),
@@ -393,6 +404,7 @@ impl StateStore for SqliteStore {
                     worktree_path,
                     progress_pct,
                     tokens_used,
+                    token_usage,
                     started_at: parse_ts(&started_at)?,
                     updated_at: parse_ts(&updated_at)?,
                     logs: serde_json::from_str(&logs_json)?,
@@ -584,10 +596,15 @@ impl StateStore for SqliteStore {
                 "INSERT INTO sessions (
                     id, issue_id, repo_id, role_json, status_json, backend_json,
                     model, external_session_id, worktree_path, progress_pct,
-                    tokens_used, started_at, updated_at, logs_json, sort_order, final_report
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    tokens_used, token_usage_json, started_at, updated_at, logs_json, sort_order, final_report
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?;
             for (idx, sess) in state.sessions.iter().enumerate() {
+                let token_usage_json = if sess.token_usage.is_zero() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&sess.token_usage)?)
+                };
                 stmt.execute(params![
                     sess.id.0,
                     sess.issue_id.0,
@@ -600,6 +617,7 @@ impl StateStore for SqliteStore {
                     sess.worktree_path,
                     sess.progress_pct,
                     sess.tokens_used as i64,
+                    token_usage_json,
                     sess.started_at.to_rfc3339(),
                     sess.updated_at.to_rfc3339(),
                     serde_json::to_string(&sess.logs)?,
@@ -701,6 +719,10 @@ mod tests {
             snapshot.parent_contexts[0].messages.len()
         );
         assert_eq!(loaded.sessions.len(), snapshot.sessions.len());
+        assert_eq!(
+            loaded.sessions[0].token_usage,
+            snapshot.sessions[0].token_usage
+        );
         assert_eq!(loaded.attentions.len(), snapshot.attentions.len());
         assert_eq!(loaded.events.len(), snapshot.events.len());
         assert_eq!(loaded.issues[0].key, snapshot.issues[0].key);
