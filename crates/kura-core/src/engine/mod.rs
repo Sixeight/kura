@@ -1,4 +1,5 @@
 mod heartbeat;
+mod knowledge;
 mod linear_sync;
 mod mcp;
 mod parent;
