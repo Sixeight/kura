@@ -1217,7 +1217,9 @@ fn push_worker_session_section(
                 ),
                 TodoStatus::InProgress => (
                     "  ● ",
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 TodoStatus::Pending => (
@@ -1244,7 +1246,15 @@ fn push_worker_session_section(
             format!("{}  ", t.milestones_title()),
             Style::default().fg(Color::DarkGray),
         )];
-        for (idx, ms) in sess.progress.milestones.iter().rev().take(4).rev().enumerate() {
+        for (idx, ms) in sess
+            .progress
+            .milestones
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .enumerate()
+        {
             if idx > 0 {
                 trail.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
             }

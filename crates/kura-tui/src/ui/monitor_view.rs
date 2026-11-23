@@ -43,7 +43,12 @@ fn render_summary_strip(frame: &mut Frame, app: &App, area: Rect) {
         .count();
     let waiting = sessions
         .iter()
-        .filter(|s| matches!(s.status, SessionStatus::WaitingHuman | SessionStatus::Paused))
+        .filter(|s| {
+            matches!(
+                s.status,
+                SessionStatus::WaitingHuman | SessionStatus::Paused
+            )
+        })
         .count();
     let total_tokens: u64 = sessions.iter().map(|s| s.effective_total_tokens()).sum();
 
@@ -110,10 +115,7 @@ fn render_summary_strip(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
         Span::raw(format!("{} tok", format_tokens(total_tokens))),
         Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            t.monitor_open_hint(),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(t.monitor_open_hint(), Style::default().fg(Color::DarkGray)),
     ]);
 
     let block = Block::default()
@@ -204,7 +206,10 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
         };
 
         let pointer = if is_selected {
-            Span::styled("❯ ", Style::default().fg(s_color).add_modifier(Modifier::BOLD))
+            Span::styled(
+                "❯ ",
+                Style::default().fg(s_color).add_modifier(Modifier::BOLD),
+            )
         } else {
             Span::raw("  ")
         };
@@ -238,7 +243,10 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
             Span::raw(elapsed),
             Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{} tok", format_tokens(sess.effective_total_tokens()))),
+            Span::raw(format!(
+                "{} tok",
+                format_tokens(sess.effective_total_tokens())
+            )),
         ]);
 
         // Line 2: Phase stepper + progress bar
@@ -257,7 +265,12 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
         let max_summary = usize::from(card_area.width).saturating_sub(8).max(16);
         let line3 = if let Some(blocker) = sess.progress.blocker_note.as_deref() {
             Line::from(vec![
-                Span::styled("  ! ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "  ! ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(
                     truncate_chars(blocker, max_summary),
                     Style::default().fg(Color::Yellow),
@@ -322,7 +335,11 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
         }
         let line4 = Line::from(line4_spans);
 
-        let border_color = if is_selected { s_color } else { Color::DarkGray };
+        let border_color = if is_selected {
+            s_color
+        } else {
+            Color::DarkGray
+        };
         let card = Paragraph::new(vec![line1, line2, line3, line4]).block(
             Block::default()
                 .borders(Borders::ALL)
@@ -370,14 +387,14 @@ fn render_right_panel(frame: &mut Frame, app: &App, area: Rect) {
                 ),
                 TodoStatus::InProgress => (
                     "● ",
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                TodoStatus::Pending => (
-                    "☐ ",
-                    Style::default().fg(Color::DarkGray),
-                    Style::default(),
-                ),
+                TodoStatus::Pending => {
+                    ("☐ ", Style::default().fg(Color::DarkGray), Style::default())
+                }
             };
             let label = item
                 .active_form
@@ -402,12 +419,21 @@ fn render_right_panel(frame: &mut Frame, app: &App, area: Rect) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray))
             .padding(Padding::new(1, 1, 0, 0));
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), c_area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(block),
+            c_area,
+        );
     }
 
     // Cross-worker milestone timeline (newest first)
-    let mut milestones: Vec<(chrono::DateTime<Utc>, String, kura_core::SessionPhase, String)> =
-        Vec::new();
+    let mut milestones: Vec<(
+        chrono::DateTime<Utc>,
+        String,
+        kura_core::SessionPhase,
+        String,
+    )> = Vec::new();
     for sess in &sessions {
         let key = state
             .issue_by_id(&sess.issue_id)
@@ -461,7 +487,9 @@ fn render_right_panel(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(Color::DarkGray))
         .padding(Padding::new(1, 1, 1, 0));
     frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(block),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
         timeline_area,
     );
 }
