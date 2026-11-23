@@ -1,0 +1,1068 @@
+mod linear_sync;
+mod mcp;
+mod parent;
+mod review;
+mod tick;
+mod worker;
+
+#[cfg(test)]
+mod tests;
+
+use crate::antigravity_runner::AntigravityRunner;
+use crate::claude_runner::{
+    ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
+    PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
+    REVIEW_DECISION_SCHEMA, ReviewDecisionOutput, SubIssueDraft, extract_attention_payload,
+};
+use crate::codex_runner::CodexRunner;
+use crate::command::Command;
+use crate::config::{
+    KuraConfig, PrCreationMode, RepoConfig, ReviewMode, format_language_for_prompt,
+};
+use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
+use crate::linear_status::{
+    StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
+};
+use crate::mcp::{build_parent_mcp_config_json, resolve_current_exe_for_mcp};
+use crate::model::*;
+use crate::review::{
+    DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
+    collect_pr_draft_context, collect_review_summary, create_github_pr_with_content,
+    detect_github_remote, detect_merge_conflicts, ensure_linear_url_in_body,
+    ensure_worktree_committed, merge_github_pr, merge_local_branch, push_branch,
+    remove_worktree_and_branch, resolve_effective_review_mode,
+};
+use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent};
+use crate::sqlite_store::SqliteStore;
+use crate::store::{InMemoryStore, StateStore};
+use crate::worktree::ensure_worktree;
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+
+enum WorkerResumePrompt {
+    AttentionAnswer {
+        session_id: SessionId,
+        external_session_id: String,
+        answer: String,
+    },
+    ContinueWork {
+        session_id: SessionId,
+        external_session_id: String,
+        reason: String,
+    },
+    ReviewFeedback {
+        session_id: SessionId,
+        external_session_id: String,
+        feedback: String,
+    },
+    ResolveConflicts {
+        session_id: SessionId,
+        external_session_id: String,
+        base_branch: String,
+        conflict_files: Vec<String>,
+        has_pr: bool,
+    },
+    ParentMessage {
+        session_id: SessionId,
+        external_session_id: String,
+        message: String,
+    },
+    RestartInWorktree {
+        session_id: SessionId,
+    },
+}
+
+enum ReviewJobResult {
+    PrCreated {
+        issue_id: IssueId,
+        repo_id: RepoId,
+        issue_key: String,
+        result: Result<String, String>,
+    },
+    BranchPushed {
+        issue_id: IssueId,
+        repo_id: RepoId,
+        issue_key: String,
+        result: Result<(), String>,
+    },
+    PrMerged {
+        issue_id: IssueId,
+        repo_id: RepoId,
+        issue_key: String,
+        worktree_path: Option<String>,
+        branch_name: Option<String>,
+        result: Result<(), String>,
+    },
+}
+
+struct PendingPrDraft {
+    issue_id: IssueId,
+    repo_id: RepoId,
+    issue_key: String,
+    worktree_path: PathBuf,
+    default_branch: String,
+    branch_name: String,
+    draft: bool,
+    linear_url: String,
+}
+
+struct ConfigWatcher {
+    path: PathBuf,
+    last_raw: String,
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentWakeMode {
+    /// Routine orchestration wake (progress check, sub-issue completion, operator message).
+    /// Uses the lightweight `parent_model` / `parent_effort`.
+    Standard,
+    /// Initial start of a childless parent issue: inspect the codebase and decide whether
+    /// to implement directly or split into Sub Issues and execute them.
+    /// Uses the stronger `planner_model` / `planner_effort`.
+    AutoPlan,
+    /// Explicit operator request to split the parent issue into Sub Issues and execute them.
+    /// Uses the stronger `planner_model` / `planner_effort`.
+    ForcePlan,
+    /// Explicit operator request to refine the specification of a Backlog/Ready parent issue
+    /// without starting any implementation worker until approved.
+    /// Uses the stronger `planner_model` / `planner_effort`.
+    RefineSpec,
+}
+
+impl ParentWakeMode {
+    fn uses_planner_model(self) -> bool {
+        matches!(self, Self::AutoPlan | Self::ForcePlan | Self::RefineSpec)
+    }
+}
+
+fn parent_system_prompt(backend: AgentBackend, agent_language: &str) -> String {
+    let lang = format_language_for_prompt(agent_language);
+    let lang_rule = format!(
+        "Write all human-facing output (`summary`, `plan`, `decisions_to_record`, `reply`, and `attention_request` fields) in {lang}."
+    );
+    match backend {
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => format!(
+            "You are kura's stateless Parent Orchestrator. \
+             You have read-only codebase tools (`Read`, `Grep`, `Glob`) across the configured \
+             repositories and active worktrees, plus `mcp__kura__*` tools to inspect worker \
+             logs/diffs, control child workers (dispatch, message/wake, pause, resume, request \
+             changes, discard worktree, create PR, approve), and read/create/update/comment on \
+             this Linear parent issue and its sub-issues. \
+             Use your tools when inspecting code, creating/editing Linear sub-issues, or \
+             messaging/managing child workers improves accuracy. Workers already dispatched or \
+             messaged via MCP tools do not need to be duplicated in `dispatch_sub_keys`, and \
+             sub-issues already created via `kura_linear_create_sub_issue` must not be duplicated \
+             in `sub_issues_to_create`. \
+             Make concise, concrete decisions, answer operator messages directly in the `reply` \
+             field, and raise an `attention_request` only when human judgment is genuinely \
+             required. {lang_rule}"
+        ),
+        AgentBackend::Codex | AgentBackend::Antigravity => format!(
+            "You are kura's stateless Parent Orchestrator. \
+             You have read-only codebase access across the configured repositories and active \
+             worktrees, plus the `kura` MCP server tools (`kura_get_context`, \
+             `kura_get_worker_logs`, `kura_get_issue_diff`, `kura_dispatch_worker`, \
+             `kura_message_worker`, `kura_pause_worker`, `kura_resume_worker`, \
+             `kura_request_changes`, `kura_discard_worktree`, `kura_create_pr`, \
+             `kura_approve_issue`, `kura_linear_*`) to inspect worker logs/diffs, control child \
+             workers, and read/create/update/comment on this Linear parent issue and its \
+             sub-issues. \
+             Use your tools when inspecting code, creating/editing Linear sub-issues, or \
+             messaging/managing child workers improves accuracy. Workers already dispatched or \
+             messaged via MCP tools do not need to be duplicated in `dispatch_sub_keys`, and \
+             sub-issues already created via `kura_linear_create_sub_issue` must not be duplicated \
+             in `sub_issues_to_create`. \
+             Make concise, concrete decisions, answer operator messages directly in the `reply` \
+             field, and raise an `attention_request` only when human judgment is genuinely \
+             required. {lang_rule}"
+        ),
+        AgentBackend::GrokBuild => format!(
+            "You are kura's stateless Parent Orchestrator. \
+             You have read-only access to the repository in your working directory and act by \
+             returning the structured `ParentDecisionOutput` JSON (`summary`, `plan`, \
+             `decisions_to_record`, `dispatch_sub_keys`, `sub_issues_to_create`, `all_done`, \
+             `reply`, `attention_request`). \
+             Make concise, concrete decisions, answer operator messages directly in the `reply` \
+             field, and raise an `attention_request` only when human judgment is genuinely \
+             required. {lang_rule}"
+        ),
+    }
+}
+
+fn worker_system_prompt(issue_key: &str, agent_language: &str) -> String {
+    let lang = format_language_for_prompt(agent_language);
+    format!(
+        "You are a kura Sub-Issue Worker operating inside an isolated git worktree for {issue_key}. \
+         Implement the issue cleanly, verify tests, and BEFORE FINISHING commit all your \
+         changes cleanly on your worktree branch with descriptive commit messages. \
+         If you hit an ambiguity, breaking schema change, or product decision requiring human \
+         input, DO NOT guess: output a single JSON object wrapped between \
+         {ATTENTION_START_MARKER} and {ATTENTION_END_MARKER} with fields \
+         severity (\"blocker\"|\"approval\"|\"decision\"), title, question, context, options (string[]), \
+         and stop immediately so the operator can reply via kura. \
+         Write all messages, final reports, and attention request text \
+         (title, question, context, options) in {lang}."
+    )
+}
+
+fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
+    build_runner_for_backend(config, config.harness)
+}
+
+fn build_runner_for_backend(
+    config: &KuraConfig,
+    backend: AgentBackend,
+) -> Result<Box<dyn AgentRunner>> {
+    let sandbox = config.harness_sandbox_for(backend);
+    Ok(match backend {
+        AgentBackend::ClaudeCode => {
+            Box::new(ClaudeCodeRunner::new(&config.claude.binary).sandboxed(sandbox))
+        }
+        AgentBackend::Antigravity => Box::new(
+            AntigravityRunner::new(
+                &config.antigravity.binary,
+                config.antigravity.dangerously_skip_permissions,
+            )
+            .sandboxed(sandbox),
+        ),
+        AgentBackend::Codex => Box::new(CodexRunner::new(&config.codex.binary).sandboxed(sandbox)),
+        AgentBackend::GrokBuild => {
+            Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary).sandboxed(sandbox))
+        }
+        AgentBackend::Simulated => bail!("harness \"Simulated\" is only available in demo mode"),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerOverride {
+    harness: AgentBackend,
+    model: String,
+    effort: Option<String>,
+}
+
+enum EngineRunners {
+    /// Production live mode: lazily instantiates one real runner per `AgentBackend`
+    /// using the current `KuraConfig` (binary, sandbox profile, etc.), and tracks
+    /// which backend owns each active `SessionId`.
+    Dynamic {
+        runners: HashMap<AgentBackend, Box<dyn AgentRunner>>,
+        session_backends: HashMap<SessionId, AgentBackend>,
+    },
+    /// Test mode (`live_with_backends`): routes every launch/stop/drain through the injected mock.
+    Fixed(Box<dyn AgentRunner>),
+}
+
+impl EngineRunners {
+    fn dynamic(initial_backend: AgentBackend, initial_runner: Box<dyn AgentRunner>) -> Self {
+        let mut runners = HashMap::new();
+        runners.insert(initial_backend, initial_runner);
+        Self::Dynamic {
+            runners,
+            session_backends: HashMap::new(),
+        }
+    }
+
+    fn launch(
+        &mut self,
+        backend: AgentBackend,
+        config: &KuraConfig,
+        spec: &AgentLaunchSpec,
+    ) -> Result<()> {
+        match self {
+            Self::Fixed(runner) => {
+                runner.launch(spec)?;
+                Ok(())
+            }
+            Self::Dynamic {
+                runners,
+                session_backends,
+            } => {
+                if let std::collections::hash_map::Entry::Vacant(entry) = runners.entry(backend) {
+                    let built = build_runner_for_backend(config, backend)?;
+                    entry.insert(built);
+                }
+                let runner = runners.get(&backend).expect("runner inserted above");
+                runner.launch(spec)?;
+                session_backends.insert(spec.session_id.clone(), backend);
+                Ok(())
+            }
+        }
+    }
+
+    fn stop(&self, session_id: &SessionId) {
+        match self {
+            Self::Fixed(runner) => {
+                let _ = runner.stop(session_id);
+            }
+            Self::Dynamic {
+                runners,
+                session_backends,
+            } => {
+                if let Some(backend) = session_backends.get(session_id)
+                    && let Some(runner) = runners.get(backend)
+                {
+                    let _ = runner.stop(session_id);
+                    return;
+                }
+                for runner in runners.values() {
+                    let _ = runner.stop(session_id);
+                }
+            }
+        }
+    }
+
+    fn drain_events(&self) -> Vec<RunnerEvent> {
+        match self {
+            Self::Fixed(runner) => runner.drain_events(),
+            Self::Dynamic { runners, .. } => {
+                let mut events = Vec::new();
+                for runner in runners.values() {
+                    events.extend(runner.drain_events());
+                }
+                events
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LinearClients {
+    by_workspace: BTreeMap<Option<String>, LinearClient>,
+}
+
+impl LinearClients {
+    fn from_config(config: &KuraConfig) -> Self {
+        let mut by_workspace = BTreeMap::new();
+        for ws in config.resolve_linear_workspaces() {
+            if ws.undefined {
+                continue;
+            }
+            if let Some(key) = ws.api_key
+                && let Ok(client) = LinearClient::new(key)
+            {
+                by_workspace.insert(ws.name, client);
+            }
+        }
+        Self { by_workspace }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_workspace.is_empty()
+    }
+
+    fn get(&self, workspace: Option<&str>) -> Option<&LinearClient> {
+        let key = workspace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.by_workspace.get(&key)
+    }
+
+    fn for_repo(&self, config: &KuraConfig, repo_id: &RepoId) -> Option<&LinearClient> {
+        let ws = config
+            .repos
+            .iter()
+            .find(|r| r.id == repo_id.0)
+            .and_then(RepoConfig::normalized_linear_workspace);
+        self.get(ws)
+    }
+}
+
+struct LinearSyncOutcome {
+    issues: Vec<Issue>,
+    synced_repo_ids: HashSet<RepoId>,
+    errors: Vec<String>,
+}
+
+enum EngineMode {
+    Demo,
+    Live {
+        config: Box<KuraConfig>,
+        config_watcher: Option<Box<ConfigWatcher>>,
+        runners: Box<EngineRunners>,
+        linear: LinearClients,
+        sync_rx: mpsc::Receiver<LinearSyncOutcome>,
+        sync_tx: mpsc::Sender<LinearSyncOutcome>,
+        sync_in_flight: bool,
+        sync_pending_after_inflight: bool,
+        review_rx: mpsc::Receiver<ReviewJobResult>,
+        review_tx: mpsc::Sender<ReviewJobResult>,
+        pending_pr_drafts: HashMap<SessionId, PendingPrDraft>,
+    },
+}
+
+/// kura 側の状態遷移を Linear に反映するための状態。
+struct LinearStatusSync {
+    /// 直前に判定した時点の各 issue の状態。kura 側の遷移だけを検出するため。
+    baseline: HashMap<IssueId, IssueStatus>,
+    /// Live モードだけが持つ。
+    pusher: Option<StatusPusher>,
+}
+
+pub struct IssueDiffJob {
+    issue: Issue,
+    worktree_path: PathBuf,
+    repo_path: PathBuf,
+    default_branch: String,
+    configured_mode: ReviewMode,
+}
+
+impl IssueDiffJob {
+    pub fn run(self) -> Result<IssueDiff> {
+        collect_issue_diff(
+            &self.issue,
+            &self.worktree_path,
+            &self.repo_path,
+            &self.default_branch,
+            self.configured_mode,
+            DEFAULT_MAX_DIFF_BYTES,
+        )
+    }
+}
+
+pub enum PreparedIssueDiff {
+    Ready(Box<IssueDiff>),
+    Collect(Box<IssueDiffJob>),
+}
+
+/// UI から完全に独立したコアオーケストレーションエンジン。
+/// Demo モード（UX 検証用）と Live モード（SQLite + Linear GraphQL + Claude Code CLI）の両方を統一的に扱う。
+pub struct KuraEngine {
+    store: Box<dyn StateStore>,
+    state: StateSnapshot,
+    /// Monotonically incremented whenever persistent state mutates (not on idle ticks).
+    state_version: u64,
+    mode: EngineMode,
+    next_seq: u64,
+    linear_status: Box<LinearStatusSync>,
+    /// Parents that were awake when one of their sub-issues moved to In Progress in Linear;
+    /// they are woken again once the current one-shot run finishes.
+    parents_to_rewake: Vec<IssueId>,
+    /// Instructions for queued worker dispatches, keyed by the `Queued` session.
+    /// Kept in memory only: after a restart the queued worker starts without them.
+    queued_worker_notes: HashMap<SessionId, String>,
+    /// Optional runtime override for Sub Worker harness, model, and effort (never writes `config.toml`).
+    worker_override: Option<WorkerOverride>,
+}
+
+impl KuraEngine {
+    pub fn with_demo_data() -> Self {
+        let initial = crate::seed::demo_snapshot();
+        let store = Box::new(InMemoryStore::new(initial.clone()));
+        let mut engine = Self {
+            store,
+            state: initial,
+            state_version: 1,
+            mode: EngineMode::Demo,
+            next_seq: 100,
+            linear_status: Box::new(LinearStatusSync {
+                baseline: HashMap::new(),
+                pusher: None,
+            }),
+            parents_to_rewake: Vec::new(),
+            queued_worker_notes: HashMap::new(),
+            worker_override: None,
+        };
+        engine.sync_worker_settings_snapshot();
+        engine
+    }
+
+    pub fn live(config: KuraConfig) -> Result<Self> {
+        let db_path = config.db_path();
+        let store = SqliteStore::open(&db_path)?;
+        let runner = build_runner(&config)?;
+        let runners = EngineRunners::dynamic(config.harness, runner);
+        Self::live_with_runners(config, None, Box::new(store), runners)
+    }
+
+    pub fn live_from_path(config_path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
+        let config: KuraConfig = toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse TOML config: {}", config_path.display()))?;
+        let canonical = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+        let db_path = config.db_path();
+        let store = SqliteStore::open(&db_path)?;
+        let runner = build_runner(&config)?;
+        let runners = EngineRunners::dynamic(config.harness, runner);
+        Self::live_with_runners(config, Some((canonical, raw)), Box::new(store), runners)
+    }
+
+    pub fn live_with_backends(
+        config: KuraConfig,
+        store: Box<dyn StateStore>,
+        runner: Box<dyn AgentRunner>,
+    ) -> Result<Self> {
+        Self::live_with_backends_and_config_path(config, None, store, runner)
+    }
+
+    pub fn live_with_backends_and_config_path(
+        config: KuraConfig,
+        config_source: Option<(PathBuf, String)>,
+        store: Box<dyn StateStore>,
+        runner: Box<dyn AgentRunner>,
+    ) -> Result<Self> {
+        Self::live_with_runners(config, config_source, store, EngineRunners::Fixed(runner))
+    }
+
+    fn live_with_runners(
+        config: KuraConfig,
+        config_source: Option<(PathBuf, String)>,
+        mut store: Box<dyn StateStore>,
+        runners: EngineRunners,
+    ) -> Result<Self> {
+        let mut state = store.load()?;
+        state.repos = config.repositories();
+
+        // Any session left `Running` from a previous crashed process is marked `Paused` on startup
+        for sess in &mut state.sessions {
+            if sess.status == SessionStatus::Running {
+                sess.status = SessionStatus::Paused;
+            }
+        }
+        for ctx in &mut state.parent_contexts {
+            if ctx.state == ParentState::Awake {
+                ctx.state = ParentState::Sleeping;
+            }
+        }
+
+        let linear = LinearClients::from_config(&config);
+
+        let config_watcher = config_source.map(|(path, last_raw)| {
+            Box::new(ConfigWatcher {
+                path,
+                last_raw,
+                last_error: None,
+            })
+        });
+
+        let (sync_tx, sync_rx) = mpsc::channel();
+        let (review_tx, review_rx) = mpsc::channel();
+        store.save(&state)?;
+        let linear_status_baseline = status_baseline(&state);
+
+        let mut engine = Self {
+            store,
+            state,
+            state_version: 1,
+            mode: EngineMode::Live {
+                config: Box::new(config),
+                config_watcher,
+                runners: Box::new(runners),
+                linear,
+                sync_rx,
+                sync_tx,
+                sync_in_flight: false,
+                sync_pending_after_inflight: false,
+                review_rx,
+                review_tx,
+                pending_pr_drafts: HashMap::new(),
+            },
+            next_seq: Utc::now().timestamp_millis() as u64,
+            linear_status: Box::new(LinearStatusSync {
+                baseline: linear_status_baseline,
+                pusher: Some(StatusPusher::spawn()),
+            }),
+            parents_to_rewake: Vec::new(),
+            queued_worker_notes: HashMap::new(),
+            worker_override: None,
+        };
+        engine.sync_worker_settings_snapshot();
+
+        // Trigger initial Linear sync automatically if API key is present
+        if engine.has_linear_client() {
+            let _ = engine.dispatch(Command::SyncLinear);
+        }
+
+        Ok(engine)
+    }
+
+    pub fn state_version(&self) -> u64 {
+        self.state_version
+    }
+
+    pub(super) fn persist_state(&mut self) -> Result<()> {
+        self.state_version = self.state_version.saturating_add(1);
+        self.store.save(&self.state)
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        match &self.mode {
+            EngineMode::Live {
+                config_watcher: Some(w),
+                ..
+            } => Some(w.path.as_path()),
+            _ => None,
+        }
+    }
+
+    pub fn is_demo(&self) -> bool {
+        matches!(self.mode, EngineMode::Demo)
+    }
+
+    pub fn has_linear_client(&self) -> bool {
+        match &self.mode {
+            EngineMode::Live { linear, .. } => !linear.is_empty(),
+            EngineMode::Demo => false,
+        }
+    }
+
+    pub fn is_syncing(&self) -> bool {
+        matches!(
+            &self.mode,
+            EngineMode::Live {
+                sync_in_flight: true,
+                ..
+            }
+        )
+    }
+
+    pub fn state(&self) -> &StateSnapshot {
+        &self.state
+    }
+
+    /// Gracefully stop running agent processes and persist state (called on explicit `kura daemon stop`).
+    pub fn shutdown_all_running(&mut self) {
+        let running_ids: Vec<SessionId> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.status == SessionStatus::Running)
+            .map(|s| s.id.clone())
+            .collect();
+
+        if let EngineMode::Live { runners, .. } = &self.mode {
+            for sid in &running_ids {
+                runners.stop(sid);
+            }
+        }
+
+        for sess in &mut self.state.sessions {
+            if sess.status == SessionStatus::Running {
+                sess.status = SessionStatus::Paused;
+            }
+        }
+        for ctx in &mut self.state.parent_contexts {
+            if ctx.state == ParentState::Awake {
+                ctx.state = ParentState::Sleeping;
+            }
+        }
+
+        self.push_event(None, None, "Daemon stopped gracefully".into());
+        let _ = self.persist_state();
+    }
+
+    pub fn dispatch(&mut self, cmd: Command) -> Result<()> {
+        let result = self.apply_command(cmd);
+        self.push_status_changes_to_linear();
+        let dirty = result?;
+        if dirty {
+            self.persist_state()?;
+        }
+        Ok(())
+    }
+
+    /// Returns `Ok(true)` when persistent state changed and should be saved.
+    fn apply_command(&mut self, cmd: Command) -> Result<bool> {
+        match cmd {
+            Command::SyncLinear => {
+                let reloaded = self.reload_config_if_changed();
+                if !(reloaded && self.is_syncing()) {
+                    self.trigger_linear_sync()?;
+                }
+                Ok(true)
+            }
+            Command::StartParentIssue { issue_id } => {
+                self.start_parent_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::DecomposeParentIssue { issue_id } => {
+                self.decompose_parent_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::RefineParentIssue { issue_id } => {
+                self.refine_parent_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::StartSubIssue { issue_id } => {
+                self.start_sub_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::WakeParent { issue_id, reason } => {
+                self.wake_parent(&issue_id, reason)?;
+                Ok(true)
+            }
+            Command::SendParentMessage { issue_id, message } => {
+                self.send_parent_message(&issue_id, message)?;
+                Ok(true)
+            }
+            Command::SendWorkerMessage { issue_id, message } => {
+                self.send_worker_message(&issue_id, message)?;
+                Ok(true)
+            }
+            Command::TogglePauseSession { session_id } => {
+                self.toggle_pause_session(&session_id)?;
+                Ok(true)
+            }
+            Command::ResolveAttention {
+                attention_id,
+                answer,
+            } => {
+                self.resolve_attention(&attention_id, answer)?;
+                Ok(true)
+            }
+            Command::DismissAttention { attention_id } => {
+                self.dismiss_attention(&attention_id)?;
+                Ok(true)
+            }
+            Command::CreatePullRequest { issue_id, draft } => {
+                self.create_pull_request(&issue_id, draft)?;
+                Ok(true)
+            }
+            Command::RequestChanges { issue_id, feedback } => {
+                self.request_changes(&issue_id, feedback)?;
+                Ok(true)
+            }
+            Command::RunReview { issue_id } => {
+                self.run_review(&issue_id)?;
+                Ok(true)
+            }
+            Command::ResolveConflicts { issue_id } => {
+                self.resolve_conflicts(&issue_id)?;
+                Ok(true)
+            }
+            Command::ApproveIssue { issue_id } => {
+                self.approve_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::MoveIssueToTodo { issue_id } => {
+                self.move_issue_to_todo(&issue_id)?;
+                Ok(true)
+            }
+            Command::DiscardWorktree { issue_id } => {
+                self.discard_worktree(&issue_id)?;
+                Ok(true)
+            }
+            Command::SetWorkerConfig {
+                harness,
+                model,
+                effort,
+            } => {
+                self.set_worker_config(harness, model, effort)?;
+                Ok(true)
+            }
+            Command::ResetWorkerConfig => {
+                self.reset_worker_config();
+                Ok(true)
+            }
+            Command::Tick => Ok(self.tick()),
+        }
+    }
+
+    fn effective_worker_settings(
+        &self,
+    ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
+        match &self.mode {
+            EngineMode::Live { config, .. } => {
+                if let Some(ov) = &self.worker_override {
+                    let base = config.agent_settings_for(ov.harness);
+                    let budget = (ov.harness == AgentBackend::ClaudeCode)
+                        .then_some(config.claude.worker_max_budget_usd)
+                        .flatten();
+                    (
+                        ov.harness,
+                        ov.model.clone(),
+                        ov.effort.clone(),
+                        base.permission_mode,
+                        budget,
+                    )
+                } else {
+                    let base = config.agent_settings();
+                    let budget = (base.backend == AgentBackend::ClaudeCode)
+                        .then_some(config.claude.worker_max_budget_usd)
+                        .flatten();
+                    (
+                        base.backend,
+                        base.worker_model,
+                        base.worker_effort,
+                        base.permission_mode,
+                        budget,
+                    )
+                }
+            }
+            EngineMode::Demo => {
+                if let Some(ov) = &self.worker_override {
+                    (
+                        ov.harness,
+                        ov.model.clone(),
+                        ov.effort.clone(),
+                        "acceptEdits".into(),
+                        None,
+                    )
+                } else {
+                    (
+                        AgentBackend::ClaudeCode,
+                        "opus".into(),
+                        None,
+                        "acceptEdits".into(),
+                        None,
+                    )
+                }
+            }
+        }
+    }
+
+    fn sync_worker_settings_snapshot(&mut self) {
+        let (default_harness, default_model, default_effort, harness_defaults) = match &self.mode {
+            EngineMode::Live { config, .. } => {
+                let s = config.agent_settings();
+                (
+                    s.backend,
+                    s.worker_model,
+                    s.worker_effort,
+                    config.worker_defaults(),
+                )
+            }
+            EngineMode::Demo => {
+                let defaults = KuraConfig::default().worker_defaults();
+                (AgentBackend::ClaudeCode, "opus".into(), None, defaults)
+            }
+        };
+
+        let (harness, model, effort, overridden) = match &self.worker_override {
+            Some(ov) => (ov.harness, ov.model.clone(), ov.effort.clone(), true),
+            None => (default_harness, default_model, default_effort, false),
+        };
+
+        self.state.worker_settings = WorkerSettingsState {
+            harness,
+            model,
+            effort,
+            overridden,
+            harness_defaults,
+        };
+    }
+
+    fn set_worker_config(
+        &mut self,
+        harness: AgentBackend,
+        model: String,
+        effort: Option<String>,
+    ) -> Result<()> {
+        if harness == AgentBackend::Simulated {
+            bail!("harness \"Simulated\" cannot be selected");
+        }
+        let model = model.trim().to_string();
+        let effort = effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let (default_harness, default_model, default_effort) = match &self.mode {
+            EngineMode::Live { config, .. } => {
+                let s = config.agent_settings();
+                (s.backend, s.worker_model, s.worker_effort)
+            }
+            EngineMode::Demo => (AgentBackend::ClaudeCode, "opus".into(), None),
+        };
+
+        if harness == default_harness && model == default_model && effort == default_effort {
+            self.worker_override = None;
+        } else {
+            self.worker_override = Some(WorkerOverride {
+                harness,
+                model,
+                effort,
+            });
+        }
+
+        self.sync_worker_settings_snapshot();
+        let summary = self.state.worker_settings.compact_label();
+        let msg = if self.state.worker_settings.overridden {
+            format!("Switched worker settings to {summary} (runtime override)")
+        } else {
+            format!("Worker settings match config defaults ({summary})")
+        };
+        self.push_event(None, None, msg);
+        Ok(())
+    }
+
+    fn reset_worker_config(&mut self) {
+        self.worker_override = None;
+        self.sync_worker_settings_snapshot();
+        let summary = self.state.worker_settings.compact_label();
+        self.push_event(
+            None,
+            None,
+            format!("Reset worker settings to config defaults ({summary})"),
+        );
+    }
+
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.next_seq += 1;
+        format!("{prefix}-{}", self.next_seq)
+    }
+
+    fn push_event(&mut self, repo_id: Option<RepoId>, issue_key: Option<String>, message: String) {
+        self.state.events.push(SystemEvent {
+            timestamp: Utc::now(),
+            repo_id,
+            issue_key,
+            message,
+        });
+        if self.state.events.len() > 100 {
+            let drain_len = self.state.events.len() - 100;
+            self.state.events.drain(0..drain_len);
+        }
+    }
+}
+
+const MAX_PARENT_MESSAGES: usize = 50;
+
+fn slice_recent_decisions(decisions: &[String], max_decisions: usize) -> &[String] {
+    if max_decisions == 0 || decisions.len() <= max_decisions {
+        decisions
+    } else {
+        &decisions[decisions.len() - max_decisions..]
+    }
+}
+
+fn status_baseline(state: &StateSnapshot) -> HashMap<IssueId, IssueStatus> {
+    state
+        .issues
+        .iter()
+        .map(|i| (i.id.clone(), i.status))
+        .collect()
+}
+
+fn trim_parent_messages(messages: &mut Vec<ParentMessage>) {
+    if messages.len() > MAX_PARENT_MESSAGES {
+        let drop_n = messages.len() - MAX_PARENT_MESSAGES;
+        messages.drain(0..drop_n);
+    }
+}
+
+fn insert_parent_reply(
+    messages: &mut Vec<ParentMessage>,
+    content: String,
+    timestamp: chrono::DateTime<Utc>,
+) {
+    let reply = ParentMessage {
+        sender: ParentMessageSender::Parent,
+        content,
+        timestamp,
+        delivered: true,
+    };
+    if let Some(pos) = messages
+        .iter()
+        .position(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+    {
+        messages.insert(pos, reply);
+    } else {
+        messages.push(reply);
+    }
+    trim_parent_messages(messages);
+}
+
+fn build_conflict_resolution_prompt(
+    issue_key: &str,
+    base_branch: &str,
+    conflict_files: &[String],
+    has_pr: bool,
+) -> String {
+    let files_section = if conflict_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nDetected conflicting file(s):\n- {}",
+            conflict_files.join("\n- ")
+        )
+    };
+
+    let git_instructions = if has_pr {
+        format!(
+            "1. Fetch the latest base branch (`git fetch origin {base_branch}`) and merge it into your current worktree branch (`git merge origin/{base_branch}`). Do NOT rebase or force-push published PR history."
+        )
+    } else {
+        format!(
+            "1. Merge the latest local `{base_branch}` into your current worktree branch (`git merge {base_branch}`)."
+        )
+    };
+
+    format!(
+        "Merging your branch for {issue_key} into `{base_branch}` hit merge conflicts.{files_section}\n\n\
+         Please resolve all conflicts cleanly inside this worktree:\n\
+         {git_instructions}\n\
+         2. Resolve every conflict carefully so both the latest `{base_branch}` changes and your {issue_key} changes are preserved correctly.\n\
+         3. Run the project's build/tests to confirm everything compiles and passes.\n\
+         4. Commit the resolved merge cleanly with no remaining conflict markers or uncommitted files."
+    )
+}
+
+fn format_review_report(
+    output: &ReviewDecisionOutput,
+    verdict: ReviewVerdict,
+    round: u32,
+) -> String {
+    let mut out = format!(
+        "### AI Review (Round {round}) — {}\n\n{}\n",
+        verdict.label(),
+        output.summary.trim()
+    );
+    if !output.findings.is_empty() {
+        out.push_str("\n#### Findings\n");
+        for f in &output.findings {
+            let loc = f
+                .file
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| format!(" `{p}`"))
+                .unwrap_or_default();
+            out.push_str(&format!("- **[{}]**{loc}: {}\n", f.severity, f.message));
+        }
+    }
+    out
+}
+
+fn format_review_feedback(output: &ReviewDecisionOutput, round: u32) -> String {
+    if let Some(fb) = output
+        .feedback_for_worker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("Automated code review (round {round}) requested changes:\n\n{fb}");
+    }
+    let mut out = format!(
+        "Automated code review (round {round}) requested changes:\n\n{}\n",
+        output.summary.trim()
+    );
+    for f in &output.findings {
+        let loc = f
+            .file
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        out.push_str(&format!("- [{}]{loc}: {}\n", f.severity, f.message));
+    }
+    out
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let one_line = s.replace('\n', " ");
+    let mut chars = one_line.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}

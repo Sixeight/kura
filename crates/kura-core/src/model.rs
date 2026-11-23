@@ -80,6 +80,47 @@ pub struct ReviewSummary {
     pub conflict_files: Vec<String>,
 }
 
+/// Verdict returned by kura's automated Review Agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Approved,
+    ChangesRequested,
+}
+
+impl ReviewVerdict {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Approved => "Approved",
+            Self::ChangesRequested => "Changes Requested",
+        }
+    }
+}
+
+/// A single finding reported by the Review Agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFinding {
+    pub severity: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    pub message: String,
+}
+
+/// Persisted result of the latest Review Agent run for an Issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReview {
+    pub verdict: ReviewVerdict,
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<ReviewFinding>,
+    pub round: u32,
+    pub reviewed_at: DateTime<Utc>,
+    #[serde(default)]
+    pub auto_fix_dispatched: bool,
+    #[serde(default)]
+    pub auto_fix_limit_reached: bool,
+}
+
 /// Per-file diff statistics returned on demand by `GetIssueDiff`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffFileStat {
@@ -146,6 +187,8 @@ pub struct Issue {
     pub pr_url: Option<String>,
     #[serde(default)]
     pub review_summary: Option<ReviewSummary>,
+    #[serde(default)]
+    pub agent_review: Option<AgentReview>,
     #[serde(default)]
     pub linear_fields: Option<LinearFields>,
 }
@@ -251,6 +294,7 @@ pub struct SessionId(pub String);
 pub enum SessionRole {
     ParentOrchestrator,
     SubWorker,
+    Reviewer,
 }
 
 impl SessionRole {
@@ -258,6 +302,7 @@ impl SessionRole {
         match self {
             Self::ParentOrchestrator => "Parent",
             Self::SubWorker => "Worker",
+            Self::Reviewer => "Reviewer",
         }
     }
 }
@@ -714,6 +759,32 @@ impl StateSnapshot {
             .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
     }
 
+    pub fn latest_review_session_for_issue(&self, issue_id: &IssueId) -> Option<&AgentSession> {
+        self.sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::Reviewer)
+    }
+
+    pub fn has_running_review(&self, issue_id: &IssueId) -> bool {
+        self.sessions.iter().any(|s| {
+            &s.issue_id == issue_id
+                && s.role == SessionRole::Reviewer
+                && s.status == SessionStatus::Running
+        })
+    }
+
+    /// Effective status for human-facing review surfaces (Inbox, Board, notifications, Linear sync):
+    /// an `InReview` issue whose AI Review Agent is still running is treated as `InProgress`
+    /// until the AI review finishes.
+    pub fn effective_human_status(&self, issue: &Issue) -> IssueStatus {
+        if issue.status == IssueStatus::InReview && self.has_running_review(&issue.id) {
+            IssueStatus::InProgress
+        } else {
+            issue.status
+        }
+    }
+
     pub fn parent_context(&self, parent_id: &IssueId) -> Option<&ParentContext> {
         self.parent_contexts
             .iter()
@@ -759,6 +830,7 @@ impl StateSnapshot {
             .iter()
             .filter(|issue| {
                 issue.status == IssueStatus::InReview
+                    && !self.has_running_review(&issue.id)
                     && !self.is_issue_archived(issue)
                     && !self.has_sub_issues(&issue.id)
                     && self.pending_attention_for_issue(&issue.id).is_none()
@@ -822,6 +894,7 @@ mod tests {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         }
     }
@@ -934,5 +1007,52 @@ mod tests {
             .map(|i| i.key.as_str())
             .collect();
         assert_eq!(r2_keys, vec!["ENG-4"]);
+    }
+
+    #[test]
+    fn pending_reviews_waits_until_running_ai_review_finishes() {
+        let now = Utc::now();
+        let mut snapshot = StateSnapshot {
+            issues: vec![make_issue(
+                "s1",
+                "ENG-2",
+                "r1",
+                IssueKind::Parent,
+                IssueStatus::InReview,
+            )],
+            sessions: vec![AgentSession {
+                id: SessionId("rev-1".into()),
+                issue_id: IssueId("s1".into()),
+                repo_id: RepoId("r1".into()),
+                role: SessionRole::Reviewer,
+                status: SessionStatus::Running,
+                backend: AgentBackend::ClaudeCode,
+                model: "opus".into(),
+                effort: None,
+                external_session_id: None,
+                worktree_path: None,
+                progress_pct: 50,
+                tokens_used: 0,
+                token_usage: TokenUsage::default(),
+                started_at: now,
+                updated_at: now,
+                logs: vec![],
+                final_report: None,
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            snapshot.effective_human_status(&snapshot.issues[0]),
+            IssueStatus::InProgress
+        );
+        assert!(snapshot.pending_reviews(None).is_empty());
+
+        snapshot.sessions[0].status = SessionStatus::Completed;
+        assert_eq!(
+            snapshot.effective_human_status(&snapshot.issues[0]),
+            IssueStatus::InReview
+        );
+        assert_eq!(snapshot.pending_reviews(None).len(), 1);
     }
 }

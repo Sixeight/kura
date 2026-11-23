@@ -92,7 +92,8 @@ impl RexStatus {
     fn track_settled(&mut self, state: &StateSnapshot) {
         for issue in &state.issues {
             let first_seen = self.known.insert(issue.id.clone());
-            if !is_settled(issue.status) {
+            let status = state.effective_human_status(issue);
+            if !is_settled(status) {
                 self.settled_when_first_seen.remove(&issue.id);
             } else if first_seen {
                 self.settled_when_first_seen.insert(issue.id.clone());
@@ -112,24 +113,25 @@ impl RexStatus {
             let Some(id) = record_id(&issue.key) else {
                 continue;
             };
+            let status = state.effective_human_status(issue);
             let (record_state, kind, msg) = match state.pending_attention_for_issue(&issue.id) {
                 Some(att) => (
                     State::Blocked,
                     Some(blocked_kind(att.severity)),
                     att.title.clone(),
                 ),
-                None => match issue.status {
+                None => match status {
                     IssueStatus::InProgress => (State::Working, None, issue.title.clone()),
                     IssueStatus::WaitingHuman => (
                         State::Blocked,
                         Some(BlockedKind::Question),
-                        status_msg(issue.status, &issue.title),
+                        status_msg(status, &issue.title),
                     ),
                     IssueStatus::InReview | IssueStatus::Done if !quiet => {
-                        (State::Done, None, status_msg(issue.status, &issue.title))
+                        (State::Done, None, status_msg(status, &issue.title))
                     }
                     IssueStatus::Failed if !quiet => {
-                        (State::Error, None, status_msg(issue.status, &issue.title))
+                        (State::Error, None, status_msg(status, &issue.title))
                     }
                     IssueStatus::InReview | IssueStatus::Done | IssueStatus::Failed => continue,
                     IssueStatus::Backlog | IssueStatus::Ready | IssueStatus::Archived => continue,
@@ -323,6 +325,7 @@ mod tests {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         }
     }
@@ -608,5 +611,50 @@ mod tests {
         for r in out {
             assert!(r.len() <= 4096, "{}", r.len());
         }
+    }
+
+    #[test]
+    fn reports_working_while_ai_review_runs_and_done_when_finished() {
+        let mut rex = RexStatus::default();
+        let mut s = snapshot(vec![issue("SIX-1", IssueStatus::InProgress)]);
+        let _ = rex.update(&s);
+
+        s.issues[0].status = IssueStatus::InReview;
+        let now = Utc::now();
+        s.sessions.push(kura_core::AgentSession {
+            id: kura_core::SessionId("rev-1".into()),
+            issue_id: s.issues[0].id.clone(),
+            repo_id: kura_core::RepoId("r1".into()),
+            role: SessionRole::Reviewer,
+            status: kura_core::SessionStatus::Running,
+            backend: kura_core::AgentBackend::ClaudeCode,
+            model: "opus".into(),
+            effort: None,
+            external_session_id: None,
+            worktree_path: None,
+            progress_pct: 30,
+            tokens_used: 0,
+            token_usage: kura_core::TokenUsage::default(),
+            started_at: now,
+            updated_at: now,
+            logs: vec![],
+            final_report: None,
+        });
+        // Still working while AI review runs -> no transition to done
+        let while_reviewing = rex.update(&s);
+        assert!(
+            while_reviewing.iter().all(|r| !r.contains("state=done")),
+            "{while_reviewing:?}"
+        );
+
+        // Once AI review finishes -> transitions to done (In Review)
+        s.sessions[0].status = kura_core::SessionStatus::Completed;
+        let after_review = rex.update(&s);
+        assert!(
+            after_review
+                .iter()
+                .any(|r| r.contains("id=SIX-1") && r.contains("state=done")),
+            "{after_review:?}"
+        );
     }
 }

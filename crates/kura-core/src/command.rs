@@ -11,6 +11,8 @@ pub enum Command {
     StartParentIssue { issue_id: IssueId },
     /// 親 Issue を強いモデルで分析し、Sub Issue に分割して実行する
     DecomposeParentIssue { issue_id: IssueId },
+    /// Backlog / Ready の親 Issue に対して実装を進めず仕様検討のみを開始する
+    RefineParentIssue { issue_id: IssueId },
     /// Sub Issue を InProgress にして親エージェントを起動（または再評価キューに追加）する
     StartSubIssue { issue_id: IssueId },
     /// 親エージェントを明示的に短命起動して進捗確認・次手判断させる
@@ -32,6 +34,8 @@ pub enum Command {
     CreatePullRequest { issue_id: IssueId, draft: bool },
     /// レビュー中の Sub Issue に修正フィードバックを送り、Worker を再開する
     RequestChanges { issue_id: IssueId, feedback: String },
+    /// In Review の Issue に対して Review エージェントを手動起動（または再実行）する
+    RunReview { issue_id: IssueId },
     /// ベースブランチとのマージコンフリクト解消を Worker に依頼して再開する
     ResolveConflicts { issue_id: IssueId },
     /// レビュー済みの Sub Issue を承認・マージし、worktree をクリーンアップして完了にする

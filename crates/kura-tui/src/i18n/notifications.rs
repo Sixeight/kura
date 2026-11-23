@@ -1,0 +1,24 @@
+use super::Text;
+use kura_core::Language;
+
+impl Text {
+    // ── Notifications ─────────────────────────────────────────────────────
+
+    pub fn notif_agent_failed_with_title(self, title: &str) -> String {
+        match self.lang {
+            Language::En => format!("agent failed: {title}"),
+            Language::Ja => format!("エージェント失敗: {title}"),
+        }
+    }
+
+    pub const fn notif_agent_failed(self) -> &'static str {
+        self.pick("agent failed", "エージェント失敗")
+    }
+
+    pub fn notif_needs_decision(self, title: &str) -> String {
+        match self.lang {
+            Language::En => format!("needs a decision: {title}"),
+            Language::Ja => format!("判断待ち: {title}"),
+        }
+    }
+}

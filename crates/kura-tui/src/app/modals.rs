@@ -1,0 +1,477 @@
+use super::*;
+
+impl App {
+    pub(super) fn handle_notifications_modal_key(&mut self, key: KeyEvent) {
+        let last = self.notification_history.len().saturating_sub(1);
+        let Some(ActiveModal::Notifications(modal)) = &mut self.modal else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => self.modal = None,
+            KeyCode::Char('j') | KeyCode::Down => modal.scroll = (modal.scroll + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => modal.scroll = modal.scroll.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => modal.scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => modal.scroll = last,
+            _ => {}
+        }
+    }
+
+    /// True while a modal is capturing typed characters, so letter keys must not act as shortcuts.
+    pub fn is_text_input_active(&self) -> bool {
+        self.search_editing
+            || self.settings.is_editing()
+            || matches!(self.modal, Some(ActiveModal::ParentMessage(_)))
+            || matches!(&self.modal, Some(ActiveModal::Attention(m)) if m.custom_mode)
+            || matches!(&self.modal, Some(ActiveModal::WorkerConfig(m)) if m.field == WorkerConfigField::Model)
+            || matches!(self.review_modal, Some(ReviewModal::RequestChanges { .. }))
+    }
+
+    pub fn handle_modal_key(&mut self, key: KeyEvent) {
+        match self.modal {
+            Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),
+            Some(ActiveModal::ParentMessage(_)) => self.handle_parent_message_modal_key(key),
+            Some(ActiveModal::WorkerConfig(_)) => self.handle_worker_config_modal_key(key),
+            Some(ActiveModal::Notifications(_)) => self.handle_notifications_modal_key(key),
+            None => {}
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        match &mut self.modal {
+            Some(ActiveModal::ParentMessage(modal)) => {
+                modal.input.insert_str(text);
+            }
+            Some(ActiveModal::Attention(modal)) if modal.custom_mode => {
+                modal.custom_input.insert_str(text);
+            }
+            Some(ActiveModal::WorkerConfig(modal)) if modal.field == WorkerConfigField::Model => {
+                modal.model_input.insert_str(text);
+            }
+            _ if self.settings.is_editing() => {
+                if let Some(edit) = self.settings.editing.as_mut() {
+                    edit.input.insert_str(text);
+                    edit.error = None;
+                }
+            }
+            _ if self.search_editing => {
+                self.search.insert_str(text);
+                self.on_search_changed();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_attention_modal_key(&mut self, key: KeyEvent) {
+        let Some(ActiveModal::Attention(modal)) = &mut self.modal else {
+            return;
+        };
+
+        let options = self
+            .backend
+            .state()
+            .attentions
+            .iter()
+            .find(|a| a.id == modal.attention_id)
+            .map(|a| a.options.clone())
+            .unwrap_or_default();
+
+        if modal.custom_mode {
+            match key.code {
+                KeyCode::Esc => {
+                    modal.custom_mode = false;
+                }
+                KeyCode::Enter => {
+                    let answer = modal.custom_input.value.trim().to_string();
+                    if !answer.is_empty() {
+                        let attention_id = modal.attention_id.clone();
+                        self.modal = None;
+                        let t = self.t();
+                        match self.backend.dispatch(Command::ResolveAttention {
+                            attention_id,
+                            answer,
+                        }) {
+                            Ok(()) => self.set_toast(t.toast_decision_sent()),
+                            Err(e) => self.set_toast(t.toast_error(e)),
+                        }
+                    }
+                }
+                _ => {
+                    modal.custom_input.handle_edit_key(key);
+                }
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !options.is_empty() {
+                    modal.selected_option = (modal.selected_option + 1).min(options.len() - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                modal.selected_option = modal.selected_option.saturating_sub(1);
+            }
+            KeyCode::Char('i') => {
+                modal.custom_mode = true;
+            }
+            KeyCode::Char('x') => {
+                let attention_id = modal.attention_id.clone();
+                self.modal = None;
+                match self
+                    .backend
+                    .dispatch(Command::DismissAttention { attention_id })
+                {
+                    Ok(()) => {
+                        self.clamp_selections();
+                        self.set_toast("Attention dismissed");
+                    }
+                    Err(e) => self.set_toast(format!("Error: {e}")),
+                }
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                let idx = (c as usize) - ('1' as usize);
+                if let Some(ans) = options.get(idx).cloned() {
+                    let attention_id = modal.attention_id.clone();
+                    self.modal = None;
+                    let t = self.t();
+                    match self.backend.dispatch(Command::ResolveAttention {
+                        attention_id,
+                        answer: ans,
+                    }) {
+                        Ok(()) => self.set_toast(t.toast_decision_sent()),
+                        Err(e) => self.set_toast(t.toast_error(e)),
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(ans) = options.get(modal.selected_option).cloned() {
+                    let attention_id = modal.attention_id.clone();
+                    self.modal = None;
+                    let t = self.t();
+                    match self.backend.dispatch(Command::ResolveAttention {
+                        attention_id,
+                        answer: ans,
+                    }) {
+                        Ok(()) => self.set_toast(t.toast_decision_sent()),
+                        Err(e) => self.set_toast(t.toast_error(e)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_parent_message_modal_key(&mut self, key: KeyEvent) {
+        let Some(ActiveModal::ParentMessage(modal)) = &mut self.modal else {
+            return;
+        };
+
+        if modal.input.handle_edit_key(key) {
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = None;
+            }
+            KeyCode::Enter => {
+                let message = modal.input.value.trim().to_string();
+                if message.is_empty() {
+                    return;
+                }
+                let parent_id = modal.parent_id.clone();
+                let was_awake = self
+                    .backend
+                    .state()
+                    .parent_context(&parent_id)
+                    .is_some_and(|c| c.state == ParentState::Awake);
+                let parent_key = self
+                    .backend
+                    .state()
+                    .issue_by_id(&parent_id)
+                    .map(|i| i.key.clone())
+                    .unwrap_or_else(|| parent_id.0.clone());
+
+                let t = self.t();
+                match self.backend.dispatch(Command::SendParentMessage {
+                    issue_id: parent_id,
+                    message,
+                }) {
+                    Ok(()) => {
+                        if let Some(ActiveModal::ParentMessage(m)) = &mut self.modal {
+                            m.input.clear();
+                            m.reset_scroll();
+                        }
+                        if was_awake && !self.backend.is_demo() {
+                            self.set_toast(t.toast_parent_message_queued(&parent_key));
+                        } else {
+                            self.set_toast(t.toast_parent_message_sent(&parent_key));
+                        }
+                    }
+                    Err(e) => self.set_toast(t.toast_error(e)),
+                }
+            }
+            KeyCode::Up => modal.scroll_up(1),
+            KeyCode::Down => modal.scroll_down(1),
+            KeyCode::PageUp => modal.scroll_up(modal.page_step()),
+            KeyCode::PageDown => modal.scroll_down(modal.page_step()),
+            _ => {}
+        }
+    }
+
+    pub(super) fn handle_worker_config_modal_key(&mut self, key: KeyEvent) {
+        let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal else {
+            return;
+        };
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
+            self.modal = None;
+            match self.backend.dispatch(Command::ResetWorkerConfig) {
+                Ok(()) => {
+                    let label = self.backend.state().worker_settings.compact_label();
+                    self.set_toast(format!("Worker reset to config defaults ({label})"));
+                }
+                Err(e) => self.set_toast(format!("Error: {e}")),
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = None;
+                return;
+            }
+            KeyCode::Enter => {
+                let harness = modal.selected_harness();
+                let model = modal.model_input.value.trim().to_string();
+                let effort = modal.selected_effort();
+                self.modal = None;
+                match self.backend.dispatch(Command::SetWorkerConfig {
+                    harness,
+                    model,
+                    effort,
+                }) {
+                    Ok(()) => {
+                        let settings = &self.backend.state().worker_settings;
+                        let label = settings.compact_label();
+                        if settings.overridden {
+                            self.set_toast(format!("Worker override: {label}"));
+                        } else {
+                            self.set_toast(format!("Worker matches config defaults ({label})"));
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Error: {e}")),
+                }
+                return;
+            }
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                modal.field = modal.field.prev();
+                return;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                modal.field = modal.field.prev();
+                return;
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                modal.field = modal.field.next();
+                return;
+            }
+            _ => {}
+        }
+
+        match modal.field {
+            WorkerConfigField::Harness => match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    let len = AgentBackend::LIVE_HARNESSES.len();
+                    let prev = (modal.harness_idx + len - 1) % len;
+                    modal.select_harness(prev);
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                    let next = (modal.harness_idx + 1) % AgentBackend::LIVE_HARNESSES.len();
+                    modal.select_harness(next);
+                }
+                KeyCode::Char('j') => modal.field = modal.field.next(),
+                KeyCode::Char('k') => modal.field = modal.field.prev(),
+                _ => {}
+            },
+            WorkerConfigField::Model => {
+                modal.model_input.handle_edit_key(key);
+            }
+            WorkerConfigField::Effort => match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    let len = modal.effort_options.len();
+                    modal.effort_idx = (modal.effort_idx + len - 1) % len;
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                    modal.effort_idx = (modal.effort_idx + 1) % modal.effort_options.len();
+                }
+                KeyCode::Char('j') => modal.field = modal.field.next(),
+                KeyCode::Char('k') => modal.field = modal.field.prev(),
+                _ => {}
+            },
+        }
+    }
+
+    pub fn handle_review_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = self.review_modal.clone() else {
+            return;
+        };
+
+        match modal {
+            ReviewModal::CreatePr {
+                issue_id,
+                selected_option,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.review_modal = Some(ReviewModal::CreatePr {
+                        issue_id,
+                        selected_option: (selected_option + 1).min(1),
+                    });
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.review_modal = Some(ReviewModal::CreatePr {
+                        issue_id,
+                        selected_option: selected_option.saturating_sub(1),
+                    });
+                }
+                KeyCode::Char('1') => {
+                    self.review_modal = None;
+                    self.dispatch_create_pr(issue_id, true);
+                }
+                KeyCode::Char('2') => {
+                    self.review_modal = None;
+                    self.dispatch_create_pr(issue_id, false);
+                }
+                KeyCode::Enter => {
+                    self.review_modal = None;
+                    self.dispatch_create_pr(issue_id, selected_option == 0);
+                }
+                _ => {}
+            },
+            ReviewModal::Approve {
+                issue_id,
+                selected_option,
+                warn_no_pr_on_github,
+            } => {
+                let max_idx = if warn_no_pr_on_github { 2 } else { 1 };
+                match key.code {
+                    KeyCode::Esc => self.review_modal = None,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.review_modal = Some(ReviewModal::Approve {
+                            issue_id,
+                            selected_option: (selected_option + 1).min(max_idx),
+                            warn_no_pr_on_github,
+                        });
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.review_modal = Some(ReviewModal::Approve {
+                            issue_id,
+                            selected_option: selected_option.saturating_sub(1),
+                            warn_no_pr_on_github,
+                        });
+                    }
+                    KeyCode::Char('1') => {
+                        self.review_modal = None;
+                        self.dispatch_approve(issue_id);
+                    }
+                    KeyCode::Char('2') => {
+                        self.review_modal = None;
+                        if warn_no_pr_on_github {
+                            self.dispatch_create_pr(issue_id, true);
+                        }
+                    }
+                    KeyCode::Char('3') if warn_no_pr_on_github => {
+                        self.review_modal = None;
+                    }
+                    KeyCode::Enter => {
+                        self.review_modal = None;
+                        match (warn_no_pr_on_github, selected_option) {
+                            (_, 0) => self.dispatch_approve(issue_id),
+                            (true, 1) => self.dispatch_create_pr(issue_id, true),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ReviewModal::RequestChanges {
+                issue_id,
+                mut feedback,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Backspace => {
+                    feedback.pop();
+                    self.review_modal = Some(ReviewModal::RequestChanges { issue_id, feedback });
+                }
+                KeyCode::Enter => {
+                    let trimmed = feedback.trim().to_string();
+                    if !trimmed.is_empty() {
+                        self.review_modal = None;
+                        let t = self.t();
+                        match self.backend.dispatch(Command::RequestChanges {
+                            issue_id,
+                            feedback: trimmed,
+                        }) {
+                            Ok(()) => {
+                                self.invalidate_diff_cache();
+                                self.clamp_selections();
+                                self.set_toast(t.toast_review_feedback_sent());
+                            }
+                            Err(e) => self.set_toast(t.toast_error(e)),
+                        }
+                    }
+                }
+                KeyCode::Char(c) => {
+                    feedback.push(c);
+                    self.review_modal = Some(ReviewModal::RequestChanges { issue_id, feedback });
+                }
+                _ => {}
+            },
+            ReviewModal::ResolveConflicts {
+                issue_id,
+                base_branch,
+                conflict_files,
+                trigger_error,
+                selected_option,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error,
+                        selected_option: (selected_option + 1).min(1),
+                    });
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error,
+                        selected_option: selected_option.saturating_sub(1),
+                    });
+                }
+                KeyCode::Char('1') => {
+                    self.review_modal = None;
+                    self.dispatch_resolve_conflicts(issue_id);
+                }
+                KeyCode::Char('2') => {
+                    self.review_modal = None;
+                }
+                KeyCode::Enter => {
+                    self.review_modal = None;
+                    if selected_option == 0 {
+                        self.dispatch_resolve_conflicts(issue_id);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+}

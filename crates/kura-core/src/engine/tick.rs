@@ -1,0 +1,691 @@
+use super::*;
+
+impl KuraEngine {
+    pub(super) fn tick(&mut self) -> bool {
+        self.state.tick_count += 1;
+        let mut changed = if self.is_demo() {
+            self.tick_demo()
+        } else {
+            self.tick_live()
+        };
+        if self.start_queued_workers() {
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn tick_live(&mut self) -> bool {
+        let mut changed = false;
+        // 1) Drain Linear sync results
+        let sync_result = if let EngineMode::Live {
+            sync_rx,
+            sync_in_flight,
+            ..
+        } = &mut self.mode
+        {
+            match sync_rx.try_recv() {
+                Ok(res) => {
+                    *sync_in_flight = false;
+                    Some(res)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(outcome) = sync_result {
+            changed = true;
+            if !outcome.synced_repo_ids.is_empty() {
+                let fetched: Vec<(IssueId, IssueStatus)> = outcome
+                    .issues
+                    .iter()
+                    .map(|i| (i.id.clone(), i.status))
+                    .collect();
+                self.merge_synced_issues_for_repos(outcome.issues, Some(&outcome.synced_repo_ids));
+                self.absorb_linear_synced_statuses(&fetched);
+            }
+            for err in outcome.errors {
+                self.push_event(None, None, format!("Linear sync failed: {err}"));
+            }
+        }
+        if self.drain_linear_status_results() {
+            changed = true;
+        }
+
+        // If config changed while a sync was in flight, kick off a fresh sync immediately
+        let run_pending_sync = match &mut self.mode {
+            EngineMode::Live {
+                sync_in_flight: false,
+                sync_pending_after_inflight,
+                linear,
+                ..
+            } if *sync_pending_after_inflight && !linear.is_empty() => {
+                *sync_pending_after_inflight = false;
+                true
+            }
+            _ => false,
+        };
+        if run_pending_sync {
+            let _ = self.trigger_linear_sync();
+            changed = true;
+        }
+
+        // 2) Hot-reload config.toml on changes (~1s interval) so updated repos/labels take effect immediately
+        if self.state.tick_count.is_multiple_of(4) && self.reload_config_if_changed() {
+            changed = true;
+        }
+
+        // 3) Periodic auto-sync based on config.linear.sync_interval_secs (4 ticks ≈ 1s)
+        let should_auto_sync = match &self.mode {
+            EngineMode::Live {
+                config,
+                linear,
+                sync_in_flight: false,
+                ..
+            } if !linear.is_empty() => {
+                let secs = config.linear.sync_interval_secs;
+                secs > 0 && self.state.tick_count.is_multiple_of(secs * 4)
+            }
+            _ => false,
+        };
+        if should_auto_sync {
+            let _ = self.trigger_linear_sync();
+        }
+
+        // 3) Drain real RunnerEvents
+        let events = match &self.mode {
+            EngineMode::Live { runners, .. } => runners.drain_events(),
+            EngineMode::Demo => Vec::new(),
+        };
+
+        if !events.is_empty() {
+            changed = true;
+            for ev in events {
+                self.apply_runner_event(ev);
+            }
+        }
+
+        // 4) Drain background review/PR jobs
+        let review_jobs = match &self.mode {
+            EngineMode::Live { review_rx, .. } => {
+                let mut jobs = Vec::new();
+                while let Ok(job) = review_rx.try_recv() {
+                    jobs.push(job);
+                }
+                jobs
+            }
+            EngineMode::Demo => Vec::new(),
+        };
+        if !review_jobs.is_empty() {
+            changed = true;
+            for job in review_jobs {
+                self.apply_review_job_result(job);
+            }
+        }
+        changed
+    }
+
+    pub(super) fn apply_runner_event(&mut self, ev: RunnerEvent) {
+        let now = Utc::now();
+        match ev {
+            RunnerEvent::SessionBound {
+                session_id,
+                external_session_id,
+            } => {
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    sess.external_session_id = Some(external_session_id);
+                    sess.updated_at = now;
+                }
+            }
+            RunnerEvent::Log {
+                session_id,
+                level,
+                message,
+            } => {
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    sess.updated_at = now;
+                    let next_pct = if sess.progress_pct < 40 {
+                        (sess.progress_pct + 4).min(40)
+                    } else if sess.progress_pct < 65 {
+                        (sess.progress_pct + 2).min(65)
+                    } else if sess.progress_pct < 85
+                        || (sess.progress_pct < 95 && sess.logs.len().is_multiple_of(2))
+                    {
+                        sess.progress_pct + 1
+                    } else {
+                        sess.progress_pct
+                    };
+                    sess.progress_pct = next_pct;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level,
+                        message,
+                    });
+                    if sess.logs.len() > 200 {
+                        let drop_n = sess.logs.len() - 200;
+                        sess.logs.drain(0..drop_n);
+                    }
+                }
+            }
+            RunnerEvent::Progress {
+                session_id,
+                progress_pct,
+            } => {
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    sess.updated_at = now;
+                    sess.progress_pct = progress_pct.min(95);
+                }
+            }
+            RunnerEvent::Tokens {
+                session_id,
+                tokens_used,
+                usage,
+            } => {
+                let mut parent_update: Option<(IssueId, u64)> = None;
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    sess.tokens_used += tokens_used;
+                    sess.token_usage.add_assign(&usage);
+                    sess.updated_at = now;
+                    if sess.role == SessionRole::ParentOrchestrator {
+                        parent_update = Some((sess.issue_id.clone(), tokens_used));
+                    }
+                }
+                if let Some((pid, tok)) = parent_update
+                    && let Some(ctx) = self
+                        .state
+                        .parent_contexts
+                        .iter_mut()
+                        .find(|c| c.issue_id == pid)
+                {
+                    ctx.total_tokens += tok;
+                }
+            }
+            RunnerEvent::Finished {
+                session_id,
+                success,
+                final_text,
+                structured_output,
+                error,
+            } => {
+                let meta = self
+                    .state
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| (s.issue_id.clone(), s.repo_id.clone(), s.role));
+
+                let Some((issue_id, repo_id, role)) = meta else {
+                    return;
+                };
+
+                if let EngineMode::Live {
+                    pending_pr_drafts, ..
+                } = &mut self.mode
+                    && let Some(pending) = pending_pr_drafts.remove(&session_id)
+                {
+                    self.handle_live_pr_draft_finished(
+                        &session_id,
+                        pending,
+                        success,
+                        &final_text,
+                        structured_output,
+                        error,
+                    );
+                    return;
+                }
+
+                match role {
+                    SessionRole::ParentOrchestrator => {
+                        self.handle_live_parent_finished(
+                            &session_id,
+                            &issue_id,
+                            &repo_id,
+                            success,
+                            &final_text,
+                            structured_output,
+                            error,
+                        );
+                    }
+                    SessionRole::SubWorker => {
+                        self.handle_live_worker_finished(
+                            &session_id,
+                            &issue_id,
+                            &repo_id,
+                            success,
+                            &final_text,
+                            error,
+                        );
+                    }
+                    SessionRole::Reviewer => {
+                        self.handle_live_review_finished(
+                            &session_id,
+                            &issue_id,
+                            &repo_id,
+                            success,
+                            &final_text,
+                            structured_output,
+                            error,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn tick_demo(&mut self) -> bool {
+        let now = Utc::now();
+        let tick = self.state.tick_count;
+        let mut changed = false;
+
+        let mut parent_sleep_actions: Vec<IssueId> = Vec::new();
+        for ctx in &mut self.state.parent_contexts {
+            if ctx.state == ParentState::Awake {
+                changed = true;
+                if ctx.awake_ticks_remaining > 1 {
+                    ctx.awake_ticks_remaining -= 1;
+                    ctx.total_tokens += 420;
+                } else {
+                    ctx.awake_ticks_remaining = 0;
+                    parent_sleep_actions.push(ctx.issue_id.clone());
+                }
+            }
+        }
+
+        for parent_id in parent_sleep_actions {
+            self.finish_demo_parent_wakeup(&parent_id);
+        }
+
+        if !tick.is_multiple_of(8) {
+            return changed;
+        }
+
+        let worker_log_samples = [
+            (LogLevel::Tool, "Read 関連モジュールと既存テストを確認"),
+            (LogLevel::Tool, "Edit 実装ファイルを更新中..."),
+            (LogLevel::Info, "エッジケースとエラーハンドリングを検証中"),
+            (LogLevel::Tool, "Run ユニットテストを実行中..."),
+            (LogLevel::Info, "差分をセルフレビューして整形中"),
+        ];
+
+        let mut completed_subs: Vec<(IssueId, RepoId, String, Option<IssueId>)> = Vec::new();
+
+        for (idx, sess) in self.state.sessions.iter_mut().enumerate() {
+            if sess.role != SessionRole::SubWorker || sess.status != SessionStatus::Running {
+                continue;
+            }
+            changed = true;
+            let step = if (tick as usize + idx).is_multiple_of(2) {
+                7
+            } else {
+                5
+            };
+            sess.progress_pct = (sess.progress_pct + step).min(100);
+            let added = 1_150 + (idx as u64 * 180);
+            sess.tokens_used += added;
+            sess.token_usage.add_assign(&TokenUsage {
+                input_tokens: 20,
+                output_tokens: 180,
+                cache_creation_input_tokens: 150,
+                cache_read_input_tokens: added.saturating_sub(350),
+                cost_usd: 0.0,
+            });
+            sess.updated_at = now;
+
+            if sess.progress_pct >= 100 {
+                sess.status = SessionStatus::Completed;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Success,
+                    message: "全テスト通過・PR を作成してセッションを終了しました".into(),
+                });
+                let info = self
+                    .state
+                    .issues
+                    .iter()
+                    .find(|i| i.id == sess.issue_id)
+                    .map(|i| {
+                        (
+                            i.id.clone(),
+                            i.repo_id.clone(),
+                            i.key.clone(),
+                            i.parent_id().cloned(),
+                        )
+                    });
+                if let Some(item) = info {
+                    completed_subs.push(item);
+                }
+            } else {
+                let (lvl, msg) =
+                    worker_log_samples[(tick as usize / 8 + idx) % worker_log_samples.len()];
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: lvl,
+                    message: format!("{msg} ({}%)", sess.progress_pct),
+                });
+                if sess.logs.len() > 40 {
+                    let drop_n = sess.logs.len() - 40;
+                    sess.logs.drain(0..drop_n);
+                }
+            }
+        }
+
+        for (sub_id, repo_id, key, parent_id) in completed_subs {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == sub_id) {
+                issue.status = IssueStatus::InReview;
+                issue.review_summary = Some(ReviewSummary {
+                    base_branch: "main".into(),
+                    commits_ahead: 1,
+                    files_changed: 2,
+                    insertions: 84,
+                    deletions: 12,
+                    has_uncommitted_changes: false,
+                    commit_subjects: vec![format!("f1c0a21 {}: {}", issue.key, issue.title)],
+                    conflict_files: vec![],
+                });
+            }
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!("Worker completed {key} -> ready for review"),
+            );
+
+            if let Some(pid) = parent_id {
+                let _ = self.wake_parent(
+                    &pid,
+                    format!("{key} completed -> evaluate next sub-issue dispatch"),
+                );
+            }
+        }
+
+        // Advance simulated Review Agent sessions in demo mode.
+        let mut completed_reviews: Vec<(IssueId, RepoId, String)> = Vec::new();
+        for sess in &mut self.state.sessions {
+            if sess.role != SessionRole::Reviewer || sess.status != SessionStatus::Running {
+                continue;
+            }
+            changed = true;
+            sess.progress_pct = (sess.progress_pct + 25).min(100);
+            sess.tokens_used += 900;
+            sess.token_usage.add_assign(&TokenUsage {
+                input_tokens: 100,
+                output_tokens: 200,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 600,
+                cost_usd: 0.0,
+            });
+            sess.updated_at = now;
+            if sess.progress_pct >= 100 {
+                sess.status = SessionStatus::Completed;
+                sess.final_report = Some(
+                    "### AI Review (Round 1) — Approved\n\nImplementation matches issue requirements and tests look clean."
+                        .into(),
+                );
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Success,
+                    message: "Review round 1 finished: Approved (0 finding(s))".into(),
+                });
+                if let Some(issue) = self.state.issues.iter().find(|i| i.id == sess.issue_id) {
+                    completed_reviews.push((
+                        issue.id.clone(),
+                        issue.repo_id.clone(),
+                        issue.key.clone(),
+                    ));
+                }
+            }
+        }
+        for (issue_id, repo_id, key) in completed_reviews {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
+                let round = issue.agent_review.as_ref().map_or(1, |r| r.round + 1);
+                issue.agent_review = Some(AgentReview {
+                    verdict: ReviewVerdict::Approved,
+                    summary: "Implementation matches issue requirements and tests look clean."
+                        .into(),
+                    findings: vec![],
+                    round,
+                    reviewed_at: now,
+                    auto_fix_dispatched: false,
+                    auto_fix_limit_reached: false,
+                });
+            }
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!("Review agent approved {key} (round 1) — ready for human approval"),
+            );
+        }
+        changed
+    }
+
+    pub(super) fn finish_demo_parent_wakeup(&mut self, parent_id: &IssueId) {
+        let now = Utc::now();
+        let parent_key = self
+            .state
+            .issue_by_id(parent_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_default();
+        let parent_repo = self.state.issue_by_id(parent_id).map(|i| i.repo_id.clone());
+
+        let running_subs = self
+            .state
+            .issues
+            .iter()
+            .filter(|i| {
+                i.parent_id() == Some(parent_id)
+                    && matches!(
+                        i.status,
+                        IssueStatus::InProgress | IssueStatus::WaitingHuman
+                    )
+            })
+            .count();
+
+        let has_sub_issues = self.state.has_sub_issues(parent_id);
+        let next_ready_sub: Option<(IssueId, String, RepoId)> = if !has_sub_issues {
+            // A parent without sub-issues is implemented by its own worker.
+            self.state
+                .issue_by_id(parent_id)
+                .filter(|p| p.status == IssueStatus::InProgress)
+                .filter(|_| {
+                    self.state
+                        .latest_worker_session_for_issue(parent_id)
+                        .is_none()
+                })
+                .map(|i| (i.id.clone(), i.key.clone(), i.repo_id.clone()))
+        } else if let Some(in_prog) = self.state.issues.iter().find(|i| {
+            i.parent_id() == Some(parent_id)
+                && i.status == IssueStatus::InProgress
+                && !self.has_active_worker(&i.id)
+        }) {
+            Some((
+                in_prog.id.clone(),
+                in_prog.key.clone(),
+                in_prog.repo_id.clone(),
+            ))
+        } else if running_subs < 2 {
+            self.state
+                .issues
+                .iter()
+                .find(|i| i.parent_id() == Some(parent_id) && i.status == IssueStatus::Ready)
+                .map(|i| (i.id.clone(), i.key.clone(), i.repo_id.clone()))
+        } else {
+            None
+        };
+
+        let mut dispatched_key: Option<String> = None;
+        if let Some((sub_id, sub_key, sub_repo_id)) = next_ready_sub {
+            let repo_name = self
+                .state
+                .repo_by_id(&sub_repo_id)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "repo".into());
+            let slug = sub_key.to_lowercase();
+            let branch = format!("feat/{slug}");
+            let worktree = format!("~/.kura/worktrees/{repo_name}/{slug}");
+
+            if let Some(sub) = self.state.issues.iter_mut().find(|i| i.id == sub_id) {
+                sub.status = IssueStatus::InProgress;
+                sub.branch_name = Some(branch);
+            }
+
+            let sid = SessionId(self.next_id("sess"));
+            self.state.sessions.push(AgentSession {
+                id: sid,
+                issue_id: sub_id,
+                repo_id: sub_repo_id.clone(),
+                role: SessionRole::SubWorker,
+                status: SessionStatus::Running,
+                backend: AgentBackend::Simulated,
+                model: "claude-opus-4-6".into(),
+                effort: Some("high".into()),
+                external_session_id: None,
+                worktree_path: Some(worktree.clone()),
+                progress_pct: 8,
+                tokens_used: 3_200,
+                token_usage: TokenUsage {
+                    input_tokens: 80,
+                    output_tokens: 320,
+                    cache_creation_input_tokens: 800,
+                    cache_read_input_tokens: 2_000,
+                    cost_usd: 0.0,
+                },
+                started_at: now,
+                updated_at: now,
+                logs: vec![
+                    LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Info,
+                        message: format!(
+                            "親エージェント ({parent_key}) からディスパッチされました"
+                        ),
+                    },
+                    LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Tool,
+                        message: format!("git worktree add {worktree}"),
+                    },
+                    LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Info,
+                        message: "Claude Code セッションを開始してリポジトリ構造を解析中...".into(),
+                    },
+                ],
+                final_report: None,
+            });
+            dispatched_key = Some(sub_key.clone());
+            self.push_event(
+                Some(sub_repo_id),
+                Some(sub_key.clone()),
+                format!("Parent {parent_key} dispatched {sub_key} ({repo_name})"),
+            );
+        }
+
+        let (done, total) = self.state.parent_progress(parent_id);
+        let all_done = total > 0 && done == total;
+
+        let updated_plan: Vec<String> = self
+            .state
+            .issues
+            .iter()
+            .filter(|i| i.parent_id() == Some(parent_id))
+            .enumerate()
+            .map(|(idx, sub)| {
+                let mark = match sub.status {
+                    IssueStatus::Done | IssueStatus::InReview | IssueStatus::Archived => "[x]",
+                    IssueStatus::InProgress => "[~]",
+                    IssueStatus::WaitingHuman => "[!]",
+                    _ => "[ ]",
+                };
+                format!("{mark} {}. {}: {}", idx + 1, sub.key, sub.title)
+            })
+            .collect();
+
+        let mut replied_to_operator = false;
+        if let Some(ctx) = self
+            .state
+            .parent_contexts
+            .iter_mut()
+            .find(|c| &c.issue_id == parent_id)
+        {
+            let undelivered: Vec<String> = ctx
+                .messages
+                .iter_mut()
+                .filter(|m| m.sender == ParentMessageSender::Operator && !m.delivered)
+                .map(|m| {
+                    m.delivered = true;
+                    m.content.clone()
+                })
+                .collect();
+
+            ctx.plan = updated_plan;
+            if !undelivered.is_empty() {
+                replied_to_operator = true;
+                let joined = undelivered.join(" / ");
+                let decision_note = format!("[Operator] {}", truncate_preview(&joined, 100));
+                if !ctx.decisions.contains(&decision_note) {
+                    ctx.decisions.push(decision_note);
+                }
+                let reply = if let Some(ref dk) = dispatched_key {
+                    format!(
+                        "メッセージ「{}」を了解しました。引き継ぎメモへ反映し、{dk} を新規ディスパッチしてスリープします ({done}/{total} 完了)。",
+                        truncate_preview(&joined, 60)
+                    )
+                } else if all_done {
+                    format!(
+                        "メッセージ「{}」を確認しました。全 {total} 件の Sub Issue が完了済みです。",
+                        truncate_preview(&joined, 60)
+                    )
+                } else {
+                    format!(
+                        "メッセージ「{}」を了解しました。方針を引き継ぎメモに反映し、稼働中 Sub Issue の進捗 ({done}/{total} 完了) を監視します。",
+                        truncate_preview(&joined, 60)
+                    )
+                };
+                insert_parent_reply(&mut ctx.messages, reply, now);
+            }
+
+            if all_done {
+                ctx.state = ParentState::Completed;
+                ctx.summary = format!(
+                    "全 {total} 件の Sub Issue が完了しました。Linear の親 Issue を In Review に更新済み。"
+                );
+            } else {
+                ctx.state = ParentState::Sleeping;
+                ctx.summary = if let Some(ref dk) = dispatched_key {
+                    format!(
+                        "{dk} を新規ディスパッチし、引き継ぎメモを保存してスリープしました ({done}/{total} 完了)。"
+                    )
+                } else {
+                    format!(
+                        "稼働中 Sub Issue の進捗を確認し、引き継ぎメモを保存してスリープしました ({done}/{total} 完了)。"
+                    )
+                };
+            }
+        }
+
+        if replied_to_operator {
+            self.push_event(
+                parent_repo.clone(),
+                Some(parent_key.clone()),
+                format!("Parent {parent_key} replied to operator message"),
+            );
+        }
+
+        if all_done {
+            if let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id) {
+                parent.status = IssueStatus::InReview;
+            }
+            self.push_event(
+                parent_repo,
+                Some(parent_key.clone()),
+                format!("All sub-issues completed for {parent_key}"),
+            );
+        } else {
+            self.push_event(
+                parent_repo,
+                Some(parent_key.clone()),
+                format!("Parent {parent_key} returned to sleep (0 tok/s)"),
+            );
+        }
+    }
+}

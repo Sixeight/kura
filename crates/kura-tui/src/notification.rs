@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 /// Ticks a notification stays on screen (tick = 250ms, so 8 seconds).
 pub const NOTIFICATION_TTL: u8 = 32;
 pub const MAX_VISIBLE_NOTIFICATIONS: usize = 3;
+/// Notifications kept in the in-memory history shown by the notifications modal.
+pub const NOTIFICATION_HISTORY_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationLevel {
@@ -20,6 +22,15 @@ pub struct Notification {
     pub issue_key: String,
     pub message: String,
     pub ttl: u8,
+}
+
+/// A notification kept after its toast has expired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationRecord {
+    pub at: chrono::DateTime<chrono::Local>,
+    pub level: NotificationLevel,
+    pub issue_key: String,
+    pub message: String,
 }
 
 /// Remembers the last observed state and reports what changed since then.
@@ -93,10 +104,11 @@ impl NotificationTracker {
             let Some(prev) = self.issue_status.get(&issue.id) else {
                 continue;
             };
-            if *prev == issue.status || notified_issues.contains(&issue.id) {
+            let current = state.effective_human_status(issue);
+            if *prev == current || notified_issues.contains(&issue.id) {
                 continue;
             }
-            let level = match issue.status {
+            let level = match current {
                 IssueStatus::WaitingHuman => NotificationLevel::Attention,
                 IssueStatus::InReview => NotificationLevel::Info,
                 IssueStatus::Done => NotificationLevel::Success,
@@ -109,7 +121,7 @@ impl NotificationTracker {
             transitions.push(notification(
                 level,
                 issue.key.clone(),
-                format!("{}: {}", text.issue_status(issue.status), issue.title),
+                format!("{}: {}", text.issue_status(current), issue.title),
             ));
         }
 
@@ -128,7 +140,7 @@ impl NotificationTracker {
         self.issue_status = state
             .issues
             .iter()
-            .map(|i| (i.id.clone(), i.status))
+            .map(|i| (i.id.clone(), state.effective_human_status(i)))
             .collect();
         self.session_status = state
             .sessions
@@ -167,6 +179,19 @@ pub fn push_notifications(queue: &mut Vec<Notification>, new: Vec<Notification>)
     queue.drain(..overflow);
 }
 
+/// Appends `new` to the history (newest last), keeping at most `NOTIFICATION_HISTORY_LIMIT`.
+pub fn record_notifications(history: &mut Vec<NotificationRecord>, new: &[Notification]) {
+    let at = chrono::Local::now();
+    history.extend(new.iter().map(|n| NotificationRecord {
+        at,
+        level: n.level,
+        issue_key: n.issue_key.clone(),
+        message: n.message.clone(),
+    }));
+    let overflow = history.len().saturating_sub(NOTIFICATION_HISTORY_LIMIT);
+    history.drain(..overflow);
+}
+
 /// Counts down every notification by one tick and drops expired ones.
 pub fn expire_notifications(queue: &mut Vec<Notification>) {
     queue.retain_mut(|n| {
@@ -199,6 +224,7 @@ mod tests {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         }
     }
@@ -417,6 +443,50 @@ mod tests {
             att_notifs[0].message.contains("判断待ち: pick one"),
             "{}",
             att_notifs[0].message
+        );
+    }
+
+    #[test]
+    fn defers_in_review_notification_until_ai_review_finishes() {
+        let mut t = NotificationTracker::default();
+        let mut s = snapshot(vec![issue("a", IssueStatus::InProgress)]);
+        assert!(t.observe(&s).is_empty());
+
+        // Worker moves issue to InReview and AI review starts in the same tick -> no human notification yet
+        s.issues[0].status = IssueStatus::InReview;
+        let mut rev = session("rev-1", "a", SessionStatus::Running);
+        rev.role = SessionRole::Reviewer;
+        s.sessions.push(rev);
+        assert!(t.observe(&s).is_empty());
+
+        // AI review completes -> now notify human that the task is In Review
+        s.sessions[0].status = SessionStatus::Completed;
+        let notifs = t.observe(&s);
+        assert_eq!(notifs.len(), 1);
+        assert_eq!(notifs[0].level, NotificationLevel::Info);
+        assert!(notifs[0].message.contains("In Review"));
+    }
+
+    #[test]
+    fn history_keeps_notifications_after_they_expire_and_caps_at_limit() {
+        let mut history = Vec::new();
+        let toast = |n: usize| Notification {
+            level: NotificationLevel::Info,
+            issue_key: format!("SIX-{n}"),
+            message: format!("msg {n}"),
+            ttl: NOTIFICATION_TTL,
+        };
+
+        record_notifications(&mut history, &[toast(1), toast(2)]);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].issue_key, "SIX-2", "newest last");
+
+        let many: Vec<_> = (0..NOTIFICATION_HISTORY_LIMIT + 5).map(toast).collect();
+        record_notifications(&mut history, &many);
+        assert_eq!(history.len(), NOTIFICATION_HISTORY_LIMIT);
+        assert_eq!(
+            history.last().unwrap().issue_key,
+            format!("SIX-{}", NOTIFICATION_HISTORY_LIMIT + 4)
         );
     }
 }

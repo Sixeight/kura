@@ -1,0 +1,564 @@
+mod actions;
+mod attach;
+mod modals;
+mod navigation;
+mod review;
+mod settings;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub use attach::plan_attach;
+pub use attach::{AgentBinaries, plan_attach_with_text};
+pub use types::{
+    ActiveModal, AttentionModal, AvailableActions, DetailTab, ExternalViewerLaunch, InboxItem,
+    IssueUsageRow, NotificationsModal, ParentMessageModal, ReviewModal, TextInput, TreeRow,
+    UsageSortMode, ViewMode, WorkerConfigField, WorkerConfigModal,
+};
+
+use crate::backend::KuraBackend;
+use crate::hyperlink::LinkMap;
+use crate::i18n::Text;
+use crate::mouse::HitMap;
+use crate::notification::{
+    Notification, NotificationRecord, NotificationTracker, expire_notifications,
+    push_notifications, record_notifications,
+};
+use crate::settings::{SettingsPaneFocus, SettingsSection, SettingsState};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use kura_core::{
+    AgentBackend, AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES,
+    HarnessWorkerDefaults, IssueDiff, IssueId, IssueStatus, KuraConfig, Language, ParentState,
+    RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
+    TokenUsage, UiConfig, WorkerSettingsState, binary_in_path, collect_issue_diff,
+    detect_github_remote, detect_merge_conflicts,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+
+struct ConflictCheckJob {
+    issue_id: IssueId,
+    worktree_path: Option<PathBuf>,
+    repo_path: Option<PathBuf>,
+    branch_name: Option<String>,
+    base_branch: String,
+    fallback_conflicts: Vec<String>,
+    tick: u64,
+    generation: u64,
+}
+
+struct ConflictCheckResult {
+    issue_id: IssueId,
+    conflicts: Vec<String>,
+    tick: u64,
+    generation: u64,
+}
+
+struct ConflictWorker {
+    req_tx: mpsc::Sender<ConflictCheckJob>,
+    res_rx: mpsc::Receiver<ConflictCheckResult>,
+    next_generation: u64,
+    in_flight: Option<(IssueId, u64)>,
+}
+
+impl ConflictWorker {
+    fn spawn() -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<ConflictCheckJob>();
+        let (res_tx, res_rx) = mpsc::channel::<ConflictCheckResult>();
+        thread::spawn(move || {
+            while let Ok(mut job) = req_rx.recv() {
+                // Coalesce rapid selection changes: only run git for the latest selected issue.
+                while let Ok(newer) = req_rx.try_recv() {
+                    job = newer;
+                }
+                let mut conflicts = Vec::new();
+                if let Some(wt) = job.worktree_path.as_deref().filter(|p| p.exists()) {
+                    conflicts = detect_merge_conflicts(wt, &job.base_branch, "HEAD");
+                }
+                if conflicts.is_empty()
+                    && let (Some(repo), Some(branch)) =
+                        (job.repo_path.as_deref(), job.branch_name.as_deref())
+                {
+                    conflicts = detect_merge_conflicts(repo, &job.base_branch, branch);
+                }
+                if conflicts.is_empty() && !job.fallback_conflicts.is_empty() {
+                    conflicts = job.fallback_conflicts;
+                }
+                if res_tx
+                    .send(ConflictCheckResult {
+                        issue_id: job.issue_id,
+                        conflicts,
+                        tick: job.tick,
+                        generation: job.generation,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            req_tx,
+            res_rx,
+            next_generation: 0,
+            in_flight: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.in_flight = None;
+    }
+}
+
+struct DiffFetchJob {
+    issue_id: IssueId,
+    tick: u64,
+    generation: u64,
+}
+
+struct DiffFetchResult {
+    issue_id: IssueId,
+    tick: u64,
+    generation: u64,
+    result: Result<IssueDiff, String>,
+}
+
+struct DiffWorker {
+    req_tx: mpsc::Sender<DiffFetchJob>,
+    res_rx: mpsc::Receiver<DiffFetchResult>,
+    next_generation: u64,
+    in_flight: Option<(IssueId, u64)>,
+}
+
+impl DiffWorker {
+    fn spawn(client: kura_core::IpcClient) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<DiffFetchJob>();
+        let (res_tx, res_rx) = mpsc::channel::<DiffFetchResult>();
+        thread::spawn(move || {
+            while let Ok(mut job) = req_rx.recv() {
+                // Coalesce rapid selection changes on the Diff tab.
+                while let Ok(newer) = req_rx.try_recv() {
+                    job = newer;
+                }
+                let result = client
+                    .fetch_issue_diff(&job.issue_id)
+                    .map_err(|e| format!("{e:#}"));
+                if res_tx
+                    .send(DiffFetchResult {
+                        issue_id: job.issue_id,
+                        tick: job.tick,
+                        generation: job.generation,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            req_tx,
+            res_rx,
+            next_generation: 0,
+            in_flight: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.in_flight = None;
+    }
+}
+
+pub struct App {
+    pub backend: KuraBackend,
+    pub review_config: ReviewConfig,
+    pub repo_review_modes: HashMap<RepoId, ReviewMode>,
+    pub view: ViewMode,
+    pub detail_tab: DetailTab,
+    pub repo_filter: Option<RepoId>,
+    pub tree_idx: usize,
+    pub inbox_idx: usize,
+    pub board_col: usize,
+    pub board_row: usize,
+    pub usage_idx: usize,
+    pub usage_include_archived: bool,
+    pub usage_sort: UsageSortMode,
+    pub collapsed_parents: HashSet<IssueId>,
+    /// Query that narrows Tree rows and Board cards; empty means no filter.
+    pub search: TextInput,
+    /// True while `/` search input has keyboard focus.
+    pub search_editing: bool,
+    /// False hides Backlog issues from Tree and Board. A Backlog parent stays while it has a
+    /// non-Backlog Sub Issue.
+    pub backlog_visible: bool,
+    pub language: Language,
+    pub show_help: bool,
+    pub modal: Option<ActiveModal>,
+    pub review_modal: Option<ReviewModal>,
+    pub diff_scroll: u16,
+    /// Number of wrapped lines scrolled up from the bottom of the Logs tab (0 = auto-tail LIVE).
+    pub logs_scroll_from_bottom: Cell<u16>,
+    /// Maximum valid `logs_scroll_from_bottom` observed during the most recent render.
+    pub logs_max_scroll: Cell<u16>,
+    pub cached_diff: Option<IssueDiff>,
+    pub diff_error: Option<(IssueId, String)>,
+    pub diff_daemon_fallback: bool,
+    diff_cache_tick: u64,
+    /// Cached live merge-conflict probe for the currently selected reviewable issue.
+    conflict_cache: Option<(IssueId, Vec<String>, u64)>,
+    /// Cached `detect_github_remote` result per repository local path so rendering never spawns git.
+    github_remote_cache: RefCell<HashMap<String, bool>>,
+    /// Background worker for non-blocking merge-conflict checks on selection change.
+    conflict_worker: Option<ConflictWorker>,
+    /// Background worker for non-blocking daemon `GetIssueDiff` fetches.
+    diff_worker: Option<DiffWorker>,
+    pub pending_viewer: Option<ExternalViewerLaunch>,
+    /// Set when the user presses `e` in Settings to open `config.toml` in `$EDITOR`.
+    pub pending_config_editor: Option<PathBuf>,
+    /// Interactive configuration editor state for the Settings view.
+    pub settings: SettingsState,
+    /// Background notifications from Rex floating panes that exited and should auto-resume a worker.
+    attach_resume_tx: mpsc::Sender<(SessionId, String)>,
+    attach_resume_rx: mpsc::Receiver<(SessionId, String)>,
+    /// Configured CLI binaries per agent backend, used to attach to worker sessions interactively.
+    pub agent_binaries: AgentBinaries,
+    pub toast: Option<(String, u8)>,
+    pub notifications: Vec<Notification>,
+    pub notification_history: Vec<NotificationRecord>,
+    notification_tracker: NotificationTracker,
+    pub pending_g_ttl: u8,
+    pub should_quit: bool,
+    /// Click and wheel targets recorded by the last render.
+    pub hit_map: HitMap,
+    /// OSC 8 hyperlink spans recorded and resolved by the last render.
+    pub link_map: LinkMap,
+    /// First visible item of each list in the last render. Reusing it keeps rows from
+    /// shifting under the pointer when a click moves the selection within the viewport.
+    pub tree_scroll: Cell<usize>,
+    pub inbox_scroll: Cell<usize>,
+    /// (column, first visible card) of the active Board column.
+    pub board_scroll: Cell<(usize, usize)>,
+}
+
+impl App {
+    #[cfg(test)]
+    pub fn new(engine: kura_core::KuraEngine) -> Self {
+        Self::with_backend_and_config(
+            KuraBackend::local(engine),
+            ReviewConfig::default(),
+            HashMap::new(),
+            UiConfig::default(),
+        )
+    }
+
+    pub fn with_backend_and_config(
+        backend: KuraBackend,
+        review_config: ReviewConfig,
+        repo_review_modes: HashMap<RepoId, ReviewMode>,
+        ui_config: UiConfig,
+    ) -> Self {
+        let (attach_resume_tx, attach_resume_rx) = mpsc::channel();
+        let diff_worker = backend.ipc_client().map(DiffWorker::spawn);
+        let conflict_worker = (!backend.is_demo()).then(ConflictWorker::spawn);
+        Self {
+            backend,
+            review_config,
+            repo_review_modes,
+            view: ViewMode::Tree,
+            detail_tab: DetailTab::Overview,
+            repo_filter: None,
+            tree_idx: 0,
+            inbox_idx: 0,
+            board_col: 0,
+            board_row: 0,
+            usage_idx: 0,
+            usage_include_archived: true,
+            usage_sort: UsageSortMode::Tokens,
+            collapsed_parents: HashSet::new(),
+            search: TextInput::new(),
+            search_editing: false,
+            backlog_visible: ui_config.show_backlog,
+            language: ui_config.resolved_language(),
+            show_help: false,
+            modal: None,
+            review_modal: None,
+            diff_scroll: 0,
+            logs_scroll_from_bottom: Cell::new(0),
+            logs_max_scroll: Cell::new(0),
+            cached_diff: None,
+            diff_error: None,
+            diff_daemon_fallback: false,
+            diff_cache_tick: 0,
+            conflict_cache: None,
+            github_remote_cache: RefCell::new(HashMap::new()),
+            conflict_worker,
+            diff_worker,
+            pending_viewer: None,
+            pending_config_editor: None,
+            settings: SettingsState::new(None, KuraConfig::default()),
+            attach_resume_tx,
+            attach_resume_rx,
+            agent_binaries: AgentBinaries::default(),
+            toast: None,
+            notifications: Vec::new(),
+            notification_history: Vec::new(),
+            notification_tracker: NotificationTracker::default(),
+            pending_g_ttl: 0,
+            should_quit: false,
+            hit_map: HitMap::default(),
+            link_map: LinkMap::default(),
+            tree_scroll: Cell::new(0),
+            inbox_scroll: Cell::new(0),
+            board_scroll: Cell::new((0, 0)),
+        }
+    }
+
+    pub fn t(&self) -> Text {
+        Text::new(self.language)
+    }
+
+    pub fn state(&self) -> &StateSnapshot {
+        self.backend.state()
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), 16));
+    }
+
+    pub fn attach_resume_sender(&self) -> mpsc::Sender<(SessionId, String)> {
+        self.attach_resume_tx.clone()
+    }
+
+    /// Resumes `session_id` only if it is currently `Paused`, returning `Ok(true)` when resumed.
+    pub fn resume_session_if_paused(&mut self, session_id: &SessionId) -> Result<bool, String> {
+        let is_paused = self
+            .state()
+            .sessions
+            .iter()
+            .any(|s| &s.id == session_id && s.status == SessionStatus::Paused);
+        if !is_paused {
+            return Ok(false);
+        }
+        self.backend
+            .dispatch(Command::TogglePauseSession {
+                session_id: session_id.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    fn drain_attach_resumes(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((session_id, label)) = self.attach_resume_rx.try_recv() {
+            changed = true;
+            match self.resume_session_if_paused(&session_id) {
+                Ok(true) => self.set_toast(format!("Closed {label} — resumed worker")),
+                Ok(false) => {}
+                Err(e) => self.set_toast(format!("Failed to resume worker: {e}")),
+            }
+        }
+        changed
+    }
+
+    fn drain_conflict_results(&mut self) -> bool {
+        let mut latest: Option<ConflictCheckResult> = None;
+        if let Some(worker) = self.conflict_worker.as_mut() {
+            while let Ok(res) = worker.res_rx.try_recv() {
+                if worker
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|(_, generation)| *generation == res.generation)
+                {
+                    worker.in_flight = None;
+                    latest = Some(res);
+                }
+            }
+        }
+        let Some(res) = latest else {
+            return false;
+        };
+        let changed = self
+            .conflict_cache
+            .as_ref()
+            .is_none_or(|(id, files, _)| id != &res.issue_id || files != &res.conflicts);
+        self.conflict_cache = Some((res.issue_id, res.conflicts, res.tick));
+        changed
+    }
+
+    fn drain_diff_results(&mut self) -> bool {
+        let mut latest: Option<DiffFetchResult> = None;
+        if let Some(worker) = self.diff_worker.as_mut() {
+            while let Ok(res) = worker.res_rx.try_recv() {
+                if worker
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|(_, generation)| *generation == res.generation)
+                {
+                    worker.in_flight = None;
+                    latest = Some(res);
+                }
+            }
+        }
+        let Some(res) = latest else {
+            return false;
+        };
+        match res.result {
+            Ok(diff) => {
+                self.cached_diff = Some(diff);
+                self.diff_error = None;
+                self.diff_daemon_fallback = false;
+                self.diff_cache_tick = res.tick;
+            }
+            Err(err_str) => {
+                if err_str.contains("Malformed IPC request")
+                    && let Some(fallback) = self.compute_local_diff_fallback(&res.issue_id)
+                {
+                    self.cached_diff = Some(fallback);
+                    self.diff_error = None;
+                    self.diff_daemon_fallback = true;
+                    self.diff_cache_tick = res.tick;
+                    return true;
+                }
+                self.cached_diff = None;
+                self.diff_error = Some((res.issue_id, err_str));
+                self.diff_daemon_fallback = false;
+                self.diff_cache_tick = res.tick;
+            }
+        }
+        true
+    }
+
+    /// Drains completed background daemon polls, conflict probes, diff fetches, and Rex attach
+    /// resumes without blocking the UI thread. Returns `true` if a redraw is warranted.
+    pub fn drain_async_updates(&mut self) -> bool {
+        let state_changed = self.backend.drain_poll_results();
+        let attach_changed = self.drain_attach_resumes();
+        let conflict_changed = self.drain_conflict_results();
+        let diff_changed = self.drain_diff_results();
+
+        if state_changed {
+            let text = self.t();
+            let new = self
+                .notification_tracker
+                .observe_in(self.backend.state(), text);
+            record_notifications(&mut self.notification_history, &new);
+            push_notifications(&mut self.notifications, new);
+            self.clamp_selections();
+        }
+
+        state_changed || attach_changed || conflict_changed || diff_changed
+    }
+
+    /// Returns `true` when any background worker has an in-flight request whose completion should
+    /// be picked up promptly by the event loop.
+    pub fn has_async_work_in_flight(&self) -> bool {
+        self.backend.has_poll_in_flight()
+            || self
+                .conflict_worker
+                .as_ref()
+                .is_some_and(|w| w.in_flight.is_some())
+            || self
+                .diff_worker
+                .as_ref()
+                .is_some_and(|w| w.in_flight.is_some())
+    }
+
+    /// Returns `true` when spinners or transient banners are visible on screen and need periodic redraws.
+    pub fn has_active_animation(&self) -> bool {
+        if self.backend.is_syncing() || self.toast.is_some() || !self.notifications.is_empty() {
+            return true;
+        }
+        let state = self.state();
+        state
+            .parent_contexts
+            .iter()
+            .any(|c| c.state == ParentState::Awake)
+            || state
+                .sessions
+                .iter()
+                .any(|s| s.status == SessionStatus::Running)
+    }
+
+    /// Advances periodic timers and triggers a non-blocking daemon poll.
+    /// Returns `true` if the frame should be redrawn.
+    pub fn on_tick(&mut self) -> bool {
+        let mut needs_draw = false;
+        if self.pending_g_ttl > 0 {
+            self.pending_g_ttl -= 1;
+            needs_draw = true;
+        }
+        if let Some((_, ttl)) = &mut self.toast {
+            if *ttl <= 1 {
+                self.toast = None;
+            } else {
+                *ttl -= 1;
+            }
+            needs_draw = true;
+        }
+        let notif_before = self.notifications.len();
+        expire_notifications(&mut self.notifications);
+        if self.notifications.len() != notif_before {
+            needs_draw = true;
+        }
+
+        let state_changed = self.backend.poll_tick();
+        let attach_changed = self.drain_attach_resumes();
+        let conflict_changed = self.drain_conflict_results();
+        let diff_changed = self.drain_diff_results();
+
+        if state_changed || self.backend.is_demo() {
+            let text = self.t();
+            let new = self
+                .notification_tracker
+                .observe_in(self.backend.state(), text);
+            if !new.is_empty() {
+                needs_draw = true;
+            }
+            record_notifications(&mut self.notification_history, &new);
+            push_notifications(&mut self.notifications, new);
+            self.clamp_selections();
+        }
+
+        needs_draw
+            || state_changed
+            || attach_changed
+            || conflict_changed
+            || diff_changed
+            || self.has_active_animation()
+    }
+
+    pub fn set_view(&mut self, view: ViewMode) {
+        self.view = view;
+        self.clamp_selections();
+    }
+
+    pub fn cycle_view(&mut self) {
+        self.view = match self.view {
+            ViewMode::Tree => ViewMode::Inbox,
+            ViewMode::Inbox => ViewMode::Board,
+            ViewMode::Board => ViewMode::Usage,
+            ViewMode::Usage => ViewMode::Settings,
+            ViewMode::Settings => ViewMode::Tree,
+        };
+        self.clamp_selections();
+    }
+
+    pub fn cycle_view_prev(&mut self) {
+        self.view = match self.view {
+            ViewMode::Tree => ViewMode::Settings,
+            ViewMode::Inbox => ViewMode::Tree,
+            ViewMode::Board => ViewMode::Inbox,
+            ViewMode::Usage => ViewMode::Board,
+            ViewMode::Settings => ViewMode::Usage,
+        };
+        self.clamp_selections();
+    }
+}

@@ -71,6 +71,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         Issue {
@@ -97,6 +98,19 @@ pub fn demo_snapshot() -> StateSnapshot {
                 ],
                 conflict_files: vec![],
             }),
+            agent_review: Some(AgentReview {
+                verdict: ReviewVerdict::Approved,
+                summary: "JWKS cache TTL, kid rotation fallback, and signature validation look clean and well-tested.".into(),
+                findings: vec![ReviewFinding {
+                    severity: "suggestion".into(),
+                    file: Some("src/auth/jwks.rs".into()),
+                    message: "Consider adding a metric counter for JWKS refresh failures in a follow-up.".into(),
+                }],
+                round: 1,
+                reviewed_at: now - Duration::minutes(17),
+                auto_fix_dispatched: false,
+                auto_fix_limit_reached: false,
+            }),
             linear_fields: Some(LinearFields {
                 state_name: "In Review".into(),
                 priority: 2,
@@ -116,6 +130,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-102".into()),
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         Issue {
@@ -130,6 +145,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-103".into()),
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         Issue {
@@ -144,6 +160,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         // --- Parent 2 ---
@@ -159,6 +176,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         Issue {
@@ -173,6 +191,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-121".into()),
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         Issue {
@@ -187,6 +206,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-122".into()),
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         Issue {
@@ -201,6 +221,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         // --- Parent 3 (Idle / Ready to launch!) ---
@@ -216,6 +237,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         Issue {
@@ -230,6 +252,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         Issue {
@@ -244,6 +267,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         // --- Parent 4 (no sub-issues) ---
@@ -259,6 +283,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         // --- Parent 5 (Backlog) ---
@@ -274,6 +299,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
         Issue {
@@ -288,6 +314,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: None,
         },
     ];

@@ -7,25 +7,26 @@ use std::sync::mpsc;
 use std::thread;
 
 pub struct DaemonPoller {
-    req_tx: mpsc::Sender<u64>,
-    res_rx: mpsc::Receiver<Result<DaemonStatusPoll, ()>>,
+    req_tx: mpsc::Sender<(u64, u64)>,
+    res_rx: mpsc::Receiver<(u64, Result<DaemonStatusPoll, ()>)>,
     in_flight: bool,
 }
 
 impl DaemonPoller {
     fn spawn(client: IpcClient) -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<u64>();
-        let (res_tx, res_rx) = mpsc::channel::<Result<DaemonStatusPoll, ()>>();
+        let (req_tx, req_rx) = mpsc::channel::<(u64, u64)>();
+        let (res_tx, res_rx) = mpsc::channel::<(u64, Result<DaemonStatusPoll, ()>)>();
         thread::spawn(move || {
-            while let Ok(mut since_version) = req_rx.recv() {
-                // Coalesce any back-to-back poll triggers to the latest version.
-                while let Ok(newer) = req_rx.try_recv() {
-                    since_version = newer;
+            while let Ok((mut since_version, mut epoch)) = req_rx.recv() {
+                // Coalesce any back-to-back poll triggers to the latest version and epoch.
+                while let Ok((newer_since, newer_epoch)) = req_rx.try_recv() {
+                    since_version = newer_since;
+                    epoch = newer_epoch;
                 }
                 let result = client
                     .fetch_status_if_changed(since_version)
                     .map_err(|_| ());
-                if res_tx.send(result).is_err() {
+                if res_tx.send((epoch, result)).is_err() {
                     break;
                 }
             }
@@ -45,6 +46,9 @@ pub enum KuraBackend {
     Daemon {
         client: IpcClient,
         poller: DaemonPoller,
+        /// Monotonic epoch bumped on synchronous `dispatch()` so pre-dispatch in-flight polls
+        /// cannot overwrite newer state.
+        poll_epoch: u64,
         cached_state: Box<StateSnapshot>,
         state_version: u64,
         is_syncing: bool,
@@ -65,6 +69,7 @@ impl KuraBackend {
         Ok(Self::Daemon {
             client,
             poller,
+            poll_epoch: 0,
             cached_state: Box::new(status.state),
             state_version: status.state_version,
             is_syncing: status.is_syncing,
@@ -149,6 +154,7 @@ impl KuraBackend {
             Self::Local(engine) => engine.dispatch(cmd),
             Self::Daemon {
                 client,
+                poll_epoch,
                 cached_state,
                 state_version,
                 is_syncing,
@@ -158,6 +164,7 @@ impl KuraBackend {
                 ..
             } => {
                 client.dispatch(cmd)?;
+                *poll_epoch = poll_epoch.wrapping_add(1);
                 if let Ok(status) = client.fetch_status() {
                     **cached_state = status.state;
                     *state_version = status.state_version;
@@ -176,6 +183,7 @@ impl KuraBackend {
     pub fn drain_poll_results(&mut self) -> bool {
         let Self::Daemon {
             poller,
+            poll_epoch,
             cached_state,
             state_version,
             is_syncing,
@@ -189,8 +197,11 @@ impl KuraBackend {
         };
 
         let mut changed = false;
-        while let Ok(res) = poller.res_rx.try_recv() {
+        while let Ok((epoch, res)) = poller.res_rx.try_recv() {
             poller.in_flight = false;
+            if epoch != *poll_epoch {
+                continue;
+            }
             match res {
                 Ok(DaemonStatusPoll::Changed(status)) => {
                     **cached_state = status.state;
@@ -243,6 +254,7 @@ impl KuraBackend {
                 let changed = self.drain_poll_results();
                 if let Self::Daemon {
                     poller,
+                    poll_epoch,
                     state_version,
                     disconnected,
                     ..
@@ -250,12 +262,102 @@ impl KuraBackend {
                     && !poller.in_flight
                 {
                     let since = if *disconnected { 0 } else { *state_version };
-                    if poller.req_tx.send(since).is_ok() {
+                    if poller.req_tx.send((since, *poll_epoch)).is_ok() {
                         poller.in_flight = true;
                     }
                 }
                 changed
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kura_core::DaemonStatus;
+
+    #[test]
+    fn stale_poll_results_from_older_epoch_are_discarded() {
+        let (req_tx, _req_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let mut backend = KuraBackend::Daemon {
+            client: IpcClient::new("/nonexistent-kura-test.sock"),
+            poller: DaemonPoller {
+                req_tx,
+                res_rx,
+                in_flight: true,
+            },
+            poll_epoch: 2,
+            cached_state: Box::new(StateSnapshot {
+                tick_count: 50,
+                ..Default::default()
+            }),
+            state_version: 10,
+            is_syncing: true,
+            daemon_pid: 1234,
+            protocol_version: IPC_PROTOCOL_VERSION,
+            disconnected: false,
+        };
+
+        // Pre-dispatch Changed response from epoch 1 must be ignored.
+        res_tx
+            .send((
+                1,
+                Ok(DaemonStatusPoll::Changed(Box::new(DaemonStatus {
+                    state: StateSnapshot {
+                        tick_count: 12,
+                        ..Default::default()
+                    },
+                    is_syncing: false,
+                    pid: 1234,
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    config_path: None,
+                    state_version: 4,
+                }))),
+            ))
+            .unwrap();
+        // Pre-dispatch Unchanged response from epoch 1 must also be ignored.
+        res_tx
+            .send((
+                1,
+                Ok(DaemonStatusPoll::Unchanged {
+                    tick_count: 13,
+                    is_syncing: false,
+                    pid: 1234,
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    config_path: None,
+                    state_version: 4,
+                }),
+            ))
+            .unwrap();
+
+        assert!(!backend.drain_poll_results());
+        assert!(!backend.has_poll_in_flight());
+        assert_eq!(backend.state().tick_count, 50);
+        assert!(backend.is_syncing());
+
+        // Fresh response matching poll_epoch 2 (including after a daemon restart with new PID) is applied.
+        res_tx
+            .send((
+                2,
+                Ok(DaemonStatusPoll::Changed(Box::new(DaemonStatus {
+                    state: StateSnapshot {
+                        tick_count: 1,
+                        ..Default::default()
+                    },
+                    is_syncing: false,
+                    pid: 5678,
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    config_path: None,
+                    state_version: 2,
+                }))),
+            ))
+            .unwrap();
+
+        assert!(backend.drain_poll_results());
+        assert_eq!(backend.state().tick_count, 1);
+        assert!(!backend.is_syncing());
+        assert_eq!(backend.daemon_pid(), Some(5678));
     }
 }

@@ -138,7 +138,8 @@ impl LinkMap {
             for y in area.y..area.bottom() {
                 let mut x = area.x;
                 while x < area.right() {
-                    if !is_key_word_cell(&buffer[(x, y)]) {
+                    let cell = &buffer[(x, y)];
+                    if cell.skip || !is_key_word_cell(cell) {
                         x += 1;
                         continue;
                     }
@@ -694,6 +695,30 @@ mod tests {
         assert!(
             help_spans.len() < tree_spans.len(),
             "Help modal should suppress underlying obscured hyperlink spans"
+        );
+    }
+
+    #[test]
+    fn resolve_skips_continuation_cells_without_hanging() {
+        let engine = KuraEngine::with_demo_data();
+        let state = engine.state();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 1));
+        buf.set_string(4, 0, "CORE-101", ratatui::style::Style::default());
+        // Simulate a skipped continuation cell whose symbol happens to be a key-word character.
+        buf[(1, 0)].set_symbol("A");
+        buf[(1, 0)].set_skip(true);
+
+        let links = LinkMap::default();
+        links.resolve(&buf, state);
+        let spans = links.spans();
+        assert_eq!(
+            spans,
+            vec![HyperlinkSpan {
+                x: 4,
+                y: 0,
+                width: 8,
+                url: "https://linear.app/acme/issue/CORE-101".into(),
+            }]
         );
     }
 }
