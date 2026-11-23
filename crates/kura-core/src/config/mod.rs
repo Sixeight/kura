@@ -15,7 +15,7 @@ pub use agents::{
 pub use heartbeat::HeartbeatConfig;
 pub use linear::{LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace};
 pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
-pub use sandbox::{SandboxBackendKind, SandboxConfig};
+pub use sandbox::{HyperlightConfig, SandboxBackendKind, SandboxConfig};
 pub use ui::{Language, UiConfig, format_language_for_prompt};
 
 use crate::model::{AgentBackend, HarnessWorkerDefaults, RepoId, Repository};
@@ -654,6 +654,27 @@ impl KuraConfig {
             set_opt_string(t, "profile", &self.sandbox.profile);
             set_string_vec(t, "allow_dirs", &self.sandbox.allow_dirs, true);
             set_string_vec(t, "extra_args", &self.sandbox.extra_args, true);
+
+            let hl = &self.sandbox.hyperlight;
+            if t.contains_key("hyperlight") || *hl != HyperlightConfig::default() {
+                if !t.get("hyperlight").is_some_and(Item::is_table) {
+                    let mut sub = Table::new();
+                    sub.set_implicit(false);
+                    t["hyperlight"] = Item::Table(sub);
+                }
+                if let Some(sub) = t["hyperlight"].as_table_mut() {
+                    set_opt_string(sub, "runtime", &hl.runtime);
+                    set_opt_string(sub, "initrd", &hl.initrd);
+                    set_opt_string(sub, "snapshot", &hl.snapshot);
+                    if sub.contains_key("network") || hl.network {
+                        sub["network"] = value(hl.network);
+                    }
+                    set_string_vec(sub, "net_allow", &hl.net_allow, true);
+                    set_opt_string(sub, "scratch_mb", &hl.scratch_mb);
+                    set_opt_string(sub, "guest_workdir", &hl.guest_workdir);
+                    set_string_vec(sub, "env_passthrough", &hl.env_passthrough, true);
+                }
+            }
         }
 
         // [heartbeat]
@@ -870,11 +891,22 @@ show_backlog = true
 language = "en"
 
 [sandbox]
-# Wrap the agent CLI in a sandbox tool: "none" | "nono" | "safehouse" (macOS only)
+# Wrap the agent CLI in a sandbox tool: "none" | "nono" | "safehouse" (macOS only) | "hyperlight" (hluk micro-VM)
 backend = "none"
 # profile = "claude"          # nono only: --profile; `sandbox_profile` in a harness section overrides it
 # allow_dirs = ["~/.cache"]   # extra read-write directories
 # extra_args = []             # inserted before `--`
+#
+# Options for backend = "hyperlight" (hyperlight-unikraft `hluk` CLI):
+# [sandbox.hyperlight]
+# runtime = "bash"            # optional --runtime
+# initrd = "~/.local/share/kura/vm/rootfs.cpio"   # optional --initrd
+# snapshot = "~/.local/share/kura/vm/snapshot"    # optional `hluk snapshot run <snapshot>`
+# network = true              # enable outbound --net (default: false)
+# net_allow = []              # restrict outbound access via --net-allow (implies network)
+# scratch_mb = "512"          # optional --scratch-mb (e.g. "512" or "max")
+# guest_workdir = "/workspace" # optional guest mount point for working_dir (default: same as host path)
+# env_passthrough = ["ANTHROPIC_API_KEY"]         # host env vars forwarded via --env
 
 [heartbeat]
 # Enable periodic Supervisor heartbeat runs across all repositories

@@ -183,6 +183,14 @@ pub enum SettingsFieldId {
     SandboxProfile,
     SandboxAllowDirs,
     SandboxExtraArgs,
+    SandboxHyperlightRuntime,
+    SandboxHyperlightInitrd,
+    SandboxHyperlightSnapshot,
+    SandboxHyperlightNetwork,
+    SandboxHyperlightNetAllow,
+    SandboxHyperlightScratchMb,
+    SandboxHyperlightGuestWorkdir,
+    SandboxHyperlightEnvPassthrough,
 
     RepoId(usize),
     RepoName(usize),
@@ -540,6 +548,9 @@ impl SettingsState {
             SettingsFieldId::UiShowBacklog => {
                 self.draft.ui.show_backlog = !self.draft.ui.show_backlog;
             }
+            SettingsFieldId::SandboxHyperlightNetwork => {
+                self.draft.sandbox.hyperlight.network = !self.draft.sandbox.hyperlight.network;
+            }
             _ => {}
         }
     }
@@ -637,10 +648,11 @@ impl SettingsState {
                 self.draft.ui.language = OPTIONS[next].to_string();
             }
             SettingsFieldId::SandboxBackend => {
-                const OPTIONS: [SandboxBackendKind; 3] = [
+                const OPTIONS: [SandboxBackendKind; 4] = [
                     SandboxBackendKind::None,
                     SandboxBackendKind::Nono,
                     SandboxBackendKind::Safehouse,
+                    SandboxBackendKind::Hyperlight,
                 ];
                 let idx = OPTIONS
                     .iter()
@@ -1254,7 +1266,7 @@ impl SettingsState {
                     id: SettingsFieldId::SandboxBackend,
                     key: "backend".into(),
                     group: None,
-                    description: "Sandbox wrapper around launched agent processes (none, nono, safehouse).",
+                    description: "Sandbox wrapper around launched agent processes (none, nono, safehouse, hyperlight).",
                     kind: SettingsFieldKind::Enum,
                     value_display: d.sandbox.backend.label().into(),
                     edit_seed: d.sandbox.backend.label().into(),
@@ -1265,7 +1277,7 @@ impl SettingsState {
                     id: SettingsFieldId::SandboxBinary,
                     key: "binary".into(),
                     group: None,
-                    description: "Custom sandbox tool binary path (empty uses default `nono` / `safehouse`).",
+                    description: "Custom sandbox tool binary path (empty uses default `nono` / `safehouse` / `hluk`).",
                     kind: SettingsFieldKind::OptionalText,
                     value_display: display_opt(&d.sandbox.binary),
                     edit_seed: d.sandbox.binary.clone().unwrap_or_default(),
@@ -1303,6 +1315,101 @@ impl SettingsState {
                     value_display: display_list(&d.sandbox.extra_args),
                     edit_seed: d.sandbox.extra_args.join(", "),
                     modified: d.sandbox.extra_args != s.sandbox.extra_args,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::SandboxHyperlightRuntime,
+                    key: "hyperlight.runtime".into(),
+                    group: Some("hyperlight-unikraft (hluk)".into()),
+                    description: "Optional guest runtime passed to `hluk --runtime` (e.g. bash, node, python).",
+                    kind: SettingsFieldKind::OptionalText,
+                    value_display: display_opt(&d.sandbox.hyperlight.runtime),
+                    edit_seed: d.sandbox.hyperlight.runtime.clone().unwrap_or_default(),
+                    modified: d.sandbox.hyperlight.runtime != s.sandbox.hyperlight.runtime,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::SandboxHyperlightInitrd,
+                    key: "hyperlight.initrd".into(),
+                    group: None,
+                    description: "Optional rootfs initrd CPIO path passed to `hluk --initrd` (supports `~/`).",
+                    kind: SettingsFieldKind::OptionalText,
+                    value_display: display_opt(&d.sandbox.hyperlight.initrd),
+                    edit_seed: d.sandbox.hyperlight.initrd.clone().unwrap_or_default(),
+                    modified: d.sandbox.hyperlight.initrd != s.sandbox.hyperlight.initrd,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::SandboxHyperlightSnapshot,
+                    key: "hyperlight.snapshot".into(),
+                    group: None,
+                    description: "Optional pre-warmed snapshot path; runs `hluk snapshot run <snapshot>`.",
+                    kind: SettingsFieldKind::OptionalText,
+                    value_display: display_opt(&d.sandbox.hyperlight.snapshot),
+                    edit_seed: d.sandbox.hyperlight.snapshot.clone().unwrap_or_default(),
+                    modified: d.sandbox.hyperlight.snapshot != s.sandbox.hyperlight.snapshot,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::SandboxHyperlightNetwork,
+                    key: "hyperlight.network".into(),
+                    group: None,
+                    description: "Enable outbound guest network via `hluk --net` (default-deny when false).",
+                    kind: SettingsFieldKind::Bool,
+                    value_display: display_bool(d.sandbox.hyperlight.network),
+                    edit_seed: String::new(),
+                    modified: d.sandbox.hyperlight.network != s.sandbox.hyperlight.network,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::SandboxHyperlightNetAllow,
+                    key: "hyperlight.net_allow".into(),
+                    group: None,
+                    description: "Outbound host/IP allow-list passed to `hluk --net-allow` (comma-separated).",
+                    kind: SettingsFieldKind::StringList,
+                    value_display: display_list(&d.sandbox.hyperlight.net_allow),
+                    edit_seed: d.sandbox.hyperlight.net_allow.join(", "),
+                    modified: d.sandbox.hyperlight.net_allow != s.sandbox.hyperlight.net_allow,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::SandboxHyperlightScratchMb,
+                    key: "hyperlight.scratch_mb".into(),
+                    group: None,
+                    description: "Optional guest scratch memory passed to `hluk --scratch-mb` (e.g. 512 or max).",
+                    kind: SettingsFieldKind::OptionalText,
+                    value_display: display_opt(&d.sandbox.hyperlight.scratch_mb),
+                    edit_seed: d.sandbox.hyperlight.scratch_mb.clone().unwrap_or_default(),
+                    modified: d.sandbox.hyperlight.scratch_mb != s.sandbox.hyperlight.scratch_mb,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::SandboxHyperlightGuestWorkdir,
+                    key: "hyperlight.guest_workdir".into(),
+                    group: None,
+                    description: "Optional guest mount point for working_dir (empty mounts at same host path).",
+                    kind: SettingsFieldKind::OptionalText,
+                    value_display: display_opt(&d.sandbox.hyperlight.guest_workdir),
+                    edit_seed: d
+                        .sandbox
+                        .hyperlight
+                        .guest_workdir
+                        .clone()
+                        .unwrap_or_default(),
+                    modified: d.sandbox.hyperlight.guest_workdir
+                        != s.sandbox.hyperlight.guest_workdir,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::SandboxHyperlightEnvPassthrough,
+                    key: "hyperlight.env_passthrough".into(),
+                    group: None,
+                    description: "Host env var names (or KEY=VALUE) forwarded via `hluk --env` (comma-separated).",
+                    kind: SettingsFieldKind::StringList,
+                    value_display: display_list(&d.sandbox.hyperlight.env_passthrough),
+                    edit_seed: d.sandbox.hyperlight.env_passthrough.join(", "),
+                    modified: d.sandbox.hyperlight.env_passthrough
+                        != s.sandbox.hyperlight.env_passthrough,
                     restart_required: false,
                 },
             ],
@@ -1698,6 +1805,27 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         SettingsFieldId::SandboxExtraArgs => {
             cfg.sandbox.extra_args = parse_string_list(raw);
         }
+        SettingsFieldId::SandboxHyperlightRuntime => {
+            cfg.sandbox.hyperlight.runtime = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightInitrd => {
+            cfg.sandbox.hyperlight.initrd = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightSnapshot => {
+            cfg.sandbox.hyperlight.snapshot = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightNetAllow => {
+            cfg.sandbox.hyperlight.net_allow = parse_string_list(raw);
+        }
+        SettingsFieldId::SandboxHyperlightScratchMb => {
+            cfg.sandbox.hyperlight.scratch_mb = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightGuestWorkdir => {
+            cfg.sandbox.hyperlight.guest_workdir = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightEnvPassthrough => {
+            cfg.sandbox.hyperlight.env_passthrough = parse_string_list(raw);
+        }
         SettingsFieldId::RepoId(idx) => {
             if trimmed.is_empty() {
                 return Err("Repository id cannot be empty".to_string());
@@ -1787,6 +1915,7 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         | SettingsFieldId::UiShowBacklog
         | SettingsFieldId::UiLanguage
         | SettingsFieldId::SandboxBackend
+        | SettingsFieldId::SandboxHyperlightNetwork
         | SettingsFieldId::RepoReviewMode(_) => {}
     }
     Ok(())
@@ -1932,6 +2061,80 @@ mod tests {
         state.save_to_disk().unwrap();
         let reloaded2 = KuraConfig::load(&cfg_path).unwrap();
         assert_eq!(reloaded2.harnesses.conflict, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_section_cycles_to_hyperlight_and_persists_options() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-settings-hyperlight-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+        let sandbox_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Sandbox)
+            .unwrap();
+        state.select_section(sandbox_idx);
+        assert_eq!(state.current_section(), SettingsSection::Sandbox);
+
+        // Cycle backend: None -> Nono -> Safehouse -> Hyperlight
+        for _ in 0..3 {
+            state.activate_selected();
+        }
+        assert_eq!(state.draft.sandbox.backend, SandboxBackendKind::Hyperlight);
+
+        // Edit hyperlight.initrd (field idx 6)
+        state.field_idx = 6;
+        state.activate_selected();
+        state
+            .editing
+            .as_mut()
+            .unwrap()
+            .input
+            .insert_str("~/vm/rootfs.cpio");
+        assert!(state.commit_edit());
+
+        // Toggle hyperlight.network (field idx 8)
+        state.field_idx = 8;
+        state.activate_selected();
+        assert!(state.draft.sandbox.hyperlight.network);
+
+        // Edit hyperlight.net_allow (field idx 9)
+        state.field_idx = 9;
+        state.activate_selected();
+        state
+            .editing
+            .as_mut()
+            .unwrap()
+            .input
+            .insert_str("api.anthropic.com, github.com");
+        assert!(state.commit_edit());
+
+        let outcome = state.save_to_disk().unwrap();
+        assert!(outcome.persisted_to_disk);
+        assert!(outcome.restart_notes.is_empty());
+
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.sandbox.backend, SandboxBackendKind::Hyperlight);
+        assert_eq!(
+            reloaded.sandbox.hyperlight.initrd.as_deref(),
+            Some("~/vm/rootfs.cpio")
+        );
+        assert!(reloaded.sandbox.hyperlight.network);
+        assert_eq!(
+            reloaded.sandbox.hyperlight.net_allow,
+            ["api.anthropic.com", "github.com"]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

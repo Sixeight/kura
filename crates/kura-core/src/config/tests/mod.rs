@@ -4,6 +4,7 @@ mod heartbeat;
 mod linear;
 mod persistence;
 mod review;
+mod sandbox;
 mod ui;
 
 use super::*;

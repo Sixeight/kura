@@ -26,9 +26,9 @@ pub use claude_runner::ClaudeCodeRunner;
 pub use codex_runner::CodexRunner;
 pub use command::Command;
 pub use config::{
-    HarnessPurpose, HarnessesConfig, HeartbeatConfig, KuraConfig, Language, LocalMergeStrategy,
-    PrCreationMode, RepoConfig, ReviewConfig, ReviewMode, SandboxBackendKind, SandboxConfig,
-    UiConfig,
+    HarnessPurpose, HarnessesConfig, HeartbeatConfig, HyperlightConfig, KuraConfig, Language,
+    LocalMergeStrategy, PrCreationMode, RepoConfig, ReviewConfig, ReviewMode, SandboxBackendKind,
+    SandboxConfig, UiConfig,
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::KuraEngine;
@@ -48,7 +48,7 @@ pub use rui::{
     resolve_rui_socket_path,
 };
 pub use runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
-pub use sandbox::{SandboxBackend, build_sandbox};
+pub use sandbox::{SandboxBackend, SandboxDiagnosis, build_sandbox, diagnose_sandbox};
 pub use sqlite_store::SqliteStore;
 pub use store::{InMemoryStore, StateStore};
 pub use worktree::{ensure_worktree, git_commit_exists};
