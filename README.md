@@ -230,7 +230,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 
 `kura` provides three switchable views over the same live state:
 
-1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`, `Diff`).
+1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`, `Diff`). When a worker finishes, `Overview` shows its final report.
 2. **Inbox (`2`)** — Prioritized human attention cards (`Blocker`, `Approval`, `Decision`), active sessions table, and orchestrator event log.
 3. **Board (`3`)** — 4-column status board (`Needs Human`, `Queued`, `Running`, `Done / Review`) with card navigation.
 
