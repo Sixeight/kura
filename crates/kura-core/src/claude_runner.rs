@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -136,7 +137,9 @@ impl AgentRunner for ClaudeCodeRunner {
         let wrapped = self.sandbox.wrap(inner, &ctx);
 
         let mut cmd = Command::new(&wrapped.program);
+        // Own process group so stop() also reaches the agent when a sandbox tool supervises it.
         cmd.args(&wrapped.args)
+            .process_group(0)
             .current_dir(&spec.working_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -256,6 +259,10 @@ impl AgentRunner for ClaudeCodeRunner {
         };
         if let Some(child_arc) = child {
             let mut guard = child_arc.lock().unwrap();
+            if let Ok(pgid) = i32::try_from(guard.id()) {
+                // SAFETY: plain kill(2) on the process group created at spawn.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            }
             let _ = guard.kill();
         }
         Ok(())
@@ -450,5 +457,67 @@ mod tests {
         let att = extract_attention_payload(&final_text).unwrap();
         assert_eq!(att.severity, "decision");
         assert_eq!(att.options, vec!["REST", "gRPC"]);
+    }
+
+    /// A sandbox tool such as nono supervises the agent as a child process, so killing only the
+    /// spawned pid would leave the agent running.
+    #[test]
+    fn stop_kills_the_whole_process_tree() {
+        use crate::model::{IssueId, RepoId, SessionRole};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("kura-runner-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-claude");
+        std::fs::write(&fake, "#!/bin/sh\nsleep 300 &\necho $! > grandchild.pid\nwait\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = ClaudeCodeRunner::new(fake.to_string_lossy());
+        let sid = SessionId("s-stop".into());
+        runner
+            .launch(&AgentLaunchSpec {
+                session_id: sid.clone(),
+                issue_id: IssueId("i".into()),
+                repo_id: RepoId("r".into()),
+                role: SessionRole::SubWorker,
+                working_dir: dir.to_string_lossy().into_owned(),
+                repo_dir: dir.to_string_lossy().into_owned(),
+                prompt: "p".into(),
+                append_system_prompt: None,
+                model: "m".into(),
+                permission_mode: "acceptEdits".into(),
+                one_shot: false,
+                json_schema: None,
+                resume_session_id: None,
+            })
+            .unwrap();
+
+        let pid_file = dir.join("grandchild.pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = raw.trim().parse()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "fake agent did not start");
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        runner.stop(&sid).unwrap();
+
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(grandchild) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let survived = alive(grandchild);
+        if survived {
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!survived, "grandchild {grandchild} survived stop()");
     }
 }
