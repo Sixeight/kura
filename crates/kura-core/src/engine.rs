@@ -461,6 +461,15 @@ impl KuraEngine {
         for r in results {
             let message = match r.outcome {
                 Ok(StateChange::Update { state_name, .. }) => {
+                    if let Some(fields) = self
+                        .state
+                        .issues
+                        .iter_mut()
+                        .find(|i| i.key == r.issue_key)
+                        .and_then(|i| i.linear_fields.as_mut())
+                    {
+                        fields.state_name = state_name.clone();
+                    }
                     format!("Linear status of {} -> {state_name}", r.issue_key)
                 }
                 Ok(StateChange::AlreadyInState) => continue,
@@ -877,6 +886,7 @@ impl KuraEngine {
                 existing.repo_id = incoming.repo_id;
                 existing.kind = incoming.kind;
                 existing.linear_url = incoming.linear_url;
+                existing.linear_fields = incoming.linear_fields.take();
                 // Linear "completed" maps to Archived and always takes precedence so tasks
                 // completed in Linear are archived even if still active/in-review locally.
                 // Otherwise preserve local agent runtime status when active or awaiting human input.
@@ -5434,6 +5444,7 @@ mod tests {
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 }],
                 ..Default::default()
             })
@@ -5518,6 +5529,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 }],
                 ..Default::default()
             })
@@ -5649,6 +5661,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -5664,6 +5677,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 ..Default::default()
@@ -5888,6 +5902,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 }],
                 ..Default::default()
             })
@@ -6102,6 +6117,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub1_id.clone(),
@@ -6117,6 +6133,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub2_id.clone(),
@@ -6132,6 +6149,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 sessions: vec![
@@ -6403,6 +6421,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -6418,6 +6437,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 ..Default::default()
@@ -6692,6 +6712,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -6707,6 +6728,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 ..Default::default()
@@ -6933,6 +6955,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     }],
                     ..Default::default()
                 })
@@ -7157,6 +7180,7 @@ linear_team = "ENG"
                         branch_name: None,
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -7172,6 +7196,7 @@ linear_team = "ENG"
                         branch_name: Some(branch.clone()),
                         pr_url: None,
                         review_summary: None,
+                        linear_fields: None,
                     },
                 ],
                 parent_contexts: vec![ParentContext {
@@ -7347,6 +7372,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         });
         engine.state.sessions.push(AgentSession {
             id: sid.clone(),
@@ -7571,6 +7597,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         }
     }
 
@@ -7766,6 +7793,7 @@ linear_team = "ENG"
                 branch_name: None,
                 pr_url: None,
                 review_summary: None,
+                linear_fields: None,
             }],
             ..Default::default()
         };
@@ -7914,6 +7942,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 },
                 Issue {
                     id: IssueId("s-1".into()),
@@ -7929,6 +7958,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 },
                 Issue {
                     id: IssueId("p-2".into()),
@@ -7942,6 +7972,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 },
                 Issue {
                     id: IssueId("s-2".into()),
@@ -7957,6 +7988,7 @@ linear_team = "ENG"
                     branch_name: None,
                     pr_url: None,
                     review_summary: None,
+                    linear_fields: None,
                 },
             ],
             sessions: vec![AgentSession {
@@ -8088,6 +8120,62 @@ linear_team = "ENG"
     }
 
     #[test]
+    fn linear_sync_updates_linear_fields_while_keeping_local_running_status() {
+        let mut engine = KuraEngine::with_demo_data();
+        let parent_id = IssueId("issue-core-100".into());
+        let before = engine.state().issue_by_id(&parent_id).unwrap().clone();
+        assert_eq!(before.status, IssueStatus::InProgress);
+
+        let fields = LinearFields {
+            state_name: "Todo".into(),
+            priority: 1,
+            assignee: Some("Alice".into()),
+            labels: vec!["kura".into()],
+        };
+        engine.merge_synced_issues(vec![Issue {
+            status: IssueStatus::Ready,
+            linear_fields: Some(fields.clone()),
+            ..before
+        }]);
+
+        let after = engine.state().issue_by_id(&parent_id).unwrap();
+        assert_eq!(after.status, IssueStatus::InProgress);
+        assert_eq!(after.linear_fields, Some(fields));
+    }
+
+    #[test]
+    fn linear_status_push_result_updates_shown_linear_state_name() {
+        let mut engine = KuraEngine::with_demo_data();
+        let (job_tx, _job_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        engine.linear_status.pusher = Some(StatusPusher {
+            jobs: job_tx,
+            results: result_rx,
+        });
+        result_tx
+            .send(StatusPushResult {
+                issue_key: "CORE-101".into(),
+                desired: IssueStatus::Done,
+                outcome: Ok(StateChange::Update {
+                    state_id: "s-done".into(),
+                    state_name: "Done".into(),
+                }),
+            })
+            .unwrap();
+
+        engine.drain_linear_status_results();
+
+        let issue = engine
+            .state()
+            .issue_by_id(&IssueId("issue-core-101".into()))
+            .unwrap();
+        assert_eq!(
+            issue.linear_fields.as_ref().map(|f| f.state_name.as_str()),
+            Some("Done")
+        );
+    }
+
+    #[test]
     fn linear_sync_archives_completed_issues_and_reopens_cleanly() {
         let mut engine = KuraEngine::with_demo_data();
         let parent_id = IssueId("issue-core-100".into());
@@ -8121,6 +8209,7 @@ linear_team = "ENG"
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         };
 
         // 1) Syncing Archived overrides local InProgress / InReview / WaitingHuman
