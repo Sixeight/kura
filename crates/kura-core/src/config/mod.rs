@@ -1,5 +1,6 @@
 mod agents;
 mod heartbeat;
+mod knowledge;
 mod linear;
 mod review;
 mod sandbox;
@@ -13,6 +14,7 @@ pub use agents::{
     HarnessesConfig,
 };
 pub use heartbeat::HeartbeatConfig;
+pub use knowledge::KnowledgeConfig;
 pub use linear::{
     LinearCommentsConfig, LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace,
 };
@@ -65,6 +67,8 @@ pub struct KuraConfig {
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub heartbeat: HeartbeatConfig,
+    #[serde(default)]
+    pub knowledge: KnowledgeConfig,
     #[serde(default)]
     pub repos: Vec<RepoConfig>,
 }
@@ -380,6 +384,10 @@ impl KuraConfig {
 
     pub fn daemon_log_path(&self) -> PathBuf {
         expand_tilde(&self.storage.daemon_log_path)
+    }
+
+    pub fn knowledge_dir(&self) -> PathBuf {
+        self.knowledge.resolved_dir()
     }
 
     pub fn repositories(&self) -> Vec<Repository> {
@@ -771,6 +779,20 @@ impl KuraConfig {
             t["max_history"] = value(self.heartbeat.max_history as i64);
         }
 
+        // [knowledge]
+        if doc.contains_key("knowledge") || self.knowledge != KnowledgeConfig::default() {
+            let t = ensure_table(doc, "knowledge");
+            t["enabled"] = value(self.knowledge.enabled);
+            t["dir"] = value(self.knowledge.dir.as_str());
+            t["inject_max_chars"] = value(self.knowledge.inject_max_chars as i64);
+            t["auto_extract"] = value(self.knowledge.auto_extract);
+            t["consolidate_enabled"] = value(self.knowledge.consolidate_enabled);
+            t["consolidate_interval_secs"] = value(self.knowledge.consolidate_interval_secs as i64);
+            t["consolidate_min_entries"] = value(self.knowledge.consolidate_min_entries as i64);
+            set_opt_string(t, "model", &self.knowledge.model);
+            set_opt_string(t, "effort", &self.knowledge.effort);
+        }
+
         // [[repos]]
         let repos_changed = existing_cfg.is_none_or(|c| c.repos != self.repos);
         if repos_changed {
@@ -1040,6 +1062,18 @@ interval_secs = 300
 skip_when_idle = true
 max_history = 20
 
+[knowledge]
+# Enable cross-harness shared knowledge injection and extraction
+enabled = true
+dir = "~/.local/share/kura/knowledge"
+inject_max_chars = 8000
+auto_extract = true
+consolidate_enabled = true
+consolidate_interval_secs = 86400
+consolidate_min_entries = 3
+# model = "sonnet"            # optional override (defaults to the active harness's parent_model)
+# effort = "low"              # optional override (defaults to the active harness's parent_effort)
+
 # Add one [[repos]] block per local repository managed by kura.
 # Sub-issues are routed by `linear_label` first, then `linear_team`.
 [[repos]]
@@ -1215,6 +1249,34 @@ pub(super) fn default_heartbeat_skip_when_idle() -> bool {
 
 pub(super) fn default_heartbeat_max_history() -> usize {
     20
+}
+
+pub(super) fn default_knowledge_enabled() -> bool {
+    true
+}
+
+pub(super) fn default_knowledge_dir() -> String {
+    "~/.local/share/kura/knowledge".into()
+}
+
+pub(super) fn default_knowledge_inject_max_chars() -> usize {
+    8000
+}
+
+pub(super) fn default_knowledge_auto_extract() -> bool {
+    true
+}
+
+pub(super) fn default_knowledge_consolidate_enabled() -> bool {
+    true
+}
+
+pub(super) fn default_knowledge_consolidate_interval_secs() -> u64 {
+    86400
+}
+
+pub(super) fn default_knowledge_consolidate_min_entries() -> usize {
+    3
 }
 
 /// Create `path` exclusively (never following a pre-existing file or symlink) with mode 0600,
