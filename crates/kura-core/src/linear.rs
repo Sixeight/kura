@@ -15,7 +15,7 @@ query KuraSyncIssues($teamKeys: [String!]!, $labelName: String) {
     filter: {
       parent: { null: true }
       team: { key: { in: $teamKeys } }
-      state: { type: { nin: ["canceled"] } }
+      state: { type: { nin: ["completed", "canceled"] } }
       labels: { name: { eqIgnoreCase: $labelName } }
     }
     orderBy: updatedAt
@@ -55,7 +55,7 @@ query KuraSyncIssuesAll($teamKeys: [String!]!) {
     filter: {
       parent: { null: true }
       team: { key: { in: $teamKeys } }
-      state: { type: { nin: ["canceled"] } }
+      state: { type: { nin: ["completed", "canceled"] } }
     }
     orderBy: updatedAt
   ) {
@@ -1509,5 +1509,15 @@ mod tests {
         assert_eq!(updated.title, "Add PKCE verifier (v2)");
         assert_eq!(updated.priority, 1);
         assert_eq!(updated.status, IssueStatus::Archived);
+    }
+
+    #[test]
+    fn sync_queries_exclude_completed_and_canceled_issues() {
+        for query in [SYNC_QUERY, SYNC_QUERY_NO_LABEL] {
+            assert!(
+                query.contains(r#"nin: ["completed", "canceled"]"#),
+                "sync query must exclude completed and canceled issues from Linear fetch"
+            );
+        }
     }
 }

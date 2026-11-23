@@ -866,6 +866,8 @@ impl KuraEngine {
 
     fn merge_synced_issues(&mut self, fetched: Vec<Issue>) {
         let count = fetched.len();
+        let fetched_ids: std::collections::HashSet<IssueId> =
+            fetched.iter().map(|i| i.id.clone()).collect();
         for mut incoming in fetched {
             let incoming_archived = incoming.is_archived();
             if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == incoming.id) {
@@ -939,6 +941,29 @@ impl KuraEngine {
                         awake_ticks_remaining: 0,
                     });
                 }
+            }
+        }
+
+        // Completed/canceled parent issues are excluded from the Linear sync query so they are
+        // not fetched endlessly. Any previously synced issue no longer returned by Linear is
+        // transitioned to Archived so it drops out of active views.
+        let mut archived_parent_ids = Vec::new();
+        for existing in &mut self.state.issues {
+            if !fetched_ids.contains(&existing.id) && !existing.is_archived() {
+                existing.status = IssueStatus::Archived;
+                if existing.is_parent() {
+                    archived_parent_ids.push(existing.id.clone());
+                }
+            }
+        }
+        for parent_id in archived_parent_ids {
+            if let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| c.issue_id == parent_id)
+            {
+                ctx.state = ParentState::Completed;
             }
         }
         let filter_hint = match &self.mode {
@@ -8182,6 +8207,46 @@ linear_team = "ENG"
                 .visible_parent_issues(None)
                 .iter()
                 .any(|i| i.id == new_archived_parent_id)
+        );
+
+        // 3) Previously synced issues omitted from a subsequent Linear sync (e.g. moved to Done
+        //    and therefore excluded by the Linear query filter) are archived automatically.
+        let other_parent_id = IssueId("issue-core-120".into());
+        let other_sub_id = IssueId("issue-core-121".into());
+        engine.merge_synced_issues(vec![make_issue(
+            &new_archived_parent_id,
+            "CORE-999",
+            IssueKind::Parent,
+            IssueStatus::Ready,
+        )]);
+        assert_eq!(
+            engine.state().issue_by_id(&other_parent_id).unwrap().status,
+            IssueStatus::Archived
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&other_sub_id).unwrap().status,
+            IssueStatus::Archived
+        );
+        assert_eq!(
+            engine
+                .state()
+                .parent_context(&other_parent_id)
+                .unwrap()
+                .state,
+            ParentState::Completed
+        );
+        assert!(
+            engine
+                .state()
+                .visible_parent_issues(None)
+                .iter()
+                .all(|i| i.id != other_parent_id)
+        );
+        assert!(
+            engine
+                .state()
+                .pending_attention_for_issue(&other_sub_id)
+                .is_none()
         );
     }
 }
