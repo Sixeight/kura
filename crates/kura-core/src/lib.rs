@@ -61,7 +61,10 @@ pub use rui::{
     resolve_rui_socket_path,
 };
 pub use runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
-pub use sandbox::{SandboxBackend, SandboxDiagnosis, build_sandbox, diagnose_sandbox};
+pub use sandbox::{
+    HarnessDiagnosis, SandboxBackend, SandboxDiagnosis, SandboxProfileSource, build_sandbox,
+    diagnose_harnesses, diagnose_sandbox,
+};
 pub use sqlite_store::SqliteStore;
 pub use store::{InMemoryStore, StateStore};
 pub use worktree::{ensure_worktree, git_commit_exists};
