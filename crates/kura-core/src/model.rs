@@ -30,10 +30,15 @@ pub enum IssueStatus {
     WaitingHuman,
     InReview,
     Done,
+    Archived,
     Failed,
 }
 
 impl IssueStatus {
+    pub fn is_archived(self) -> bool {
+        matches!(self, Self::Archived)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Backlog => "Backlog",
@@ -42,6 +47,7 @@ impl IssueStatus {
             Self::WaitingHuman => "Needs Human",
             Self::InReview => "In Review",
             Self::Done => "Done",
+            Self::Archived => "Archived",
             Self::Failed => "Failed",
         }
     }
@@ -54,6 +60,7 @@ impl IssueStatus {
             Self::WaitingHuman => "!",
             Self::InReview => "◈",
             Self::Done => "✓",
+            Self::Archived => "▪",
             Self::Failed => "✗",
         }
     }
@@ -69,6 +76,8 @@ pub struct ReviewSummary {
     pub deletions: usize,
     pub has_uncommitted_changes: bool,
     pub commit_subjects: Vec<String>,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
 }
 
 /// Per-file diff statistics returned on demand by `GetIssueDiff`.
@@ -96,6 +105,8 @@ pub struct IssueDiff {
     pub truncated: bool,
     pub pr_url: Option<String>,
     pub github_pr_available: bool,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +128,10 @@ pub struct Issue {
 impl Issue {
     pub fn is_parent(&self) -> bool {
         matches!(self.kind, IssueKind::Parent)
+    }
+
+    pub fn is_archived(&self) -> bool {
+        self.status.is_archived()
     }
 
     pub fn parent_id(&self) -> Option<&IssueId> {
@@ -245,9 +260,18 @@ impl SessionStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Variant names are persisted in SQLite; the kebab-case aliases are for `harness` in config.toml.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentBackend {
+    #[default]
+    #[serde(alias = "claude-code")]
     ClaudeCode,
+    #[serde(alias = "antigravity")]
+    Antigravity,
+    #[serde(alias = "codex")]
+    Codex,
+    #[serde(alias = "grok-build")]
+    GrokBuild,
     Simulated,
 }
 
@@ -255,6 +279,9 @@ impl AgentBackend {
     pub fn label(&self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::GrokBuild => "grok-build",
             Self::Simulated => "claude-code (sim)",
         }
     }
@@ -373,6 +400,59 @@ impl StateSnapshot {
         self.issues.iter().find(|i| &i.id == id)
     }
 
+    pub fn is_issue_archived(&self, issue: &Issue) -> bool {
+        issue.is_archived()
+            || issue
+                .parent_id()
+                .and_then(|pid| self.issue_by_id(pid))
+                .is_some_and(Issue::is_archived)
+    }
+
+    pub fn is_issue_id_archived(&self, id: &IssueId) -> bool {
+        self.issue_by_id(id)
+            .is_some_and(|issue| self.is_issue_archived(issue))
+    }
+
+    pub fn visible_parent_issues(&self, repo_filter: Option<&RepoId>) -> Vec<&Issue> {
+        self.issues
+            .iter()
+            .filter(|issue| {
+                if !issue.is_parent() || issue.is_archived() {
+                    return false;
+                }
+                match repo_filter {
+                    None => true,
+                    Some(rf) => {
+                        &issue.repo_id == rf
+                            || self.issues.iter().any(|sub| {
+                                !sub.is_archived()
+                                    && sub.parent_id() == Some(&issue.id)
+                                    && &sub.repo_id == rf
+                            })
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub fn visible_sub_issues(
+        &self,
+        parent_id: &IssueId,
+        repo_filter: Option<&RepoId>,
+    ) -> Vec<&Issue> {
+        if self.is_issue_id_archived(parent_id) {
+            return Vec::new();
+        }
+        self.issues
+            .iter()
+            .filter(|issue| {
+                !issue.is_archived()
+                    && issue.parent_id() == Some(parent_id)
+                    && repo_filter.is_none_or(|rf| &issue.repo_id == rf)
+            })
+            .collect()
+    }
+
     pub fn parent_issues(&self, repo_filter: Option<&RepoId>) -> Vec<&Issue> {
         self.issues
             .iter()
@@ -436,13 +516,20 @@ impl StateSnapshot {
         let mut items: Vec<&AttentionRequest> = self
             .attentions
             .iter()
-            .filter(|a| a.is_pending() && repo_filter.is_none_or(|rf| &a.repo_id == rf))
+            .filter(|a| {
+                a.is_pending()
+                    && !self.is_issue_id_archived(&a.issue_id)
+                    && repo_filter.is_none_or(|rf| &a.repo_id == rf)
+            })
             .collect();
         items.sort_by_key(|a| a.severity);
         items
     }
 
     pub fn pending_attention_for_issue(&self, issue_id: &IssueId) -> Option<&AttentionRequest> {
+        if self.is_issue_id_archived(issue_id) {
+            return None;
+        }
         self.attentions
             .iter()
             .find(|a| a.is_pending() && &a.issue_id == issue_id)
@@ -456,7 +543,12 @@ impl StateSnapshot {
             .collect();
         let done = subs
             .iter()
-            .filter(|i| matches!(i.status, IssueStatus::Done | IssueStatus::InReview))
+            .filter(|i| {
+                matches!(
+                    i.status,
+                    IssueStatus::Done | IssueStatus::InReview | IssueStatus::Archived
+                )
+            })
             .count();
         (done, subs.len())
     }

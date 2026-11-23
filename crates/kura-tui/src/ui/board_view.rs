@@ -1,6 +1,6 @@
 use crate::app::App;
 use crate::ui::spinner_char;
-use kura_core::{IssueStatus, SessionStatus};
+use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -114,25 +114,36 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|r| r.name.as_str())
                 .unwrap_or("?");
             let sess = state.latest_worker_session_for_issue(&issue.id);
-            let progress_badge = if issue.status == IssueStatus::Done {
-                "  done".into()
+            let has_conflicts = !app.conflicts_for_issue(&issue.id).is_empty();
+            let (progress_badge, badge_color) = if issue.status == IssueStatus::Done {
+                ("  done".into(), *color)
             } else if issue.status == IssueStatus::InReview {
-                if issue.pr_url.is_some() {
-                    "  PR".into()
+                if has_conflicts {
+                    ("  ! conflict".into(), Color::Red)
+                } else if issue.pr_url.is_some() {
+                    ("  PR".into(), *color)
                 } else if let Some(s) = &issue.review_summary {
-                    format!("  +{} -{}", s.insertions, s.deletions)
+                    (format!("  +{} -{}", s.insertions, s.deletions), *color)
                 } else {
-                    "  review".into()
+                    ("  review".into(), *color)
                 }
             } else {
-                match sess {
+                let text = match sess {
                     Some(s) if s.status == SessionStatus::Running => {
                         format!("  {} {}%", spinner_char(state.tick_count), s.progress_pct)
                     }
                     Some(s) if s.status == SessionStatus::Paused => "  paused".into(),
                     Some(s) if s.status == SessionStatus::WaitingHuman => "  waiting".into(),
+                    _ if issue.is_parent()
+                        && state
+                            .parent_context(&issue.id)
+                            .is_some_and(|c| c.state == ParentState::Awake) =>
+                    {
+                        format!("  {}", spinner_char(state.tick_count))
+                    }
                     _ => String::new(),
-                }
+                };
+                (text, *color)
             };
 
             let parent_key = issue
@@ -141,12 +152,18 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|p| p.key.as_str())
                 .unwrap_or("-");
 
-            let card_border_color = if is_selected { *color } else { Color::DarkGray };
+            let card_border_color = if is_selected {
+                if has_conflicts { Color::Red } else { *color }
+            } else {
+                Color::DarkGray
+            };
 
             let pointer = if is_selected {
                 Span::styled(
                     "❯ ",
-                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
                 )
             } else {
                 Span::raw("  ")
@@ -160,7 +177,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 ),
                 Span::styled(
                     progress_badge.trim_start().to_string(),
-                    Style::default().fg(*color),
+                    Style::default().fg(badge_color),
                 ),
             ]);
 

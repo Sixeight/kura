@@ -44,61 +44,130 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
                 let issue = state.issue_by_id(id).expect("parent exists");
                 let (done, total) = state.parent_progress(id);
-                // A parent without sub-issues has no progress to count; show its status instead.
-                let progress = if total == 0 {
-                    issue.status.label().to_string()
-                } else {
-                    format!("{done}/{total}")
-                };
                 let repos = state.parent_repo_names(id).join("+");
                 let parent_ctx = state.parent_context(id);
+                let has_att = state.pending_attention_for_issue(id).is_some();
 
-                let (p_glyph, p_color) = match parent_ctx {
-                    Some(ctx) => {
-                        let g = match ctx.state {
-                            ParentState::Awake => spinner_char(state.tick_count),
-                            ParentState::Sleeping => "◦",
-                            ParentState::Idle => "·",
-                            ParentState::WaitingHuman => "!",
-                            ParentState::Completed => "✓",
-                        };
-                        (g, parent_state_color(ctx.state))
-                    }
-                    None => ("·", Color::DarkGray),
-                };
-
-                let fold_glyph = if total == 0 {
-                    "  "
-                } else if app.collapsed_parents.contains(id) {
-                    "▸ "
-                } else {
-                    "▾ "
-                };
                 let pointer = if is_selected {
-                    Span::styled("▎ ", Style::default().fg(Color::Cyan))
+                    let color = if has_att { Color::Yellow } else { Color::Cyan };
+                    Span::styled("▎ ", Style::default().fg(color))
                 } else {
                     Span::raw("  ")
                 };
 
-                let line = Line::from(vec![
-                    pointer,
-                    Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
-                    Span::styled(
-                        format!("{:<9} ", issue.key),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("({progress})  "),
+                if total == 0 {
+                    // A parent without sub-issues is implemented by its own worker;
+                    // render its status icon and progress indicator like a Sub Issue.
+                    let sess = state.latest_worker_session_for_issue(id);
+                    let (p_glyph, p_color) =
+                        if parent_ctx.is_some_and(|ctx| ctx.state == ParentState::Awake) {
+                            (
+                                spinner_char(state.tick_count),
+                                parent_state_color(ParentState::Awake),
+                            )
+                        } else if sess.is_some_and(|s| s.status == SessionStatus::Running) {
+                            (
+                                spinner_char(state.tick_count),
+                                status_color(IssueStatus::InProgress),
+                            )
+                        } else {
+                            (issue.status.icon(), status_color(issue.status))
+                        };
+
+                    let mut spans = vec![
+                        pointer,
+                        Span::raw("  "),
+                        Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
+                        Span::styled(
+                            format!("{:<9} ", issue.key),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+
+                    if has_att {
+                        spans.push(Span::styled(
+                            "human  ",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else if let Some(s) = sess {
+                        match s.status {
+                            SessionStatus::Running => {
+                                spans.push(Span::styled(
+                                    format!("{:>2}%  ", s.progress_pct),
+                                    Style::default().fg(Color::Cyan),
+                                ));
+                            }
+                            SessionStatus::Paused => {
+                                spans.push(Span::styled(
+                                    "paused  ",
+                                    Style::default().fg(Color::Magenta),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let title_style = if !is_selected && issue.status == IssueStatus::Done {
+                        Style::default().add_modifier(Modifier::DIM)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    spans.push(Span::styled(issue.title.clone(), title_style));
+                    spans.push(Span::styled(
+                        format!("  [{repos}]"),
                         Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::styled(
-                        issue.title.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
-                ]);
-                items.push(ListItem::new(line));
+                    ));
+                    items.push(ListItem::new(Line::from(spans)));
+                } else {
+                    let (p_glyph, p_color) = match parent_ctx.map(|ctx| ctx.state) {
+                        Some(ParentState::Awake) => (
+                            spinner_char(state.tick_count),
+                            parent_state_color(ParentState::Awake),
+                        ),
+                        Some(parent_state) => {
+                            let g = match parent_state {
+                                ParentState::Sleeping => "◦",
+                                ParentState::Idle => "·",
+                                ParentState::WaitingHuman => "!",
+                                ParentState::Completed => "✓",
+                                ParentState::Awake => unreachable!(),
+                            };
+                            (g, parent_state_color(parent_state))
+                        }
+                        None => ("·", Color::DarkGray),
+                    };
+
+                    let visible_subs = state.visible_sub_issues(id, app.repo_filter.as_ref()).len();
+                    let fold_glyph = if visible_subs == 0 {
+                        "  "
+                    } else if app.collapsed_parents.contains(id) {
+                        "▸ "
+                    } else {
+                        "▾ "
+                    };
+
+                    let line = Line::from(vec![
+                        pointer,
+                        Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
+                        Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
+                        Span::styled(
+                            format!("{:<9} ", issue.key),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("({done}/{total})  "),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            issue.title.clone(),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
+                    ]);
+                    items.push(ListItem::new(line));
+                }
             }
             TreeRow::Sub(id) => {
                 if is_selected {
@@ -427,13 +496,22 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         ]));
         lines.push(Line::from(""));
     } else if !state.has_sub_issues(&issue.id) && issue.status == IssueStatus::InReview {
+        let conflicts = app.conflicts_for_issue(&issue.id);
+        let actions = app.available_actions();
+        let accent = if conflicts.is_empty() {
+            Color::Green
+        } else {
+            Color::Red
+        };
         let mut header = vec![
-            Span::styled("│ ", Style::default().fg(Color::Green)),
+            Span::styled("│ ", Style::default().fg(accent)),
             Span::styled(
-                "◈ READY FOR REVIEW",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
+                if conflicts.is_empty() {
+                    "◈ READY FOR REVIEW"
+                } else {
+                    "! MERGE CONFLICT"
+                },
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
         ];
         if let Some(summary) = &issue.review_summary {
@@ -453,15 +531,70 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             ));
         }
         lines.push(Line::from(header));
-        let actions = if issue.pr_url.is_some() {
-            "d Diff  ·  v Open viewer  ·  C Request changes  ·  A Approve & merge"
-        } else {
-            "d Diff  ·  v Open viewer  ·  P Create PR  ·  C Request changes  ·  A Approve"
-        };
-        lines.push(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(Color::Green)),
-            Span::styled(actions, Style::default().fg(Color::Cyan)),
-        ]));
+        if !conflicts.is_empty() {
+            let preview = if conflicts.len() <= 3 {
+                conflicts.join(", ")
+            } else {
+                format!(
+                    "{} (+{} more)",
+                    conflicts[..3].join(", "),
+                    conflicts.len() - 3
+                )
+            };
+            lines.push(Line::from(vec![
+                Span::styled("│ ", Style::default().fg(Color::Red)),
+                Span::styled(
+                    format!("Conflicting files: {preview}  —  approve disabled until resolved"),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]));
+        }
+
+        let mut action_items: Vec<(&str, &str, Color)> = Vec::new();
+        if actions.view_diff {
+            action_items.push(("d", "Diff", Color::Cyan));
+        }
+        if actions.open_viewer {
+            action_items.push((
+                "v",
+                if actions.has_pr { "Open PR" } else { "Viewer" },
+                Color::Cyan,
+            ));
+        }
+        if actions.resolve_conflicts {
+            action_items.push(("M", "Resolve conflicts", Color::Yellow));
+        }
+        if actions.create_pr {
+            action_items.push(("P", "Create PR", Color::Cyan));
+        }
+        if actions.request_changes {
+            action_items.push(("C", "Changes", Color::Cyan));
+        }
+        if actions.approve {
+            action_items.push((
+                "A",
+                if actions.has_pr {
+                    "Approve & merge"
+                } else {
+                    "Approve"
+                },
+                Color::Green,
+            ));
+        }
+        if !action_items.is_empty() {
+            let mut action_spans = vec![Span::styled("│ ", Style::default().fg(accent))];
+            for (idx, (key, label, color)) in action_items.iter().enumerate() {
+                if idx > 0 {
+                    action_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+                }
+                action_spans.push(Span::styled(
+                    format!("{key} "),
+                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                ));
+                action_spans.push(Span::styled(*label, Style::default().fg(*color)));
+            }
+            lines.push(Line::from(action_spans));
+        }
         lines.push(Line::from(""));
     }
 
@@ -907,18 +1040,82 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     }
     lines.push(Line::from(meta));
 
-    lines.push(Line::from(vec![
-        Span::styled("v", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" viewer   ", Style::default().fg(Color::DarkGray)),
-        Span::styled("P", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" create PR   ", Style::default().fg(Color::DarkGray)),
-        Span::styled("C", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" changes   ", Style::default().fg(Color::DarkGray)),
-        Span::styled("A", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" approve   ", Style::default().fg(Color::DarkGray)),
-        Span::styled("J/K", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" scroll", Style::default().fg(Color::DarkGray)),
-    ]));
+    let actions = app.available_actions();
+    let conflicts = app.conflicts_for_issue(&issue.id);
+
+    let mut action_pairs: Vec<(&str, &str, Option<Color>)> = Vec::new();
+    if actions.open_viewer {
+        action_pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+    }
+    if actions.resolve_conflicts {
+        action_pairs.push(("M", "resolve conflicts", Some(Color::Yellow)));
+    }
+    if actions.create_pr {
+        action_pairs.push(("P", "create PR", None));
+    }
+    if actions.request_changes {
+        action_pairs.push(("C", "changes", None));
+    }
+    if actions.approve {
+        action_pairs.push((
+            "A",
+            if actions.has_pr {
+                "approve & merge"
+            } else {
+                "approve"
+            },
+            Some(Color::Green),
+        ));
+    }
+    if actions.scroll_diff {
+        action_pairs.push(("J/K", "scroll", None));
+    }
+    if !action_pairs.is_empty() {
+        let mut bar = Vec::new();
+        for (idx, (k, label, highlight)) in action_pairs.iter().enumerate() {
+            if idx > 0 {
+                bar.push(Span::raw("   "));
+            }
+            let key_style = match highlight {
+                Some(c) => Style::default().fg(*c).add_modifier(Modifier::BOLD),
+                None => Style::default().add_modifier(Modifier::BOLD),
+            };
+            let label_style = match highlight {
+                Some(c) => Style::default().fg(*c),
+                None => Style::default().fg(Color::DarkGray),
+            };
+            bar.push(Span::styled(*k, key_style));
+            bar.push(Span::raw(" "));
+            bar.push(Span::styled(*label, label_style));
+        }
+        lines.push(Line::from(bar));
+    }
+    if !conflicts.is_empty() {
+        let preview = if conflicts.len() <= 3 {
+            conflicts.join(", ")
+        } else {
+            format!(
+                "{} (+{} more)",
+                conflicts[..3].join(", "),
+                conflicts.len() - 3
+            )
+        };
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Red)),
+            Span::styled(
+                format!("! Merge conflict with `{}`: {preview}", diff.base_branch),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Red)),
+            Span::styled(
+                "Approve is disabled until conflicts are resolved — press [M] to ask worker to resolve.",
+                Style::default().fg(Color::Yellow),
+            ),
+        ]));
+    }
     lines.push(Line::from(""));
 
     if diff.worktree_path.is_none() && diff.commits.is_empty() && diff.files.is_empty() {

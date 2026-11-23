@@ -9,6 +9,8 @@ pub const DEFAULT_MAX_DIFF_BYTES: usize = 64 * 1024;
 pub const PR_DRAFT_MAX_DIFF_BYTES: usize = 24 * 1024;
 const PR_TEMPLATE_MAX_BYTES: usize = 4 * 1024;
 const REPO_GUIDELINE_MAX_BYTES: usize = 3 * 1024;
+const RECENT_PR_LIMIT: &str = "3";
+const RECENT_PR_BODY_MAX_BYTES: usize = 1536;
 
 /// Context gathered from the repository and worktree for the Parent Agent to draft a PR
 /// following the repository's own conventions (template, guidelines, commit style, and diff).
@@ -19,6 +21,8 @@ pub struct PrDraftContext {
     pub pr_template: Option<(String, String)>,
     pub repo_guidelines: Vec<(String, String)>,
     pub recent_base_commits: Vec<String>,
+    /// `(title, body)` of recently merged PRs, the strongest signal of the repository's PR language and format.
+    pub recent_prs: Vec<(String, String)>,
     pub branch_commits: String,
     pub diff_stat: String,
     pub unified_diff: String,
@@ -246,6 +250,7 @@ pub fn collect_review_summary(worktree_path: &Path, default_branch: &str) -> Res
     let files = collect_file_stats(worktree_path, &base_ref, dirty);
     let insertions = files.iter().map(|f| f.insertions).sum();
     let deletions = files.iter().map(|f| f.deletions).sum();
+    let conflict_files = detect_merge_conflicts(worktree_path, &base_ref, "HEAD");
 
     Ok(ReviewSummary {
         base_branch: base_ref,
@@ -255,6 +260,7 @@ pub fn collect_review_summary(worktree_path: &Path, default_branch: &str) -> Res
         deletions,
         has_uncommitted_changes: dirty,
         commit_subjects,
+        conflict_files,
     })
 }
 
@@ -324,6 +330,7 @@ pub fn collect_issue_diff(
         ReviewMode::GithubPr => true,
         ReviewMode::Auto => detect_github_remote(repo_path).is_some(),
     };
+    let conflict_files = detect_merge_conflicts(worktree_path, &base_ref, "HEAD");
 
     Ok(IssueDiff {
         issue_id: issue.id.clone(),
@@ -339,6 +346,7 @@ pub fn collect_issue_diff(
         truncated,
         pr_url: issue.pr_url.clone(),
         github_pr_available,
+        conflict_files,
     })
 }
 
@@ -521,6 +529,7 @@ pub fn collect_pr_draft_context(
 
     let pr_template = read_pr_template(worktree_path);
     let repo_guidelines = read_repo_guidelines(worktree_path);
+    let recent_prs = read_recent_merged_prs(worktree_path);
 
     Ok(PrDraftContext {
         base_branch: base_ref,
@@ -528,6 +537,7 @@ pub fn collect_pr_draft_context(
         pr_template,
         repo_guidelines,
         recent_base_commits,
+        recent_prs,
         branch_commits,
         diff_stat,
         unified_diff,
@@ -610,6 +620,48 @@ fn read_repo_guidelines(root: &Path) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn read_recent_merged_prs(root: &Path) -> Vec<(String, String)> {
+    Command::new("gh")
+        .current_dir(root)
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "merged",
+            "--limit",
+            RECENT_PR_LIMIT,
+            "--json",
+            "title,body",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_recent_prs(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_recent_prs(json: &str) -> Vec<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct GhPr {
+        title: String,
+        #[serde(default)]
+        body: String,
+    }
+    serde_json::from_str::<Vec<GhPr>>(json)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|pr| {
+            let (body, truncated) = truncate_utf8(pr.body.trim(), RECENT_PR_BODY_MAX_BYTES);
+            let body = if truncated {
+                format!("{body}\n...(truncated)")
+            } else {
+                body
+            };
+            (pr.title.trim().to_string(), body)
+        })
+        .collect()
 }
 
 /// Ensure the Linear issue URL is present in the PR body for traceability.
@@ -855,13 +907,16 @@ pub fn merge_local_branch(
                 .output()
                 .context("Failed to execute git merge")?;
             if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let conflicts = collect_conflicted_files(repo_path);
                 let _ = Command::new("git")
                     .arg("-C")
                     .arg(repo_path)
                     .args(["merge", "--abort"])
                     .output();
-                bail!("Local merge failed (aborted cleanly): {stderr}");
+                bail!(
+                    "{}",
+                    format_merge_failure(&conflicts, &out, default_branch, "Local merge")
+                );
             }
         }
         LocalMergeStrategy::Squash => {
@@ -872,13 +927,16 @@ pub fn merge_local_branch(
                 .output()
                 .context("Failed to execute git merge --squash")?;
             if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let conflicts = collect_conflicted_files(repo_path);
                 let _ = Command::new("git")
                     .arg("-C")
                     .arg(repo_path)
                     .args(["reset", "--hard", "HEAD"])
                     .output();
-                bail!("Local squash merge failed (reset cleanly): {stderr}");
+                bail!(
+                    "{}",
+                    format_merge_failure(&conflicts, &out, default_branch, "Local squash merge")
+                );
             }
             if has_uncommitted_changes(repo_path)? {
                 let commit = Command::new("git")
@@ -888,8 +946,8 @@ pub fn merge_local_branch(
                     .output()
                     .context("Failed to commit squashed changes")?;
                 if !commit.status.success() {
-                    let stderr = String::from_utf8_lossy(&commit.stderr).trim().to_string();
-                    bail!("Failed to commit squashed merge: {stderr}");
+                    let detail = format_git_output(&commit);
+                    bail!("Failed to commit squashed merge: {detail}");
                 }
             }
         }
@@ -901,13 +959,114 @@ pub fn merge_local_branch(
                 .output()
                 .context("Failed to execute git merge --ff-only")?;
             if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                bail!("Fast-forward merge failed: {stderr}");
+                let detail = format_git_output(&out);
+                bail!("Fast-forward merge failed: {detail}");
             }
         }
     }
 
     Ok(())
+}
+
+/// Non-destructively detect files that would conflict if `head_ref` were merged into `base_ref`,
+/// using `git merge-tree --write-tree` (does not modify the index or working tree).
+/// Returns an empty vector if there are no conflicts or if `git merge-tree --write-tree` is unavailable.
+pub fn detect_merge_conflicts(
+    repo_or_worktree: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> Vec<String> {
+    if !repo_or_worktree.exists() || base_ref == head_ref {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_or_worktree)
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            base_ref,
+            head_ref,
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    // Exit code 0 = clean merge; 1 = merge conflicts; anything else = invalid ref / unsupported git version.
+    if out.status.code() != Some(1) {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1) // first line is the resulting tree OID
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn collect_conflicted_files(repo_path: &Path) -> Vec<String> {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["diff", "--name-only", "--diff-filter=U"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn format_merge_failure(
+    conflicts: &[String],
+    out: &std::process::Output,
+    default_branch: &str,
+    action: &str,
+) -> String {
+    if !conflicts.is_empty() {
+        let preview = if conflicts.len() <= 3 {
+            conflicts.join(", ")
+        } else {
+            format!(
+                "{} (+{} more)",
+                conflicts[..3].join(", "),
+                conflicts.len() - 3
+            )
+        };
+        return format!(
+            "Merge conflict in {preview} (aborted cleanly — merge `{default_branch}` or press [M] to ask worker to resolve)"
+        );
+    }
+    let detail = format_git_output(out);
+    format!("{action} failed (aborted cleanly): {detail}")
+}
+
+fn format_git_output(out: &std::process::Output) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for raw in [
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout),
+    ] {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("Recorded preimage for ") {
+                continue;
+            }
+            parts.push(trimmed.to_string());
+        }
+    }
+    if parts.is_empty() {
+        "git command exited with non-zero status".into()
+    } else {
+        parts.join(" | ")
+    }
 }
 
 /// Remove a Sub Issue's worktree directory and delete its local branch.
@@ -1095,6 +1254,62 @@ mod tests {
     }
 
     #[test]
+    fn local_merge_conflict_reports_conflicting_files_even_with_rerere() {
+        let (base, repo, wt_root) = init_temp_repo("kura-review-conflict");
+
+        // Enable rerere so git writes `Recorded preimage for ...` to stderr while CONFLICT goes to stdout
+        let rerere = Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "rerere.enabled", "true"])
+            .output()
+            .unwrap();
+        assert!(rerere.status.success());
+
+        let (wt, branch) = ensure_worktree(&repo, "main", &wt_root, "kura", "SIX-12").unwrap();
+        fs::write(wt.join("README.md"), "branch change\n").unwrap();
+        ensure_worktree_committed(&wt, "SIX-12", "Update README on branch").unwrap();
+
+        // Conflicting change on main
+        fs::write(repo.join("README.md"), "main change\n").unwrap();
+        for args in [
+            &["add", "README.md"][..],
+            &["commit", "-m", "Update README on main"][..],
+        ] {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        // Non-destructive conflict check detects the conflict without touching the working tree
+        assert_eq!(
+            detect_merge_conflicts(&wt, "main", "HEAD"),
+            vec!["README.md".to_string()]
+        );
+        let summary = collect_review_summary(&wt, "main").unwrap();
+        assert_eq!(summary.conflict_files, vec!["README.md".to_string()]);
+        assert!(!has_uncommitted_changes(&wt).unwrap());
+
+        let err = merge_local_branch(
+            &repo,
+            "main",
+            &branch,
+            LocalMergeStrategy::Merge,
+            "Merge SIX-12",
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Merge conflict in README.md"), "got: {msg}");
+        assert!(!msg.contains("Recorded preimage"), "got: {msg}");
+        // Repo should be cleanly aborted back to main
+        assert!(!has_uncommitted_changes(&repo).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn collects_pr_template_guidelines_recent_commits_and_diff_for_parent_draft() {
         let (base, repo, wt_root) = init_temp_repo("kura-pr-draft-ctx");
 
@@ -1163,5 +1378,27 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_recent_pr_titles_and_bodies_from_gh_json() {
+        let json = serde_json::json!([
+            {"title": "SIX-21: Rexの通知プロトコルに対応する", "body": "## 概要\n- 通知を送る\n"},
+            {"title": "fix(tui): empty body", "body": "   "}
+        ])
+        .to_string();
+        let prs = parse_recent_prs(&json);
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].0, "SIX-21: Rexの通知プロトコルに対応する");
+        assert_eq!(prs[0].1, "## 概要\n- 通知を送る");
+        assert_eq!(prs[1].1, "");
+
+        let long_body = "あ".repeat(RECENT_PR_BODY_MAX_BYTES);
+        let json = serde_json::json!([{ "title": "t", "body": long_body }]).to_string();
+        let prs = parse_recent_prs(&json);
+        assert!(prs[0].1.len() <= RECENT_PR_BODY_MAX_BYTES + "\n...(truncated)".len());
+        assert!(prs[0].1.ends_with("...(truncated)"));
+
+        assert!(parse_recent_prs("not json").is_empty());
     }
 }

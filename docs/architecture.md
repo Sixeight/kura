@@ -16,10 +16,16 @@ kura/
 │  │     ├─ store.rs        # StateStore trait + InMemoryStore
 │  │     ├─ sqlite_store.rs # SQLite (WAL) implementation of StateStore
 │  │     ├─ linear.rs       # Linear GraphQL client & multi-repo routing
+│  │     ├─ linear_status.rs# kura ↔ Linear status mapping & ordered status push (In Progress / In Review / Done)
+│  │     ├─ mcp.rs          # Stdio JSON-RPC 2.0 MCP server bridging Parent tool calls to daemon IPC
 │  │     ├─ worktree.rs     # Isolated git worktree manager
 │  │     ├─ review.rs       # Git diff/commit/merge helpers, GitHub PR (gh) integration & auto-detection
 │  │     ├─ runner.rs       # AgentRunner trait & RunnerEvent stream
 │  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume)
+│  │     ├─ antigravity_runner.rs # Antigravity CLI runner (stream-json, --json-schema, --conversation)
+│  │     ├─ codex_runner.rs # Codex CLI runner (exec --json, --output-schema, exec resume)
+│  │     ├─ grok_runner.rs  # Grok Build CLI arguments (streaming-messages-json), run by ClaudeCodeRunner
+│  │     ├─ sandbox.rs      # SandboxBackend trait (none / nono / Agent Safehouse) wrapping agent launches
 │  │     └─ seed.rs         # Demo dataset for `kura --demo`
 │  └─ kura-tui/             # Thin ratatui UI layer
 │     └─ src/
@@ -49,6 +55,7 @@ kura/
   - `ApproveIssue { issue_id }`
   - `DiscardWorktree { issue_id }`
   - `Tick` (run every 250ms inside the daemon to drain Linear sync, review jobs & Claude runner events)
+- **Core → Linear status**: after every `dispatch`, kura compares each issue's status with the previous dispatch. A kura-side change to `InProgress`, `InReview`, or `Done` is pushed to Linear in order on one background thread. Before writing, it reads the issue's current Linear state and skips the write if it already maps to the same status. Status changes that come from a Linear sync are never written back.
 - **Core → UI**: `IpcRequest::GetStatus` → `IpcResponse::Status { state: StateSnapshot, is_syncing, pid }`, and `IpcRequest::GetIssueDiff { issue_id }` → `IpcResponse::IssueDiff(IssueDiff)` (fetched on demand for the TUI Diff tab)
 
 In live mode, `kura` spawns `kura daemon run` in a detached POSIX session (`setsid`) with stdio redirected to `~/.local/share/kura/daemon.log`. Closing the TUI (`q`) or closing the terminal window only disconnects the UI client while the daemon and all Claude Code child processes keep running. Future UIs (Web UI, CLI scripts) can connect to the same `kura.sock` simultaneously.
@@ -64,11 +71,10 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
 1. `kura-core` stays resident in Rust (0 LLM tokens/sec).
 2. A parent agent wakes **only on concrete triggers**:
    - Operator starts a Parent Issue (`s`)
-   - Linear sync sees a Parent Issue move from Backlog to Todo (`unstarted`) while its parent is still `Idle` (auto-start), or a Sub Issue move from Backlog to Todo while its parent is `Sleeping` (if the parent is `Awake`, it is woken again right after the current run). Backlog Sub Issues are never dispatched; issues first seen already in Todo are not auto-started
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent
    - Operator manually wakes the parent (`w`)
-   - A GitHub Pull Request is requested (`P` or `pr_creation = "auto_draft" | "auto"`), where a one-shot parent run (`PR_DRAFT_SCHEMA`) inspects the worktree commits, git diff, PR template, repo guidelines, and recent commit style to author the PR title & body in English following the repository's conventions before `kura-core` pushes and calls `gh pr create`
+   - A GitHub Pull Request is requested (`P` or `pr_creation = "auto_draft" | "auto"`), where a one-shot parent run (`PR_DRAFT_SCHEMA`) inspects the worktree commits, git diff, PR template, repo guidelines, and recent commit style to author the PR title & body following the repository's conventions (language and format taken from recently merged PRs) before `kura-core` pushes and calls `gh pr create`
    - Operator sends a message to the parent (`c` in TUI or `kura message <KEY> <MSG>`)
 3. On wake, `ClaudeCodeRunner` executes:
    ```bash
@@ -77,8 +83,19 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
      --verbose \
      --model <parent_model> \
      --restricted \
+     --tools "Read,Grep,Glob" \
+     --mcp-config '{"mcpServers":{"kura":{"command":"<kura>","args":["mcp","--parent-issue","<id>","--socket","<kura.sock>"]}}}' \
+     --strict-mcp-config \
+     --allowedTools "Read,Grep,Glob,mcp__kura__*" \
+     --permission-prompts none \
+     --add-dir <other_repos_and_worktrees> \
      --json-schema '<PARENT_DECISION_SCHEMA>'
    ```
+   This gives the parent read-only codebase visibility (`Read`, `Grep`, `Glob`) across configured repositories and active worktrees, plus scoped `mcp__kura__*` tools (bridged over `kura.sock` via `IpcRequest::McpCall`) to:
+   - Inspect context, worker logs, and git diffs (`kura_get_context`, `kura_get_worker_logs`, `kura_get_issue_diff`)
+   - Control child workers (`kura_dispatch_worker`, `kura_message_worker`, `kura_pause_worker`, `kura_resume_worker`, `kura_request_changes`, `kura_discard_worktree`, `kura_create_pr`, `kura_approve_issue`)
+   - Read and edit this Linear parent issue and its sub-issues (`kura_linear_get_issue`, `kura_linear_create_sub_issue`, `kura_linear_update_issue`, `kura_linear_add_comment`)
+   All MCP operations are strictly scoped inside `KuraEngine` to the bound `parent_issue_id` and its direct sub-issues.
 4. The parent returns a validated JSON object (`ParentDecisionOutput`):
    - `summary`: Updated concise handoff summary
    - `plan`: Ordered checklist of steps
@@ -118,6 +135,61 @@ When the operator resolves an `AttentionRequest`:
 1. The answer is recorded in `ParentContext.decisions` (visible in the `Parent Memo` tab and injected into future workers).
 2. If the request came from a `SubWorker` with a bound `external_session_id`, `kura-core` resumes that exact Claude Code session via `--resume <external_session_id>` with the operator's answer.
 3. If the request came from a `ParentOrchestrator`, `kura-core` triggers a fresh one-shot parent wake with the operator's decision.
+
+### 4. Antigravity Harness
+
+With `harness = "antigravity"`, `AntigravityRunner` replaces `ClaudeCodeRunner` for both parents and workers:
+
+```bash
+antigravity -p "<kura instructions>\n\n<prompt>" \
+  --output-format stream-json \
+  [--model <antigravity.*_model>] \
+  [--settings '<deny write_file(*), command(*)>' --json-schema '<PARENT_DECISION_SCHEMA>']  # parent only
+  [--mode <antigravity.mode>] [--dangerously-skip-permissions]  # worker only
+  [--conversation <external_session_id>]            # resume
+```
+
+- Antigravity has no `--append-system-prompt`, so kura's instructions are prepended to the prompt.
+- Antigravity has no `--restricted`; parent runs pass `--settings` deny rules for file writes and shell commands instead. Only `write_file`, `edit_file`, and `run_command` were verified blocked; MCP, browser, subagent, and scheduling tools are not covered.
+- `add_dirs` maps to `--add-dir`. The Claude-specific launch fields (`mcp_config_json`, `builtin_tools`, `allowed_tools`, `permission_prompts`) are ignored, so Antigravity parents do not get kura's MCP tools.
+- `conversation_id` (from `init` / `result`) becomes `external_session_id`; `step_update` text deltas and tool steps become `LogEntry` items; `result.response`, `result.structured_output`, and `result.usage.total_tokens` feed the same `RunnerEvent`s as Claude Code.
+- Headless mode cannot prompt for permissions: a denied tool still exits 0 with `status: SUCCESS`. kura logs `denied_actions` as a warning and treats a run with denied actions and an empty response as failed.
+
+### 5. Codex Harness
+
+With `harness = "codex"`, `CodexRunner` replaces `ClaudeCodeRunner` for both parents and workers:
+
+```bash
+codex exec [resume] --json --skip-git-repo-check \
+  [-m <codex.*_model>] \
+  -c sandbox_mode="<read-only | codex.sandbox>" \
+  [--output-schema <tmp file>]                 # parent only
+  [-c mcp_servers.kura.command=... -c mcp_servers.kura.args=[...]]  # parent only
+  -- [<external_session_id>] "<kura instructions>\n\n<prompt>"
+```
+
+- Codex has no `--append-system-prompt`, so kura's instructions are prepended to the prompt.
+- The parent's kura MCP server (`--mcp-config` for Claude Code) is passed as `mcp_servers.<name>.command` / `args` overrides. Codex has no `--tools` / `--allowedTools`; the read-only sandbox stands in for the `Read`, `Grep`, `Glob` restriction, and `add_dirs` is not needed because the read-only sandbox can read every path.
+- Parents run with `sandbox_mode = "read-only"` in place of `--restricted`; this blocks file writes and network for shell commands. Whether it also blocks MCP tools from the user's Codex config is unverified. `codex exec resume` has no `--sandbox`, so the sandbox is always set with `-c`.
+- Codex requires every schema property to be in `required`, so `PARENT_DECISION_SCHEMA` is rewritten that way (optional fields stay nullable) and written to a temp file for `--output-schema`. The last `agent_message` is parsed as the structured output.
+- `thread.started.thread_id` becomes `external_session_id`; `command_execution`, `file_change`, and `mcp_tool_call` items become tool `LogEntry` items; all `agent_message` texts are joined into `final_text` so an attention marker in any message is found; `turn.completed.usage` is cumulative per thread, so `CodexRunner` remembers each session's last `input_tokens + output_tokens` and reports only the increase (`cached_input_tokens` is part of `input_tokens`). The totals live in memory, so the first resume after a daemon restart counts the earlier turns again.
+- Codex reports config and plugin warnings as `error` items on successful runs; kura logs them as warnings. A non-zero exit or `turn.failed` marks the run failed. Top-level `error` events (also sent for retried stream disconnects) only supply the failure message.
+
+### 6. Grok Build Harness
+
+With `harness = "grok-build"`, `ClaudeCodeRunner::grok_build` runs the `grok` CLI instead of `claude`:
+
+```bash
+grok --output-format streaming-messages-json --model <model> \
+  --permission-mode <permission_mode | plan for parents> [--json-schema '<schema>'] \
+  --rules "<system prompt addition>" [--resume <external_session_id>] \
+  -p -- "<prompt>"
+```
+
+- `streaming-messages-json` has the same shape as Claude Code's `stream-json`, so the same stream reader handles both.
+- `-p` joins every word after it into the prompt, so the prompt goes last.
+- Grok has no `--restricted`; parents run with `--permission-mode plan`, which refuses state-changing tool calls.
+- Grok parents get no `mcp__kura__*` tools and no `--add-dir`: Grok has no per-run MCP config flag, and fails the run on `--add-dir` when a session may only work in its cwd. They read only their working directory and act through the returned `ParentDecisionOutput` (`dispatch_sub_keys`, `attention_request`, ...).
 
 ---
 

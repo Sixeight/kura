@@ -4,12 +4,13 @@ mod modal;
 mod tree_view;
 
 use crate::app::{ActiveModal, App, ViewMode};
+use crate::notification::NotificationLevel;
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 pub fn render(frame: &mut Frame, app: &App) {
     // Generous outer breathing room (Claude Code / yazi style)
@@ -48,6 +49,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         ViewMode::Board => board_view::render(frame, app, chunks[2]),
     }
 
+    render_notifications(frame, app, chunks[2]);
+
     render_footer(
         frame,
         app,
@@ -79,12 +82,12 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let awake_parents = state
         .parent_contexts
         .iter()
-        .filter(|c| c.state == ParentState::Awake)
+        .filter(|c| c.state == ParentState::Awake && !state.is_issue_id_archived(&c.issue_id))
         .count();
     let sleeping_parents = state
         .parent_contexts
         .iter()
-        .filter(|c| c.state == ParentState::Sleeping)
+        .filter(|c| c.state == ParentState::Sleeping && !state.is_issue_id_archived(&c.issue_id))
         .count();
     let running_workers = state
         .sessions
@@ -213,6 +216,61 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+/// Stacks recent notifications in the bottom-right corner of the body, inset so the
+/// underlying pane keeps its border.
+fn render_notifications(frame: &mut Frame, app: &App, area: Rect) {
+    if app.notifications.is_empty() {
+        return;
+    }
+    let area = area.inner(Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+    let lines: Vec<Line> = app
+        .notifications
+        .iter()
+        .map(|n| {
+            let color = match n.level {
+                NotificationLevel::Info => Color::Cyan,
+                NotificationLevel::Success => Color::Green,
+                NotificationLevel::Attention => Color::Yellow,
+                NotificationLevel::Error => Color::Red,
+            };
+            Line::from(vec![
+                Span::styled("● ", Style::default().fg(color)),
+                Span::styled(
+                    format!("{} ", n.issue_key),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(n.message.as_str()),
+            ])
+        })
+        .collect();
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = (content_width + 4)
+        .min(area.width / 2)
+        .max(20)
+        .min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let rect = Rect {
+        x: area.right().saturating_sub(width),
+        y: area.bottom().saturating_sub(height),
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .padding(ratatui::widgets::Padding::horizontal(1)),
+        ),
+        rect,
+    );
+}
+
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     if let Some((msg, _)) = &app.toast {
         let toast = Paragraph::new(Line::from(vec![
@@ -223,56 +281,129 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let pairs: &[(&str, &str)] = match app.view {
-        ViewMode::Tree => &[
-            ("1-3", "view"),
-            ("j/k", "move"),
-            ("h/l", "tab"),
-            ("d", "diff"),
-            ("v", "viewer"),
-            ("P", "PR"),
-            ("C", "changes"),
-            ("A", "approve"),
-            ("c", "msg"),
-            ("s", "start"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-        ViewMode::Inbox => &[
-            ("1-3", "view"),
-            ("j/k", "select"),
-            ("⏎", "resolve"),
-            ("c", "msg"),
-            ("r", "repo"),
-            ("R", "sync"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-        ViewMode::Board => &[
-            ("1-3", "view"),
-            ("h/l", "column"),
-            ("j/k", "card"),
-            ("v", "viewer"),
-            ("P", "PR"),
-            ("A", "approve"),
-            ("C", "changes"),
-            ("c", "msg"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-    };
+    let actions = app.available_actions();
+    let mut pairs: Vec<(&str, &str, Option<Color>)> = Vec::new();
+
+    match app.view {
+        ViewMode::Tree => {
+            pairs.push(("1-3", "view", None));
+            if !app.tree_rows().is_empty() {
+                pairs.push(("j/k", "move", None));
+                pairs.push(("h/l", "tab", None));
+            }
+            if actions.resolve_attention {
+                pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+            }
+            if actions.start_parent {
+                pairs.push(("s", "start", Some(Color::Green)));
+            }
+            if actions.resolve_conflicts {
+                pairs.push(("M", "conflicts", Some(Color::Yellow)));
+            }
+            if actions.view_diff {
+                pairs.push(("d", "diff", None));
+            }
+            if actions.scroll_diff {
+                pairs.push(("J/K", "scroll", None));
+            }
+            if actions.open_viewer {
+                pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+            }
+            if actions.create_pr {
+                pairs.push(("P", "PR", None));
+            }
+            if actions.request_changes {
+                pairs.push(("C", "changes", None));
+            }
+            if actions.approve {
+                pairs.push(("A", "approve", Some(Color::Green)));
+            }
+            if let Some(pause_label) = actions.toggle_pause_label {
+                pairs.push(("p", pause_label, None));
+            }
+            if actions.attach_worker {
+                pairs.push(("t", "attach", None));
+            }
+            if actions.message_parent {
+                pairs.push(("c", "msg", None));
+            }
+            if actions.fold_parent {
+                pairs.push(("Space", "fold", None));
+            }
+            pairs.push(("?", "help", None));
+            pairs.push(("Q", "quit", None));
+        }
+        ViewMode::Inbox => {
+            pairs.push(("1-3", "view", None));
+            if actions.resolve_attention {
+                pairs.push(("j/k", "select", None));
+                pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+                if actions.message_parent {
+                    pairs.push(("c", "msg", None));
+                }
+            }
+            pairs.push(("r", "repo", None));
+            pairs.push(("R", "sync", None));
+            pairs.push(("?", "help", None));
+            pairs.push(("Q", "quit", None));
+        }
+        ViewMode::Board => {
+            pairs.push(("1-3", "view", None));
+            pairs.push(("h/l", "column", None));
+            if app.selected_issue_id().is_some() {
+                pairs.push(("j/k", "card", None));
+            }
+            if actions.resolve_attention {
+                pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+            }
+            if actions.start_parent {
+                pairs.push(("s", "start", Some(Color::Green)));
+            }
+            if actions.resolve_conflicts {
+                pairs.push(("M", "conflicts", Some(Color::Yellow)));
+            }
+            if actions.open_viewer {
+                pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+            }
+            if actions.create_pr {
+                pairs.push(("P", "PR", None));
+            }
+            if actions.request_changes {
+                pairs.push(("C", "changes", None));
+            }
+            if actions.approve {
+                pairs.push(("A", "approve", Some(Color::Green)));
+            }
+            if let Some(pause_label) = actions.toggle_pause_label {
+                pairs.push(("p", pause_label, None));
+            }
+            if actions.attach_worker {
+                pairs.push(("t", "attach", None));
+            }
+            if actions.message_parent {
+                pairs.push(("c", "msg", None));
+            }
+            pairs.push(("?", "help", None));
+            pairs.push(("Q", "quit", None));
+        }
+    }
 
     let mut spans = Vec::new();
-    for (idx, (k, label)) in pairs.iter().enumerate() {
+    for (idx, (k, label, highlight)) in pairs.iter().enumerate() {
         if idx > 0 {
             spans.push(Span::raw("   "));
         }
-        spans.push(Span::styled(
-            *k,
-            Style::default().add_modifier(Modifier::BOLD),
-        ));
+        let key_style = match highlight {
+            Some(c) => Style::default().fg(*c).add_modifier(Modifier::BOLD),
+            None => Style::default().add_modifier(Modifier::BOLD),
+        };
+        let label_style = match highlight {
+            Some(c) => Style::default().fg(*c),
+            None => Style::default().fg(Color::DarkGray),
+        };
+        spans.push(Span::styled(*k, key_style));
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(*label, Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(*label, label_style));
     }
 
     let mode_tag = if app.backend.is_demo() {
@@ -314,7 +445,7 @@ pub fn status_color(status: IssueStatus) -> Color {
         IssueStatus::Done | IssueStatus::InReview => Color::Green,
         IssueStatus::Failed => Color::Red,
         IssueStatus::Ready => Color::Reset,
-        IssueStatus::Backlog => Color::DarkGray,
+        IssueStatus::Backlog | IssueStatus::Archived => Color::DarkGray,
     }
 }
 
@@ -358,6 +489,58 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
+    fn buffer_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notification_renders_in_bottom_right_of_body() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.notifications.push(crate::notification::Notification {
+            level: NotificationLevel::Success,
+            issue_key: "ENG-42".into(),
+            message: "Done: 通知のテスト".into(),
+            ttl: 10,
+        });
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let rows = buffer_rows(&terminal);
+        let (y, row) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.contains("ENG-42"))
+            .expect("notification is drawn");
+        // Below the body: outer margin, footer, gap (3 rows), the inset row, and the box border.
+        assert_eq!(y, 40 - 3 - 1 - 2, "{row}");
+        let col = row[..row.find("ENG-42").unwrap()].chars().count();
+        assert!(col > 70, "{row}");
+    }
+
+    #[test]
+    fn notification_with_long_wide_text_fits_small_terminal() {
+        let backend = TestBackend::new(30, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        for i in 0..3 {
+            app.notifications.push(crate::notification::Notification {
+                level: NotificationLevel::Error,
+                issue_key: format!("ENG-{i}"),
+                message: "とても長い日本語のタイトルが入ると幅を超える".repeat(4),
+                ttl: 10,
+            });
+        }
+        terminal.draw(|f| render(f, &app)).unwrap();
+    }
+
     #[test]
     fn renders_all_views_and_modals_without_panic() {
         let backend = TestBackend::new(140, 40);
@@ -381,15 +564,15 @@ mod tests {
             terminal.draw(|f| render(f, &app)).unwrap();
         }
 
-        // Select CORE-101 (Sub Issue InReview) and test Diff tab & review modals
+        // Select CORE-101 (Sub Issue InReview with existing PR) and test Diff tab & review modals
         app.move_down();
         app.detail_tab = DetailTab::Diff;
         app.ensure_diff_loaded();
         terminal.draw(|f| render(f, &app)).unwrap();
 
+        // CORE-101 already has a PR -> P refuses cleanly instead of opening CreatePr modal
         app.open_create_pr_modal();
-        assert!(app.review_modal.is_some());
-        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(app.review_modal.is_none());
 
         app.open_approve_modal();
         assert!(matches!(
@@ -402,8 +585,15 @@ mod tests {
         ));
         terminal.draw(|f| render(f, &app)).unwrap();
 
-        // Select CORE-102 (no PR yet) -> Approve modal warns & defaults safely to Cancel (index 2)
+        // Select CORE-102 (no PR yet) -> CreatePr opens, and Approve warns & defaults safely to Cancel (index 2)
         app.move_down();
+        app.open_create_pr_modal();
+        assert!(matches!(
+            app.review_modal,
+            Some(crate::app::ReviewModal::CreatePr { .. })
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+
         app.open_approve_modal();
         assert!(matches!(
             app.review_modal,
@@ -421,6 +611,29 @@ mod tests {
         terminal.draw(|f| render(f, &app)).unwrap();
         app.review_modal = None;
 
+        app.open_resolve_conflicts_modal();
+        assert!(matches!(
+            app.review_modal,
+            Some(crate::app::ReviewModal::ResolveConflicts {
+                selected_option: 0,
+                ..
+            })
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        // Confirming option 0 dispatches ResolveConflicts and resumes the demo worker
+        app.handle_review_modal_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(app.review_modal.is_none());
+        assert_eq!(
+            app.state()
+                .issue_by_id(&issue_id_by_key(&app, "CORE-101"))
+                .unwrap()
+                .status,
+            kura_core::IssueStatus::InProgress
+        );
+
         app.set_view(ViewMode::Inbox);
         app.open_attention_for_selection();
         assert!(app.modal.is_some());
@@ -435,6 +648,113 @@ mod tests {
         app.modal = None;
         app.show_help = true;
         terminal.draw(|f| render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+
+        // 1) Container parent (CORE-100) has no review actions in footer
+        app.set_view(ViewMode::Tree);
+        app.tree_idx = 0;
+        let parent_actions = app.available_actions();
+        assert!(!parent_actions.approve);
+        assert!(!parent_actions.create_pr);
+        assert!(!parent_actions.request_changes);
+        assert!(!parent_actions.resolve_conflicts);
+        assert!(parent_actions.fold_parent);
+
+        let footer_line = |s: &str| {
+            s.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .to_string()
+        };
+
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let screen = screen_text(&terminal);
+        let footer = footer_line(&screen);
+        assert!(!footer.contains("approve"), "footer: {footer}");
+        assert!(!footer.contains("changes"), "footer: {footer}");
+        assert!(footer.contains("fold"), "footer: {footer}");
+
+        // 2) Ready childless parent (CLI-50) shows `s start` and no review actions
+        let cli50 = issue_id_by_key(&app, "CLI-50");
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == &cli50)
+            .unwrap();
+        let ready_actions = app.available_actions();
+        assert!(ready_actions.start_parent);
+        assert!(!ready_actions.approve);
+        assert!(!ready_actions.create_pr);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let screen = screen_text(&terminal);
+        let footer = footer_line(&screen);
+        assert!(footer.contains("s start"), "footer: {footer}");
+        assert!(!footer.contains("approve"), "footer: {footer}");
+
+        // 3) CORE-101 (InReview, PR exists, no conflicts) -> Approve available, Create PR & Conflicts hidden
+        let core101 = issue_id_by_key(&app, "CORE-101");
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == &core101)
+            .unwrap();
+        app.detail_tab = DetailTab::Overview;
+        let clean_actions = app.available_actions();
+        assert!(clean_actions.approve);
+        assert!(!clean_actions.create_pr);
+        assert!(!clean_actions.resolve_conflicts);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let clean_screen = screen_text(&terminal);
+        assert!(clean_screen.contains("A Approve & merge"));
+        assert!(!clean_screen.contains("M Resolve conflicts"));
+        assert!(!clean_screen.contains("P Create PR"));
+
+        // 4) Simulate merge conflict on CORE-101 -> Approve is blocked and hidden everywhere; M is shown
+        app.detail_tab = DetailTab::Diff;
+        app.ensure_diff_loaded();
+        app.cached_diff
+            .as_mut()
+            .unwrap()
+            .conflict_files
+            .push("src/auth/mod.rs".into());
+
+        let conflict_actions = app.available_actions();
+        assert!(!conflict_actions.approve);
+        assert!(conflict_actions.resolve_conflicts);
+
+        // Pressing A refuses to open Approve modal and explains why
+        app.open_approve_modal();
+        assert!(app.review_modal.is_none());
+        let toast_msg = app.toast.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
+        assert!(
+            toast_msg.contains("Cannot approve") && toast_msg.contains("src/auth/mod.rs"),
+            "unexpected toast: {toast_msg}"
+        );
+
+        // Diff tab and Footer hide Approve and highlight Resolve conflicts
+        app.toast = None;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let diff_screen = screen_text(&terminal);
+        assert!(diff_screen.contains("M resolve conflicts"));
+        assert!(diff_screen.contains("Approve is disabled until conflicts are resolved"));
+        assert!(!diff_screen.contains("A approve"));
+        let diff_footer = footer_line(&diff_screen);
+        assert!(diff_footer.contains("M conflicts"), "footer: {diff_footer}");
+        assert!(!diff_footer.contains("A approve"), "footer: {diff_footer}");
+
+        // Overview tab also hides Approve and shows M Resolve conflicts
+        app.detail_tab = DetailTab::Overview;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let overview_screen = screen_text(&terminal);
+        assert!(overview_screen.contains("! MERGE CONFLICT"));
+        assert!(overview_screen.contains("M Resolve conflicts"));
+        assert!(!overview_screen.contains("A Approve"));
     }
 
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
@@ -502,6 +822,14 @@ mod tests {
             app.state().issue_by_id(&childless).unwrap().status,
             kura_core::IssueStatus::InProgress
         );
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let starting_spinner = spinner_char(app.state().tick_count);
+        assert!(
+            screen_text(&terminal)
+                .lines()
+                .any(|l| l.contains("CLI-50") && l.contains(starting_spinner)),
+            "Board card should show spinner while parent orchestrator is awake"
+        );
         wait_for_worker(&mut app, &childless);
         assert!(app.board_columns()[2].contains(&childless));
     }
@@ -523,14 +851,50 @@ mod tests {
         assert!(!before_start.contains("Queued — waiting"));
         let childless_row = before_start
             .lines()
-            .find(|l| l.contains("(Ready)"))
+            .find(|l| l.contains("▎") && l.contains("CLI-50"))
             .unwrap();
         assert!(!childless_row.contains("▾"));
+        assert!(!childless_row.contains("(Ready)"));
+        assert!(childless_row.contains(IssueStatus::Ready.icon()));
 
         app.start_selected_parent();
         wait_for_worker(&mut app, &childless);
+        assert_eq!(
+            app.state().parent_context(&childless).unwrap().state,
+            ParentState::Sleeping
+        );
         terminal.draw(|f| render(f, &app)).unwrap();
-        assert!(screen_text(&terminal).contains("Recent Logs"));
+        let running_screen = screen_text(&terminal);
+        assert!(running_screen.contains("Recent Logs"));
+        let expected_spinner = spinner_char(app.state().tick_count);
+        let worker_pct = app
+            .state()
+            .latest_worker_session_for_issue(&childless)
+            .unwrap()
+            .progress_pct;
+        let running_row = running_screen
+            .lines()
+            .find(|l| l.contains("▎") && l.contains("CLI-50"))
+            .expect("childless parent row should be rendered");
+        assert!(
+            running_row.contains(expected_spinner)
+                && running_row.contains(&format!("{worker_pct}%"))
+                && !running_row.contains("(Running)"),
+            "childless parent row should render like a Sub Issue while worker is active: {running_row}"
+        );
+
+        app.toggle_pause_selected_session();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let paused_row = screen_text(&terminal)
+            .lines()
+            .find(|l| l.contains("▎") && l.contains("CLI-50"))
+            .unwrap()
+            .to_string();
+        assert!(
+            paused_row.contains(IssueStatus::InProgress.icon()) && paused_row.contains("paused"),
+            "paused childless parent row should show status icon and paused badge: {paused_row}"
+        );
+        app.toggle_pause_selected_session();
 
         app.detail_tab = DetailTab::Logs;
         terminal.draw(|f| render(f, &app)).unwrap();
@@ -631,5 +995,246 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn archived_issues_are_hidden_from_tree_board_and_inbox() {
+        let mut snapshot = kura_core::seed::demo_snapshot();
+        // Archive parent CORE-120 (which has sub-issues CORE-121 with pending attention & CORE-122 running)
+        // and archive sub-issue CORE-101 under active parent CORE-100.
+        for issue in &mut snapshot.issues {
+            if issue.key == "CORE-120" || issue.key == "CORE-101" {
+                issue.status = IssueStatus::Archived;
+            }
+        }
+        let repos = snapshot
+            .repos
+            .iter()
+            .map(|r| kura_core::config::RepoConfig {
+                id: r.id.0.clone(),
+                name: r.name.clone(),
+                path: r.local_path.clone(),
+                default_branch: r.default_branch.clone(),
+                linear_team: r.linear_team.clone(),
+                linear_label: None,
+                review_mode: None,
+            })
+            .collect();
+        let cfg = kura_core::KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
+            linear: kura_core::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            harness: Default::default(),
+            claude: Default::default(),
+            antigravity: Default::default(),
+            review: Default::default(),
+            sandbox: Default::default(),
+            storage: Default::default(),
+            repos,
+        };
+        let store = kura_core::InMemoryStore::new(snapshot);
+        let runner = kura_core::ClaudeCodeRunner::new("claude");
+        let engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+        let mut app = App::new(engine);
+
+        // Tree rows must hide archived parent CORE-120, its sub-issues CORE-121/122, and archived sub CORE-101
+        let tree_keys: Vec<String> = app
+            .tree_rows()
+            .iter()
+            .map(|r| app.state().issue_by_id(r.issue_id()).unwrap().key.clone())
+            .collect();
+        assert!(tree_keys.iter().any(|k| k == "CORE-100"));
+        assert!(tree_keys.iter().any(|k| k == "CORE-102"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-101"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-120"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-121"));
+        assert!(!tree_keys.iter().any(|k| k == "CORE-122"));
+
+        // Archived sub-issue CORE-101 still counts toward parent CORE-100's progress
+        let p1_id = issue_id_by_key(&app, "CORE-100");
+        assert_eq!(app.state().parent_progress(&p1_id), (1, 4));
+
+        // Board columns must hide archived issues and children of archived parents
+        let board_keys: Vec<String> = app
+            .board_columns()
+            .into_iter()
+            .flatten()
+            .map(|id| app.state().issue_by_id(&id).unwrap().key.clone())
+            .collect();
+        assert!(!board_keys.iter().any(|k| k == "CORE-101"));
+        assert!(!board_keys.iter().any(|k| k == "CORE-120"));
+        assert!(!board_keys.iter().any(|k| k == "CORE-121"));
+        assert!(!board_keys.iter().any(|k| k == "CORE-122"));
+
+        // Inbox pending attentions must hide attentions belonging to archived parent's sub-issues
+        let pending_keys: Vec<String> = app
+            .state()
+            .pending_attentions(None)
+            .iter()
+            .map(|a| app.state().issue_by_id(&a.issue_id).unwrap().key.clone())
+            .collect();
+        assert!(pending_keys.iter().any(|k| k == "CORE-102"));
+        assert!(!pending_keys.iter().any(|k| k == "CORE-121"));
+
+        // Render all views to ensure no panic; Tree and Board must not render archived keys at all.
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        for view in [ViewMode::Tree, ViewMode::Board] {
+            app.set_view(view);
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = screen_text(&terminal);
+            assert!(
+                !text.contains("CORE-120"),
+                "view={view:?} should not render archived parent CORE-120"
+            );
+            assert!(
+                !text.contains("CORE-121"),
+                "view={view:?} should not render sub-issue CORE-121 of archived parent"
+            );
+            assert!(
+                !text.contains("CORE-122"),
+                "view={view:?} should not render sub-issue CORE-122 of archived parent"
+            );
+        }
+
+        // Inbox renders without panic and hides archived issues from Attention Inbox & Sessions table
+        app.set_view(ViewMode::Inbox);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let inbox_text = screen_text(&terminal);
+        assert!(
+            !inbox_text.contains("Attention Inbox (2)"),
+            "archived parent's pending attention must not be counted in Inbox"
+        );
+        assert!(inbox_text.contains("Attention Inbox (1)"));
+        assert!(
+            !inbox_text.contains("CORE-122    api-server"),
+            "archived parent's worker session must not appear in Inbox Sessions table"
+        );
+        assert!(
+            !inbox_text.contains("CORE-101    api-server"),
+            "archived sub-issue's worker session must not appear in Inbox Sessions table"
+        );
+        assert!(inbox_text.contains("CORE-102    api-server"));
+    }
+
+    #[test]
+    fn parent_message_modal_scrolls_accurately_with_wrapped_cjk_and_long_tokens() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use kura_core::Command;
+
+        let mut engine = KuraEngine::with_demo_data();
+        let parent_id = engine.state().parent_issues(None)[0].id.clone();
+
+        // Send messages with CJK text mixed with long non-breaking paths/identifiers so
+        // word wrapping produces significantly more visual lines than naive width / cols.
+        let messages = [
+            "FIRST_MSG_TOP_MARKER main の作業ツリーに `crates/kura-tui/src/app.rs` の `attach_selected_worker` (927行目) と `plan_attach` (1772行目) があります。確認をお願いします。",
+            "2番目のメッセージ: `kura/six-27` の4コミットと main の差分は空です。`worktree_path_and_very_long_identifier_name_without_spaces` も null なので片付け済みです。",
+            "3番目のメッセージ:\n1. 別のチェックアウトや古いビルドを見ている可能性 `cargo build --workspace --all-targets`\n2. 手元の main が古い可能性 `git log --oneline`\n3. LAST_MSG_BOTTOM_MARKER_END",
+        ];
+        for msg in messages {
+            engine
+                .dispatch(Command::SendParentMessage {
+                    issue_id: parent_id.clone(),
+                    message: msg.to_string(),
+                })
+                .unwrap();
+        }
+        // Clear any trailing demo reply? No, let's check the very last line of the last message!
+        let last_msg_tail = engine
+            .state()
+            .parent_context(&parent_id)
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .lines()
+            .last()
+            .unwrap()
+            .trim()
+            .to_string();
+        let last_tail_marker: String = last_msg_tail
+            .chars()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        let backend = TestBackend::new(96, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(engine);
+        app.set_view(ViewMode::Tree);
+        app.open_parent_message_modal();
+
+        // 1) Initial render is pinned to bottom: the very bottom of the last message must be visible.
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let bottom_screen = screen_text(&terminal);
+        assert!(
+            bottom_screen.contains("LAST_MSG_BOTTOM_MARKER_END")
+                || bottom_screen.contains(&last_tail_marker),
+            "bottom of message log should not be clipped:\n{bottom_screen}"
+        );
+        assert!(
+            bottom_screen.contains(&last_tail_marker),
+            "tail of the latest message (`{last_tail_marker}`) must be visible at bottom:\n{bottom_screen}"
+        );
+        assert!(
+            bottom_screen.contains('█'),
+            "scrollbar thumb should render when message history overflows"
+        );
+
+        // 2) Scroll up to the very top (the seeded first message of CORE-100).
+        for _ in 0..40 {
+            app.handle_modal_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let top_screen = screen_text(&terminal);
+        assert!(
+            top_screen.contains("CORE-104"),
+            "scrolling up should reach the top of the message log:\n{top_screen}"
+        );
+
+        // 3) Pressing Up many extra times at top must be clamped (no deadzone on next Down).
+        let offset_at_top = match app.modal.as_ref().unwrap() {
+            ActiveModal::ParentMessage(m) => m.scroll_offset(),
+            _ => unreachable!(),
+        };
+        assert!(offset_at_top > 0);
+        for _ in 0..50 {
+            app.handle_modal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        }
+        let offset_after_extra_up = match app.modal.as_ref().unwrap() {
+            ActiveModal::ParentMessage(m) => m.scroll_offset(),
+            _ => unreachable!(),
+        };
+        assert_eq!(offset_after_extra_up, offset_at_top);
+
+        app.handle_modal_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let offset_after_one_down = match app.modal.as_ref().unwrap() {
+            ActiveModal::ParentMessage(m) => m.scroll_offset(),
+            _ => unreachable!(),
+        };
+        assert_eq!(offset_after_one_down, offset_at_top - 1);
+
+        // 4) PageDown back to the bottom restores the tail marker.
+        for _ in 0..40 {
+            app.handle_modal_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let back_to_bottom = screen_text(&terminal);
+        assert!(
+            back_to_bottom.contains(&last_tail_marker),
+            "scrolling back down should show the bottom of the message log:\n{back_to_bottom}"
+        );
     }
 }

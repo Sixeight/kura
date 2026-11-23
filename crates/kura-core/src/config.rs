@@ -1,4 +1,4 @@
-use crate::model::{RepoId, Repository};
+use crate::model::{AgentBackend, RepoId, Repository};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -6,14 +6,25 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KuraConfig {
+    /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
+    #[serde(default)]
+    pub harness: AgentBackend,
     #[serde(default)]
     pub linear: LinearConfig,
     #[serde(default)]
     pub claude: ClaudeConfig,
     #[serde(default)]
+    pub antigravity: AntigravityConfig,
+    #[serde(default)]
+    pub codex: CodexConfig,
+    #[serde(default)]
+    pub grok: GrokConfig,
+    #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
     pub review: ReviewConfig,
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
     #[serde(default)]
     pub repos: Vec<RepoConfig>,
 }
@@ -102,6 +113,35 @@ impl Default for ReviewConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxBackendKind {
+    /// Run Claude Code directly.
+    #[default]
+    None,
+    /// Wrap with `nono run` (Linux / macOS).
+    Nono,
+    /// Wrap with Agent Safehouse `safehouse` (macOS only).
+    Safehouse,
+}
+
+/// Sandbox tool that wraps every Claude Code process kura launches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    #[serde(default)]
+    pub backend: SandboxBackendKind,
+    /// Sandbox tool binary (default: `nono` / `safehouse`).
+    pub binary: Option<String>,
+    /// nono profile name or path passed to `--profile`.
+    pub profile: Option<String>,
+    /// Extra read-write directories besides the agent's working directory.
+    #[serde(default)]
+    pub allow_dirs: Vec<String>,
+    /// Extra arguments inserted before `--` in the sandbox command.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinearConfig {
     /// Linear API key directly (optional; prefer `api_key_env`)
@@ -165,6 +205,95 @@ impl Default for ClaudeConfig {
             max_concurrent_workers: default_max_workers(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityConfig {
+    #[serde(default = "default_antigravity_bin")]
+    pub binary: String,
+    /// Empty means the CLI's default model.
+    #[serde(default)]
+    pub parent_model: String,
+    /// Empty means the CLI's default model.
+    #[serde(default)]
+    pub worker_model: String,
+    /// Passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`); empty uses the CLI default.
+    #[serde(default)]
+    pub mode: String,
+    /// Passes `--dangerously-skip-permissions` to Sub Workers so headless runs can execute commands.
+    #[serde(default)]
+    pub dangerously_skip_permissions: bool,
+}
+
+impl Default for AntigravityConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_antigravity_bin(),
+            parent_model: String::new(),
+            worker_model: String::new(),
+            mode: String::new(),
+            dangerously_skip_permissions: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexConfig {
+    #[serde(default = "default_codex_bin")]
+    pub binary: String,
+    /// Empty means the model from `~/.codex/config.toml`.
+    #[serde(default)]
+    pub parent_model: String,
+    /// Empty means the model from `~/.codex/config.toml`.
+    #[serde(default)]
+    pub worker_model: String,
+    /// Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`).
+    /// Parents always run `read-only`.
+    #[serde(default = "default_codex_sandbox")]
+    pub sandbox: String,
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_codex_bin(),
+            parent_model: String::new(),
+            worker_model: String::new(),
+            sandbox: default_codex_sandbox(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrokConfig {
+    #[serde(default = "default_grok_bin")]
+    pub binary: String,
+    #[serde(default = "default_grok_parent_model")]
+    pub parent_model: String,
+    #[serde(default = "default_grok_worker_model")]
+    pub worker_model: String,
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String,
+}
+
+impl Default for GrokConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_grok_bin(),
+            parent_model: default_grok_parent_model(),
+            worker_model: default_grok_worker_model(),
+            permission_mode: default_permission_mode(),
+        }
+    }
+}
+
+/// Launch settings of the harness selected by `KuraConfig::harness`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSettings {
+    pub backend: AgentBackend,
+    pub parent_model: String,
+    pub worker_model: String,
+    pub permission_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +366,35 @@ impl KuraConfig {
         Ok(cfg)
     }
 
+    pub fn agent_settings(&self) -> AgentSettings {
+        match self.harness {
+            AgentBackend::Antigravity => AgentSettings {
+                backend: AgentBackend::Antigravity,
+                parent_model: self.antigravity.parent_model.clone(),
+                worker_model: self.antigravity.worker_model.clone(),
+                permission_mode: self.antigravity.mode.clone(),
+            },
+            AgentBackend::Codex => AgentSettings {
+                backend: AgentBackend::Codex,
+                parent_model: self.codex.parent_model.clone(),
+                worker_model: self.codex.worker_model.clone(),
+                permission_mode: self.codex.sandbox.clone(),
+            },
+            AgentBackend::GrokBuild => AgentSettings {
+                backend: AgentBackend::GrokBuild,
+                parent_model: self.grok.parent_model.clone(),
+                worker_model: self.grok.worker_model.clone(),
+                permission_mode: self.grok.permission_mode.clone(),
+            },
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => AgentSettings {
+                backend: AgentBackend::ClaudeCode,
+                parent_model: self.claude.parent_model.clone(),
+                worker_model: self.claude.worker_model.clone(),
+                permission_mode: self.claude.permission_mode.clone(),
+            },
+        }
+    }
+
     pub fn db_path(&self) -> PathBuf {
         expand_tilde(&self.storage.db_path)
     }
@@ -247,6 +405,10 @@ impl KuraConfig {
 
     pub fn socket_path(&self) -> PathBuf {
         expand_tilde(&self.storage.socket_path)
+    }
+
+    pub fn default_socket_path() -> PathBuf {
+        expand_tilde(&default_socket_path())
     }
 
     pub fn daemon_log_path(&self) -> PathBuf {
@@ -276,6 +438,9 @@ impl KuraConfig {
         let template = format!(
             r#"# kura control center configuration
 
+# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
+# harness = "codex"
+
 [linear]
 # Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
 api_key_env = "LINEAR_API_KEY"
@@ -290,6 +455,28 @@ parent_model = "sonnet"
 worker_model = "opus"
 permission_mode = "acceptEdits"
 max_concurrent_workers = 3
+
+# Used when harness = "antigravity". Empty models use the CLI default.
+# [antigravity]
+# binary = "antigravity"
+# worker_model = "gemini-4-neon-high"
+# mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
+# dangerously_skip_permissions = false
+
+# Used when harness = "codex". Empty models use ~/.codex/config.toml.
+# `workspace-write` cannot commit inside a git worktree; use "danger-full-access" to allow it.
+# [codex]
+# binary = "codex"
+# worker_model = "gpt-5.5-codex"
+# sandbox = "workspace-write"
+
+# Used when harness = "grok-build". Headless Grok refuses tool calls that need approval,
+# so workers whose shell commands your Grok rules do not allow need "bypassPermissions".
+# [grok]
+# binary = "grok"
+# parent_model = "grok-4.7-build-fast"
+# worker_model = "grok-4.7"
+# permission_mode = "acceptEdits"
 
 [storage]
 db_path = "~/.local/share/kura/kura.db"
@@ -306,6 +493,13 @@ cleanup_worktree_on_approve = true
 # Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
 # viewer_command = "rui --local"       # or "lazygit", "git diff {{base}}...HEAD | delta"
 # pr_viewer_command = "rui {{pr_url}}"
+
+[sandbox]
+# Wrap Claude Code in a sandbox tool: "none" | "nono" | "safehouse" (macOS only)
+backend = "none"
+# profile = "claude"          # nono only: --profile
+# allow_dirs = ["~/.cache"]   # extra read-write directories
+# extra_args = []             # inserted before `--`
 
 # Add one [[repos]] block per local repository managed by kura.
 # Sub-issues are routed by `linear_label` first, then `linear_team`.
@@ -363,6 +557,30 @@ fn default_max_workers() -> usize {
     3
 }
 
+fn default_antigravity_bin() -> String {
+    "antigravity".into()
+}
+
+fn default_codex_bin() -> String {
+    "codex".into()
+}
+
+fn default_codex_sandbox() -> String {
+    "workspace-write".into()
+}
+
+fn default_grok_bin() -> String {
+    "grok".into()
+}
+
+fn default_grok_parent_model() -> String {
+    "grok-4.7-build-fast".into()
+}
+
+fn default_grok_worker_model() -> String {
+    "grok-4.7".into()
+}
+
 fn default_db_path() -> String {
     "~/.local/share/kura/kura.db".into()
 }
@@ -385,4 +603,111 @@ fn default_branch() -> String {
 
 fn default_cleanup_worktree() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AgentBackend;
+
+    #[test]
+    fn harness_defaults_to_claude_code() {
+        let explicit: KuraConfig = toml::from_str(r#"harness = "claude-code""#).unwrap();
+        assert_eq!(explicit.harness, AgentBackend::ClaudeCode);
+        let cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.harness, AgentBackend::ClaudeCode);
+        let s = cfg.agent_settings();
+        assert_eq!(s.backend, AgentBackend::ClaudeCode);
+        assert_eq!(s.parent_model, "sonnet");
+        assert_eq!(s.worker_model, "opus");
+        assert_eq!(s.permission_mode, "acceptEdits");
+    }
+
+    #[test]
+    fn antigravity_harness_uses_antigravity_settings() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "antigravity"
+
+[antigravity]
+worker_model = "gemini-4-neon-high"
+dangerously_skip_permissions = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.harness, AgentBackend::Antigravity);
+        assert_eq!(cfg.antigravity.binary, "antigravity");
+        assert!(cfg.antigravity.dangerously_skip_permissions);
+        let s = cfg.agent_settings();
+        assert_eq!(s.backend, AgentBackend::Antigravity);
+        assert_eq!(s.parent_model, "");
+        assert_eq!(s.worker_model, "gemini-4-neon-high");
+        // Headless `accept-edits` denies shell commands, so the default leaves the CLI's own mode.
+        assert_eq!(s.permission_mode, "");
+    }
+
+    #[test]
+    fn codex_harness_uses_codex_settings() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "codex"
+
+[codex]
+worker_model = "gpt-5.5-codex"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.harness, AgentBackend::Codex);
+        assert_eq!(cfg.codex.binary, "codex");
+        let s = cfg.agent_settings();
+        assert_eq!(s.backend, AgentBackend::Codex);
+        assert_eq!(s.parent_model, "");
+        assert_eq!(s.worker_model, "gpt-5.5-codex");
+        assert_eq!(s.permission_mode, "workspace-write");
+    }
+
+    #[test]
+    fn grok_build_harness_reads_grok_section() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "grok-build"
+
+[claude]
+worker_model = "opus"
+
+[grok]
+binary = "/opt/grok"
+worker_model = "grok-4.6"
+permission_mode = "bypassPermissions"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.grok.binary, "/opt/grok");
+        assert_eq!(
+            cfg.agent_settings(),
+            AgentSettings {
+                backend: AgentBackend::GrokBuild,
+                parent_model: "grok-4.7-build-fast".into(),
+                worker_model: "grok-4.6".into(),
+                permission_mode: "bypassPermissions".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn persisted_backend_names_are_unchanged() {
+        // Sessions store `backend` as JSON in SQLite; the config aliases must not change it.
+        assert_eq!(
+            serde_json::to_string(&AgentBackend::ClaudeCode).unwrap(),
+            "\"ClaudeCode\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentBackend>("\"ClaudeCode\"").unwrap(),
+            AgentBackend::ClaudeCode
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentBackend>("\"Codex\"").unwrap(),
+            AgentBackend::Codex
+        );
+    }
 }

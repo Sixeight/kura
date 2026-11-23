@@ -5,7 +5,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
 
 pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionModal) {
     let area = centered_rect(68, 66, frame.area());
@@ -286,12 +289,51 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
         }
     }
 
-    let total_wrapped_lines = estimate_wrapped_line_count(&history_lines, sections[1].width);
     let history_paragraph = Paragraph::new(history_lines).wrap(Wrap { trim: false });
-    let visible_height = sections[1].height;
+    let history_area = sections[1];
+    let visible_height = history_area.height;
+    let initial_lines = history_paragraph
+        .line_count(history_area.width)
+        .min(u16::MAX as usize) as u16;
+    let show_scrollbar = initial_lines > visible_height && history_area.width > 3;
+    let text_area = if show_scrollbar {
+        Rect {
+            width: history_area.width.saturating_sub(2),
+            ..history_area
+        }
+    } else {
+        history_area
+    };
+    let total_wrapped_lines = if show_scrollbar {
+        history_paragraph
+            .line_count(text_area.width)
+            .min(u16::MAX as usize) as u16
+    } else {
+        initial_lines
+    };
     let max_scroll = total_wrapped_lines.saturating_sub(visible_height);
-    let scroll_y = max_scroll.saturating_sub(modal.scroll_offset.min(max_scroll));
-    frame.render_widget(history_paragraph.scroll((scroll_y, 0)), sections[1]);
+    modal.sync_scroll_metrics(max_scroll, visible_height);
+    let scroll_y = max_scroll.saturating_sub(modal.scroll_offset());
+    frame.render_widget(history_paragraph.scroll((scroll_y, 0)), text_area);
+
+    if show_scrollbar {
+        let scrollbar_area = Rect {
+            x: history_area.x.saturating_add(history_area.width - 1),
+            width: 1,
+            ..history_area
+        };
+        let mut scrollbar_state = ScrollbarState::new(usize::from(max_scroll).saturating_add(1))
+            .position(usize::from(scroll_y))
+            .viewport_content_length(usize::from(visible_height));
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(Style::default().fg(Color::DarkGray))
+            .thumb_symbol("█")
+            .thumb_style(Style::default().fg(border_color));
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+    }
 
     // 3) Input box with exact hardware cursor positioning for IME preedit & candidate windows
     render_single_line_input(frame, sections[2], &modal.input, Color::Cyan);
@@ -363,7 +405,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             }
 
             lines.push(Line::from(
-                "Ask the Parent Agent to draft the PR title & body (in English, following repo conventions), push the branch, and open a GitHub PR?",
+                "Ask the Parent Agent to draft the PR title & body (following repo conventions), push the branch, and open a GitHub PR?",
             ));
             lines.push(Line::from(""));
 
@@ -599,11 +641,157 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             );
             frame.render_widget(p, area);
         }
+        ReviewModal::ResolveConflicts {
+            issue_id,
+            base_branch,
+            conflict_files,
+            trigger_error,
+            selected_option,
+        } => {
+            let has_conflicts = !conflict_files.is_empty() || trigger_error.is_some();
+            let area = centered_rect(68, if has_conflicts { 62 } else { 52 }, frame.area());
+            frame.render_widget(Clear, area);
+
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let repo = state.repo_by_id(&issue.repo_id);
+            let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
+            let branch = issue.branch_name.as_deref().unwrap_or("(worktree branch)");
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{repo_name}  ·  {branch} ← {base_branch}"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    issue.title.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+
+            if !conflict_files.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Red)),
+                    Span::styled(
+                        format!(
+                            "! Merge conflict with `{base_branch}` in {} file(s):",
+                            conflict_files.len()
+                        ),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                for file in conflict_files.iter().take(6) {
+                    lines.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(Color::Red)),
+                        Span::styled(format!("  · {file}"), Style::default().fg(Color::Yellow)),
+                    ]));
+                }
+                if conflict_files.len() > 6 {
+                    lines.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(Color::Red)),
+                        Span::styled(
+                            format!("  … (+{} more)", conflict_files.len() - 6),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]));
+                }
+                lines.push(Line::from(""));
+            } else if let Some(err) = trigger_error {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Red)),
+                    Span::styled(
+                        err.clone(),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "No local conflict detected against `{base_branch}` right now (useful if the remote PR has conflicts with `origin/{base_branch}`)."
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                )));
+                lines.push(Line::from(""));
+            }
+
+            let target_ref = if issue.pr_url.is_some() {
+                format!("origin/{base_branch}")
+            } else {
+                base_branch.clone()
+            };
+            lines.push(Line::from(format!(
+                "Resume the worker (`claude --resume`) to merge `{target_ref}` into `{branch}`, resolve conflicts cleanly, run tests, and commit?"
+            )));
+            lines.push(Line::from(""));
+
+            let options = [
+                format!("Ask worker to resolve conflicts against `{target_ref}`"),
+                "Cancel".into(),
+            ];
+            for (idx, opt) in options.iter().enumerate() {
+                if *selected_option == idx {
+                    let color = if idx == 0 { Color::Yellow } else { Color::Cyan };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("❯ {}. ", idx + 1),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            opt.clone(),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {}. ", idx + 1),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::raw(opt.clone()),
+                    ]));
+                }
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("1-2 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" confirm   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+            ]));
+
+            let (title, border_color) = if has_conflicts {
+                (" Merge Conflict — Ask Worker to Resolve ", Color::Red)
+            } else {
+                (" Sync Base / Resolve Conflicts ", Color::Yellow)
+            };
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(border_color))
+                    .padding(Padding::new(3, 3, 1, 1)),
+            );
+            frame.render_widget(p, area);
+        }
     }
 }
 
 pub fn render_help_modal(frame: &mut Frame) {
-    let area = centered_rect(64, 80, frame.area());
+    let area = centered_rect(64, 82, frame.area());
     frame.render_widget(Clear, area);
 
     let bindings = [
@@ -620,13 +808,15 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("v", "Open external review viewer"),
         ("P", "Create GitHub PR for Sub Issue (manual)"),
         ("C", "Request changes (resume worker with feedback)"),
+        ("M", "Ask worker to resolve merge conflicts"),
         ("A", "Approve & merge Sub Issue (PR or local)"),
         ("Enter / a", "Resolve decision (or start Ready parent)"),
         ("s", "Start selected Linear parent issue"),
         ("w", "Wake parent orchestrator (one-shot)"),
         ("c", "Message parent orchestrator agent"),
         ("p", "Pause / resume selected worker"),
-        ("q / Ctrl+C", "Quit"),
+        ("t", "Attach to worker's Claude Code session"),
+        ("Q / Ctrl+C", "Quit"),
     ];
 
     let mut lines = vec![
@@ -737,18 +927,6 @@ fn render_single_line_input(frame: &mut Frame, area: Rect, input: &TextInput, bo
         .saturating_add((prompt_width + visible_before_width) as u16)
         .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
     frame.set_cursor_position(Position::new(cursor_x, inner.y));
-}
-
-fn estimate_wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {
-    let w = usize::from(width.max(1));
-    let total: usize = lines
-        .iter()
-        .map(|line| {
-            let lw = line.width();
-            if lw == 0 { 1 } else { lw.div_ceil(w) }
-        })
-        .sum();
-    total.min(u16::MAX as usize) as u16
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
