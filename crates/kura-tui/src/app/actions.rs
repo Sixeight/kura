@@ -123,6 +123,8 @@ impl App {
             _ => None,
         };
 
+        actions.scroll_diff = self.view == ViewMode::Tree && self.detail_tab == DetailTab::Logs;
+
         if is_leaf {
             actions.attach_worker = worker_sess.is_some_and(|s| {
                 self.backend.is_demo()
@@ -136,14 +138,17 @@ impl App {
                 && self.detail_tab != DetailTab::Diff
                 && (has_worktree_or_branch || issue.review_summary.is_some());
 
-            actions.scroll_diff = self.view == ViewMode::Tree
+            if self.view == ViewMode::Tree
                 && self.detail_tab == DetailTab::Diff
                 && self.cached_diff.as_ref().is_some_and(|d| {
                     d.issue_id == issue_id
                         && (!d.unified_diff.is_empty()
                             || !d.files.is_empty()
                             || !d.commits.is_empty())
-                });
+                })
+            {
+                actions.scroll_diff = true;
+            }
 
             actions.open_viewer = issue.pr_url.is_some()
                 || if self.backend.is_demo() {
@@ -444,6 +449,7 @@ impl App {
             return;
         }
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         self.detail_tab = DetailTab::Diff;
     }
 
@@ -473,6 +479,7 @@ impl App {
             self.tree_idx = idx;
         }
         self.diff_scroll = 0;
+        self.logs_scroll_from_bottom.set(0);
         self.detail_tab = DetailTab::Diff;
         self.clamp_selections();
     }

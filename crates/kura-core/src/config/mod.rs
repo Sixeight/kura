@@ -381,16 +381,27 @@ impl KuraConfig {
             fs::create_dir_all(parent)?;
         }
 
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
         let tmp_name = format!(
-            ".{}.tmp.{}",
+            ".{}.tmp.{}.{}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("config.toml"),
-            std::process::id()
+            std::process::id(),
+            nonce
         );
         let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, rendered.as_bytes())
-            .with_context(|| format!("Failed to write temporary config: {}", tmp_path.display()))?;
+        // The config may hold `api_key`, so keep the original mode (0600 for new files).
+        let original_permissions = fs::metadata(path).ok().map(|m| m.permissions());
+        if let Err(e) = write_private_file(&tmp_path, rendered.as_bytes(), original_permissions) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| {
+                format!("Failed to write temporary config: {}", tmp_path.display())
+            });
+        }
         if let Err(e) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e)
@@ -921,4 +932,28 @@ pub(super) fn default_show_backlog() -> bool {
 
 pub(super) fn default_ui_language() -> String {
     "en".into()
+}
+
+/// Create `path` exclusively (never following a pre-existing file or symlink) with mode 0600,
+/// write `contents`, then apply `permissions` when given.
+fn write_private_file(
+    path: &Path,
+    contents: &[u8],
+    permissions: Option<fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
+    Ok(())
 }

@@ -130,18 +130,36 @@ impl KuraEngine {
             } => {
                 if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     sess.updated_at = now;
-                    if sess.progress_pct < 90 {
-                        sess.progress_pct = (sess.progress_pct + 4).min(90);
-                    }
+                    let next_pct = if sess.progress_pct < 40 {
+                        (sess.progress_pct + 4).min(40)
+                    } else if sess.progress_pct < 65 {
+                        (sess.progress_pct + 2).min(65)
+                    } else if sess.progress_pct < 85
+                        || (sess.progress_pct < 95 && sess.logs.len().is_multiple_of(2))
+                    {
+                        sess.progress_pct + 1
+                    } else {
+                        sess.progress_pct
+                    };
+                    sess.progress_pct = next_pct;
                     sess.logs.push(LogEntry {
                         timestamp: now,
                         level,
                         message,
                     });
-                    if sess.logs.len() > 80 {
-                        let drop_n = sess.logs.len() - 80;
+                    if sess.logs.len() > 200 {
+                        let drop_n = sess.logs.len() - 200;
                         sess.logs.drain(0..drop_n);
                     }
+                }
+            }
+            RunnerEvent::Progress {
+                session_id,
+                progress_pct,
+            } => {
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    sess.updated_at = now;
+                    sess.progress_pct = progress_pct.min(95);
                 }
             }
             RunnerEvent::Tokens {

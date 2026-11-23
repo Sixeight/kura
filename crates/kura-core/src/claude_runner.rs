@@ -323,6 +323,7 @@ impl AgentRunner for ClaudeCodeRunner {
         thread::spawn(move || {
             let mut final_text = String::new();
             let mut structured_output: Option<Value> = None;
+            let mut emitted_usage = TokenUsage::default();
 
             if let Some(out_stream) = stdout {
                 let reader = BufReader::new(out_stream);
@@ -332,12 +333,13 @@ impl AgentRunner for ClaudeCodeRunner {
                         continue;
                     }
                     if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
-                        handle_stream_json_line(
+                        handle_stream_json_line_with_usage(
                             &session_id,
                             &json,
                             &tx,
                             &mut final_text,
                             &mut structured_output,
+                            &mut emitted_usage,
                         );
                     } else {
                         let _ = tx.send(RunnerEvent::Log {
@@ -414,6 +416,25 @@ pub fn handle_stream_json_line(
     final_text: &mut String,
     structured_output: &mut Option<Value>,
 ) {
+    let mut emitted_usage = TokenUsage::default();
+    handle_stream_json_line_with_usage(
+        session_id,
+        json,
+        tx,
+        final_text,
+        structured_output,
+        &mut emitted_usage,
+    );
+}
+
+pub fn handle_stream_json_line_with_usage(
+    session_id: &SessionId,
+    json: &Value,
+    tx: &mpsc::Sender<RunnerEvent>,
+    final_text: &mut String,
+    structured_output: &mut Option<Value>,
+    emitted_usage: &mut TokenUsage,
+) {
     if let Some(ext_id) = json.get("session_id").and_then(Value::as_str) {
         let _ = tx.send(RunnerEvent::SessionBound {
             session_id: session_id.clone(),
@@ -455,6 +476,18 @@ pub fn handle_stream_json_line(
             }
         }
         "assistant" => {
+            if let Some(usage_json) = json.get("message").and_then(|m| m.get("usage")) {
+                let usage = parse_usage_object(usage_json, 0.0);
+                let total = usage.total_tokens();
+                if total > 0 {
+                    emitted_usage.add_assign(&usage);
+                    let _ = tx.send(RunnerEvent::Tokens {
+                        session_id: session_id.clone(),
+                        tokens_used: total,
+                        usage,
+                    });
+                }
+            }
             if let Some(contents) = json
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -464,12 +497,19 @@ pub fn handle_stream_json_line(
                     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
                     if kind == "tool_use" {
                         let name = item.get("name").and_then(Value::as_str).unwrap_or("Tool");
-                        let summary = summarize_tool_input(name, item.get("input"));
+                        let input = item.get("input");
+                        let summary = summarize_tool_input(name, input);
                         let _ = tx.send(RunnerEvent::Log {
                             session_id: session_id.clone(),
                             level: LogLevel::Tool,
                             message: summary,
                         });
+                        if let Some(pct) = extract_todo_progress_pct(name, input) {
+                            let _ = tx.send(RunnerEvent::Progress {
+                                session_id: session_id.clone(),
+                                progress_pct: pct,
+                            });
+                        }
                     } else if kind == "text"
                         && let Some(text) = item.get("text").and_then(Value::as_str)
                     {
@@ -502,45 +542,84 @@ pub fn handle_stream_json_line(
                 *structured_output = Some(so.clone());
             }
             if let Some(usage_json) = json.get("usage") {
-                let input = usage_json
-                    .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let output = usage_json
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cache_creation = usage_json
-                    .get("cache_creation_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cache_read = usage_json
-                    .get("cache_read_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
                 let cost_usd = json
                     .get("total_cost_usd")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
-                let usage = TokenUsage {
-                    input_tokens: input,
-                    output_tokens: output,
-                    cache_creation_input_tokens: cache_creation,
-                    cache_read_input_tokens: cache_read,
-                    cost_usd,
+                let total_usage = parse_usage_object(usage_json, cost_usd);
+                let delta = TokenUsage {
+                    input_tokens: total_usage
+                        .input_tokens
+                        .saturating_sub(emitted_usage.input_tokens),
+                    output_tokens: total_usage
+                        .output_tokens
+                        .saturating_sub(emitted_usage.output_tokens),
+                    cache_creation_input_tokens: total_usage
+                        .cache_creation_input_tokens
+                        .saturating_sub(emitted_usage.cache_creation_input_tokens),
+                    cache_read_input_tokens: total_usage
+                        .cache_read_input_tokens
+                        .saturating_sub(emitted_usage.cache_read_input_tokens),
+                    cost_usd: (total_usage.cost_usd - emitted_usage.cost_usd).max(0.0),
                 };
-                let total = usage.total_tokens();
-                if total > 0 || cost_usd > 0.0 {
+                emitted_usage.add_assign(&delta);
+                let total = delta.total_tokens();
+                if total > 0 || delta.cost_usd > 0.0 {
                     let _ = tx.send(RunnerEvent::Tokens {
                         session_id: session_id.clone(),
                         tokens_used: total,
-                        usage,
+                        usage: delta,
                     });
                 }
             }
         }
         _ => {}
     }
+}
+
+fn parse_usage_object(usage_json: &Value, cost_usd: f64) -> TokenUsage {
+    TokenUsage {
+        input_tokens: usage_json
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        output_tokens: usage_json
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_creation_input_tokens: usage_json
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_read_input_tokens: usage_json
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cost_usd,
+    }
+}
+
+fn extract_todo_progress_pct(name: &str, input: Option<&Value>) -> Option<u8> {
+    if name != "TodoWrite" {
+        return None;
+    }
+    let todos = input?.get("todos")?.as_array()?;
+    let total = todos.len();
+    if total == 0 {
+        return None;
+    }
+    let completed = todos
+        .iter()
+        .filter(|t| t.get("status").and_then(Value::as_str) == Some("completed"))
+        .count();
+    let in_progress = todos
+        .iter()
+        .filter(|t| t.get("status").and_then(Value::as_str) == Some("in_progress"))
+        .count();
+    // Give half credit for in-progress items so progress visibly moves as work starts.
+    let weighted = completed * 2 + in_progress;
+    let pct = ((weighted * 95) / (total * 2)).clamp(5, 95) as u8;
+    Some(pct)
 }
 
 /// Extract a worker-emitted human attention block from its final output text.
@@ -557,11 +636,66 @@ fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
     let Some(obj) = input.and_then(Value::as_object) else {
         return display_name.to_string();
     };
+    if display_name == "TodoWrite"
+        && let Some(todos) = obj.get("todos").and_then(Value::as_array)
+        && !todos.is_empty()
+    {
+        let completed = todos
+            .iter()
+            .filter(|t| t.get("status").and_then(Value::as_str) == Some("completed"))
+            .count();
+        let active = todos
+            .iter()
+            .find(|t| t.get("status").and_then(Value::as_str) == Some("in_progress"))
+            .and_then(|t| {
+                t.get("activeForm")
+                    .or_else(|| t.get("content"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                todos
+                    .iter()
+                    .find(|t| t.get("status").and_then(Value::as_str) == Some("pending"))
+                    .and_then(|t| t.get("content").and_then(Value::as_str))
+            });
+        return match active {
+            Some(label) => format!(
+                "Todo ({completed}/{}): {}",
+                todos.len(),
+                truncate_line(label, 70)
+            ),
+            None => format!("Todo ({completed}/{})", todos.len()),
+        };
+    }
     if let Some(issue_key) = obj.get("issue_key").and_then(Value::as_str) {
         return format!("{display_name} ({issue_key})");
     }
     if let Some(title) = obj.get("title").and_then(Value::as_str) {
         return format!("{display_name}: {}", truncate_line(title, 70));
+    }
+    if display_name == "Bash"
+        && let Some(desc) = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return format!("{display_name}: {}", truncate_line(desc, 80));
+    }
+    if matches!(display_name, "Agent" | "Task")
+        && let Some(desc) = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return format!("{display_name}: {}", truncate_line(desc, 80));
+    }
+    if let Some(pattern) = obj.get("pattern").and_then(Value::as_str) {
+        if let Some(path) = obj.get("path").and_then(Value::as_str) {
+            return format!("{display_name} `{pattern}` in {path}");
+        }
+        return format!("{display_name} `{pattern}`");
     }
     // Grok Build names the path argument `path`
     if let Some(path) = obj
@@ -574,8 +708,11 @@ fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
     if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
         return format!("{display_name}: {}", truncate_line(cmd, 90));
     }
-    if let Some(pattern) = obj.get("pattern").and_then(Value::as_str) {
-        return format!("{display_name} `{pattern}`");
+    if let Some(query) = obj.get("query").and_then(Value::as_str) {
+        return format!("{display_name}: {}", truncate_line(query, 80));
+    }
+    if let Some(url) = obj.get("url").and_then(Value::as_str) {
+        return format!("{display_name} {}", truncate_line(url, 80));
     }
     display_name.to_string()
 }
@@ -790,5 +927,114 @@ mod tests {
         )));
         assert_eq!(final_text, "Done");
         assert_eq!(structured, Some(serde_json::json!({"all_done": true})));
+    }
+
+    #[test]
+    fn todo_write_emits_progress_and_readable_summary() {
+        let (tx, rx) = mpsc::channel();
+        let sid = SessionId("s-todo".into());
+        let mut final_text = String::new();
+        let mut structured = None;
+        let mut emitted = TokenUsage::default();
+
+        let json: Value = serde_json::from_str(
+            r#"{
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "name": "TodoWrite",
+                        "input": {
+                            "todos": [
+                                {"content": "Inspect code", "status": "completed"},
+                                {"content": "Add live tail", "status": "in_progress", "activeForm": "Adding live tail"},
+                                {"content": "Run tests", "status": "pending"}
+                            ]
+                        }
+                    }]
+                }
+            }"#,
+        )
+        .unwrap();
+        handle_stream_json_line_with_usage(
+            &sid,
+            &json,
+            &tx,
+            &mut final_text,
+            &mut structured,
+            &mut emitted,
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Log { level: LogLevel::Tool, message, .. }
+                if message == "Todo (1/3): Adding live tail"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Progress { progress_pct, .. } if *progress_pct == 47
+        )));
+    }
+
+    #[test]
+    fn assistant_usage_streams_live_without_double_counting_result() {
+        let (tx, rx) = mpsc::channel();
+        let sid = SessionId("s-tok".into());
+        let mut final_text = String::new();
+        let mut structured = None;
+        let mut emitted = TokenUsage::default();
+
+        let turn1: Value = serde_json::from_str(
+            r#"{
+                "type": "assistant",
+                "message": {
+                    "usage": {"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 200},
+                    "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "cargo test", "description": "Run workspace tests"}}]
+                }
+            }"#,
+        )
+        .unwrap();
+        let result: Value = serde_json::from_str(
+            r#"{
+                "type": "result",
+                "result": "Done",
+                "total_cost_usd": 0.12,
+                "usage": {"input_tokens": 120, "output_tokens": 80, "cache_read_input_tokens": 200}
+            }"#,
+        )
+        .unwrap();
+
+        handle_stream_json_line_with_usage(
+            &sid,
+            &turn1,
+            &tx,
+            &mut final_text,
+            &mut structured,
+            &mut emitted,
+        );
+        handle_stream_json_line_with_usage(
+            &sid,
+            &result,
+            &tx,
+            &mut final_text,
+            &mut structured,
+            &mut emitted,
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Log { level: LogLevel::Tool, message, .. } if message == "Bash: Run workspace tests"
+        )));
+        let total_tokens: u64 = events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::Tokens { tokens_used, .. } => Some(*tokens_used),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(total_tokens, 400);
+        assert!((emitted.cost_usd - 0.12).abs() < 1e-9);
     }
 }

@@ -570,3 +570,121 @@ fn overview_latest_message_and_parent_memo_render_markdown_with_line_breaks() {
         "message lines must keep line breaks in Parent Memo:\n{memo_text}"
     );
 }
+
+#[test]
+fn tree_live_activity_strip_and_overview_prioritize_running_progress() {
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.set_view(ViewMode::Tree);
+    let running_id = app
+        .state()
+        .sessions
+        .iter()
+        .find(|s| s.status == SessionStatus::Running)
+        .map(|s| s.issue_id.clone())
+        .expect("demo has a running worker");
+    let running_key = app.state().issue_by_id(&running_id).unwrap().key.clone();
+    app.select_issue_in_tree(&running_id);
+
+    let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let text = screen_text(&terminal);
+
+    assert!(
+        text.contains("Live ("),
+        "Tree view should render Live activity strip when workers are running:\n{text}"
+    );
+    assert!(
+        text.contains("Now       ▸"),
+        "Overview should highlight current activity for a running worker:\n{text}"
+    );
+    let worker_pos = text.find("Worker Session").expect("Worker Session heading");
+    let desc_pos = text.find("Description").expect("Description heading");
+    assert!(
+        worker_pos < desc_pos,
+        "Active Worker Session should appear above Description"
+    );
+    assert!(text.contains(&running_key));
+}
+
+#[test]
+fn logs_tab_auto_tails_and_scrolls_up_from_bottom() {
+    let mut demo_app = App::new(KuraEngine::with_demo_data());
+    demo_app.set_view(ViewMode::Tree);
+    let running_id = demo_app
+        .state()
+        .sessions
+        .iter()
+        .find(|s| s.status == SessionStatus::Running)
+        .map(|s| s.issue_id.clone())
+        .expect("demo has a running worker");
+    demo_app.select_issue_in_tree(&running_id);
+    demo_app.detail_tab = crate::app::DetailTab::Logs;
+    let mut terminal = Terminal::new(TestBackend::new(140, 26)).unwrap();
+    terminal.draw(|f| render(f, &demo_app)).unwrap();
+    let demo_logs = screen_text(&terminal);
+    assert!(
+        demo_logs.contains("LIVE"),
+        "Running logs tab should show LIVE indicator:\n{demo_logs}"
+    );
+
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    let sess = snapshot
+        .sessions
+        .iter_mut()
+        .find(|s| s.status == SessionStatus::Running)
+        .expect("running session");
+    let issue_id = sess.issue_id.clone();
+    sess.logs = (0..50)
+        .map(|i| kura_core::LogEntry {
+            timestamp: chrono::Utc::now(),
+            level: kura_core::LogLevel::Tool,
+            message: format!("Step #{i:02} executing"),
+        })
+        .collect();
+
+    let cfg = kura_core::KuraConfig {
+        linear: kura_core::config::LinearConfig {
+            api_key: None,
+            api_key_env: "KURA_TEST_UNSET_KEY".into(),
+            label: None,
+            assignee: vec![],
+            sync_interval_secs: 0,
+            workspaces: Default::default(),
+        },
+        ..Default::default()
+    };
+    let store = kura_core::InMemoryStore::new(snapshot);
+    let runner = kura_core::ClaudeCodeRunner::new("claude");
+    let engine = KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+    let mut app = App::new(engine);
+    app.set_view(ViewMode::Tree);
+    app.select_issue_in_tree(&issue_id);
+    app.detail_tab = crate::app::DetailTab::Logs;
+
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let at_bottom = screen_text(&terminal);
+    assert!(
+        at_bottom.contains("Step #49 executing"),
+        "Logs tab should auto-tail to the newest entry:\n{at_bottom}"
+    );
+    assert!(
+        !at_bottom.contains("Step #00 executing"),
+        "Oldest entry should be scrolled off-screen at the bottom"
+    );
+
+    for _ in 0..15 {
+        app.scroll_diff_up();
+    }
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let scrolled_up = screen_text(&terminal);
+    assert!(
+        scrolled_up.contains("↑ +"),
+        "Scrolled logs tab should show scroll-up indicator:\n{scrolled_up}"
+    );
+    assert!(
+        scrolled_up.contains("Step #00 executing"),
+        "Scrolling up should reveal earliest log entries:\n{scrolled_up}"
+    );
+}

@@ -68,6 +68,10 @@ pub struct App {
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
     pub diff_scroll: u16,
+    /// Number of wrapped lines scrolled up from the bottom of the Logs tab (0 = auto-tail LIVE).
+    pub logs_scroll_from_bottom: Cell<u16>,
+    /// Maximum valid `logs_scroll_from_bottom` observed during the most recent render.
+    pub logs_max_scroll: Cell<u16>,
     pub cached_diff: Option<IssueDiff>,
     pub diff_error: Option<(IssueId, String)>,
     pub diff_daemon_fallback: bool,
@@ -143,6 +147,8 @@ impl App {
             modal: None,
             review_modal: None,
             diff_scroll: 0,
+            logs_scroll_from_bottom: Cell::new(0),
+            logs_max_scroll: Cell::new(0),
             cached_diff: None,
             diff_error: None,
             diff_daemon_fallback: false,

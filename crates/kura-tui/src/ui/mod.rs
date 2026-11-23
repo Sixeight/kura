@@ -13,8 +13,9 @@ mod usage_view;
 mod tests;
 
 pub use helpers::{
-    format_tokens, format_usd, parent_state_color, progress_bar, session_status_color,
-    spinner_char, status_color,
+    format_activity_age, format_elapsed, format_tokens, format_usd, latest_activity_text,
+    parent_state_color, progress_bar, session_status_color, spinner_char, status_color,
+    tool_call_count, truncate_chars,
 };
 pub(crate) use helpers::{push_hit, sticky_scroll};
 

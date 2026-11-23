@@ -94,3 +94,33 @@ fn restart_required_changes_flags_only_restart_bound_fields() {
     assert!(notes.contains(&"claude.binary"));
     assert!(notes.contains(&"storage.socket_path"));
 }
+
+#[cfg(unix)]
+#[test]
+fn save_preserving_comments_keeps_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "kura-save-cfg-mode-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(&path, "max_concurrent_workers = 3\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut cfg = KuraConfig::load(&path).unwrap();
+    cfg.max_concurrent_workers = Some(5);
+    cfg.save_preserving_comments(&path).unwrap();
+
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let fresh = dir.join("fresh.toml");
+    cfg.save_preserving_comments(&fresh).unwrap();
+    let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

@@ -193,14 +193,37 @@ impl App {
     }
 
     pub fn scroll_diff_down(&mut self) {
-        if self.view == ViewMode::Tree && self.detail_tab == DetailTab::Diff {
-            self.diff_scroll = self.diff_scroll.saturating_add(4);
+        if self.view == ViewMode::Tree {
+            match self.detail_tab {
+                DetailTab::Diff => {
+                    self.diff_scroll = self.diff_scroll.saturating_add(4);
+                }
+                DetailTab::Logs => {
+                    let next = self.logs_scroll_from_bottom.get().saturating_sub(4);
+                    self.logs_scroll_from_bottom.set(next);
+                }
+                _ => {}
+            }
         }
     }
 
     pub fn scroll_diff_up(&mut self) {
-        if self.view == ViewMode::Tree && self.detail_tab == DetailTab::Diff {
-            self.diff_scroll = self.diff_scroll.saturating_sub(4);
+        if self.view == ViewMode::Tree {
+            match self.detail_tab {
+                DetailTab::Diff => {
+                    self.diff_scroll = self.diff_scroll.saturating_sub(4);
+                }
+                DetailTab::Logs => {
+                    let max = self.logs_max_scroll.get();
+                    let next = self
+                        .logs_scroll_from_bottom
+                        .get()
+                        .saturating_add(4)
+                        .min(max);
+                    self.logs_scroll_from_bottom.set(next);
+                }
+                _ => {}
+            }
         }
     }
 

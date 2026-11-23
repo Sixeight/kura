@@ -87,3 +87,59 @@ pub fn format_usd(cost: f64) -> String {
         format!("${cost:.2}")
     }
 }
+
+pub fn format_duration_secs(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+pub fn format_elapsed(
+    started_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    format_duration_secs((now - started_at).num_seconds())
+}
+
+pub fn format_activity_age(
+    updated_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    t: crate::i18n::Text,
+) -> String {
+    let secs = (now - updated_at).num_seconds().max(0);
+    if secs < 5 {
+        t.activity_age_live().to_string()
+    } else {
+        t.activity_age_ago(&format_duration_secs(secs))
+    }
+}
+
+pub fn latest_activity_text(sess: &kura_core::AgentSession) -> Option<&str> {
+    sess.logs
+        .iter()
+        .rev()
+        .map(|l| l.message.trim())
+        .find(|m| !m.is_empty())
+}
+
+pub fn tool_call_count(sess: &kura_core::AgentSession) -> usize {
+    sess.logs
+        .iter()
+        .filter(|l| l.level == kura_core::LogLevel::Tool)
+        .count()
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
