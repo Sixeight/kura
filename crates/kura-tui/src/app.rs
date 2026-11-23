@@ -5,10 +5,10 @@ use crate::notification::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
-    AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
-    ParentState, RepoId, ReviewConfig, ReviewMode, SessionRole, SessionStatus, StateSnapshot,
-    TokenUsage, UiConfig, binary_in_path, collect_issue_diff, detect_github_remote,
-    detect_merge_conflicts,
+    AgentBackend, AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId,
+    IssueStatus, KuraConfig, ParentState, RepoId, ReviewConfig, ReviewMode, SessionRole,
+    SessionStatus, StateSnapshot, TokenUsage, UiConfig, binary_in_path, collect_issue_diff,
+    detect_github_remote, detect_merge_conflicts,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -421,8 +421,8 @@ pub struct App {
     /// Cached live merge-conflict probe for the currently selected reviewable issue.
     conflict_cache: Option<(IssueId, Vec<String>, u64)>,
     pub pending_viewer: Option<ExternalViewerLaunch>,
-    /// `claude.binary` from config, used to attach to worker sessions interactively.
-    pub claude_binary: String,
+    /// Configured CLI binaries per agent backend, used to attach to worker sessions interactively.
+    pub agent_binaries: AgentBinaries,
     pub toast: Option<(String, u8)>,
     pub notifications: Vec<Notification>,
     notification_tracker: NotificationTracker,
@@ -483,7 +483,7 @@ impl App {
             diff_cache_tick: 0,
             conflict_cache: None,
             pending_viewer: None,
-            claude_binary: "claude".into(),
+            agent_binaries: AgentBinaries::default(),
             toast: None,
             notifications: Vec::new(),
             notification_tracker: NotificationTracker::default(),
@@ -1698,7 +1698,7 @@ impl App {
         }
     }
 
-    /// Opens the selected worker's Claude Code session interactively (`claude --resume`),
+    /// Opens the selected worker's agent session interactively,
     /// pausing the headless worker first if it is running.
     pub fn attach_selected_worker(&mut self) {
         let Some(issue_id) = self.selected_issue_id() else {
@@ -1716,13 +1716,22 @@ impl App {
             return;
         };
         if self.backend.is_demo() {
+            let cmd = match session.backend {
+                AgentBackend::Antigravity => {
+                    format!("{} --conversation", self.agent_binaries.antigravity)
+                }
+                AgentBackend::Codex => format!("{} resume", self.agent_binaries.codex),
+                AgentBackend::GrokBuild => format!("{} --resume", self.agent_binaries.grok),
+                AgentBackend::ClaudeCode | AgentBackend::Simulated => {
+                    format!("{} --resume", self.agent_binaries.claude)
+                }
+            };
             self.set_toast(format!(
-                "Demo mode: would attach via `{} --resume` in the worktree",
-                self.claude_binary
+                "Demo mode: would attach via `{cmd}` in the worktree"
             ));
             return;
         }
-        let plan = match plan_attach(&session, &issue_key, &self.claude_binary) {
+        let plan = match plan_attach(&session, &issue_key, &self.agent_binaries) {
             Ok(plan) => plan,
             Err(msg) => {
                 self.set_toast(msg);
@@ -2705,7 +2714,56 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Interactive `claude --resume` launch for a worker session, plus whether the
+/// Configured CLI binary paths for each supported agent backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentBinaries {
+    pub claude: String,
+    pub antigravity: String,
+    pub codex: String,
+    pub grok: String,
+}
+
+impl Default for AgentBinaries {
+    fn default() -> Self {
+        Self {
+            claude: "claude".into(),
+            antigravity: "antigravity".into(),
+            codex: "codex".into(),
+            grok: "grok".into(),
+        }
+    }
+}
+
+impl AgentBinaries {
+    pub fn from_config(cfg: &KuraConfig) -> Self {
+        Self {
+            claude: cfg.claude.binary.clone(),
+            antigravity: cfg.antigravity.binary.clone(),
+            codex: cfg.codex.binary.clone(),
+            grok: cfg.grok.binary.clone(),
+        }
+    }
+
+    pub fn binary_for(&self, backend: AgentBackend) -> &str {
+        match backend {
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude,
+            AgentBackend::Antigravity => &self.antigravity,
+            AgentBackend::Codex => &self.codex,
+            AgentBackend::GrokBuild => &self.grok,
+        }
+    }
+}
+
+fn backend_display_name(backend: AgentBackend) -> &'static str {
+    match backend {
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => "Claude Code",
+        AgentBackend::Antigravity => "Antigravity",
+        AgentBackend::Codex => "Codex",
+        AgentBackend::GrokBuild => "Grok Build",
+    }
+}
+
+/// Interactive agent session launch for a worker session, plus whether the
 /// headless worker must be paused first so two processes never drive one session.
 #[derive(Debug)]
 pub struct AttachPlan {
@@ -2716,11 +2774,17 @@ pub struct AttachPlan {
 pub fn plan_attach(
     session: &AgentSession,
     issue_key: &str,
-    claude_binary: &str,
+    binaries: &AgentBinaries,
 ) -> Result<AttachPlan, String> {
+    if session.backend == AgentBackend::Simulated {
+        return Err(format!(
+            "{issue_key}: cannot attach to a simulated worker session"
+        ));
+    }
+    let backend_name = backend_display_name(session.backend);
     let Some(external_id) = session.external_session_id.clone() else {
         return Err(format!(
-            "{issue_key}: worker has no Claude Code session to attach to yet"
+            "{issue_key}: worker has no {backend_name} session to attach to yet"
         ));
     };
     let Some(working_dir) = session
@@ -2729,6 +2793,13 @@ pub fn plan_attach(
         .filter(|p| Path::new(p).exists())
     else {
         return Err(format!("{issue_key}: worker worktree is not on disk"));
+    };
+    let program = binaries.binary_for(session.backend).to_string();
+    let args = match session.backend {
+        AgentBackend::ClaudeCode | AgentBackend::GrokBuild => vec!["--resume".into(), external_id],
+        AgentBackend::Antigravity => vec!["--conversation".into(), external_id],
+        AgentBackend::Codex => vec!["resume".into(), external_id],
+        AgentBackend::Simulated => unreachable!("handled above"),
     };
     let pause_first = session.status == SessionStatus::Running;
     let exit_note = matches!(
@@ -2740,9 +2811,9 @@ pub fn plan_attach(
         pause_first,
         launch: ExternalViewerLaunch {
             working_dir,
-            program: claude_binary.to_string(),
-            args: vec!["--resume".into(), external_id],
-            label: format!("Claude Code session ({issue_key})"),
+            program,
+            args,
+            label: format!("{backend_name} session ({issue_key})"),
             interactive: true,
             prefer_rex_floating_pane: true,
             exit_note,
@@ -2754,9 +2825,14 @@ pub fn plan_attach(
 mod tests {
     use super::*;
     use chrono::Utc;
-    use kura_core::{AgentBackend, SessionId, SessionRole};
+    use kura_core::{SessionId, SessionRole};
 
-    fn worker(status: SessionStatus, ext: Option<&str>, wt: Option<String>) -> AgentSession {
+    fn worker_with_backend(
+        backend: AgentBackend,
+        status: SessionStatus,
+        ext: Option<&str>,
+        wt: Option<String>,
+    ) -> AgentSession {
         let now = Utc::now();
         AgentSession {
             id: SessionId("worker-1".into()),
@@ -2764,7 +2840,7 @@ mod tests {
             repo_id: RepoId("repo-1".into()),
             role: SessionRole::SubWorker,
             status,
-            backend: AgentBackend::ClaudeCode,
+            backend,
             model: "opus".into(),
             effort: None,
             external_session_id: ext.map(String::from),
@@ -2776,6 +2852,19 @@ mod tests {
             updated_at: now,
             logs: vec![],
             final_report: None,
+        }
+    }
+
+    fn worker(status: SessionStatus, ext: Option<&str>, wt: Option<String>) -> AgentSession {
+        worker_with_backend(AgentBackend::ClaudeCode, status, ext, wt)
+    }
+
+    fn custom_binaries() -> AgentBinaries {
+        AgentBinaries {
+            claude: "/opt/bin/claude".into(),
+            antigravity: "/opt/bin/antigravity".into(),
+            codex: "/opt/bin/codex".into(),
+            grok: "/opt/bin/grok".into(),
         }
     }
 
@@ -2804,17 +2893,68 @@ mod tests {
     #[test]
     fn attach_to_running_worker_pauses_then_resumes_session_in_worktree() {
         let sess = worker(SessionStatus::Running, Some("ext-123"), existing_dir());
-        let plan = plan_attach(&sess, "ENG-2", "/opt/bin/claude").unwrap();
+        let plan = plan_attach(&sess, "ENG-2", &custom_binaries()).unwrap();
         assert!(plan.pause_first);
         assert_eq!(plan.launch.program, "/opt/bin/claude");
         assert_eq!(plan.launch.args, vec!["--resume", "ext-123"]);
+        assert_eq!(plan.launch.label, "Claude Code session (ENG-2)");
         assert_eq!(Some(plan.launch.working_dir), existing_dir());
         assert!(plan.launch.interactive);
         assert!(plan.launch.prefer_rex_floating_pane);
     }
 
     #[test]
+    fn attach_uses_backend_specific_binary_and_resume_args() {
+        let bins = custom_binaries();
+
+        let codex = worker_with_backend(
+            AgentBackend::Codex,
+            SessionStatus::Running,
+            Some("019c-thread"),
+            existing_dir(),
+        );
+        let plan = plan_attach(&codex, "ENG-3", &bins).unwrap();
+        assert!(plan.pause_first);
+        assert_eq!(plan.launch.program, "/opt/bin/codex");
+        assert_eq!(plan.launch.args, vec!["resume", "019c-thread"]);
+        assert_eq!(plan.launch.label, "Codex session (ENG-3)");
+
+        let agy = worker_with_backend(
+            AgentBackend::Antigravity,
+            SessionStatus::Paused,
+            Some("conv-456"),
+            existing_dir(),
+        );
+        let plan = plan_attach(&agy, "ENG-4", &bins).unwrap();
+        assert!(!plan.pause_first);
+        assert_eq!(plan.launch.program, "/opt/bin/antigravity");
+        assert_eq!(plan.launch.args, vec!["--conversation", "conv-456"]);
+        assert_eq!(plan.launch.label, "Antigravity session (ENG-4)");
+
+        let grok = worker_with_backend(
+            AgentBackend::GrokBuild,
+            SessionStatus::Completed,
+            Some("grok-789"),
+            existing_dir(),
+        );
+        let plan = plan_attach(&grok, "ENG-5", &bins).unwrap();
+        assert!(!plan.pause_first);
+        assert_eq!(plan.launch.program, "/opt/bin/grok");
+        assert_eq!(plan.launch.args, vec!["--resume", "grok-789"]);
+        assert_eq!(plan.launch.label, "Grok Build session (ENG-5)");
+
+        let sim = worker_with_backend(
+            AgentBackend::Simulated,
+            SessionStatus::Running,
+            Some("sim-1"),
+            existing_dir(),
+        );
+        assert!(plan_attach(&sim, "ENG-6", &bins).is_err());
+    }
+
+    #[test]
     fn attach_to_stopped_worker_does_not_pause() {
+        let bins = AgentBinaries::default();
         for status in [
             SessionStatus::Paused,
             SessionStatus::WaitingHuman,
@@ -2822,25 +2962,26 @@ mod tests {
             SessionStatus::Failed,
         ] {
             let sess = worker(status, Some("ext-123"), existing_dir());
-            let plan = plan_attach(&sess, "ENG-2", "claude").unwrap();
+            let plan = plan_attach(&sess, "ENG-2", &bins).unwrap();
             assert!(!plan.pause_first, "{status:?}");
         }
     }
 
     #[test]
     fn attach_refuses_without_session_id_or_worktree() {
+        let bins = AgentBinaries::default();
         let no_ext = worker(SessionStatus::Running, None, existing_dir());
-        assert!(plan_attach(&no_ext, "ENG-2", "claude").is_err());
+        assert!(plan_attach(&no_ext, "ENG-2", &bins).is_err());
 
         let no_wt = worker(SessionStatus::Running, Some("ext-123"), None);
-        assert!(plan_attach(&no_wt, "ENG-2", "claude").is_err());
+        assert!(plan_attach(&no_wt, "ENG-2", &bins).is_err());
 
         let missing_wt = worker(
             SessionStatus::Running,
             Some("ext-123"),
             Some("/nonexistent/kura/worktree".into()),
         );
-        assert!(plan_attach(&missing_wt, "ENG-2", "claude").is_err());
+        assert!(plan_attach(&missing_wt, "ENG-2", &bins).is_err());
     }
 
     #[test]
