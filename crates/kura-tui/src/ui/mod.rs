@@ -797,6 +797,29 @@ mod tests {
         assert!(!overview_screen.contains("A Approve"));
     }
 
+    #[test]
+    fn overview_shows_completed_worker_report() {
+        let backend = TestBackend::new(140, 50);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(ViewMode::Tree);
+        let core101 = issue_id_by_key(&app, "CORE-101");
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == &core101)
+            .unwrap();
+        app.detail_tab = DetailTab::Overview;
+
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("Worker Report"), "{screen}");
+        assert!(
+            screen.contains("cargo test auth::oidc: 14 passed"),
+            "{screen}"
+        );
+    }
+
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
         let buf = terminal.backend().buffer();
         let area = buf.area;

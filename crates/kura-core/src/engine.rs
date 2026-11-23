@@ -1305,6 +1305,7 @@ impl KuraEngine {
                 level: LogLevel::Info,
                 message: format!("One-shot parent wake: {reason}"),
             }],
+            final_report: None,
         });
 
         Ok(())
@@ -1492,6 +1493,7 @@ impl KuraEngine {
                         level: LogLevel::Info,
                         message: format!("Spawned {} worker in worktree {wt_str}", backend.label()),
                     }],
+                    final_report: None,
                 };
                 (sid, p, None, Some(sess))
             }
@@ -1712,6 +1714,7 @@ impl KuraEngine {
                         level: LogLevel::Decision,
                         message: format!("Parent message: {}", truncate_preview(&message, 120)),
                     }],
+                    final_report: None,
                 });
             }
             self.push_event(
@@ -2183,6 +2186,7 @@ impl KuraEngine {
                     level: LogLevel::Info,
                     message: format!("Dispatched by Parent Orchestrator for {}", target.key),
                 }],
+                final_report: None,
             });
         } else {
             self.launch_live_worker_session_with_note(&target.id, None, instructions)?;
@@ -3011,6 +3015,7 @@ impl KuraEngine {
                 level: LogLevel::Info,
                 message: format!("Parent agent drafting {kind} for {}", issue.key),
             }],
+            final_report: None,
         });
 
         if let Some(sess) = self
@@ -4512,6 +4517,7 @@ impl KuraEngine {
                         level: LogLevel::Warn,
                         message: format!("Failed to launch worker: {err_msg}"),
                     }],
+                    final_report: None,
                 });
                 if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == sid) {
                     issue.status = IssueStatus::WaitingHuman;
@@ -4658,6 +4664,8 @@ impl KuraEngine {
                 sess.status = SessionStatus::Completed;
                 sess.progress_pct = 100;
                 sess.updated_at = now;
+                let report = final_text.trim();
+                sess.final_report = (!report.is_empty()).then(|| report.to_string());
                 if let Some((lvl, msg)) = auto_commit_note {
                     sess.logs.push(LogEntry {
                         timestamp: now,
@@ -5066,6 +5074,7 @@ impl KuraEngine {
                         message: "Claude Code セッションを開始してリポジトリ構造を解析中...".into(),
                     },
                 ],
+                final_report: None,
             });
             dispatched_key = Some(sub_key.clone());
             self.push_event(
@@ -6150,6 +6159,7 @@ linear_team = "ENG"
                         started_at: now,
                         updated_at: now,
                         logs: vec![],
+                        final_report: None,
                     },
                     AgentSession {
                         id: s2_id.clone(),
@@ -6166,6 +6176,7 @@ linear_team = "ENG"
                         started_at: now,
                         updated_at: now,
                         logs: vec![],
+                        final_report: None,
                     },
                 ],
                 ..Default::default()
@@ -6304,7 +6315,7 @@ linear_team = "ENG"
                     self.events.lock().unwrap().push(RunnerEvent::Finished {
                         session_id: spec.session_id.clone(),
                         success: true,
-                        final_text: "Implemented".into(),
+                        final_text: format!("Implemented run {run_no}"),
                         structured_output: None,
                         error: None,
                     });
@@ -6449,6 +6460,15 @@ linear_team = "ENG"
             .expect("review summary populated");
         assert_eq!(summary.commits_ahead, 1);
         assert_eq!(summary.files_changed, 1);
+        assert_eq!(
+            engine
+                .state()
+                .latest_worker_session_for_issue(&sub_id)
+                .unwrap()
+                .final_report
+                .as_deref(),
+            Some("Implemented run 1")
+        );
 
         let diff = engine.get_issue_diff(&sub_id).unwrap();
         assert!(diff.unified_diff.contains("\"hi\""));
@@ -6472,6 +6492,16 @@ linear_team = "ENG"
             .unwrap();
         engine.dispatch(Command::Tick).unwrap();
         engine.dispatch(Command::Tick).unwrap();
+
+        assert_eq!(
+            engine
+                .state()
+                .latest_worker_session_for_issue(&sub_id)
+                .unwrap()
+                .final_report
+                .as_deref(),
+            Some("Implemented run 2")
+        );
 
         let diff2 = engine.get_issue_diff(&sub_id).unwrap();
         assert!(diff2.unified_diff.contains("\"hello world\""));
@@ -7363,6 +7393,7 @@ linear_team = "ENG"
             started_at: now,
             updated_at: now,
             logs: vec![],
+            final_report: None,
         });
 
         engine
@@ -7978,6 +8009,7 @@ linear_team = "ENG"
                     level: LogLevel::Info,
                     message: "Waiting for decision".into(),
                 }],
+                final_report: None,
             }],
             attentions: vec![AttentionRequest {
                 id: AttentionId("att-w1".into()),

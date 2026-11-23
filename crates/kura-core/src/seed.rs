@@ -343,6 +343,13 @@ pub fn demo_snapshot() -> StateSnapshot {
                     message: "PR #412 を作成してセッション完了".into(),
                 },
             ],
+            final_report: Some(
+                "OIDC discovery と JWKS 検証を src/auth/oidc_jwks.rs に実装した。\n\
+                 - JWKS は 15 分キャッシュし、kid が見つからなければ強制リフレッシュする\n\
+                 - cargo test auth::oidc: 14 passed\n\
+                 PR #412 を作成済み。"
+                    .into(),
+            ),
         },
         AgentSession {
             id: s_102.clone(),
@@ -376,6 +383,7 @@ pub fn demo_snapshot() -> StateSnapshot {
                         .into(),
                 },
             ],
+            final_report: None,
         },
         AgentSession {
             id: s_103.clone(),
@@ -409,6 +417,7 @@ pub fn demo_snapshot() -> StateSnapshot {
                     message: "Run pnpm test --filter web-console auth".into(),
                 },
             ],
+            final_report: None,
         },
         AgentSession {
             id: s_121.clone(),
@@ -438,6 +447,7 @@ pub fn demo_snapshot() -> StateSnapshot {
                             .into(),
                 },
             ],
+            final_report: None,
         },
         AgentSession {
             id: s_122.clone(),
@@ -466,6 +476,7 @@ pub fn demo_snapshot() -> StateSnapshot {
                     message: "並列リトライ競合テストを作成中...".into(),
                 },
             ],
+            final_report: None,
         },
     ];
 
