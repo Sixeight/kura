@@ -1455,6 +1455,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('W') if app.view != app::ViewMode::Settings => {
             app.open_worker_config_modal()
         }
+        KeyCode::Char('n') if app.view != app::ViewMode::Settings => app.open_notifications_modal(),
         KeyCode::Char('c') if app.view != app::ViewMode::Settings => {
             app.open_parent_message_modal()
         }

@@ -375,6 +375,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `S` | Explicitly decompose the selected Parent Issue into Sub Issues with `planner_model` and execute runnable ones |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
 | `W` | Open Worker Settings modal to switch worker harness, model, and effort at runtime without modifying `config.toml` |
+| `n` | Open the notification history modal (up to 50 recent toasts since startup, newest first; `j` / `k` scroll, `Esc` closes). Not kept across restarts |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
 | `t` | Attach to the selected worker's interactive agent session (`claude --resume`, `codex resume`, `antigravity --conversation`, or `grok --resume` in its worktree). Opens in a floating pane when running inside Rex. A running worker is paused while attached and automatically resumed when the session/pane closes |
