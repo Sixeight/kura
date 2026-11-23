@@ -795,9 +795,10 @@ pub fn render_help_modal(frame: &mut Frame) {
 
     let bindings = [
         (
-            "1-4 / Tab / S-Tab",
-            "Switch view (Tree / Inbox / Board / Usage)",
+            "1-5 / Tab / S-Tab",
+            "Switch view (Tree / Inbox / Board / Usage / Settings)",
         ),
+        (",", "Open Settings view"),
         ("r / R", "Cycle repo filter / Sync Linear issues"),
         ("b", "Show / hide Backlog issues"),
         ("j / k  (↑ / ↓)", "Move selection"),
@@ -872,7 +873,12 @@ pub fn render_help_modal(frame: &mut Frame) {
 /// Renders a single-line text input box with CJK-safe char-boundary horizontal windowing
 /// and positions the real terminal hardware cursor at the exact insertion point so OS/terminal
 /// IME preedit text and conversion candidate popups anchor accurately inside the box.
-fn render_single_line_input(frame: &mut Frame, area: Rect, input: &TextInput, border_color: Color) {
+pub(crate) fn render_single_line_input(
+    frame: &mut Frame,
+    area: Rect,
+    input: &TextInput,
+    border_color: Color,
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)

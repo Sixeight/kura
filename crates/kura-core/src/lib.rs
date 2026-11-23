@@ -25,8 +25,8 @@ pub use claude_runner::ClaudeCodeRunner;
 pub use codex_runner::CodexRunner;
 pub use command::Command;
 pub use config::{
-    KuraConfig, LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode, SandboxBackendKind,
-    SandboxConfig, UiConfig,
+    KuraConfig, LocalMergeStrategy, PrCreationMode, RepoConfig, ReviewConfig, ReviewMode,
+    SandboxBackendKind, SandboxConfig, UiConfig,
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::KuraEngine;

@@ -17,20 +17,31 @@ pub enum MouseTarget {
     InboxCard(usize),
     BoardColumn(usize),
     BoardCard { col: usize, row: usize },
+    SettingsSection(usize),
+    SettingsField(usize),
+    SettingsFieldList,
 }
 
 impl MouseTarget {
     fn is_clickable(self) -> bool {
         !matches!(
             self,
-            Self::TreeList | Self::DetailPane | Self::InboxList | Self::BoardColumn(_)
+            Self::TreeList
+                | Self::DetailPane
+                | Self::InboxList
+                | Self::BoardColumn(_)
+                | Self::SettingsFieldList
         )
     }
 
     fn is_scrollable(self) -> bool {
         matches!(
             self,
-            Self::TreeList | Self::DetailPane | Self::InboxList | Self::BoardColumn(_)
+            Self::TreeList
+                | Self::DetailPane
+                | Self::InboxList
+                | Self::BoardColumn(_)
+                | Self::SettingsFieldList
         )
     }
 }
@@ -76,7 +87,11 @@ impl App {
             return;
         }
 
-        if self.show_help || self.review_modal.is_some() || self.search_editing {
+        if self.show_help
+            || self.review_modal.is_some()
+            || self.search_editing
+            || self.settings.is_editing()
+        {
             return;
         }
         if let Some(modal) = &self.modal {
@@ -132,10 +147,20 @@ impl App {
                 self.board_col = col;
                 self.board_row = row;
             }
+            MouseTarget::SettingsSection(idx) => {
+                self.settings.focus_sections();
+                self.settings.select_section(idx);
+            }
+            MouseTarget::SettingsField(idx) => {
+                self.settings.focus_fields();
+                self.settings.field_idx = idx;
+                self.settings.clamp();
+            }
             MouseTarget::TreeList
             | MouseTarget::DetailPane
             | MouseTarget::InboxList
-            | MouseTarget::BoardColumn(_) => {}
+            | MouseTarget::BoardColumn(_)
+            | MouseTarget::SettingsFieldList => {}
         }
         self.clamp_selections();
     }
@@ -154,6 +179,10 @@ impl App {
                     self.board_col = col;
                     self.clamp_selections();
                 }
+                self.move_selection(down);
+            }
+            MouseTarget::SettingsFieldList => {
+                self.settings.focus_fields();
                 self.move_selection(down);
             }
             MouseTarget::TreeList | MouseTarget::InboxList => self.move_selection(down),

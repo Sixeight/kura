@@ -827,31 +827,7 @@ impl KuraEngine {
                 || config.linear.assignee != new_config.linear.assignee
                 || api_key_changed;
 
-            let mut restart_notes = Vec::new();
-            if config.storage.db_path != new_config.storage.db_path {
-                restart_notes.push("storage.db_path");
-            }
-            if config.storage.socket_path != new_config.storage.socket_path {
-                restart_notes.push("storage.socket_path");
-            }
-            if config.claude.binary != new_config.claude.binary {
-                restart_notes.push("claude.binary");
-            }
-            if config.harness != new_config.harness {
-                restart_notes.push("harness");
-            }
-            if config.antigravity.binary != new_config.antigravity.binary
-                || config.antigravity.dangerously_skip_permissions
-                    != new_config.antigravity.dangerously_skip_permissions
-            {
-                restart_notes.push("antigravity");
-            }
-            if config.codex.binary != new_config.codex.binary {
-                restart_notes.push("codex.binary");
-            }
-            if config.grok.binary != new_config.grok.binary {
-                restart_notes.push("grok.binary");
-            }
+            let restart_notes = config.restart_required_changes(&new_config);
 
             **config = new_config.clone();
 

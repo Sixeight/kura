@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KuraConfig {
     /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
     #[serde(default)]
@@ -84,6 +84,16 @@ pub enum PrCreationMode {
     Auto,
 }
 
+impl PrCreationMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AutoDraft => "auto_draft",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalMergeStrategy {
@@ -144,6 +154,16 @@ pub enum SandboxBackendKind {
     Nono,
     /// Wrap with Agent Safehouse `safehouse` (macOS only).
     Safehouse,
+}
+
+impl SandboxBackendKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Nono => "nono",
+            Self::Safehouse => "safehouse",
+        }
+    }
 }
 
 /// Sandbox tool that wraps every agent process kura launches.
@@ -579,6 +599,284 @@ impl KuraConfig {
 
     pub fn repositories(&self) -> Vec<Repository> {
         self.repos.iter().map(RepoConfig::to_repository).collect()
+    }
+
+    /// Return config field names whose changes require restarting the running daemon to take effect.
+    pub fn restart_required_changes(&self, new_config: &KuraConfig) -> Vec<&'static str> {
+        let mut restart_notes = Vec::new();
+        if self.storage.db_path != new_config.storage.db_path {
+            restart_notes.push("storage.db_path");
+        }
+        if self.storage.socket_path != new_config.storage.socket_path {
+            restart_notes.push("storage.socket_path");
+        }
+        if self.claude.binary != new_config.claude.binary {
+            restart_notes.push("claude.binary");
+        }
+        if self.harness != new_config.harness {
+            restart_notes.push("harness");
+        }
+        if self.antigravity.binary != new_config.antigravity.binary
+            || self.antigravity.dangerously_skip_permissions
+                != new_config.antigravity.dangerously_skip_permissions
+        {
+            restart_notes.push("antigravity");
+        }
+        if self.codex.binary != new_config.codex.binary {
+            restart_notes.push("codex.binary");
+        }
+        if self.grok.binary != new_config.grok.binary {
+            restart_notes.push("grok.binary");
+        }
+        restart_notes
+    }
+
+    /// Save this config to `path`, preserving existing comments and formatting where possible.
+    /// Validates that the rendered TOML round-trips cleanly before atomically replacing `path`.
+    pub fn save_preserving_comments(&self, path: &Path) -> Result<()> {
+        let existing_raw = if path.exists() {
+            fs::read_to_string(path)
+                .with_context(|| format!("Failed to read config file: {}", path.display()))?
+        } else {
+            String::new()
+        };
+
+        let existing_cfg = toml::from_str::<KuraConfig>(&existing_raw).ok();
+        let mut doc = existing_raw
+            .parse::<toml_edit::DocumentMut>()
+            .with_context(|| format!("Failed to parse TOML config: {}", path.display()))?;
+
+        self.apply_to_toml_doc(&mut doc, existing_cfg.as_ref());
+
+        let rendered = doc.to_string();
+        toml::from_str::<KuraConfig>(&rendered)
+            .context("Internal error: generated config TOML failed validation")?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.toml"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        fs::write(&tmp_path, rendered.as_bytes())
+            .with_context(|| format!("Failed to write temporary config: {}", tmp_path.display()))?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| {
+                format!("Failed to replace config file: {}", path.display())
+            });
+        }
+        Ok(())
+    }
+
+    fn apply_to_toml_doc(
+        &self,
+        doc: &mut toml_edit::DocumentMut,
+        existing_cfg: Option<&KuraConfig>,
+    ) {
+        use toml_edit::{Array, ArrayOfTables, Item, Table, value};
+
+        fn ensure_table<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> &'a mut Table {
+            if !doc.contains_key(name) || !doc[name].is_table() {
+                doc[name] = Item::Table(Table::new());
+            }
+            doc[name].as_table_mut().expect("table inserted")
+        }
+
+        fn set_opt_string(table: &mut Table, key: &str, val: &Option<String>) {
+            match val.as_deref() {
+                Some(s) => {
+                    table[key] = value(s);
+                }
+                None => {
+                    table.remove(key);
+                }
+            }
+        }
+
+        fn set_string_vec(table: &mut Table, key: &str, vals: &[String], remove_if_empty: bool) {
+            if vals.is_empty() && remove_if_empty {
+                table.remove(key);
+                return;
+            }
+            let mut arr = Array::new();
+            for item in vals {
+                arr.push(item.as_str());
+            }
+            table[key] = value(arr);
+        }
+
+        // Top-level keys
+        let harness_changed = existing_cfg.is_none_or(|c| c.harness != self.harness);
+        if doc.contains_key("harness") || harness_changed || self.harness != AgentBackend::default()
+        {
+            doc["harness"] = value(self.harness.label());
+        }
+
+        let max_workers_changed =
+            existing_cfg.is_none_or(|c| c.max_concurrent_workers != self.max_concurrent_workers);
+        if let Some(n) = self.max_concurrent_workers {
+            doc["max_concurrent_workers"] = value(n as i64);
+            if let Some(claude) = doc.get_mut("claude").and_then(Item::as_table_mut) {
+                claude.remove("max_concurrent_workers");
+            }
+        } else if max_workers_changed {
+            doc.remove("max_concurrent_workers");
+        }
+
+        // [linear]
+        if doc.contains_key("linear") || self.linear != LinearConfig::default() {
+            let t = ensure_table(doc, "linear");
+            set_opt_string(t, "api_key", &self.linear.api_key);
+            t["api_key_env"] = value(self.linear.api_key_env.as_str());
+            set_opt_string(t, "label", &self.linear.label);
+            let assignees = self.linear.normalized_assignees();
+            if assignees.is_empty() {
+                t.remove("assignee");
+            } else if assignees.len() == 1 && t.get("assignee").is_some_and(|i| i.is_str()) {
+                t["assignee"] = value(assignees[0]);
+            } else {
+                let owned: Vec<String> = assignees.into_iter().map(str::to_string).collect();
+                set_string_vec(t, "assignee", &owned, true);
+            }
+            t["sync_interval_secs"] = value(self.linear.sync_interval_secs as i64);
+        }
+
+        // [claude]
+        if doc.contains_key("claude") || self.claude != ClaudeConfig::default() {
+            let t = ensure_table(doc, "claude");
+            t["binary"] = value(self.claude.binary.as_str());
+            t["parent_model"] = value(self.claude.parent_model.as_str());
+            t["worker_model"] = value(self.claude.worker_model.as_str());
+            t["permission_mode"] = value(self.claude.permission_mode.as_str());
+            if self.max_concurrent_workers.is_some() {
+                t.remove("max_concurrent_workers");
+            } else if let Some(n) = self.claude.max_concurrent_workers {
+                t["max_concurrent_workers"] = value(n as i64);
+            }
+            set_opt_string(t, "parent_effort", &self.claude.parent_effort);
+            set_opt_string(t, "worker_effort", &self.claude.worker_effort);
+            match self.claude.worker_max_budget_usd {
+                Some(b) => {
+                    t["worker_max_budget_usd"] = value(b);
+                }
+                None => {
+                    t.remove("worker_max_budget_usd");
+                }
+            }
+            t["parent_max_decisions"] = value(self.claude.parent_max_decisions as i64);
+            set_opt_string(t, "sandbox_profile", &self.claude.sandbox_profile);
+        }
+
+        // [antigravity]
+        if doc.contains_key("antigravity") || self.antigravity != AntigravityConfig::default() {
+            let t = ensure_table(doc, "antigravity");
+            t["binary"] = value(self.antigravity.binary.as_str());
+            t["parent_model"] = value(self.antigravity.parent_model.as_str());
+            t["worker_model"] = value(self.antigravity.worker_model.as_str());
+            t["mode"] = value(self.antigravity.mode.as_str());
+            t["dangerously_skip_permissions"] = value(self.antigravity.dangerously_skip_permissions);
+            set_opt_string(t, "sandbox_profile", &self.antigravity.sandbox_profile);
+        }
+
+        // [codex]
+        if doc.contains_key("codex") || self.codex != CodexConfig::default() {
+            let t = ensure_table(doc, "codex");
+            t["binary"] = value(self.codex.binary.as_str());
+            t["parent_model"] = value(self.codex.parent_model.as_str());
+            t["worker_model"] = value(self.codex.worker_model.as_str());
+            t["sandbox"] = value(self.codex.sandbox.as_str());
+            set_opt_string(t, "sandbox_profile", &self.codex.sandbox_profile);
+        }
+
+        // [grok]
+        if doc.contains_key("grok") || self.grok != GrokConfig::default() {
+            let t = ensure_table(doc, "grok");
+            t["binary"] = value(self.grok.binary.as_str());
+            t["parent_model"] = value(self.grok.parent_model.as_str());
+            t["worker_model"] = value(self.grok.worker_model.as_str());
+            t["permission_mode"] = value(self.grok.permission_mode.as_str());
+            set_opt_string(t, "sandbox_profile", &self.grok.sandbox_profile);
+        }
+
+        // [storage]
+        if doc.contains_key("storage") || self.storage != StorageConfig::default() {
+            let t = ensure_table(doc, "storage");
+            t["db_path"] = value(self.storage.db_path.as_str());
+            t["worktree_root"] = value(self.storage.worktree_root.as_str());
+            if t.contains_key("socket_path") || self.storage.socket_path != default_socket_path() {
+                t["socket_path"] = value(self.storage.socket_path.as_str());
+            }
+            if t.contains_key("daemon_log_path")
+                || self.storage.daemon_log_path != default_daemon_log_path()
+            {
+                t["daemon_log_path"] = value(self.storage.daemon_log_path.as_str());
+            }
+        }
+
+        // [review]
+        if doc.contains_key("review") || self.review != ReviewConfig::default() {
+            let t = ensure_table(doc, "review");
+            t["mode"] = value(self.review.mode.label());
+            t["pr_creation"] = value(self.review.pr_creation.label());
+            t["local_merge_strategy"] = value(self.review.local_merge_strategy.label());
+            t["cleanup_worktree_on_approve"] = value(self.review.cleanup_worktree_on_approve);
+            set_opt_string(t, "viewer_command", &self.review.viewer_command);
+            set_opt_string(t, "pr_viewer_command", &self.review.pr_viewer_command);
+        }
+
+        // [ui]
+        if doc.contains_key("ui") || self.ui != UiConfig::default() {
+            let t = ensure_table(doc, "ui");
+            t["show_backlog"] = value(self.ui.show_backlog);
+        }
+
+        // [sandbox]
+        if doc.contains_key("sandbox") || self.sandbox != SandboxConfig::default() {
+            let t = ensure_table(doc, "sandbox");
+            t["backend"] = value(self.sandbox.backend.label());
+            set_opt_string(t, "binary", &self.sandbox.binary);
+            set_opt_string(t, "profile", &self.sandbox.profile);
+            set_string_vec(t, "allow_dirs", &self.sandbox.allow_dirs, true);
+            set_string_vec(t, "extra_args", &self.sandbox.extra_args, true);
+        }
+
+        // [[repos]]
+        let repos_changed = existing_cfg.is_none_or(|c| c.repos != self.repos);
+        if repos_changed {
+            if self.repos.is_empty() {
+                doc.remove("repos");
+            } else {
+                let mut arr = ArrayOfTables::new();
+                for repo in &self.repos {
+                    let mut t = Table::new();
+                    t["id"] = value(repo.id.as_str());
+                    t["name"] = value(repo.name.as_str());
+                    t["path"] = value(repo.path.as_str());
+                    t["default_branch"] = value(repo.default_branch.as_str());
+                    t["linear_team"] = value(repo.linear_team.as_str());
+                    set_opt_string(&mut t, "linear_label", &repo.linear_label);
+                    match repo.review_mode {
+                        Some(mode) => {
+                            t["review_mode"] = value(mode.label());
+                        }
+                        None => {
+                            t.remove("review_mode");
+                        }
+                    }
+                    arr.push(t);
+                }
+                doc["repos"] = Item::ArrayOfTables(arr);
+            }
+        }
     }
 
     /// Generate a starter `config.toml`, auto-detecting the current working directory if it is a git repo.
@@ -1103,5 +1401,99 @@ assignee = [" me ", "", "alice@example.com", "  "]
             list.linear.assignee_filter_display().as_deref(),
             Some("me, alice@example.com")
         );
+    }
+
+    #[test]
+    fn save_preserving_comments_roundtrips_and_keeps_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-save-cfg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let original = r#"# Top-level user comment
+max_concurrent_workers = 3
+
+[linear]
+# Keep this comment
+api_key_env = "LINEAR_API_KEY"
+label = "kura"
+sync_interval_secs = 60
+
+[review]
+mode = "auto"
+pr_creation = "manual"
+local_merge_strategy = "merge"
+cleanup_worktree_on_approve = true
+
+[ui]
+show_backlog = true
+
+[[repos]]
+id = "app"
+name = "my-app"
+path = "/tmp/my-app"
+default_branch = "main"
+linear_team = "ENG"
+"#;
+        fs::write(&path, original).unwrap();
+
+        let mut cfg = KuraConfig::load(&path).unwrap();
+        cfg.harness = AgentBackend::Codex;
+        cfg.max_concurrent_workers = Some(5);
+        cfg.linear.label = Some("team-a".into());
+        cfg.linear.assignee = vec!["me".into(), "alice@example.com".into()];
+        cfg.review.pr_creation = PrCreationMode::AutoDraft;
+        cfg.ui.show_backlog = false;
+        cfg.codex.worker_model = "gpt-6.2-sol".into();
+
+        cfg.save_preserving_comments(&path).unwrap();
+
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# Top-level user comment"));
+        assert!(written.contains("# Keep this comment"));
+        assert!(written.contains("[codex]"));
+        assert!(!written.contains("[grok]"));
+
+        let reloaded = KuraConfig::load(&path).unwrap();
+        assert_eq!(reloaded, cfg);
+
+        // Now add a repository and verify [[repos]] round-trips
+        cfg.repos.push(RepoConfig {
+            id: "api".into(),
+            name: "my-api".into(),
+            path: "/tmp/my-api".into(),
+            default_branch: "main".into(),
+            linear_team: "API".into(),
+            linear_label: Some("repo:api".into()),
+            review_mode: Some(ReviewMode::Local),
+        });
+        cfg.save_preserving_comments(&path).unwrap();
+        let reloaded2 = KuraConfig::load(&path).unwrap();
+        assert_eq!(reloaded2, cfg);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_required_changes_flags_only_restart_bound_fields() {
+        let base = KuraConfig::default();
+        let mut hot = base.clone();
+        hot.max_concurrent_workers = Some(6);
+        hot.linear.sync_interval_secs = 30;
+        hot.review.mode = ReviewMode::Local;
+        hot.ui.show_backlog = false;
+        assert!(base.restart_required_changes(&hot).is_empty());
+
+        let mut needs_restart = base.clone();
+        needs_restart.harness = AgentBackend::Codex;
+        needs_restart.storage.socket_path = "/tmp/other.sock".into();
+        let notes = base.restart_required_changes(&needs_restart);
+        assert!(notes.contains(&"harness"));
+        assert!(notes.contains(&"storage.socket_path"));
     }
 }
