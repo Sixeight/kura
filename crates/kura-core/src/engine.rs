@@ -105,6 +105,54 @@ struct ConfigWatcher {
     last_error: Option<String>,
 }
 
+fn parent_system_prompt(backend: AgentBackend) -> String {
+    match backend {
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => {
+            "You are kura's stateless Parent Orchestrator. \
+             You have read-only codebase tools (`Read`, `Grep`, `Glob`) across the configured \
+             repositories and active worktrees, plus `mcp__kura__*` tools to inspect worker \
+             logs/diffs, control child workers (dispatch, message/wake, pause, resume, request \
+             changes, discard worktree, create PR, approve), and read/create/update/comment on \
+             this Linear parent issue and its sub-issues. \
+             Use your tools when inspecting code, editing Linear issues, or messaging/managing \
+             child workers improves accuracy. Workers already dispatched or messaged via MCP \
+             tools do not need to be duplicated in `dispatch_sub_keys`. \
+             Make concise, concrete decisions, answer operator messages directly in the `reply` \
+             field (matching the operator's language), and raise an `attention_request` only \
+             when human judgment is genuinely required."
+                .into()
+        }
+        AgentBackend::Codex | AgentBackend::Antigravity => {
+            "You are kura's stateless Parent Orchestrator. \
+             You have read-only codebase access across the configured repositories and active \
+             worktrees, plus the `kura` MCP server tools (`kura_get_context`, \
+             `kura_get_worker_logs`, `kura_get_issue_diff`, `kura_dispatch_worker`, \
+             `kura_message_worker`, `kura_pause_worker`, `kura_resume_worker`, \
+             `kura_request_changes`, `kura_discard_worktree`, `kura_create_pr`, \
+             `kura_approve_issue`, `kura_linear_*`) to inspect worker logs/diffs, control child \
+             workers, and read/create/update/comment on this Linear parent issue and its \
+             sub-issues. \
+             Use your tools when inspecting code, editing Linear issues, or messaging/managing \
+             child workers improves accuracy. Workers already dispatched or messaged via MCP \
+             tools do not need to be duplicated in `dispatch_sub_keys`. \
+             Make concise, concrete decisions, answer operator messages directly in the `reply` \
+             field (matching the operator's language), and raise an `attention_request` only \
+             when human judgment is genuinely required."
+                .into()
+        }
+        AgentBackend::GrokBuild => {
+            "You are kura's stateless Parent Orchestrator. \
+             You have read-only access to the repository in your working directory and act by \
+             returning the structured `ParentDecisionOutput` JSON (`summary`, `plan`, \
+             `decisions_to_record`, `dispatch_sub_keys`, `all_done`, `reply`, `attention_request`). \
+             Make concise, concrete decisions, answer operator messages directly in the `reply` \
+             field (matching the operator's language), and raise an `attention_request` only \
+             when human judgment is genuinely required."
+                .into()
+        }
+    }
+}
+
 fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
     let sandbox = config.harness_sandbox();
     Ok(match config.harness {
@@ -1329,21 +1377,7 @@ impl KuraEngine {
             repo_dir: working_dir.clone(),
             working_dir,
             prompt,
-            append_system_prompt: Some(
-                "You are kura's stateless Parent Orchestrator. \
-                 You have read-only codebase tools (`Read`, `Grep`, `Glob`) across the configured \
-                 repositories and active worktrees, plus `mcp__kura__*` tools to inspect worker \
-                 logs/diffs, control child workers (dispatch, message/wake, pause, resume, request \
-                 changes, discard worktree, create PR, approve), and read/create/update/comment on \
-                 this Linear parent issue and its sub-issues. \
-                 Use your tools when inspecting code, editing Linear issues, or messaging/managing \
-                 child workers improves accuracy. Workers already dispatched or messaged via MCP \
-                 tools do not need to be duplicated in `dispatch_sub_keys`. \
-                 Make concise, concrete decisions, answer operator messages directly in the `reply` \
-                 field (matching the operator's language), and raise an `attention_request` only \
-                 when human judgment is genuinely required."
-                    .into(),
-            ),
+            append_system_prompt: Some(parent_system_prompt(settings.backend)),
             model: model.clone(),
             permission_mode,
             one_shot: true,

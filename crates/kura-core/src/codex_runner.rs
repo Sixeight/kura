@@ -107,6 +107,7 @@ fn mcp_config_overrides(mcp_config_json: &str) -> Vec<String> {
                 overrides.push(format!("mcp_servers.{key}.{field}={value}"));
             }
         }
+        overrides.push(format!("mcp_servers.{key}.enabled=true"));
     }
     overrides
 }
@@ -611,6 +612,10 @@ mod tests {
                 "-c",
                 r#"mcp_servers.kura.args=["mcp","--parent-issue","lin-1"]"#
             ]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", "mcp_servers.kura.enabled=true"])
+        );
     }
 
     #[test]

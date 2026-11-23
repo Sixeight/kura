@@ -11,7 +11,7 @@ pub struct CommandLine {
     pub args: Vec<String>,
 }
 
-/// Directories the sandboxed agent may access.
+/// Directories and sockets the sandboxed agent may access.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxContext {
     pub working_dir: PathBuf,
@@ -19,6 +19,8 @@ pub struct SandboxContext {
     pub writable_dirs: Vec<PathBuf>,
     /// Read-only directories (e.g. the shared `.git` of a linked worktree).
     pub readable_dirs: Vec<PathBuf>,
+    /// Unix domain sockets the agent (or its MCP server) may connect to.
+    pub unix_sockets: Vec<PathBuf>,
 }
 
 /// Wraps an agent command line with a sandbox tool such as nono or Agent Safehouse.
@@ -61,6 +63,10 @@ impl SandboxBackend for NonoSandbox {
         for dir in std::iter::once(&ctx.working_dir).chain(&ctx.writable_dirs) {
             args.push("--allow".into());
             args.push(dir.to_string_lossy().into_owned());
+        }
+        for sock in &ctx.unix_sockets {
+            args.push("--allow-unix-socket".into());
+            args.push(sock.to_string_lossy().into_owned());
         }
         if let Some(profile) = &self.profile {
             args.push("--profile".into());
@@ -166,6 +172,13 @@ impl AgentSandbox {
         );
         ctx.readable_dirs
             .extend(spec.add_dirs.iter().map(PathBuf::from));
+        if let Some(mcp_json) = &spec.mcp_config_json {
+            for sock in mcp_socket_paths(mcp_json) {
+                if sock.exists() && !ctx.unix_sockets.contains(&sock) {
+                    ctx.unix_sockets.push(sock);
+                }
+            }
+        }
         let inner = CommandLine {
             program: program.to_string(),
             args,
@@ -211,7 +224,37 @@ pub fn sandbox_context(working_dir: &Path, repo_dir: &Path, cfg: &SandboxConfig)
         working_dir: working_dir.to_path_buf(),
         writable_dirs,
         readable_dirs,
+        unix_sockets: Vec::new(),
     }
+}
+
+/// Extracts `--socket <path>` arguments from an `mcpServers` JSON payload so sandboxes can
+/// grant connect access to kura's daemon socket for `kura mcp`.
+fn mcp_socket_paths(mcp_config_json: &str) -> Vec<PathBuf> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(mcp_config_json) else {
+        return Vec::new();
+    };
+    let Some(servers) = val.get("mcpServers").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let mut sockets = Vec::new();
+    for server in servers.values() {
+        let Some(args) = server.get("args").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for pair in args.windows(2) {
+            if pair[0].as_str() == Some("--socket")
+                && let Some(path) = pair[1].as_str()
+                && !path.is_empty()
+            {
+                let pb = PathBuf::from(path);
+                if !sockets.contains(&pb) {
+                    sockets.push(pb);
+                }
+            }
+        }
+    }
+    sockets
 }
 
 struct LinkedWorktreeGitDirs {
@@ -328,6 +371,7 @@ mod tests {
             working_dir: PathBuf::from("/wt/six-14"),
             writable_dirs: vec![PathBuf::from("/repo/.git/refs"), PathBuf::from("/tmp/x")],
             readable_dirs: vec![PathBuf::from("/repo/.git")],
+            unix_sockets: vec![PathBuf::from("/home/u/.local/share/kura/kura.sock")],
         }
     }
 
@@ -357,6 +401,8 @@ mod tests {
                 "/repo/.git/refs",
                 "--allow",
                 "/tmp/x",
+                "--allow-unix-socket",
+                "/home/u/.local/share/kura/kura.sock",
                 "--profile",
                 "claude",
                 "--silent",
@@ -366,6 +412,12 @@ mod tests {
                 "hi"
             ]
         );
+    }
+
+    #[test]
+    fn extracts_socket_paths_from_mcp_config_json() {
+        let json = r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp","--parent-issue","p-1","--socket","/tmp/kura.sock"]}}}"#;
+        assert_eq!(mcp_socket_paths(json), vec![PathBuf::from("/tmp/kura.sock")]);
     }
 
     #[test]
