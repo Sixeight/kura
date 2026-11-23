@@ -52,6 +52,12 @@ pub enum Command {
     },
     /// Sub Worker のランタイム上書きを解除して config.toml のデフォルトに戻す
     ResetWorkerConfig,
+    /// 統括エージェント（ハートビート）を手動でワンショット実行する
+    TriggerHeartbeat,
+    /// 統括エージェント（ハートビート）の自動実行をランタイムで有効/無効切替する
+    SetHeartbeatEnabled { enabled: bool },
+    /// 待機中 Worker キューの優先順位を変更する
+    ReorderWorkerQueue { issue_ids: Vec<IssueId> },
     /// バックグラウンドイベントを処理し、デモモードでは 1 ステップ進める
     Tick,
 }

@@ -864,5 +864,6 @@ pub fn demo_snapshot() -> StateSnapshot {
             overridden: false,
             harness_defaults: crate::config::KuraConfig::default().worker_defaults(),
         },
+        ..Default::default()
     }
 }

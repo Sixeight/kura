@@ -56,6 +56,7 @@ impl Text {
             SessionRole::ParentOrchestrator => self.pick("Parent", "親"),
             SessionRole::SubWorker => self.pick("Worker", "ワーカー"),
             SessionRole::Reviewer => self.pick("Reviewer", "レビュアー"),
+            SessionRole::Supervisor => self.pick("Supervisor", "統括"),
         }
     }
 

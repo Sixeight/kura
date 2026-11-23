@@ -338,6 +338,7 @@ impl KuraEngine {
                             error,
                         );
                     }
+                    SessionRole::Supervisor => {}
                 }
             }
         }

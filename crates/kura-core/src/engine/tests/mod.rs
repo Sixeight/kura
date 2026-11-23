@@ -1,3 +1,4 @@
+mod heartbeat;
 mod linear;
 mod mcp;
 mod parent;
