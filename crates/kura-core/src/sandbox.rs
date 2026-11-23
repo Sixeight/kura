@@ -1,0 +1,352 @@
+use crate::config::{SandboxBackendKind, SandboxConfig, expand_tilde};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A program and its arguments, before or after sandbox wrapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLine {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Directories the sandboxed agent may access.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxContext {
+    pub working_dir: PathBuf,
+    /// Read-write directories besides `working_dir`.
+    pub writable_dirs: Vec<PathBuf>,
+    /// Read-only directories (e.g. the shared `.git` of a linked worktree).
+    pub readable_dirs: Vec<PathBuf>,
+}
+
+/// Wraps an agent command line with a sandbox tool such as nono or Agent Safehouse.
+pub trait SandboxBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn wrap(&self, inner: CommandLine, ctx: &SandboxContext) -> CommandLine;
+}
+
+/// Runs the agent directly without a sandbox.
+pub struct NoSandbox;
+
+impl SandboxBackend for NoSandbox {
+    fn name(&self) -> &'static str {
+        "none"
+    }
+
+    fn wrap(&self, inner: CommandLine, _ctx: &SandboxContext) -> CommandLine {
+        inner
+    }
+}
+
+/// `nono run --read <dir>... --allow <dir>... [--profile <p>] [extra_args] -- <program> <args>`
+pub struct NonoSandbox {
+    pub binary: String,
+    pub profile: Option<String>,
+    pub extra_args: Vec<String>,
+}
+
+impl SandboxBackend for NonoSandbox {
+    fn name(&self) -> &'static str {
+        "nono"
+    }
+
+    fn wrap(&self, inner: CommandLine, ctx: &SandboxContext) -> CommandLine {
+        let mut args = vec!["run".to_string()];
+        for dir in &ctx.readable_dirs {
+            args.push("--read".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        for dir in std::iter::once(&ctx.working_dir).chain(&ctx.writable_dirs) {
+            args.push("--allow".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        if let Some(profile) = &self.profile {
+            args.push("--profile".into());
+            args.push(profile.clone());
+        }
+        args.extend(self.extra_args.iter().cloned());
+        args.push("--".into());
+        args.push(inner.program);
+        args.extend(inner.args);
+        CommandLine {
+            program: self.binary.clone(),
+            args,
+        }
+    }
+}
+
+/// `safehouse --workdir=<dir> [--add-dirs=a:b] [--add-dirs-ro=c:d] [extra_args] -- <program> <args>`
+/// (macOS only). Safehouse itself also grants a linked worktree's shared `.git` read-write.
+pub struct SafehouseSandbox {
+    pub binary: String,
+    pub extra_args: Vec<String>,
+}
+
+impl SandboxBackend for SafehouseSandbox {
+    fn name(&self) -> &'static str {
+        "safehouse"
+    }
+
+    fn wrap(&self, inner: CommandLine, ctx: &SandboxContext) -> CommandLine {
+        let mut args = vec![format!("--workdir={}", ctx.working_dir.to_string_lossy())];
+        for (flag, dirs) in [
+            ("--add-dirs", &ctx.writable_dirs),
+            ("--add-dirs-ro", &ctx.readable_dirs),
+        ] {
+            if !dirs.is_empty() {
+                let joined = dirs
+                    .iter()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(":");
+                args.push(format!("{flag}={joined}"));
+            }
+        }
+        args.extend(self.extra_args.iter().cloned());
+        args.push("--".into());
+        args.push(inner.program);
+        args.extend(inner.args);
+        CommandLine {
+            program: self.binary.clone(),
+            args,
+        }
+    }
+}
+
+pub fn build_sandbox(cfg: &SandboxConfig) -> Box<dyn SandboxBackend> {
+    match cfg.backend {
+        SandboxBackendKind::None => Box::new(NoSandbox),
+        SandboxBackendKind::Nono => Box::new(NonoSandbox {
+            binary: cfg.binary.clone().unwrap_or_else(|| "nono".into()),
+            profile: cfg.profile.clone(),
+            extra_args: cfg.extra_args.clone(),
+        }),
+        SandboxBackendKind::Safehouse => Box::new(SafehouseSandbox {
+            binary: cfg.binary.clone().unwrap_or_else(|| "safehouse".into()),
+            extra_args: cfg.extra_args.clone(),
+        }),
+    }
+}
+
+/// Build the sandbox context for an agent working in `working_dir`.
+/// Adds the configured `allow_dirs` and, for a linked git worktree, the shared git dir:
+/// read-only as a whole, read-write only for the parts a commit writes. `hooks/` and `config`
+/// stay read-only so the agent cannot plant code that git run outside the sandbox would execute.
+pub fn sandbox_context(working_dir: &Path, cfg: &SandboxConfig) -> SandboxContext {
+    let (mut writable_dirs, readable_dirs) = match linked_worktree_git_dirs(working_dir) {
+        Some(dirs) => (dirs.writable, vec![dirs.common]),
+        None => (Vec::new(), Vec::new()),
+    };
+    for dir in &cfg.allow_dirs {
+        let path = expand_tilde(dir);
+        if !writable_dirs.contains(&path) {
+            writable_dirs.push(path);
+        }
+    }
+    SandboxContext {
+        working_dir: working_dir.to_path_buf(),
+        writable_dirs,
+        readable_dirs,
+    }
+}
+
+struct LinkedWorktreeGitDirs {
+    common: PathBuf,
+    writable: Vec<PathBuf>,
+}
+
+/// `None` unless `working_dir` is a linked worktree whose shared git dir lives outside it.
+fn linked_worktree_git_dirs(working_dir: &Path) -> Option<LinkedWorktreeGitDirs> {
+    let git_dir = git_rev_parse_path(working_dir, "--git-dir")?;
+    let common = git_rev_parse_path(working_dir, "--git-common-dir")?;
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if canonical(&common).starts_with(canonical(working_dir)) {
+        return None;
+    }
+    let writable = std::iter::once(git_dir)
+        .chain(["objects", "refs", "logs"].map(|d| common.join(d)))
+        .filter(|d| d.is_dir())
+        .collect();
+    Some(LinkedWorktreeGitDirs { common, writable })
+}
+
+fn git_rev_parse_path(working_dir: &Path, flag: &str) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(working_dir)
+        .args(["rev-parse", "--path-format=absolute", flag])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!raw.is_empty()).then(|| PathBuf::from(raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claude() -> CommandLine {
+        CommandLine {
+            program: "claude".into(),
+            args: vec!["-p".into(), "hi".into()],
+        }
+    }
+
+    fn ctx() -> SandboxContext {
+        SandboxContext {
+            working_dir: PathBuf::from("/wt/six-14"),
+            writable_dirs: vec![PathBuf::from("/repo/.git/refs"), PathBuf::from("/tmp/x")],
+            readable_dirs: vec![PathBuf::from("/repo/.git")],
+        }
+    }
+
+    #[test]
+    fn no_sandbox_keeps_command() {
+        assert_eq!(NoSandbox.wrap(claude(), &ctx()), claude());
+    }
+
+    #[test]
+    fn nono_grants_dirs_and_profile() {
+        let sb = NonoSandbox {
+            binary: "nono".into(),
+            profile: Some("claude".into()),
+            extra_args: vec!["--silent".into()],
+        };
+        let got = sb.wrap(claude(), &ctx());
+        assert_eq!(got.program, "nono");
+        assert_eq!(
+            got.args,
+            [
+                "run",
+                "--read",
+                "/repo/.git",
+                "--allow",
+                "/wt/six-14",
+                "--allow",
+                "/repo/.git/refs",
+                "--allow",
+                "/tmp/x",
+                "--profile",
+                "claude",
+                "--silent",
+                "--",
+                "claude",
+                "-p",
+                "hi"
+            ]
+        );
+    }
+
+    #[test]
+    fn safehouse_sets_workdir_and_add_dirs() {
+        let sb = SafehouseSandbox {
+            binary: "safehouse".into(),
+            extra_args: vec![],
+        };
+        let got = sb.wrap(claude(), &ctx());
+        assert_eq!(got.program, "safehouse");
+        assert_eq!(
+            got.args,
+            [
+                "--workdir=/wt/six-14",
+                "--add-dirs=/repo/.git/refs:/tmp/x",
+                "--add-dirs-ro=/repo/.git",
+                "--",
+                "claude",
+                "-p",
+                "hi"
+            ]
+        );
+    }
+
+    #[test]
+    fn safehouse_omits_add_dirs_when_empty() {
+        let sb = SafehouseSandbox {
+            binary: "/opt/safehouse".into(),
+            extra_args: vec![],
+        };
+        let c = SandboxContext {
+            working_dir: PathBuf::from("/wt"),
+            ..SandboxContext::default()
+        };
+        let got = sb.wrap(claude(), &c);
+        assert_eq!(got.program, "/opt/safehouse");
+        assert_eq!(got.args, ["--workdir=/wt", "--", "claude", "-p", "hi"]);
+    }
+
+    #[test]
+    fn build_sandbox_selects_backend() {
+        let mut cfg = SandboxConfig::default();
+        assert_eq!(build_sandbox(&cfg).name(), "none");
+        cfg.backend = SandboxBackendKind::Nono;
+        assert_eq!(build_sandbox(&cfg).name(), "nono");
+        cfg.backend = SandboxBackendKind::Safehouse;
+        assert_eq!(build_sandbox(&cfg).name(), "safehouse");
+    }
+
+    #[test]
+    fn context_adds_shared_git_dir_of_linked_worktree() {
+        let tmp = std::env::temp_dir().join(format!("kura-sandbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let wt = tmp.join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+
+        let cfg = SandboxConfig {
+            allow_dirs: vec!["/tmp/extra".into()],
+            ..SandboxConfig::default()
+        };
+        let c = sandbox_context(&wt, &cfg);
+        let common = repo.join(".git").canonicalize().unwrap();
+        assert_eq!(c.working_dir, wt);
+        // Only what a commit writes; `hooks/` and `config` stay out of reach so the agent
+        // cannot plant code that host-side git would run.
+        assert_eq!(
+            c.writable_dirs
+                .iter()
+                .map(|d| d.canonicalize().unwrap_or(d.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                common.join("worktrees").join("wt"),
+                common.join("objects"),
+                common.join("refs"),
+                common.join("logs"),
+                PathBuf::from("/tmp/extra"),
+            ]
+        );
+        assert_eq!(c.readable_dirs.len(), 1);
+        assert_eq!(c.readable_dirs[0].canonicalize().unwrap(), common);
+
+        // The main checkout's .git is inside its working dir, so nothing extra is added.
+        let main_ctx = sandbox_context(&repo, &SandboxConfig::default());
+        assert!(main_ctx.writable_dirs.is_empty());
+        assert!(main_ctx.readable_dirs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

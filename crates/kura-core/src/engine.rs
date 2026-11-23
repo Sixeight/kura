@@ -103,7 +103,7 @@ impl KuraEngine {
     pub fn live(config: KuraConfig) -> Result<Self> {
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
-        let runner = ClaudeCodeRunner::new(&config.claude.binary);
+        let runner = ClaudeCodeRunner::with_sandbox(&config.claude.binary, config.sandbox.clone());
         Self::live_with_backends(config, Box::new(store), Box::new(runner))
     }
 
@@ -3140,6 +3140,7 @@ mod tests {
             claude: Default::default(),
             storage: Default::default(),
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -3268,6 +3269,7 @@ mod tests {
                 ..Default::default()
             },
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -3477,6 +3479,7 @@ mod tests {
             claude: Default::default(),
             storage: Default::default(),
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -3668,6 +3671,7 @@ mod tests {
                 ..Default::default()
             },
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -3962,6 +3966,7 @@ mod tests {
                 ..Default::default()
             },
             review: crate::config::ReviewConfig::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -4176,6 +4181,7 @@ mod tests {
                 },
                 claude: Default::default(),
                 review: Default::default(),
+                sandbox: Default::default(),
                 storage: crate::config::StorageConfig {
                     worktree_root: base.join("worktrees").to_string_lossy().to_string(),
                     ..Default::default()

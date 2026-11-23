@@ -117,6 +117,11 @@ cleanup_worktree_on_approve = true
 # viewer_command = "rui --local"       # or "lazygit", etc.
 # pr_viewer_command = "rui {pr_url}"
 
+[sandbox]
+# "none" (default) | "nono" | "safehouse" (Agent Safehouse, macOS only)
+backend = "nono"
+profile = "claude"
+
 [[repos]]
 id = "api"
 name = "api-server"
@@ -173,6 +178,21 @@ linear_label = "repo:web"
 | `cleanup_worktree_on_approve` | `true` | Remove the Sub Issue's worktree and branch after approving/merging. |
 | `viewer_command` | *(unset)* | Optional external command for local review (default: `git diff {base}...HEAD \| $PAGER`; e.g. `"rui --local"`, `"lazygit"`). Supports `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`. |
 | `pr_viewer_command` | *(unset)* | Optional external command for GitHub PR review (default: `gh pr view --web {pr_url}`; e.g. `"rui {pr_url}"`). |
+
+### `[sandbox]`
+
+Wraps every Claude Code process (parent and workers) in a sandbox tool. The agent's working directory is always writable. For a worker's linked worktree, the repository's shared `.git` directory is readable, and only its `objects/`, `refs/`, `logs/` and `worktrees/<name>/` are writable, so the worker can commit but cannot change `.git/hooks` or `.git/config`.
+
+- With nono, git operations that rewrite `.git/packed-refs` (e.g. `git branch -D`) fail inside the sandbox.
+- Agent Safehouse grants a linked worktree's whole shared `.git` read-write on its own, so the restriction above does not apply there.
+
+| Key | Default | Description |
+|---|---|---|
+| `backend` | `"none"` | `"none"`, `"nono"` ([nono](https://nono.sh), runs `nono run --allow <dir>... -- claude ...`), or `"safehouse"` ([Agent Safehouse](https://agent-safehouse.dev), macOS only, runs `safehouse --workdir=<dir> --add-dirs=<dirs> -- claude ...`). |
+| `binary` | `"nono"` / `"safehouse"` | Path or command name of the sandbox tool. |
+| `profile` | *(unset)* | nono only: profile passed to `--profile`. nono's default profile cannot read `~/.claude` or `~/.config/git`, so set a profile that allows Claude Code (e.g. `"claude"`). |
+| `allow_dirs` | `[]` | Extra read-write directories (`~/` expansion supported). |
+| `extra_args` | `[]` | Extra arguments for the sandbox tool, inserted before `--` (e.g. `["--silent"]` for nono, `["--env-pass=ANTHROPIC_API_KEY"]` for Safehouse). |
 
 ### `[[repos]]`
 

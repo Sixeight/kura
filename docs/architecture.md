@@ -20,6 +20,7 @@ kura/
 │  │     ├─ review.rs       # Git diff/commit/merge helpers, GitHub PR (gh) integration & auto-detection
 │  │     ├─ runner.rs       # AgentRunner trait & RunnerEvent stream
 │  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume)
+│  │     ├─ sandbox.rs      # SandboxBackend trait (none / nono / Agent Safehouse) wrapping agent launches
 │  │     └─ seed.rs         # Demo dataset for `kura --demo`
 │  └─ kura-tui/             # Thin ratatui UI layer
 │     └─ src/

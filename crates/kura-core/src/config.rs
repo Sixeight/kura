@@ -15,6 +15,8 @@ pub struct KuraConfig {
     #[serde(default)]
     pub review: ReviewConfig,
     #[serde(default)]
+    pub sandbox: SandboxConfig,
+    #[serde(default)]
     pub repos: Vec<RepoConfig>,
 }
 
@@ -100,6 +102,35 @@ impl Default for ReviewConfig {
             pr_viewer_command: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxBackendKind {
+    /// Run Claude Code directly.
+    #[default]
+    None,
+    /// Wrap with `nono run` (Linux / macOS).
+    Nono,
+    /// Wrap with Agent Safehouse `safehouse` (macOS only).
+    Safehouse,
+}
+
+/// Sandbox tool that wraps every Claude Code process kura launches.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    #[serde(default)]
+    pub backend: SandboxBackendKind,
+    /// Sandbox tool binary (default: `nono` / `safehouse`).
+    pub binary: Option<String>,
+    /// nono profile name or path passed to `--profile`.
+    pub profile: Option<String>,
+    /// Extra read-write directories besides the agent's working directory.
+    #[serde(default)]
+    pub allow_dirs: Vec<String>,
+    /// Extra arguments inserted before `--` in the sandbox command.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +337,13 @@ cleanup_worktree_on_approve = true
 # Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
 # viewer_command = "rui --local"       # or "lazygit", "git diff {{base}}...HEAD | delta"
 # pr_viewer_command = "rui {{pr_url}}"
+
+[sandbox]
+# Wrap Claude Code in a sandbox tool: "none" | "nono" | "safehouse" (macOS only)
+backend = "none"
+# profile = "claude"          # nono only: --profile
+# allow_dirs = ["~/.cache"]   # extra read-write directories
+# extra_args = []             # inserted before `--`
 
 # Add one [[repos]] block per local repository managed by kura.
 # Sub-issues are routed by `linear_label` first, then `linear_team`.

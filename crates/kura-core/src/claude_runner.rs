@@ -1,10 +1,13 @@
+use crate::config::SandboxConfig;
 use crate::model::{LogLevel, SessionId};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
+use crate::sandbox::{CommandLine, SandboxBackend, build_sandbox, sandbox_context};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -65,6 +68,8 @@ pub struct AttentionPayload {
 /// Manages spawned child processes and streams structured events back via mpsc.
 pub struct ClaudeCodeRunner {
     binary: String,
+    sandbox_config: SandboxConfig,
+    sandbox: Box<dyn SandboxBackend>,
     tx: mpsc::Sender<RunnerEvent>,
     rx: Mutex<mpsc::Receiver<RunnerEvent>>,
     children: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Child>>>>>,
@@ -72,9 +77,15 @@ pub struct ClaudeCodeRunner {
 
 impl ClaudeCodeRunner {
     pub fn new(binary: impl Into<String>) -> Self {
+        Self::with_sandbox(binary, SandboxConfig::default())
+    }
+
+    pub fn with_sandbox(binary: impl Into<String>, sandbox_config: SandboxConfig) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             binary: binary.into(),
+            sandbox: build_sandbox(&sandbox_config),
+            sandbox_config,
             tx,
             rx: Mutex::new(rx),
             children: Arc::new(Mutex::new(HashMap::new())),
@@ -85,8 +96,7 @@ impl ClaudeCodeRunner {
 impl AgentRunner for ClaudeCodeRunner {
     fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
         let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&spec.working_dir)
-            .arg("-p")
+        cmd.arg("-p")
             .arg(&spec.prompt)
             .arg("--output-format")
             .arg("stream-json")
@@ -111,14 +121,29 @@ impl AgentRunner for ClaudeCodeRunner {
             cmd.arg("--resume").arg(resume_id);
         }
 
-        cmd.stdin(Stdio::null())
+        let inner = CommandLine {
+            program: self.binary.clone(),
+            args: cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        };
+        let ctx = sandbox_context(Path::new(&spec.working_dir), &self.sandbox_config);
+        let wrapped = self.sandbox.wrap(inner, &ctx);
+
+        let mut cmd = Command::new(&wrapped.program);
+        cmd.args(&wrapped.args)
+            .current_dir(&spec.working_dir)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
-                "Failed to spawn `{}` in {}",
-                self.binary, spec.working_dir
+                "Failed to spawn `{}` (sandbox: {}) in {}",
+                wrapped.program,
+                self.sandbox.name(),
+                spec.working_dir
             )
         })?;
 
