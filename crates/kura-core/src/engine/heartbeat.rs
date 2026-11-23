@@ -16,9 +16,12 @@ fn supervisor_system_prompt(backend: AgentBackend, agent_language: &str) -> Stri
              You have read-only codebase tools (`Read`, `Grep`, `Glob`) plus global `mcp__kura__*` tools \
              (`kura_supervisor_overview`, `kura_supervisor_get_worker_logs`, `kura_supervisor_get_issue_diff`, \
              `kura_supervisor_wake_parent`, `kura_supervisor_message_parent`, `kura_supervisor_pause_worker`, \
-             `kura_supervisor_resume_worker`, `kura_supervisor_reorder_queue`, `kura_supervisor_dismiss_attention`). \
+             `kura_supervisor_resume_worker`, `kura_supervisor_reorder_queue`, `kura_supervisor_dismiss_attention`, \
+             `kura_supervisor_create_parent_issue`). \
              Use your tools to inspect stalled workers, merge conflicts, or queue bottlenecks and intervene when \
-             clearly helpful. Always return `HeartbeatDecisionOutput` JSON prioritizing pending Inbox items \
+             clearly helpful. When you identify a new top-level follow-up task or cross-cutting issue that should \
+             be tracked independently, you can create a new Linear parent issue with `kura_supervisor_create_parent_issue`. \
+             Always return `HeartbeatDecisionOutput` JSON prioritizing pending Inbox items \
              (attentions and reviews), recording concise handoff notes for the next heartbeat in `notes_to_record`, \
              and raising a global `attention_request` only when human judgment is genuinely required. \
              Do not duplicate actions already performed via MCP in `wake_parents`, `pause_workers`, `resume_workers`, \
@@ -30,8 +33,11 @@ fn supervisor_system_prompt(backend: AgentBackend, agent_language: &str) -> Stri
              You have read-only codebase access plus the global `kura` MCP server tools \
              (`kura_supervisor_overview`, `kura_supervisor_get_worker_logs`, `kura_supervisor_get_issue_diff`, \
              `kura_supervisor_wake_parent`, `kura_supervisor_message_parent`, `kura_supervisor_pause_worker`, \
-             `kura_supervisor_resume_worker`, `kura_supervisor_reorder_queue`, `kura_supervisor_dismiss_attention`). \
+             `kura_supervisor_resume_worker`, `kura_supervisor_reorder_queue`, `kura_supervisor_dismiss_attention`, \
+             `kura_supervisor_create_parent_issue`). \
              Inspect stalled workers, merge conflicts, or queue bottlenecks and intervene when clearly helpful. \
+             When a new top-level follow-up task or cross-cutting issue should be tracked independently, you can \
+             create a new Linear parent issue with `kura_supervisor_create_parent_issue`. \
              Return `HeartbeatDecisionOutput` JSON prioritizing pending Inbox items, recording concise handoff notes \
              in `notes_to_record`, and raising a global `attention_request` only when human judgment is genuinely required. \
              Do not duplicate actions already performed via MCP in the fallback fields. {lang_rule}"
@@ -407,7 +413,9 @@ impl KuraEngine {
 
         out.push_str(
             "\nInspect the global system state (using `kura_supervisor_*` MCP tools when available), \
-             take any safe traffic-control or recovery actions if needed, prioritize pending Inbox items \
+             take any safe traffic-control or recovery actions if needed (including creating a new \
+             top-level Linear parent issue with `kura_supervisor_create_parent_issue` when appropriate), \
+             prioritize pending Inbox items \
              in `inbox_priorities` (use exact attention `id` for `target_type: \"attention\"` and issue `id` \
              or `key` for `target_type: \"review\"`), record concise handoff notes in `notes_to_record`, \
              and return JSON matching `HeartbeatDecisionOutput`.",

@@ -95,7 +95,7 @@ query KuraIssueDetail($id: String!) {
 "#;
 
 const ISSUE_CREATE_MUTATION: &str = r#"
-mutation KuraCreateSubIssue($input: IssueCreateInput!) {
+mutation KuraCreateIssue($input: IssueCreateInput!) {
   issueCreate(input: $input) {
     success
     issue {
@@ -105,10 +105,33 @@ mutation KuraCreateSubIssue($input: IssueCreateInput!) {
       description
       url
       branchName
+      priority
+      assignee { name }
       team { key }
       state { name type }
       labels { nodes { name } }
     }
+  }
+}
+"#;
+
+const TEAM_METADATA_QUERY: &str = r#"
+query KuraTeamMetadata {
+  teams(first: 50) {
+    nodes {
+      id
+      key
+      name
+      states(first: 50) {
+        nodes { id name type }
+      }
+      labels(first: 100) {
+        nodes { id name }
+      }
+    }
+  }
+  issueLabels(first: 100) {
+    nodes { id name }
   }
 }
 "#;
@@ -227,6 +250,26 @@ pub struct CreateSubIssueInput {
     pub priority: Option<i32>,
     pub state_name: Option<String>,
     pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateParentIssueInput {
+    pub title: String,
+    pub description: Option<String>,
+    pub team_id: Option<String>,
+    pub team_key: Option<String>,
+    pub priority: Option<i32>,
+    pub state_name: Option<String>,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinearTeamMetadata {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub available_states: Vec<LinearWorkflowState>,
+    pub available_labels: Vec<LinearLabel>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -415,6 +458,68 @@ impl LinearClient {
             parent_repo_id,
             repos,
         )
+    }
+
+    pub fn fetch_teams_metadata(&self) -> Result<Vec<LinearTeamMetadata>> {
+        let payload = json!({ "query": TEAM_METADATA_QUERY });
+        let data: Value = self.execute_graphql(&payload, "Linear team metadata")?;
+        parse_teams_metadata_response(&data)
+    }
+
+    pub fn create_parent_issue(
+        &self,
+        input: &CreateParentIssueInput,
+        target_repo_id: Option<&RepoId>,
+        repos: &[RepoConfig],
+    ) -> Result<Issue> {
+        let title = input.title.trim();
+        if title.is_empty() {
+            bail!("Parent issue title cannot be empty");
+        }
+        if let Some(priority) = input.priority
+            && !(0..=4).contains(&priority)
+        {
+            bail!("Linear priority must be between 0 (none) and 4 (low)");
+        }
+
+        let team_id_arg = input
+            .team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let team_key_arg = input
+            .team_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let state_name = input
+            .state_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_labels = input.labels.iter().any(|l| !l.trim().is_empty());
+
+        let needs_metadata = team_id_arg.is_none() || state_name.is_some() || has_labels;
+        let team = if needs_metadata {
+            let teams = self.fetch_teams_metadata()?;
+            Some(resolve_team_metadata(&teams, team_id_arg, team_key_arg)?.clone())
+        } else {
+            None
+        };
+
+        let resolved_team_id = team
+            .as_ref()
+            .map(|t| t.id.as_str())
+            .or(team_id_arg)
+            .ok_or_else(|| anyhow::anyhow!("Failed to resolve Linear team ID"))?;
+
+        let gql_input = build_parent_issue_create_input(input, resolved_team_id, team.as_ref())?;
+        let payload = json!({
+            "query": ISSUE_CREATE_MUTATION,
+            "variables": { "input": Value::Object(gql_input) }
+        });
+        let data: Value = self.execute_graphql(&payload, "Linear issueCreate")?;
+        parse_created_parent_issue(&data, target_repo_id, repos)
     }
 
     pub fn update_issue(
@@ -1259,6 +1364,279 @@ fn parse_created_sub_issue(
     })
 }
 
+fn parse_teams_metadata_response(data: &Value) -> Result<Vec<LinearTeamMetadata>> {
+    let workspace_labels: Vec<LinearLabel> = data
+        .get("issueLabels")
+        .and_then(|l| l.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| {
+                    Some(LinearLabel {
+                        id: n.get("id")?.as_str()?.to_string(),
+                        name: n.get("name")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let team_nodes = data
+        .get("teams")
+        .and_then(|t| t.get("nodes"))
+        .and_then(Value::as_array)
+        .context("Missing teams.nodes in Linear response")?;
+
+    let mut teams = Vec::with_capacity(team_nodes.len());
+    for team in team_nodes {
+        let Some(id) = team.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let key = team
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let name = team
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let available_states = team
+            .get("states")
+            .and_then(|s| s.get("nodes"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|n| {
+                        Some(LinearWorkflowState {
+                            id: n.get("id")?.as_str()?.to_string(),
+                            name: n.get("name")?.as_str()?.to_string(),
+                            state_type: n.get("type")?.as_str()?.to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut available_labels: Vec<LinearLabel> = Vec::new();
+        if let Some(arr) = team
+            .get("labels")
+            .and_then(|l| l.get("nodes"))
+            .and_then(Value::as_array)
+        {
+            for n in arr {
+                if let (Some(lid), Some(lname)) = (
+                    n.get("id").and_then(Value::as_str),
+                    n.get("name").and_then(Value::as_str),
+                ) && !available_labels.iter().any(|l| l.id == lid)
+                {
+                    available_labels.push(LinearLabel {
+                        id: lid.to_string(),
+                        name: lname.to_string(),
+                    });
+                }
+            }
+        }
+        for label in &workspace_labels {
+            if !available_labels.iter().any(|l| l.id == label.id) {
+                available_labels.push(label.clone());
+            }
+        }
+
+        teams.push(LinearTeamMetadata {
+            id: id.to_string(),
+            key,
+            name,
+            available_states,
+            available_labels,
+        });
+    }
+
+    Ok(teams)
+}
+
+fn resolve_team_metadata<'a>(
+    teams: &'a [LinearTeamMetadata],
+    team_id: Option<&str>,
+    team_key: Option<&str>,
+) -> Result<&'a LinearTeamMetadata> {
+    if let Some(tid) = team_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return teams
+            .iter()
+            .find(|t| t.id == tid)
+            .ok_or_else(|| anyhow::anyhow!("Unknown Linear team id `{tid}`"));
+    }
+    if let Some(tkey) = team_key.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = teams.iter().find(|t| t.key.eq_ignore_ascii_case(tkey)) {
+            return Ok(found);
+        }
+        let valid: Vec<&str> = teams.iter().map(|t| t.key.as_str()).collect();
+        bail!(
+            "Unknown Linear team `{tkey}`. Available teams: {}",
+            valid.join(", ")
+        );
+    }
+    teams
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("No Linear teams found in workspace"))
+}
+
+fn build_parent_issue_create_input(
+    input: &CreateParentIssueInput,
+    team_id: &str,
+    team_metadata: Option<&LinearTeamMetadata>,
+) -> Result<Map<String, Value>> {
+    let title = input.title.trim();
+    if title.is_empty() {
+        bail!("Parent issue title cannot be empty");
+    }
+
+    let mut gql_input = Map::new();
+    gql_input.insert("teamId".into(), json!(team_id));
+    gql_input.insert("title".into(), json!(title));
+    if let Some(desc) = &input.description {
+        gql_input.insert("description".into(), json!(desc));
+    }
+    if let Some(priority) = input.priority {
+        if !(0..=4).contains(&priority) {
+            bail!("Linear priority must be between 0 (none) and 4 (low)");
+        }
+        gql_input.insert("priority".into(), json!(priority));
+    }
+    if let Some(state_name) = input
+        .state_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let states = &team_metadata
+            .context("Missing Linear team metadata to resolve workflow state")?
+            .available_states;
+        let state_id = resolve_state_id(states, state_name)?;
+        gql_input.insert("stateId".into(), json!(state_id));
+    }
+    if input.labels.iter().any(|l| !l.trim().is_empty()) {
+        let labels = &team_metadata
+            .context("Missing Linear team metadata to resolve labels")?
+            .available_labels;
+        let label_ids = resolve_label_ids(labels, &input.labels)?;
+        if !label_ids.is_empty() {
+            gql_input.insert("labelIds".into(), json!(label_ids));
+        }
+    }
+    Ok(gql_input)
+}
+
+fn parse_created_parent_issue(
+    data: &Value,
+    target_repo_id: Option<&RepoId>,
+    repos: &[RepoConfig],
+) -> Result<Issue> {
+    let created = data
+        .get("issueCreate")
+        .context("Missing issueCreate in Linear response")?;
+    if !created
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        bail!("Linear issueCreate returned success=false");
+    }
+    let node = created
+        .get("issue")
+        .filter(|v| !v.is_null())
+        .context("Linear issueCreate returned no issue")?;
+
+    let id = node
+        .get("id")
+        .and_then(Value::as_str)
+        .context("Missing created issue id")?
+        .to_string();
+    let key = node
+        .get("identifier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let title = node
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let description = node
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let url = node
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let branch_name = node
+        .get("branchName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let priority = node.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let assignee = node
+        .get("assignee")
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let team_key = node
+        .get("team")
+        .and_then(|t| t.get("key"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let state_name = node
+        .get("state")
+        .and_then(|s| s.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state_type = node
+        .get("state")
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("unstarted");
+    let labels: Vec<String> = node
+        .get("labels")
+        .and_then(|l| l.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| n.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let repo_id = find_repo_by_label(&labels, repos)
+        .or_else(|| target_repo_id.cloned())
+        .unwrap_or_else(|| resolve_repo_id(team_key, &labels, repos));
+
+    Ok(Issue {
+        id: IssueId(id),
+        key,
+        title,
+        description,
+        repo_id,
+        kind: IssueKind::Parent,
+        status: map_linear_state(state_type, &state_name),
+        linear_url: url,
+        branch_name,
+        pr_url: None,
+        review_summary: None,
+        agent_review: None,
+        linear_fields: Some(LinearFields {
+            state_name,
+            priority,
+            assignee,
+            labels,
+        }),
+    })
+}
+
 fn parse_updated_issue(data: &Value, repos: &[RepoConfig]) -> Result<LinearUpdatedIssue> {
     let updated = data
         .get("issueUpdate")
@@ -1737,5 +2115,135 @@ mod tests {
         let blank = build_sync_filter(&["SIX".into()], Some("  "), &["", "   "]);
         assert!(blank.get("labels").is_none());
         assert!(blank.get("assignee").is_none());
+    }
+
+    #[test]
+    fn resolves_team_metadata_builds_parent_input_and_parses_created_parent_issue() {
+        let teams_json: Value = serde_json::from_str(
+            r#"{
+              "teams": {
+                "nodes": [
+                  {
+                    "id": "team-1",
+                    "key": "SIX",
+                    "name": "Sixeight",
+                    "states": {
+                      "nodes": [
+                        { "id": "st-backlog", "name": "Backlog", "type": "backlog" },
+                        { "id": "st-todo", "name": "Todo", "type": "unstarted" }
+                      ]
+                    },
+                    "labels": {
+                      "nodes": [
+                        { "id": "lbl-1", "name": "kura" },
+                        { "id": "lbl-2", "name": "repo:kura" }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "team-2",
+                    "key": "CORE",
+                    "name": "Core",
+                    "states": { "nodes": [] },
+                    "labels": { "nodes": [] }
+                  }
+                ]
+              },
+              "issueLabels": {
+                "nodes": [
+                  { "id": "lbl-1", "name": "kura" },
+                  { "id": "lbl-3", "name": "follow-up" }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let teams = parse_teams_metadata_response(&teams_json).unwrap();
+        assert_eq!(teams.len(), 2);
+        assert_eq!(teams[0].available_labels.len(), 3);
+
+        let by_key = resolve_team_metadata(&teams, None, Some("six")).unwrap();
+        assert_eq!(by_key.id, "team-1");
+        let by_id = resolve_team_metadata(&teams, Some("team-2"), Some("SIX")).unwrap();
+        assert_eq!(by_id.key, "CORE");
+        let fallback = resolve_team_metadata(&teams, None, None).unwrap();
+        assert_eq!(fallback.id, "team-1");
+        assert!(resolve_team_metadata(&teams, None, Some("NOPE")).is_err());
+        assert!(resolve_team_metadata(&teams, Some("team-missing"), None).is_err());
+
+        let input = CreateParentIssueInput {
+            title: "Investigate flaky CI".into(),
+            description: Some("Details".into()),
+            team_id: None,
+            team_key: Some("SIX".into()),
+            priority: Some(2),
+            state_name: Some("Todo".into()),
+            labels: vec!["kura".into(), "follow-up".into()],
+        };
+        let gql = build_parent_issue_create_input(&input, &by_key.id, Some(by_key)).unwrap();
+        assert!(!gql.contains_key("parentId"));
+        assert_eq!(gql["teamId"], json!("team-1"));
+        assert_eq!(gql["title"], json!("Investigate flaky CI"));
+        assert_eq!(gql["description"], json!("Details"));
+        assert_eq!(gql["priority"], json!(2));
+        assert_eq!(gql["stateId"], json!("st-todo"));
+        assert_eq!(gql["labelIds"], json!(["lbl-1", "lbl-3"]));
+
+        let bad_prio = CreateParentIssueInput {
+            title: "Bad priority".into(),
+            priority: Some(9),
+            ..Default::default()
+        };
+        assert!(build_parent_issue_create_input(&bad_prio, "team-1", None).is_err());
+
+        let repos = vec![RepoConfig {
+            id: "kura".into(),
+            name: "kura".into(),
+            path: "/tmp/kura".into(),
+            default_branch: "main".into(),
+            linear_workspace: None,
+            linear_team: "SIX".into(),
+            linear_label: Some("repo:kura".into()),
+            review_mode: None,
+        }];
+        let created_json: Value = serde_json::from_str(
+            r#"{
+              "issueCreate": {
+                "success": true,
+                "issue": {
+                  "id": "parent-99",
+                  "identifier": "SIX-99",
+                  "title": "Investigate flaky CI",
+                  "description": "Details",
+                  "url": "https://linear.app/sixeight/issue/SIX-99",
+                  "branchName": "sixeight/six-99-investigate-flaky-ci",
+                  "priority": 2,
+                  "assignee": null,
+                  "team": { "key": "SIX" },
+                  "state": { "name": "Todo", "type": "unstarted" },
+                  "labels": { "nodes": [{ "name": "kura" }, { "name": "follow-up" }] }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let created =
+            parse_created_parent_issue(&created_json, Some(&RepoId("kura".into())), &repos)
+                .unwrap();
+        assert!(created.is_parent());
+        assert_eq!(created.id, IssueId("parent-99".into()));
+        assert_eq!(created.key, "SIX-99");
+        assert_eq!(created.repo_id, RepoId("kura".into()));
+        assert_eq!(created.status, IssueStatus::Ready);
+        assert_eq!(
+            created.linear_fields,
+            Some(LinearFields {
+                state_name: "Todo".into(),
+                priority: 2,
+                assignee: None,
+                labels: vec!["kura".into(), "follow-up".into()],
+            })
+        );
     }
 }

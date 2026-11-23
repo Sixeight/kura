@@ -684,4 +684,217 @@ fn supervisor_mcp_tools_observe_and_control_across_all_repos() {
             .unwrap()
             .is_pending()
     );
+
+    // 7. Create parent issue fails consistently in demo mode (matching kura_linear_* tools)
+    let demo_err = engine
+        .handle_supervisor_mcp_call(
+            "kura_supervisor_create_parent_issue",
+            serde_json::json!({ "title": "New parent task" }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        demo_err.contains("demo mode"),
+        "unexpected demo mode error: {demo_err}"
+    );
+}
+
+#[test]
+fn supervisor_create_parent_issue_resolves_workspace_team_labels_and_registers_state() {
+    let cfg: KuraConfig = toml::from_str(
+        r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+label = "kura"
+sync_interval_secs = 0
+
+[linear.workspaces.work]
+api_key_env = "KURA_TEST_UNSET_WORK_KEY"
+label = "work-kura"
+
+[[repos]]
+id = "personal"
+name = "personal"
+path = "/tmp/personal"
+linear_team = "SIX"
+linear_label = "repo:personal"
+
+[[repos]]
+id = "work-api"
+name = "work-api"
+path = "/tmp/work-api"
+linear_workspace = "work"
+linear_team = "CORE"
+linear_label = "repo:api"
+"#,
+    )
+    .unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut engine =
+        KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(NoopRunner)).unwrap();
+
+    // Missing Linear API key fails clearly before any network call
+    let no_key_err = engine
+        .handle_supervisor_mcp_call(
+            "kura_supervisor_create_parent_issue",
+            serde_json::json!({ "title": "Needs API key" }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        no_key_err.contains("Linear API key"),
+        "unexpected error without API key: {no_key_err}"
+    );
+
+    // Missing / blank title fails validation
+    assert!(
+        engine
+            .handle_supervisor_mcp_call(
+                "kura_supervisor_create_parent_issue",
+                serde_json::json!({ "title": "   " }),
+            )
+            .is_err()
+    );
+
+    if let EngineMode::Live { linear, .. } = &mut engine.mode {
+        linear
+            .by_workspace
+            .insert(None, LinearClient::new("key-default".into()).unwrap());
+        linear.by_workspace.insert(
+            Some("work".into()),
+            LinearClient::new("key-work".into()).unwrap(),
+        );
+    }
+
+    // Unknown repo_id fails
+    assert!(
+        engine
+            .resolve_supervisor_parent_creation_target(&serde_json::json!({
+                "title": "Task",
+                "repo_id": "nonexistent"
+            }))
+            .is_err()
+    );
+
+    // Invalid priority fails
+    assert!(
+        engine
+            .resolve_supervisor_parent_creation_target(&serde_json::json!({
+                "title": "Task",
+                "priority": 5
+            }))
+            .is_err()
+    );
+
+    // Default target resolves first repo, its workspace/team, and attaches repo + workspace labels
+    let (default_client, default_repo, default_repos, default_input) = engine
+        .resolve_supervisor_parent_creation_target(&serde_json::json!({
+            "title": "Follow-up cleanup",
+            "description": "Clean up stale flags",
+            "priority": 3,
+            "state": "Backlog",
+            "labels": ["KURA", "tech-debt"]
+        }))
+        .unwrap();
+    assert_eq!(default_client.api_key(), "key-default");
+    assert_eq!(default_repo, Some(RepoId("personal".into())));
+    assert_eq!(default_repos.len(), 1);
+    assert_eq!(default_input.team_key.as_deref(), Some("SIX"));
+    assert_eq!(default_input.state_name.as_deref(), Some("Backlog"));
+    assert_eq!(default_input.priority, Some(3));
+    assert_eq!(
+        default_input.labels,
+        vec!["KURA", "tech-debt", "repo:personal"]
+    );
+
+    // Explicit repo_id routes to named workspace and attaches workspace + repo labels
+    let (work_client, work_repo, _, work_input) = engine
+        .resolve_supervisor_parent_creation_target(&serde_json::json!({
+            "title": "API rate limit audit",
+            "repo_id": "work-api",
+            "team_id": "team-uuid-123"
+        }))
+        .unwrap();
+    assert_eq!(work_client.api_key(), "key-work");
+    assert_eq!(work_repo, Some(RepoId("work-api".into())));
+    assert_eq!(work_input.team_id.as_deref(), Some("team-uuid-123"));
+    assert_eq!(work_input.team_key.as_deref(), Some("CORE"));
+    assert_eq!(work_input.labels, vec!["repo:api", "work-kura"]);
+
+    // Matching by team_key without repo_id resolves the repo configured for that team
+    let (by_team_client, by_team_repo, _, by_team_input) = engine
+        .resolve_supervisor_parent_creation_target(&serde_json::json!({
+            "title": "Core refactor",
+            "team_key": "core"
+        }))
+        .unwrap();
+    assert_eq!(by_team_client.api_key(), "key-work");
+    assert_eq!(by_team_repo, Some(RepoId("work-api".into())));
+    assert_eq!(by_team_input.team_key.as_deref(), Some("core"));
+
+    // Registering a created parent issue updates engine state, baseline, parent_context, and events
+    let created_issue = Issue {
+        id: IssueId("parent-new".into()),
+        key: "SIX-120".into(),
+        title: "Follow-up cleanup".into(),
+        description: "Clean up stale flags".into(),
+        repo_id: RepoId("personal".into()),
+        kind: IssueKind::Parent,
+        status: IssueStatus::Ready,
+        linear_url: "https://linear.app/sixeight/issue/SIX-120".into(),
+        branch_name: None,
+        pr_url: None,
+        review_summary: None,
+        agent_review: None,
+        linear_fields: None,
+    };
+    let resp = engine.register_created_parent_issue(created_issue);
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["id"], "parent-new");
+    assert_eq!(resp["key"], "SIX-120");
+    assert_eq!(resp["repo_id"], "personal");
+    assert_eq!(resp["status"], "Ready");
+    assert_eq!(
+        resp["linear_url"],
+        "https://linear.app/sixeight/issue/SIX-120"
+    );
+    assert!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("parent-new".into()))
+            .is_some_and(|i| i.is_parent())
+    );
+    let ctx = engine
+        .state()
+        .parent_context(&IssueId("parent-new".into()))
+        .expect("ParentContext should be initialized for newly created parent issue");
+    assert_eq!(ctx.state, ParentState::Idle);
+    assert!(
+        engine
+            .state()
+            .events
+            .iter()
+            .any(|e| e.message.contains("SIX-120"))
+    );
+}
+
+#[test]
+fn supervisor_prompt_advertises_parent_issue_creation_tool() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let (runner, launched, _) = RecordingRunner::new();
+    let mut engine =
+        KuraEngine::live_with_backends(KuraConfig::default(), Box::new(store), Box::new(runner))
+            .unwrap();
+
+    engine.dispatch(Command::TriggerHeartbeat).unwrap();
+    let specs = launched.lock().unwrap();
+    assert_eq!(specs.len(), 1);
+    let spec = &specs[0];
+    assert!(
+        spec.append_system_prompt
+            .as_deref()
+            .unwrap_or("")
+            .contains("kura_supervisor_create_parent_issue")
+    );
+    assert!(spec.prompt.contains("kura_supervisor_create_parent_issue"));
 }

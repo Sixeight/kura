@@ -451,6 +451,50 @@ pub fn supervisor_mcp_tool_definitions() -> Value {
                 "required": ["attention_id"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "kura_supervisor_create_parent_issue",
+            "description": "Create a new top-level Linear parent issue (no parentId) and immediately register it in kura so it can be tracked or started.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Title of the new parent issue."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Markdown description with background, goals, and acceptance criteria."
+                    },
+                    "repo_id": {
+                        "type": "string",
+                        "description": "Optional kura repository ID (from kura_supervisor_overview). Resolves the target Linear workspace, default team, and repo linear_label automatically. Defaults to the first configured repository if omitted."
+                    },
+                    "team_key": {
+                        "type": "string",
+                        "description": "Optional Linear team key (e.g. 'ENG', 'SIX'). Defaults to the target repository's configured linear_team."
+                    },
+                    "team_id": {
+                        "type": "string",
+                        "description": "Optional Linear team UUID. Takes precedence over team_key when provided."
+                    },
+                    "priority": {
+                        "type": "integer",
+                        "description": "Linear priority: 0 (No priority), 1 (Urgent), 2 (High), 3 (Medium), 4 (Low)."
+                    },
+                    "state_name": {
+                        "type": "string",
+                        "description": "Workflow state name (e.g. 'Backlog', 'Todo', 'In Progress') or state type."
+                    },
+                    "labels": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Linear label names to attach."
+                    }
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -809,7 +853,7 @@ mod tests {
         let list_req = json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" });
         let list_resp = handle_supervisor_jsonrpc_message(&list_req, |_, _| Ok(json!({}))).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         for expected in [
             "kura_supervisor_overview",
             "kura_supervisor_get_worker_logs",
@@ -820,6 +864,7 @@ mod tests {
             "kura_supervisor_resume_worker",
             "kura_supervisor_reorder_queue",
             "kura_supervisor_dismiss_attention",
+            "kura_supervisor_create_parent_issue",
         ] {
             assert!(
                 tools.iter().any(|t| t["name"] == expected),
