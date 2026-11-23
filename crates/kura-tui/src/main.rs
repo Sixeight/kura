@@ -12,7 +12,7 @@ use crossterm::terminal::{
 use kura_core::{
     Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
     ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
-    diagnose_repo_review, run_daemon, spawn_detached_daemon,
+    diagnose_repo_review, run_daemon_from_config_path, spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -193,7 +193,14 @@ fn connect_or_spawn_daemon(config_path: &Path, cfg: &KuraConfig) -> Result<KuraB
     let client = IpcClient::new(&socket_path);
     match client.fetch_status() {
         Ok(status) => {
-            if status.protocol_version != IPC_PROTOCOL_VERSION {
+            let config_mismatch = status.config_path.as_deref().is_some_and(|daemon_cfg| {
+                let expected =
+                    std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+                let actual =
+                    std::fs::canonicalize(daemon_cfg).unwrap_or_else(|_| PathBuf::from(daemon_cfg));
+                expected != actual
+            });
+            if status.protocol_version != IPC_PROTOCOL_VERSION || config_mismatch {
                 let running_sessions = status
                     .state
                     .sessions
@@ -243,7 +250,7 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
     let client = IpcClient::new(&socket_path);
 
     match action {
-        DaemonAction::Run => run_daemon(cfg, &socket_path),
+        DaemonAction::Run => run_daemon_from_config_path(config_path, &socket_path),
         DaemonAction::Start => {
             if let Ok(status) = client.fetch_status() {
                 println!(
@@ -307,6 +314,9 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                     let pending = status.state.pending_attentions(None).len();
                     println!("kura daemon: running (pid {})", status.pid);
                     println!("  socket:          {}", socket_path.display());
+                    if let Some(daemon_cfg) = &status.config_path {
+                        println!("  config:          {daemon_cfg}");
+                    }
                     println!("  protocol:        v{}", status.protocol_version);
                     if status.protocol_version != IPC_PROTOCOL_VERSION {
                         println!(
@@ -643,9 +653,76 @@ fn run_doctor(config_path: &Path) -> Result<()> {
 
     let matched = client.fetch_issues(&cfg)?;
     println!(
-        "\nCurrent config matches {} issue(s) (parents + subs).",
+        "\nCurrent config matches {} issue(s) (parents + subs):",
         matched.len()
     );
+    for issue in &matched {
+        let repo_name = cfg
+            .repos
+            .iter()
+            .find(|r| r.id == issue.repo_id.0)
+            .map(|r| r.name.as_str())
+            .unwrap_or(issue.repo_id.0.as_str());
+        let prefix = if issue.is_parent() { "  -" } else { "    └─" };
+        println!(
+            "{prefix} {:<10} [{} | {}] {}",
+            issue.key,
+            issue.status.label(),
+            repo_name,
+            issue.title
+        );
+    }
+
+    let socket_path = cfg.socket_path();
+    let ipc = IpcClient::new(&socket_path);
+    if let Ok(status) = ipc.fetch_status() {
+        println!(
+            "\nRunning Daemon: pid {} (protocol v{}, synced {} issue(s))",
+            status.pid,
+            status.protocol_version,
+            status.state.issues.len()
+        );
+        if let Some(daemon_cfg) = &status.config_path {
+            println!("  daemon config:   {daemon_cfg}");
+            let expected =
+                std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+            let actual =
+                std::fs::canonicalize(daemon_cfg).unwrap_or_else(|_| PathBuf::from(daemon_cfg));
+            if expected != actual {
+                println!(
+                    "  [WARN] Daemon is watching {} instead of {}.",
+                    actual.display(),
+                    expected.display()
+                );
+            }
+        }
+        if status.protocol_version != IPC_PROTOCOL_VERSION {
+            println!(
+                "  [WARN] Outdated daemon (v{}, current binary expects v{IPC_PROTOCOL_VERSION}). Run `kura daemon restart` (or `--force` if workers are active) so config changes reload automatically.",
+                status.protocol_version
+            );
+        } else {
+            let daemon_keys: std::collections::HashSet<&str> = status
+                .state
+                .issues
+                .iter()
+                .map(|i| i.key.as_str())
+                .collect();
+            let missing: Vec<&str> = matched
+                .iter()
+                .map(|i| i.key.as_str())
+                .filter(|k| !daemon_keys.contains(k))
+                .collect();
+            if !missing.is_empty() {
+                println!(
+                    "  [WARN] {} matched issue(s) not yet in daemon state: {}",
+                    missing.len(),
+                    missing.join(", ")
+                );
+                println!("         Press [R] in TUI to sync now, or run `kura daemon restart`.");
+            }
+        }
+    }
     Ok(())
 }
 

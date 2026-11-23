@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KuraConfig {
     #[serde(default)]
     pub linear: LinearConfig,
@@ -71,7 +71,7 @@ impl LocalMergeStrategy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewConfig {
     #[serde(default)]
     pub mode: ReviewMode,
@@ -102,7 +102,7 @@ impl Default for ReviewConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinearConfig {
     /// Linear API key directly (optional; prefer `api_key_env`)
     pub api_key: Option<String>,
@@ -141,7 +141,7 @@ impl LinearConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeConfig {
     #[serde(default = "default_claude_bin")]
     pub binary: String,
@@ -167,7 +167,7 @@ impl Default for ClaudeConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     #[serde(default = "default_db_path")]
     pub db_path: String,
@@ -190,7 +190,7 @@ impl Default for StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub id: String,
     pub name: String,

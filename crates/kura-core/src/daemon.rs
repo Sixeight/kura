@@ -26,6 +26,13 @@ pub fn run_daemon(config: KuraConfig, socket_path: &Path) -> Result<()> {
     run_daemon_with_engine(engine, socket_path)
 }
 
+/// Run the resident `kura` daemon backed by `config_path` so edits to `config.toml`
+/// are automatically hot-reloaded without restarting the daemon.
+pub fn run_daemon_from_config_path(config_path: &Path, socket_path: &Path) -> Result<()> {
+    let engine = KuraEngine::live_from_path(config_path)?;
+    run_daemon_with_engine(engine, socket_path)
+}
+
 pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Result<()> {
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
@@ -78,6 +85,9 @@ pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Res
                         is_syncing: engine.is_syncing(),
                         pid,
                         protocol_version: IPC_PROTOCOL_VERSION,
+                        config_path: engine
+                            .config_path()
+                            .map(|p| p.to_string_lossy().to_string()),
                     };
                     let _ = incoming.reply_tx.send(resp);
                 }
@@ -253,5 +263,102 @@ mod tests {
         client.shutdown().unwrap();
         handle.join().unwrap();
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn daemon_reports_config_path_and_hot_reloads_config_changes() {
+        let base = std::env::temp_dir().join(format!(
+            "kura-daemon-reload-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let sock = std::env::temp_dir().join(format!("kura-r-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let db = base.join("kura.db");
+        let cfg_path = base.join("config.toml");
+
+        let initial_toml = format!(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+label = "kura"
+sync_interval_secs = 0
+
+[storage]
+db_path = "{}"
+socket_path = "{}"
+
+[[repos]]
+id = "r1"
+name = "repo-1"
+path = "."
+linear_team = "ENG"
+"#,
+            db.display(),
+            sock.display()
+        );
+        fs::write(&cfg_path, &initial_toml).unwrap();
+
+        let cfg_bg = cfg_path.clone();
+        let sock_bg = sock.clone();
+        let handle = thread::spawn(move || {
+            run_daemon_from_config_path(&cfg_bg, &sock_bg).unwrap();
+        });
+
+        let client = IpcClient::new(&sock);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !client.ping() {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let initial = client.fetch_status().unwrap();
+        assert_eq!(initial.state.repos.len(), 1);
+        assert!(initial.config_path.is_some());
+
+        let updated_toml = format!(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[storage]
+db_path = "{}"
+socket_path = "{}"
+
+[[repos]]
+id = "r1"
+name = "repo-1"
+path = "."
+linear_team = "ENG"
+
+[[repos]]
+id = "r2"
+name = "repo-2"
+path = "."
+linear_team = "CORE"
+"#,
+            db.display(),
+            sock.display()
+        );
+        fs::write(&cfg_path, &updated_toml).unwrap();
+
+        let reload_deadline = Instant::now() + Duration::from_secs(3);
+        let mut reloaded_repos = 0;
+        while Instant::now() < reload_deadline {
+            let status = client.fetch_status().unwrap();
+            reloaded_repos = status.state.repos.len();
+            if reloaded_repos == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(reloaded_repos, 2);
+
+        client.shutdown().unwrap();
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }

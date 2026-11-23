@@ -16,7 +16,7 @@ pub mod worktree;
 pub use claude_runner::ClaudeCodeRunner;
 pub use command::Command;
 pub use config::{KuraConfig, LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
-pub use daemon::{run_daemon, spawn_detached_daemon};
+pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::KuraEngine;
 pub use ipc::{DaemonStatus, IPC_PROTOCOL_VERSION, IpcClient};
 pub use linear::LinearClient;

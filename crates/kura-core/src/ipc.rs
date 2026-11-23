@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// Bumped whenever `Command` / `IpcRequest` / `IpcResponse` gains breaking or new variants
 /// so a newly built CLI/TUI can detect an older resident daemon.
-pub const IPC_PROTOCOL_VERSION: u32 = 3;
+pub const IPC_PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -27,6 +27,8 @@ pub enum IpcResponse {
         pid: u32,
         #[serde(default)]
         protocol_version: u32,
+        #[serde(default)]
+        config_path: Option<String>,
     },
     IssueDiff(Box<IssueDiff>),
     Ok,
@@ -39,6 +41,7 @@ pub struct DaemonStatus {
     pub is_syncing: bool,
     pub pid: u32,
     pub protocol_version: u32,
+    pub config_path: Option<String>,
 }
 
 /// Thin IPC client connecting UI layers (TUI, CLI, future Web UI) to the resident `kura` daemon.
@@ -69,11 +72,13 @@ impl IpcClient {
                 is_syncing,
                 pid,
                 protocol_version,
+                config_path,
             } => Ok(DaemonStatus {
                 state: *state,
                 is_syncing,
                 pid,
                 protocol_version,
+                config_path,
             }),
             IpcResponse::Error(msg) => bail!("Daemon error: {msg}"),
             other => bail!("Unexpected daemon response: {other:?}"),

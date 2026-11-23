@@ -634,6 +634,12 @@ impl App {
     }
 
     fn clamp_selections(&mut self) {
+        if let Some(rf) = &self.repo_filter
+            && self.state().repo_by_id(rf).is_none()
+        {
+            self.repo_filter = None;
+        }
+
         let tree_len = self.tree_rows().len();
         if tree_len == 0 {
             self.tree_idx = 0;

@@ -17,9 +17,10 @@ use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{InMemoryStore, StateStore};
 use crate::worktree::ensure_worktree;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -79,15 +80,23 @@ struct PendingPrDraft {
     linear_url: String,
 }
 
+struct ConfigWatcher {
+    path: PathBuf,
+    last_raw: String,
+    last_error: Option<String>,
+}
+
 enum EngineMode {
     Demo,
     Live {
         config: Box<KuraConfig>,
+        config_watcher: Option<Box<ConfigWatcher>>,
         runner: Box<dyn AgentRunner>,
         linear: Option<LinearClient>,
         sync_rx: mpsc::Receiver<Result<Vec<Issue>, String>>,
         sync_tx: mpsc::Sender<Result<Vec<Issue>, String>>,
         sync_in_flight: bool,
+        sync_pending_after_inflight: bool,
         review_rx: mpsc::Receiver<ReviewJobResult>,
         review_tx: mpsc::Sender<ReviewJobResult>,
         pending_pr_drafts: HashMap<SessionId, PendingPrDraft>,
@@ -122,8 +131,34 @@ impl KuraEngine {
         Self::live_with_backends(config, Box::new(store), Box::new(runner))
     }
 
+    pub fn live_from_path(config_path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
+        let config: KuraConfig = toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse TOML config: {}", config_path.display()))?;
+        let canonical = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+        let db_path = config.db_path();
+        let store = SqliteStore::open(&db_path)?;
+        let runner = ClaudeCodeRunner::new(&config.claude.binary);
+        Self::live_with_backends_and_config_path(
+            config,
+            Some((canonical, raw)),
+            Box::new(store),
+            Box::new(runner),
+        )
+    }
+
     pub fn live_with_backends(
         config: KuraConfig,
+        store: Box<dyn StateStore>,
+        runner: Box<dyn AgentRunner>,
+    ) -> Result<Self> {
+        Self::live_with_backends_and_config_path(config, None, store, runner)
+    }
+
+    pub fn live_with_backends_and_config_path(
+        config: KuraConfig,
+        config_source: Option<(PathBuf, String)>,
         mut store: Box<dyn StateStore>,
         runner: Box<dyn AgentRunner>,
     ) -> Result<Self> {
@@ -147,6 +182,14 @@ impl KuraEngine {
             .resolve_api_key()
             .and_then(|key| LinearClient::new(key).ok());
 
+        let config_watcher = config_source.map(|(path, last_raw)| {
+            Box::new(ConfigWatcher {
+                path,
+                last_raw,
+                last_error: None,
+            })
+        });
+
         let (sync_tx, sync_rx) = mpsc::channel();
         let (review_tx, review_rx) = mpsc::channel();
         store.save(&state)?;
@@ -156,11 +199,13 @@ impl KuraEngine {
             state,
             mode: EngineMode::Live {
                 config: Box::new(config),
+                config_watcher,
                 runner,
                 linear,
                 sync_rx,
                 sync_tx,
                 sync_in_flight: false,
+                sync_pending_after_inflight: false,
                 review_rx,
                 review_tx,
                 pending_pr_drafts: HashMap::new(),
@@ -174,6 +219,16 @@ impl KuraEngine {
         }
 
         Ok(engine)
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        match &self.mode {
+            EngineMode::Live {
+                config_watcher: Some(w),
+                ..
+            } => Some(w.path.as_path()),
+            _ => None,
+        }
     }
 
     pub fn is_demo(&self) -> bool {
@@ -237,7 +292,12 @@ impl KuraEngine {
 
     pub fn dispatch(&mut self, cmd: Command) -> Result<()> {
         match cmd {
-            Command::SyncLinear => self.trigger_linear_sync()?,
+            Command::SyncLinear => {
+                let reloaded = self.reload_config_if_changed();
+                if !(reloaded && self.is_syncing()) {
+                    self.trigger_linear_sync()?;
+                }
+            }
             Command::StartParentIssue { issue_id } => self.start_parent_issue(&issue_id)?,
             Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
             Command::SendParentMessage { issue_id, message } => {
@@ -465,6 +525,135 @@ impl KuraEngine {
             let drain_len = self.state.events.len() - 100;
             self.state.events.drain(0..drain_len);
         }
+    }
+
+    fn reload_config_if_changed(&mut self) -> bool {
+        let (path, prev_raw, prev_err) = match &self.mode {
+            EngineMode::Live {
+                config_watcher: Some(w),
+                ..
+            } => (w.path.clone(), w.last_raw.clone(), w.last_error.clone()),
+            _ => return false,
+        };
+
+        let raw = match fs::read_to_string(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("Failed to read {}: {e}", path.display());
+                if prev_err.as_deref() != Some(msg.as_str()) {
+                    if let EngineMode::Live {
+                        config_watcher: Some(w),
+                        ..
+                    } = &mut self.mode
+                    {
+                        w.last_error = Some(msg.clone());
+                    }
+                    self.push_event(None, None, msg);
+                }
+                return false;
+            }
+        };
+
+        if prev_raw == raw {
+            return false;
+        }
+
+        let new_config: KuraConfig = match toml::from_str(&raw) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let msg = format!("Failed to reload {}: {e}", path.display());
+                if prev_err.as_deref() != Some(msg.as_str()) {
+                    if let EngineMode::Live {
+                        config_watcher: Some(w),
+                        ..
+                    } = &mut self.mode
+                    {
+                        w.last_error = Some(msg.clone());
+                    }
+                    self.push_event(None, None, msg);
+                }
+                return false;
+            }
+        };
+
+        let (needs_sync, restart_notes, should_sync_now) = {
+            let EngineMode::Live {
+                config,
+                config_watcher: Some(w),
+                linear,
+                sync_in_flight,
+                sync_pending_after_inflight,
+                ..
+            } = &mut self.mode
+            else {
+                return false;
+            };
+
+            w.last_raw = raw;
+            w.last_error = None;
+
+            if **config == new_config {
+                return false;
+            }
+
+            let old_api_key = config.linear.resolve_api_key();
+            let new_api_key = new_config.linear.resolve_api_key();
+            let api_key_changed = old_api_key != new_api_key;
+            if api_key_changed || (linear.is_none() && new_api_key.is_some()) {
+                *linear = new_api_key
+                    .as_ref()
+                    .and_then(|key| LinearClient::new(key.clone()).ok());
+            }
+
+            let needs_sync = config.repos != new_config.repos
+                || config.linear.label != new_config.linear.label
+                || api_key_changed;
+
+            let mut restart_notes = Vec::new();
+            if config.storage.db_path != new_config.storage.db_path {
+                restart_notes.push("storage.db_path");
+            }
+            if config.storage.socket_path != new_config.storage.socket_path {
+                restart_notes.push("storage.socket_path");
+            }
+            if config.claude.binary != new_config.claude.binary {
+                restart_notes.push("claude.binary");
+            }
+
+            **config = new_config.clone();
+
+            let should_sync_now = if needs_sync && linear.is_some() {
+                if *sync_in_flight {
+                    *sync_pending_after_inflight = true;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+
+            (needs_sync, restart_notes, should_sync_now)
+        };
+
+        self.state.repos = new_config.repositories();
+        let note = if restart_notes.is_empty() {
+            String::new()
+        } else {
+            format!(" (restart daemon to apply: {})", restart_notes.join(", "))
+        };
+        let sync_note = if needs_sync { " -> syncing Linear" } else { "" };
+        self.push_event(
+            None,
+            None,
+            format!("Reloaded {}{sync_note}{note}", path.display()),
+        );
+
+        if should_sync_now {
+            let _ = self.trigger_linear_sync();
+        }
+
+        true
     }
 
     fn trigger_linear_sync(&mut self) -> Result<()> {
@@ -2285,7 +2474,29 @@ impl KuraEngine {
             }
         }
 
-        // 2) Periodic auto-sync based on config.linear.sync_interval_secs (4 ticks ≈ 1s)
+        // If config changed while a sync was in flight, kick off a fresh sync immediately
+        let run_pending_sync = match &mut self.mode {
+            EngineMode::Live {
+                sync_in_flight: false,
+                sync_pending_after_inflight,
+                linear: Some(_),
+                ..
+            } if *sync_pending_after_inflight => {
+                *sync_pending_after_inflight = false;
+                true
+            }
+            _ => false,
+        };
+        if run_pending_sync {
+            let _ = self.trigger_linear_sync();
+        }
+
+        // 2) Hot-reload config.toml on changes (~1s interval) so updated repos/labels take effect immediately
+        if self.state.tick_count.is_multiple_of(4) {
+            self.reload_config_if_changed();
+        }
+
+        // 3) Periodic auto-sync based on config.linear.sync_interval_secs (4 ticks ≈ 1s)
         let should_auto_sync = match &self.mode {
             EngineMode::Live {
                 config,
@@ -4903,6 +5114,135 @@ mod tests {
             engine.state().parent_context(&parent_id).unwrap().state,
             ParentState::Sleeping
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_hot_reload_updates_repos_and_recovers_from_invalid_toml() {
+        struct NoopRunner;
+        impl AgentRunner for NoopRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-config-reload-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("config.toml");
+
+        let initial_toml = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+label = "kura"
+sync_interval_secs = 0
+
+[[repos]]
+id = "repo-1"
+name = "repo-one"
+path = "."
+default_branch = "main"
+linear_team = "ENG"
+"#;
+        fs::write(&cfg_path, initial_toml).unwrap();
+        let initial_cfg = KuraConfig::load(&cfg_path).unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut engine = KuraEngine::live_with_backends_and_config_path(
+            initial_cfg,
+            Some((cfg_path.clone(), initial_toml.to_string())),
+            Box::new(store),
+            Box::new(NoopRunner),
+        )
+        .unwrap();
+
+        assert_eq!(engine.state().repos.len(), 1);
+        assert_eq!(engine.config_path(), Some(cfg_path.as_path()));
+
+        // Edit config.toml to add a second repo and drop label filter
+        let updated_toml = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[[repos]]
+id = "repo-1"
+name = "repo-one"
+path = "."
+default_branch = "main"
+linear_team = "ENG"
+
+[[repos]]
+id = "repo-2"
+name = "repo-two"
+path = "."
+default_branch = "main"
+linear_team = "OPS"
+"#;
+        fs::write(&cfg_path, updated_toml).unwrap();
+
+        for _ in 0..4 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+
+        assert_eq!(engine.state().repos.len(), 2);
+        assert_eq!(engine.state().repos[1].linear_team, "OPS");
+        assert!(
+            engine
+                .state()
+                .events
+                .iter()
+                .any(|e| e.message.contains("Reloaded") && e.message.contains("syncing Linear"))
+        );
+
+        // Temporarily broken TOML preserves previous config and logs error only once
+        fs::write(&cfg_path, "this is not valid toml = [").unwrap();
+        for _ in 0..8 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+        assert_eq!(engine.state().repos.len(), 2);
+        let err_count = engine
+            .state()
+            .events
+            .iter()
+            .filter(|e| e.message.contains("Failed to reload"))
+            .count();
+        assert_eq!(err_count, 1);
+
+        // Fixing TOML resumes hot-reload cleanly
+        let third_toml = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[[repos]]
+id = "repo-3"
+name = "repo-three"
+path = "."
+default_branch = "main"
+linear_team = "CORE"
+"#;
+        fs::write(&cfg_path, third_toml).unwrap();
+        for _ in 0..4 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+        assert_eq!(engine.state().repos.len(), 1);
+        assert_eq!(engine.state().repos[0].id, RepoId("repo-3".into()));
 
         let _ = fs::remove_dir_all(&base);
     }
