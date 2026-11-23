@@ -32,6 +32,7 @@ mod mouse;
 mod notification;
 mod rex_pane;
 mod rex_status;
+mod settings;
 mod ui;
 
 use app::App;
@@ -185,13 +186,23 @@ fn main() -> Result<()> {
         }
     }
 
-    let (backend, review_config, repo_review_modes, mut ui_config, agent_binaries) = if cli.demo {
+    let (
+        backend,
+        review_config,
+        repo_review_modes,
+        mut ui_config,
+        agent_binaries,
+        active_config_path,
+        loaded_config,
+    ) = if cli.demo {
         (
             KuraBackend::local(KuraEngine::with_demo_data()),
             ReviewConfig::default(),
             HashMap::new(),
             UiConfig::default(),
             app::AgentBinaries::default(),
+            None,
+            KuraConfig::default(),
         )
     } else if config_path.exists() {
         let cfg = KuraConfig::load(&config_path)?;
@@ -209,6 +220,8 @@ fn main() -> Result<()> {
             repo_modes,
             ui_cfg,
             agent_binaries,
+            Some(config_path.clone()),
+            cfg,
         )
     } else {
         eprintln!(
@@ -244,6 +257,7 @@ fn main() -> Result<()> {
     let mut app =
         App::with_backend_and_config(backend, review_config, repo_review_modes, ui_config);
     app.agent_binaries = agent_binaries;
+    app.set_config_context(active_config_path, loaded_config);
     if app.backend.is_outdated_daemon() {
         app.set_toast(app.t().toast_outdated_daemon());
     }
@@ -1052,6 +1066,16 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
             continue;
         }
 
+        if let Some(cfg_path) = app.pending_config_editor.take() {
+            run_config_editor(terminal, app, &cfg_path)?;
+            hyperlinks.reset();
+            if let Some(rex) = rex_status.as_mut() {
+                rex.invalidate();
+            }
+            needs_draw = true;
+            continue;
+        }
+
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
             // Drain all immediately-queued events (e.g. multi-character IME commits)
@@ -1212,6 +1236,59 @@ fn run_external_viewer(
     Ok(true)
 }
 
+fn run_config_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    config_path: &Path,
+) -> Result<()> {
+    let editor_raw = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into());
+    let mut parts = editor_raw.split_whitespace();
+    let program = parts.next().unwrap_or("vi").to_string();
+    let mut args: Vec<String> = parts.map(str::to_string).collect();
+    args.push(config_path.to_string_lossy().to_string());
+
+    restore_terminal()?;
+    terminal.show_cursor()?;
+
+    let status = ProcessCommand::new(&program)
+        .args(&args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+
+    enable_raw_mode()?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
+    terminal.clear()?;
+
+    match status {
+        Ok(s) if s.success() => {
+            app.reload_config_from_disk();
+        }
+        Ok(s) => {
+            app.set_toast(format!(
+                "{program} exited with status {}",
+                s.code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into())
+            ));
+        }
+        Err(e) => {
+            app.set_toast(format!("Failed to launch {program}: {e}"));
+        }
+    }
+    Ok(())
+}
+
 fn handle_key(app: &mut App, key: KeyEvent) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
@@ -1254,6 +1331,16 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    if app.settings.is_editing() {
+        app.pending_g_ttl = 0;
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            app.save_settings();
+        } else {
+            app.handle_settings_edit_key(key);
+        }
+        return;
+    }
+
     // Vim `gg` chord (jump to top)
     if key.code == KeyCode::Char('g') && !key.modifiers.contains(KeyModifiers::CONTROL) {
         if app.pending_g_ttl > 0 {
@@ -1276,6 +1363,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.move_half_page_up();
                 return;
             }
+            KeyCode::Char('s') if app.view == app::ViewMode::Settings => {
+                app.save_settings();
+                return;
+            }
             _ => {}
         }
     }
@@ -1290,14 +1381,23 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('2') => app.set_view(app::ViewMode::Inbox),
         KeyCode::Char('3') => app.set_view(app::ViewMode::Board),
         KeyCode::Char('4') => app.set_view(app::ViewMode::Usage),
+        KeyCode::Char('5') | KeyCode::Char(',') => app.set_view(app::ViewMode::Settings),
         KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => app.cycle_view_prev(),
         KeyCode::BackTab => app.cycle_view_prev(),
         KeyCode::Tab => app.cycle_view(),
-        KeyCode::Char('r') => app.cycle_repo_filter(),
+        KeyCode::Char('r') if app.view != app::ViewMode::Settings => app.cycle_repo_filter(),
         KeyCode::Char('R') => app.sync_linear(),
-        KeyCode::Char('b') => app.toggle_backlog_visible(),
-        KeyCode::Char('T') => app.move_selected_issue_to_todo(),
-        KeyCode::Char(' ') => app.toggle_fold_selected_parent(),
+        KeyCode::Char('b') if app.view != app::ViewMode::Settings => app.toggle_backlog_visible(),
+        KeyCode::Char('T') if app.view != app::ViewMode::Settings => {
+            app.move_selected_issue_to_todo()
+        }
+        KeyCode::Char(' ') => {
+            if app.view == app::ViewMode::Settings {
+                app.settings.activate_selected();
+            } else {
+                app.toggle_fold_selected_parent();
+            }
+        }
         KeyCode::Char('j') | KeyCode::Down => app.move_down(),
         KeyCode::Char('k') | KeyCode::Up => app.move_up(),
         KeyCode::Char('G') => app.move_bottom(),
@@ -1305,51 +1405,77 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('{') => app.move_prev_parent(),
         KeyCode::Char('h') | KeyCode::Left => app.move_left(),
         KeyCode::Char('l') | KeyCode::Right => app.move_right(),
-        KeyCode::Char('o') => {
+        KeyCode::Char('S') if app.view == app::ViewMode::Settings => app.save_settings(),
+        KeyCode::Char('u') if app.view == app::ViewMode::Settings => app.discard_settings(),
+        KeyCode::Char('e') if app.view == app::ViewMode::Settings => app.open_config_in_editor(),
+        KeyCode::Char('n') if app.view == app::ViewMode::Settings => app.add_settings_repo(),
+        KeyCode::Char('D') if app.view == app::ViewMode::Settings => {
+            app.delete_selected_settings_repo()
+        }
+        KeyCode::Char('o') if app.view != app::ViewMode::Settings => {
             app.diff_scroll = 0;
             app.detail_tab = app::DetailTab::Overview;
         }
-        KeyCode::Char('L') => {
+        KeyCode::Char('L') if app.view != app::ViewMode::Settings => {
             app.diff_scroll = 0;
             app.detail_tab = app::DetailTab::Logs;
         }
-        KeyCode::Char('m') => {
+        KeyCode::Char('m') if app.view != app::ViewMode::Settings => {
             app.diff_scroll = 0;
             app.detail_tab = app::DetailTab::ParentMemo;
         }
-        KeyCode::Char('d') => app.open_diff_for_selection(),
-        KeyCode::Char('J') => app.scroll_diff_down(),
-        KeyCode::Char('K') => app.scroll_diff_up(),
-        KeyCode::Char('v') => app.open_external_viewer(),
-        KeyCode::Char('O') => app.open_selected_in_linear(),
-        KeyCode::Char('P') => app.open_create_pr_modal(),
-        KeyCode::Char('A') => app.open_approve_modal(),
-        KeyCode::Char('C') => app.open_request_changes_modal(),
-        KeyCode::Char('M') => app.open_resolve_conflicts_modal(),
-        KeyCode::Char('s') => {
+        KeyCode::Char('d') if app.view != app::ViewMode::Settings => app.open_diff_for_selection(),
+        KeyCode::Char('J') if app.view != app::ViewMode::Settings => app.scroll_diff_down(),
+        KeyCode::Char('K') if app.view != app::ViewMode::Settings => app.scroll_diff_up(),
+        KeyCode::Char('v') if app.view != app::ViewMode::Settings => app.open_external_viewer(),
+        KeyCode::Char('O') if app.view != app::ViewMode::Settings => app.open_selected_in_linear(),
+        KeyCode::Char('P') if app.view != app::ViewMode::Settings => app.open_create_pr_modal(),
+        KeyCode::Char('A') if app.view != app::ViewMode::Settings => app.open_approve_modal(),
+        KeyCode::Char('C') if app.view != app::ViewMode::Settings => {
+            app.open_request_changes_modal()
+        }
+        KeyCode::Char('M') if app.view != app::ViewMode::Settings => {
+            app.open_resolve_conflicts_modal()
+        }
+        KeyCode::Char('s') if app.view != app::ViewMode::Settings => {
             if app.view == app::ViewMode::Usage {
                 app.cycle_usage_sort();
             } else {
                 app.start_selected_parent();
             }
         }
-        KeyCode::Char('S') if app.view != app::ViewMode::Usage => {
+        KeyCode::Char('S') if !matches!(app.view, app::ViewMode::Usage | app::ViewMode::Settings) =>
+        {
             app.decompose_selected_parent();
         }
-        KeyCode::Char('w') => app.wake_selected_parent(),
-        KeyCode::Char('W') => app.open_worker_config_modal(),
-        KeyCode::Char('c') => app.open_parent_message_modal(),
-        KeyCode::Char('p') => app.toggle_pause_selected_session(),
-        KeyCode::Char('t') => app.attach_selected_worker(),
-        KeyCode::Char('a') => {
+        KeyCode::Char('w') if app.view != app::ViewMode::Settings => app.wake_selected_parent(),
+        KeyCode::Char('W') if app.view != app::ViewMode::Settings => {
+            app.open_worker_config_modal()
+        }
+        KeyCode::Char('c') if app.view != app::ViewMode::Settings => {
+            app.open_parent_message_modal()
+        }
+        KeyCode::Char('p') if app.view != app::ViewMode::Settings => {
+            app.toggle_pause_selected_session()
+        }
+        KeyCode::Char('t') if app.view != app::ViewMode::Settings => app.attach_selected_worker(),
+        KeyCode::Char('a') if app.view != app::ViewMode::Settings => {
             if app.view == app::ViewMode::Usage {
                 app.toggle_usage_archived();
             } else {
                 app.open_attention_for_selection();
             }
         }
-        KeyCode::Char('x') => app.dismiss_attention_for_selection(),
-        KeyCode::Enter => app.open_attention_for_selection(),
+        KeyCode::Char('x') if app.view != app::ViewMode::Settings => {
+            app.dismiss_attention_for_selection()
+        }
+        KeyCode::Enter => {
+            if app.view == app::ViewMode::Settings {
+                app.settings.activate_selected();
+            } else {
+                app.open_attention_for_selection();
+            }
+        }
         _ => {}
     }
 }
@@ -1377,6 +1503,8 @@ mod tests {
             ("tree", app::ViewMode::Tree),
             ("inbox", app::ViewMode::Inbox),
             ("board", app::ViewMode::Board),
+            ("usage", app::ViewMode::Usage),
+            ("settings", app::ViewMode::Settings),
         ] {
             let mut app = App::new(KuraEngine::with_demo_data());
             app.set_view(view);
@@ -1426,6 +1554,59 @@ mod tests {
         let mut app = App::new(KuraEngine::with_demo_data());
         handle_key(&mut app, press(KeyCode::Char('Q'), KeyModifiers::NONE));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn settings_view_edits_and_saves_config_and_protects_text_input() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-tui-settings-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&cfg_path, Path::new("/tmp/demo-repo")).unwrap();
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_config_context(Some(cfg_path.clone()), initial);
+
+        // Comma key opens Settings view
+        handle_key(&mut app, press(KeyCode::Char(','), KeyModifiers::NONE));
+        assert_eq!(app.view, app::ViewMode::Settings);
+
+        // Move to Linear section -> edit `label` with text containing uppercase 'Q'
+        handle_key(&mut app, press(KeyCode::Char('h'), KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE)); // Linear
+        handle_key(&mut app, press(KeyCode::Char('l'), KeyModifiers::NONE)); // Fields
+        handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE)); // label
+        handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.settings.is_editing());
+
+        handle_key(&mut app, press(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+        handle_key(&mut app, press(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert!(!app.should_quit, "Q while editing must not quit");
+        handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.settings.is_editing());
+        assert_eq!(app.settings.draft.linear.label.as_deref(), Some("QA"));
+
+        // Opening $EDITOR while dirty is blocked
+        handle_key(&mut app, press(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(app.pending_config_editor.is_none());
+
+        // Save with Shift+S
+        handle_key(&mut app, press(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        assert!(!app.settings.is_dirty());
+        let persisted = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(persisted.linear.label.as_deref(), Some("QA"));
+
+        // Now `e` queues external editor launch
+        handle_key(&mut app, press(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert_eq!(app.pending_config_editor.as_deref(), Some(cfg_path.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

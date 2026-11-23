@@ -5,6 +5,7 @@ use crate::mouse::HitMap;
 use crate::notification::{
     Notification, NotificationTracker, expire_notifications, push_notifications,
 };
+use crate::settings::{SettingsPaneFocus, SettingsSection, SettingsState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AgentBackend, AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES,
@@ -16,7 +17,7 @@ use kura_core::{
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub enum ViewMode {
     Inbox,
     Board,
     Usage,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,6 +528,10 @@ pub struct App {
     /// Cached live merge-conflict probe for the currently selected reviewable issue.
     conflict_cache: Option<(IssueId, Vec<String>, u64)>,
     pub pending_viewer: Option<ExternalViewerLaunch>,
+    /// Set when the user presses `e` in Settings to open `config.toml` in `$EDITOR`.
+    pub pending_config_editor: Option<PathBuf>,
+    /// Interactive configuration editor state for the Settings view.
+    pub settings: SettingsState,
     /// Background notifications from Rex floating panes that exited and should auto-resume a worker.
     attach_resume_tx: mpsc::Sender<(SessionId, String)>,
     attach_resume_rx: mpsc::Receiver<(SessionId, String)>,
@@ -595,6 +601,8 @@ impl App {
             diff_cache_tick: 0,
             conflict_cache: None,
             pending_viewer: None,
+            pending_config_editor: None,
+            settings: SettingsState::new(None, KuraConfig::default()),
             attach_resume_tx,
             attach_resume_rx,
             agent_binaries: AgentBinaries::default(),
@@ -1060,19 +1068,137 @@ impl App {
             ViewMode::Tree => ViewMode::Inbox,
             ViewMode::Inbox => ViewMode::Board,
             ViewMode::Board => ViewMode::Usage,
-            ViewMode::Usage => ViewMode::Tree,
+            ViewMode::Usage => ViewMode::Settings,
+            ViewMode::Settings => ViewMode::Tree,
         };
         self.clamp_selections();
     }
 
     pub fn cycle_view_prev(&mut self) {
         self.view = match self.view {
-            ViewMode::Tree => ViewMode::Usage,
+            ViewMode::Tree => ViewMode::Settings,
             ViewMode::Inbox => ViewMode::Tree,
             ViewMode::Board => ViewMode::Inbox,
             ViewMode::Usage => ViewMode::Board,
+            ViewMode::Settings => ViewMode::Usage,
         };
         self.clamp_selections();
+    }
+
+    pub fn set_config_context(&mut self, config_path: Option<PathBuf>, config: KuraConfig) {
+        self.apply_config_to_tui(&config);
+        self.settings = SettingsState::new(config_path, config);
+    }
+
+    pub fn apply_config_to_tui(&mut self, cfg: &KuraConfig) {
+        self.review_config = cfg.review.clone();
+        self.repo_review_modes = cfg
+            .repos
+            .iter()
+            .filter_map(|r| r.review_mode.map(|m| (RepoId(r.id.clone()), m)))
+            .collect();
+        self.backlog_visible = cfg.ui.show_backlog;
+        self.language = cfg.ui.resolved_language();
+        self.agent_binaries = AgentBinaries::from_config(cfg);
+    }
+
+    pub fn save_settings(&mut self) {
+        if self.settings.is_editing() && !self.settings.commit_edit() {
+            return;
+        }
+        match self.settings.save_to_disk() {
+            Ok(outcome) => {
+                let applied = self.settings.saved.clone();
+                self.apply_config_to_tui(&applied);
+                if outcome.persisted_to_disk {
+                    if outcome.restart_notes.is_empty() {
+                        self.set_toast("Saved config.toml — daemon hot-reloads automatically");
+                    } else {
+                        self.set_toast(format!(
+                            "Saved config.toml — restart daemon to apply: {}",
+                            outcome.restart_notes.join(", ")
+                        ));
+                    }
+                } else {
+                    self.set_toast("Applied settings in-memory (demo mode)");
+                }
+            }
+            Err(e) => {
+                self.set_toast(format!("Failed to save config: {e:#}"));
+            }
+        }
+    }
+
+    pub fn discard_settings(&mut self) {
+        if self.settings.is_dirty() || self.settings.is_editing() {
+            self.settings.discard_changes();
+            self.set_toast("Discarded unsaved config changes");
+        } else if self.settings.config_path.is_some() {
+            self.reload_config_from_disk();
+        }
+    }
+
+    pub fn reload_config_from_disk(&mut self) {
+        match self.settings.reload_from_disk() {
+            Ok(true) => {
+                let applied = self.settings.saved.clone();
+                self.apply_config_to_tui(&applied);
+                self.set_toast("Reloaded config.toml");
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.set_toast(format!("Failed to reload config: {e:#}"));
+            }
+        }
+    }
+
+    pub fn open_config_in_editor(&mut self) {
+        let Some(path) = self.settings.config_path.clone() else {
+            self.set_toast("Demo mode has no config.toml on disk");
+            return;
+        };
+        if self.settings.is_dirty() {
+            self.set_toast("Save (S) or discard (u) pending changes before opening $EDITOR");
+            return;
+        }
+        self.pending_config_editor = Some(path);
+    }
+
+    pub fn handle_settings_edit_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.settings.cancel_edit();
+            }
+            KeyCode::Enter => {
+                self.settings.commit_edit();
+            }
+            _ => {
+                if let Some(edit) = self.settings.editing.as_mut()
+                    && edit.input.handle_edit_key(key)
+                {
+                    edit.error = None;
+                }
+            }
+        }
+    }
+
+    pub fn add_settings_repo(&mut self) {
+        if self.view != ViewMode::Settings {
+            return;
+        }
+        self.settings.add_repo();
+        self.set_toast("Added new repository draft — press S to save");
+    }
+
+    pub fn delete_selected_settings_repo(&mut self) {
+        if self.view != ViewMode::Settings
+            || self.settings.current_section() != SettingsSection::Repositories
+        {
+            return;
+        }
+        if let Some(name) = self.settings.delete_selected_repo() {
+            self.set_toast(format!("Removed repo `{name}` from draft — press S to save"));
+        }
     }
 
     pub fn cycle_usage_sort(&mut self) {
@@ -1484,6 +1610,7 @@ impl App {
                 .usage_rows()
                 .get(self.usage_idx)
                 .map(|r| r.issue_id.clone()),
+            ViewMode::Settings => None,
         }
     }
 
@@ -1533,6 +1660,7 @@ impl App {
         } else if self.usage_idx >= usage_len {
             self.usage_idx = usage_len - 1;
         }
+        self.settings.clamp();
     }
 
     pub fn move_down(&mut self) {
@@ -1562,6 +1690,7 @@ impl App {
                     self.usage_idx = (self.usage_idx + 1).min(len - 1);
                 }
             }
+            ViewMode::Settings => self.settings.move_down(),
         }
     }
 
@@ -1572,6 +1701,7 @@ impl App {
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(1),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(1),
             ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(1),
+            ViewMode::Settings => self.settings.move_up(),
         }
     }
 
@@ -1582,6 +1712,7 @@ impl App {
             ViewMode::Inbox => self.inbox_idx = 0,
             ViewMode::Board => self.board_row = 0,
             ViewMode::Usage => self.usage_idx = 0,
+            ViewMode::Settings => self.settings.move_top(),
         }
     }
 
@@ -1612,6 +1743,7 @@ impl App {
                     self.usage_idx = len - 1;
                 }
             }
+            ViewMode::Settings => self.settings.move_bottom(),
         }
     }
 
@@ -1643,6 +1775,11 @@ impl App {
                     self.usage_idx = (self.usage_idx + STEP).min(len - 1);
                 }
             }
+            ViewMode::Settings => {
+                for _ in 0..STEP {
+                    self.settings.move_down();
+                }
+            }
         }
     }
 
@@ -1654,6 +1791,11 @@ impl App {
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(STEP),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(STEP),
             ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(STEP),
+            ViewMode::Settings => {
+                for _ in 0..STEP {
+                    self.settings.move_up();
+                }
+            }
         }
     }
 
@@ -1702,6 +1844,7 @@ impl App {
                     DetailTab::Diff => DetailTab::ParentMemo,
                 };
             }
+            ViewMode::Settings => self.settings.focus_sections(),
             ViewMode::Inbox | ViewMode::Usage => {}
         }
     }
@@ -1720,6 +1863,11 @@ impl App {
                     DetailTab::ParentMemo => DetailTab::Diff,
                     DetailTab::Diff => DetailTab::Overview,
                 };
+            }
+            ViewMode::Settings => {
+                if self.settings.focus == SettingsPaneFocus::Sections {
+                    self.settings.focus_fields();
+                }
             }
             ViewMode::Inbox | ViewMode::Usage => {}
         }
@@ -1976,7 +2124,7 @@ impl App {
                 Some(InboxItem::Attention(att_id)) => Some(att_id),
                 _ => None,
             },
-            ViewMode::Tree | ViewMode::Board | ViewMode::Usage => {
+            ViewMode::Tree | ViewMode::Board | ViewMode::Usage | ViewMode::Settings => {
                 if let Some(issue_id) = self.selected_issue_id() {
                     self.state()
                         .pending_attention_for_issue(&issue_id)
@@ -2034,6 +2182,7 @@ impl App {
                         .map(|a| a.id.clone())
                 })
             }
+            ViewMode::Settings => None,
         };
 
         let Some(attention_id) = pending_id else {
@@ -2072,6 +2221,7 @@ impl App {
     /// True while a modal is capturing typed characters, so letter keys must not act as shortcuts.
     pub fn is_text_input_active(&self) -> bool {
         self.search_editing
+            || self.settings.is_editing()
             || matches!(self.modal, Some(ActiveModal::ParentMessage(_)))
             || matches!(&self.modal, Some(ActiveModal::Attention(m)) if m.custom_mode)
             || matches!(&self.modal, Some(ActiveModal::WorkerConfig(m)) if m.field == WorkerConfigField::Model)
@@ -2097,6 +2247,12 @@ impl App {
             }
             Some(ActiveModal::WorkerConfig(modal)) if modal.field == WorkerConfigField::Model => {
                 modal.model_input.insert_str(text);
+            }
+            _ if self.settings.is_editing() => {
+                if let Some(edit) = self.settings.editing.as_mut() {
+                    edit.input.insert_str(text);
+                    edit.error = None;
+                }
             }
             _ if self.search_editing => {
                 self.search.insert_str(text);
