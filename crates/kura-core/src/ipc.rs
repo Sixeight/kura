@@ -1,5 +1,5 @@
 use crate::command::Command;
-use crate::model::StateSnapshot;
+use crate::model::{IssueDiff, IssueId, StateSnapshot};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -9,11 +9,12 @@ use std::time::Duration;
 
 /// Bumped whenever `Command` / `IpcRequest` / `IpcResponse` gains breaking or new variants
 /// so a newly built CLI/TUI can detect an older resident daemon.
-pub const IPC_PROTOCOL_VERSION: u32 = 2;
+pub const IPC_PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     GetStatus,
+    GetIssueDiff { issue_id: IssueId },
     Dispatch(Command),
     Shutdown,
 }
@@ -27,6 +28,7 @@ pub enum IpcResponse {
         #[serde(default)]
         protocol_version: u32,
     },
+    IssueDiff(Box<IssueDiff>),
     Ok,
     Error(String),
 }
@@ -74,6 +76,16 @@ impl IpcClient {
                 protocol_version,
             }),
             IpcResponse::Error(msg) => bail!("Daemon error: {msg}"),
+            other => bail!("Unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub fn fetch_issue_diff(&self, issue_id: &IssueId) -> Result<IssueDiff> {
+        match self.send(&IpcRequest::GetIssueDiff {
+            issue_id: issue_id.clone(),
+        })? {
+            IpcResponse::IssueDiff(diff) => Ok(*diff),
+            IpcResponse::Error(msg) => bail!("{msg}"),
             other => bail!("Unexpected daemon response: {other:?}"),
         }
     }

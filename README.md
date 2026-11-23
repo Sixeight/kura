@@ -105,6 +105,18 @@ max_concurrent_workers = 3
 db_path = "~/.local/share/kura/kura.db"
 worktree_root = "~/.local/share/kura/worktrees"
 
+[review]
+# "auto" (GitHub PR if origin is GitHub & gh is authenticated, else local) | "github_pr" | "local"
+mode = "auto"
+# "manual" (default, press P in TUI) | "auto_draft" | "auto"
+pr_creation = "manual"
+# Local approve strategy: "merge" | "squash" | "ff_only"
+local_merge_strategy = "merge"
+cleanup_worktree_on_approve = true
+# Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
+# viewer_command = "rui --local"       # or "lazygit", etc.
+# pr_viewer_command = "rui {pr_url}"
+
 [[repos]]
 id = "api"
 name = "api-server"
@@ -112,6 +124,7 @@ path = "~/src/acme/api-server"
 default_branch = "main"
 linear_team = "CORE"
 linear_label = "repo:api"
+# review_mode = "auto"
 
 [[repos]]
 id = "web"
@@ -150,6 +163,17 @@ linear_label = "repo:web"
 | `socket_path` | `"~/.local/share/kura/kura.sock"` | Unix Domain Socket path for daemon ↔ UI IPC. |
 | `daemon_log_path` | `"~/.local/share/kura/daemon.log"` | Stdout/stderr log file for the detached background daemon. |
 
+### `[review]`
+
+| Key | Default | Description |
+|---|---|---|
+| `mode` | `"auto"` | Review mode: `"auto"` (GitHub PR when origin is GitHub & `gh` is authenticated, else local), `"github_pr"`, or `"local"`. |
+| `pr_creation` | `"manual"` | Per-Sub-Issue PR creation timing: `"manual"` (press `P` in TUI), `"auto_draft"`, or `"auto"`. |
+| `local_merge_strategy` | `"merge"` | Merge strategy when approving locally: `"merge"`, `"squash"`, or `"ff_only"`. |
+| `cleanup_worktree_on_approve` | `true` | Remove the Sub Issue's worktree and branch after approving/merging. |
+| `viewer_command` | *(unset)* | Optional external command for local review (default: `git diff {base}...HEAD \| $PAGER`; e.g. `"rui --local"`, `"lazygit"`). Supports `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`. |
+| `pr_viewer_command` | *(unset)* | Optional external command for GitHub PR review (default: `gh pr view --web {pr_url}`; e.g. `"rui {pr_url}"`). |
+
 ### `[[repos]]`
 
 Repeat `[[repos]]` for each local repository managed by `kura`.
@@ -174,7 +198,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 
 `kura` provides three switchable views over the same live state:
 
-1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`).
+1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`, `Diff`).
 2. **Inbox (`2`)** — Prioritized human attention cards (`Blocker`, `Approval`, `Decision`), active sessions table, and orchestrator event log.
 3. **Board (`3`)** — 4-column status board (`Needs Human`, `Queued`, `Running`, `Done / Review`) with card navigation.
 
@@ -190,7 +214,12 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `{` / `}` | Jump to previous / next Parent Issue group (Tree) |
 | `Space` | Fold / unfold selected Parent Issue group (Tree) |
 | `h` / `l` (`←` / `→`) | Switch detail tab (Tree) / move column (Board) |
-| `o` / `L` / `m` | Jump directly to Overview / Logs / Parent Memo tab (Tree) |
+| `o` / `L` / `m` / `d` | Jump directly to Overview / Logs / Parent Memo / Diff tab (Tree) |
+| `J` / `K` | Scroll Diff tab down / up |
+| `v` | Open external review viewer (`viewer_command` / `pr_viewer_command`, or default `git diff` / `gh pr view --web`) |
+| `P` | Create GitHub PR for selected Sub Issue (Draft or Ready) |
+| `C` | Request changes on selected Sub Issue (resumes worker via `claude --resume`) |
+| `A` | Approve & merge selected Sub Issue (GitHub PR or local branch) + cleanup worktree |
 | `r` | Cycle repository filter (`All Repos` → individual repos) |
 | `R` | Trigger immediate Linear sync |
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |

@@ -267,6 +267,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         DetailTab::Overview => render_overview_tab(frame, app, issue, chunks[2]),
         DetailTab::Logs => render_logs_tab(frame, app, issue, chunks[2]),
         DetailTab::ParentMemo => render_parent_memo_tab(frame, app, issue, chunks[2]),
+        DetailTab::Diff => render_diff_tab(frame, app, issue, chunks[2]),
     }
 }
 
@@ -275,6 +276,7 @@ fn build_detail_tab_title(active: DetailTab) -> Line<'static> {
         (DetailTab::Overview, "o", "Overview"),
         (DetailTab::Logs, "L", "Logs"),
         (DetailTab::ParentMemo, "m", "Parent Memo"),
+        (DetailTab::Diff, "d", "Diff"),
     ];
 
     let mut spans = vec![Span::raw(" ")];
@@ -414,6 +416,43 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
+        ]));
+        lines.push(Line::from(""));
+    } else if !issue.is_parent() && issue.status == IssueStatus::InReview {
+        let mut header = vec![
+            Span::styled("│ ", Style::default().fg(Color::Green)),
+            Span::styled(
+                "◈ READY FOR REVIEW",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if let Some(summary) = &issue.review_summary {
+            header.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            header.push(Span::raw(format!(
+                "{} commit(s) · {} file(s)  ",
+                summary.commits_ahead, summary.files_changed
+            )));
+            header.push(Span::styled(
+                format!("+{}", summary.insertions),
+                Style::default().fg(Color::Green),
+            ));
+            header.push(Span::raw(" "));
+            header.push(Span::styled(
+                format!("-{}", summary.deletions),
+                Style::default().fg(Color::Red),
+            ));
+        }
+        lines.push(Line::from(header));
+        let actions = if issue.pr_url.is_some() {
+            "d Diff  ·  v Open viewer  ·  C Request changes  ·  A Approve & merge"
+        } else {
+            "d Diff  ·  v Open viewer  ·  P Create PR  ·  C Request changes  ·  A Approve"
+        };
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Green)),
+            Span::styled(actions, Style::default().fg(Color::Cyan)),
         ]));
         lines.push(Line::from(""));
     }
@@ -745,6 +784,236 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let mut lines: Vec<Line> = Vec::new();
+
+    if issue.is_parent() {
+        lines.push(Line::from(Span::styled(
+            "Select a Sub Issue to inspect its git diff, open an external viewer, create a PR, or approve.",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
+
+    let Some(diff) = app
+        .cached_diff
+        .as_ref()
+        .filter(|d| d.issue_id == issue.id)
+    else {
+        if let Some((_, err)) = app.diff_error.as_ref().filter(|(id, _)| id == &issue.id) {
+            lines.push(Line::from(Span::styled(
+                format!("Failed to load diff: {err}"),
+                Style::default().fg(Color::Red),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Tip: if an older kura daemon is running, restart it with `kura daemon stop && kura`.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Loading diff...",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    };
+
+    if app.diff_daemon_fallback {
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                "Older daemon detected — reading diff locally. Restart daemon (`kura daemon stop && kura`) for PR/Approve/Changes commands.",
+                Style::default().fg(Color::Yellow),
+            ),
+        ]));
+        lines.push(Line::from(""));
+    }
+
+    // Review action header
+    let mut meta = vec![
+        Span::styled(
+            diff.branch_name.as_deref().unwrap_or("(no branch)"),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" → {}", diff.base_branch),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+        Span::raw(format!("{} commit(s)  ", diff.commits.len())),
+        Span::styled(
+            format!("+{}", diff.total_insertions),
+            Style::default().fg(Color::Green),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("-{}", diff.total_deletions),
+            Style::default().fg(Color::Red),
+        ),
+    ];
+    if diff.has_uncommitted_changes {
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled(
+            "uncommitted",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if diff.pr_url.is_some() {
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled("GitHub PR", Style::default().fg(Color::Cyan)));
+    } else if diff.github_pr_available {
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled(
+            "GitHub ready (P to create PR)",
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled(
+            "Local review",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    lines.push(Line::from(meta));
+
+    lines.push(Line::from(vec![
+        Span::styled("v", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" viewer   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("P", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" create PR   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("C", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" changes   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("A", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" approve   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("J/K", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" scroll", Style::default().fg(Color::DarkGray)),
+    ]));
+    lines.push(Line::from(""));
+
+    if diff.worktree_path.is_none() && diff.commits.is_empty() && diff.files.is_empty() {
+        let msg = if issue.status == IssueStatus::Done {
+            "Worktree cleaned up after approval."
+        } else {
+            "No worktree diff available yet."
+        };
+        lines.push(Line::from(Span::styled(
+            msg,
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
+
+    if !diff.commits.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Commits",
+            Style::default().fg(Color::DarkGray),
+        )));
+        for c in &diff.commits {
+            lines.push(Line::from(vec![
+                Span::styled("  · ", Style::default().fg(Color::Cyan)),
+                Span::raw(c.clone()),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if !diff.files.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("Changed Files ({})", diff.files.len()),
+            Style::default().fg(Color::DarkGray),
+        )));
+        for f in &diff.files {
+            let st_color = match f.status.as_str() {
+                "A" => Color::Green,
+                "D" => Color::Red,
+                _ => Color::Yellow,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} ", f.status),
+                    Style::default().fg(st_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!("{}  ", f.path)),
+                Span::styled(
+                    format!("+{}", f.insertions),
+                    Style::default().fg(Color::Green),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!("-{}", f.deletions),
+                    Style::default().fg(Color::Red),
+                ),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if !diff.unified_diff.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Diff",
+            Style::default().fg(Color::DarkGray),
+        )));
+        for raw_line in diff.unified_diff.lines() {
+            let styled = if raw_line.starts_with("diff --git") {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else if raw_line.starts_with("@@") {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().fg(Color::Magenta),
+                ))
+            } else if raw_line.starts_with("+++") || raw_line.starts_with("---") {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ))
+            } else if raw_line.starts_with('+') {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().fg(Color::Green),
+                ))
+            } else if raw_line.starts_with('-') {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().fg(Color::Red),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    raw_line.to_string(),
+                    Style::default().add_modifier(Modifier::DIM),
+                ))
+            };
+            lines.push(styled);
+        }
+        if diff.truncated {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "… diff truncated — press [v] to inspect full diff in external viewer",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((app.diff_scroll, 0)),
+        area,
+    );
 }
 
 fn format_log_line(entry: &kura_core::LogEntry) -> Line<'static> {

@@ -1,6 +1,6 @@
 use crate::app::App;
 use crate::ui::spinner_char;
-use kura_core::SessionStatus;
+use kura_core::{IssueStatus, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -114,14 +114,25 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|r| r.name.as_str())
                 .unwrap_or("?");
             let sess = state.latest_session_for_issue(&issue.id);
-            let progress_badge = match sess {
-                Some(s) if s.status == SessionStatus::Running => {
-                    format!("  {} {}%", spinner_char(state.tick_count), s.progress_pct)
+            let progress_badge = if issue.status == IssueStatus::Done {
+                "  done".into()
+            } else if issue.status == IssueStatus::InReview {
+                if issue.pr_url.is_some() {
+                    "  PR".into()
+                } else if let Some(s) = &issue.review_summary {
+                    format!("  +{} -{}", s.insertions, s.deletions)
+                } else {
+                    "  review".into()
                 }
-                Some(s) if s.status == SessionStatus::Paused => "  paused".into(),
-                Some(s) if s.status == SessionStatus::WaitingHuman => "  waiting".into(),
-                Some(s) if s.status == SessionStatus::Completed => "  PR".into(),
-                _ => String::new(),
+            } else {
+                match sess {
+                    Some(s) if s.status == SessionStatus::Running => {
+                        format!("  {} {}%", spinner_char(state.tick_count), s.progress_pct)
+                    }
+                    Some(s) if s.status == SessionStatus::Paused => "  paused".into(),
+                    Some(s) if s.status == SessionStatus::WaitingHuman => "  waiting".into(),
+                    _ => String::new(),
+                }
             };
 
             let parent_key = issue

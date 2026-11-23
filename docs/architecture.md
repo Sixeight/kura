@@ -17,6 +17,7 @@ kura/
 │  │     ├─ sqlite_store.rs # SQLite (WAL) implementation of StateStore
 │  │     ├─ linear.rs       # Linear GraphQL client & multi-repo routing
 │  │     ├─ worktree.rs     # Isolated git worktree manager
+│  │     ├─ review.rs       # Git diff/commit/merge helpers, GitHub PR (gh) integration & auto-detection
 │  │     ├─ runner.rs       # AgentRunner trait & RunnerEvent stream
 │  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume)
 │  │     └─ seed.rs         # Demo dataset for `kura --demo`
@@ -43,8 +44,12 @@ kura/
   - `SendParentMessage { issue_id, message }`
   - `TogglePauseSession { session_id }`
   - `ResolveAttention { attention_id, answer }`
-  - `Tick` (run every 250ms inside the daemon to drain Linear sync & Claude runner events)
-- **Core → UI**: `IpcRequest::GetStatus` → `IpcResponse::Status { state: StateSnapshot, is_syncing, pid }`
+  - `CreatePullRequest { issue_id, draft }`
+  - `RequestChanges { issue_id, feedback }`
+  - `ApproveIssue { issue_id }`
+  - `DiscardWorktree { issue_id }`
+  - `Tick` (run every 250ms inside the daemon to drain Linear sync, review jobs & Claude runner events)
+- **Core → UI**: `IpcRequest::GetStatus` → `IpcResponse::Status { state: StateSnapshot, is_syncing, pid }`, and `IpcRequest::GetIssueDiff { issue_id }` → `IpcResponse::IssueDiff(IssueDiff)` (fetched on demand for the TUI Diff tab)
 
 In live mode, `kura` spawns `kura daemon run` in a detached POSIX session (`setsid`) with stdio redirected to `~/.local/share/kura/daemon.log`. Closing the TUI (`q`) or closing the terminal window only disconnects the UI client while the daemon and all Claude Code child processes keep running. Future UIs (Web UI, CLI scripts) can connect to the same `kura.sock` simultaneously.
 
