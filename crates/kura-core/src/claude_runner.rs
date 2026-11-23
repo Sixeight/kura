@@ -504,6 +504,12 @@ pub fn handle_stream_json_line_with_usage(
                             level: LogLevel::Tool,
                             message: summary,
                         });
+                        if let Some(todos) = extract_todo_items(name, input) {
+                            let _ = tx.send(RunnerEvent::TodoUpdated {
+                                session_id: session_id.clone(),
+                                todos,
+                            });
+                        }
                         if let Some(pct) = extract_todo_progress_pct(name, input) {
                             let _ = tx.send(RunnerEvent::Progress {
                                 session_id: session_id.clone(),
@@ -520,11 +526,18 @@ pub fn handle_stream_json_line_with_usage(
                             }
                             final_text.push_str(trimmed);
                             let first_line = trimmed.lines().next().unwrap_or(trimmed);
+                            let summary = truncate_line(first_line, 140);
                             let _ = tx.send(RunnerEvent::Log {
                                 session_id: session_id.clone(),
                                 level: LogLevel::Info,
-                                message: truncate_line(first_line, 140),
+                                message: summary.clone(),
                             });
+                            if !first_line.starts_with("<<<") && !first_line.starts_with("```") {
+                                let _ = tx.send(RunnerEvent::Summary {
+                                    session_id: session_id.clone(),
+                                    text: summary,
+                                });
+                            }
                         }
                     }
                 }
@@ -596,6 +609,43 @@ fn parse_usage_object(usage_json: &Value, cost_usd: f64) -> TokenUsage {
             .and_then(Value::as_u64)
             .unwrap_or(0),
         cost_usd,
+    }
+}
+
+fn extract_todo_items(name: &str, input: Option<&Value>) -> Option<Vec<crate::model::TodoItem>> {
+    if name != "TodoWrite" {
+        return None;
+    }
+    let todos = input?.get("todos")?.as_array()?;
+    let items: Vec<crate::model::TodoItem> = todos
+        .iter()
+        .filter_map(|t| {
+            let content = t.get("content")?.as_str()?.trim();
+            if content.is_empty() {
+                return None;
+            }
+            let status = match t.get("status").and_then(Value::as_str) {
+                Some("completed") => crate::model::TodoStatus::Completed,
+                Some("in_progress") => crate::model::TodoStatus::InProgress,
+                _ => crate::model::TodoStatus::Pending,
+            };
+            let active_form = t
+                .get("activeForm")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(crate::model::TodoItem {
+                content: content.to_string(),
+                status,
+                active_form,
+            })
+        })
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(items)
     }
 }
 

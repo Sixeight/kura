@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// Bumped whenever `Command` / `IpcRequest` / `IpcResponse` gains breaking or new variants
 /// so a newly built CLI/TUI can detect an older resident daemon.
-pub const IPC_PROTOCOL_VERSION: u32 = 12;
+pub const IPC_PROTOCOL_VERSION: u32 = 13;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -23,6 +23,11 @@ pub enum IpcRequest {
     Dispatch(Command),
     McpCall {
         parent_issue_id: IssueId,
+        tool: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+    },
+    SupervisorMcpCall {
         tool: String,
         #[serde(default)]
         arguments: serde_json::Value,
@@ -205,6 +210,24 @@ impl IpcClient {
         match self.send_with_timeout(
             &IpcRequest::McpCall {
                 parent_issue_id: parent_issue_id.clone(),
+                tool: tool.to_string(),
+                arguments,
+            },
+            Duration::from_secs(30),
+        )? {
+            IpcResponse::McpResult(val) => Ok(val),
+            IpcResponse::Error(msg) => bail!("{msg}"),
+            other => bail!("Unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub fn supervisor_mcp_call(
+        &self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        match self.send_with_timeout(
+            &IpcRequest::SupervisorMcpCall {
                 tool: tool.to_string(),
                 arguments,
             },

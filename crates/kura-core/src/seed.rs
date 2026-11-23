@@ -448,6 +448,52 @@ pub fn demo_snapshot() -> StateSnapshot {
                  PR #412 を作成済み。"
                     .into(),
             ),
+            progress: SessionProgress {
+                phase: SessionPhase::WrappingUp,
+                current_summary: Some("OIDC discovery と JWKS 検証を実装し PR #412 を作成完了".into()),
+                blocker_note: None,
+                todos: vec![
+                    TodoItem {
+                        content: "OIDC discovery エンドポイント取得".into(),
+                        status: TodoStatus::Completed,
+                        active_form: None,
+                    },
+                    TodoItem {
+                        content: "JWKS キャッシュと kid リフレッシュ".into(),
+                        status: TodoStatus::Completed,
+                        active_form: None,
+                    },
+                    TodoItem {
+                        content: "ユニットテストと PR 作成".into(),
+                        status: TodoStatus::Completed,
+                        active_form: None,
+                    },
+                ],
+                milestones: vec![
+                    SessionMilestone {
+                        timestamp: now - Duration::minutes(17),
+                        phase: SessionPhase::Exploring,
+                        label: "Exploring codebase".into(),
+                    },
+                    SessionMilestone {
+                        timestamp: now - Duration::minutes(10),
+                        phase: SessionPhase::Implementing,
+                        label: "Implementing changes".into(),
+                    },
+                    SessionMilestone {
+                        timestamp: now - Duration::minutes(6),
+                        phase: SessionPhase::Testing,
+                        label: "Running tests & checks".into(),
+                    },
+                    SessionMilestone {
+                        timestamp: now - Duration::minutes(5),
+                        phase: SessionPhase::WrappingUp,
+                        label: "Wrapping up".into(),
+                    },
+                ],
+                activity_history: vec![2, 4, 3, 6, 8, 5, 4, 7, 3, 2, 1],
+                window_events: 0,
+            },
         },
         AgentSession {
             id: s_102.clone(),
@@ -490,6 +536,24 @@ pub fn demo_snapshot() -> StateSnapshot {
                 },
             ],
             final_report: None,
+            progress: SessionProgress {
+                phase: SessionPhase::Implementing,
+                current_summary: Some(
+                    "state/nonce 検証まで実装済み。既存メールアカウントとの自動リンク仕様の確認待ち"
+                        .into(),
+                ),
+                blocker_note: Some(
+                    "既存メールアカウントとの自動リンク仕様が未定義のため判断待ちを起票".into(),
+                ),
+                todos: vec![],
+                milestones: vec![SessionMilestone {
+                    timestamp: now - Duration::minutes(7),
+                    phase: SessionPhase::Implementing,
+                    label: "Implementing changes".into(),
+                }],
+                activity_history: vec![1, 3, 5, 4, 2, 0, 0],
+                window_events: 0,
+            },
         },
         AgentSession {
             id: s_103.clone(),
@@ -532,6 +596,55 @@ pub fn demo_snapshot() -> StateSnapshot {
                 },
             ],
             final_report: None,
+            progress: SessionProgress {
+                phase: SessionPhase::Testing,
+                current_summary: Some(
+                    "ログイン画面に組織ドメイン入力と SSO ボタンを追加し、認証テストを実行中"
+                        .into(),
+                ),
+                blocker_note: None,
+                todos: vec![
+                    TodoItem {
+                        content: "既存ログインフォームの構成を調査".into(),
+                        status: TodoStatus::Completed,
+                        active_form: None,
+                    },
+                    TodoItem {
+                        content: "組織ドメイン入力と SSO リダイレクトボタンを実装".into(),
+                        status: TodoStatus::Completed,
+                        active_form: None,
+                    },
+                    TodoItem {
+                        content: "認証エラーハンドリングとユニットテストを検証".into(),
+                        status: TodoStatus::InProgress,
+                        active_form: Some("認証テストを実行・検証中".into()),
+                    },
+                    TodoItem {
+                        content: "差分をセルフレビューしてコミット".into(),
+                        status: TodoStatus::Pending,
+                        active_form: None,
+                    },
+                ],
+                milestones: vec![
+                    SessionMilestone {
+                        timestamp: now - Duration::minutes(9),
+                        phase: SessionPhase::Exploring,
+                        label: "Exploring codebase".into(),
+                    },
+                    SessionMilestone {
+                        timestamp: now - Duration::minutes(5),
+                        phase: SessionPhase::Implementing,
+                        label: "Implementing changes".into(),
+                    },
+                    SessionMilestone {
+                        timestamp: now - Duration::seconds(30),
+                        phase: SessionPhase::Testing,
+                        label: "Running tests & checks".into(),
+                    },
+                ],
+                activity_history: vec![1, 3, 5, 4, 7, 8, 6, 5, 7, 4],
+                window_events: 0,
+            },
         },
         AgentSession {
             id: s_121.clone(),
@@ -570,6 +683,25 @@ pub fn demo_snapshot() -> StateSnapshot {
                 },
             ],
             final_report: None,
+            progress: SessionProgress {
+                phase: SessionPhase::Exploring,
+                current_summary: Some(
+                    "マイグレーション手順を確認中。既存テーブルの NOT NULL 制約追加の承認待ち"
+                        .into(),
+                ),
+                blocker_note: Some(
+                    "既存 invoices テーブルに NOT NULL 制約を貼る手順について承認待ちを起票"
+                        .into(),
+                ),
+                todos: vec![],
+                milestones: vec![SessionMilestone {
+                    timestamp: now - Duration::minutes(8),
+                    phase: SessionPhase::Exploring,
+                    label: "Exploring codebase".into(),
+                }],
+                activity_history: vec![2, 4, 3, 1, 0, 0],
+                window_events: 0,
+            },
         },
         AgentSession {
             id: s_122.clone(),
@@ -607,6 +739,45 @@ pub fn demo_snapshot() -> StateSnapshot {
                 },
             ],
             final_report: None,
+            progress: SessionProgress {
+                phase: SessionPhase::Implementing,
+                current_summary: Some(
+                    "SELECT FOR UPDATE SKIP LOCKED で二重処理を防止し、並列リトライの競合テストを作成中"
+                        .into(),
+                ),
+                blocker_note: None,
+                todos: vec![
+                    TodoItem {
+                        content: "Webhook ワーカーの排他制御を実装".into(),
+                        status: TodoStatus::Completed,
+                        active_form: None,
+                    },
+                    TodoItem {
+                        content: "並列リトライ競合テストを作成".into(),
+                        status: TodoStatus::InProgress,
+                        active_form: Some("並列リトライ競合テストを作成中".into()),
+                    },
+                    TodoItem {
+                        content: "cargo test で全テスト通過を確認".into(),
+                        status: TodoStatus::Pending,
+                        active_form: None,
+                    },
+                ],
+                milestones: vec![
+                    SessionMilestone {
+                        timestamp: now - Duration::minutes(8),
+                        phase: SessionPhase::Exploring,
+                        label: "Exploring codebase".into(),
+                    },
+                    SessionMilestone {
+                        timestamp: now - Duration::minutes(7),
+                        phase: SessionPhase::Implementing,
+                        label: "Implementing changes".into(),
+                    },
+                ],
+                activity_history: vec![2, 3, 6, 5, 4, 6, 7, 5],
+                window_events: 0,
+            },
         },
     ];
 
@@ -693,5 +864,6 @@ pub fn demo_snapshot() -> StateSnapshot {
             overridden: false,
             harness_defaults: crate::config::KuraConfig::default().worker_defaults(),
         },
+        ..Default::default()
     }
 }

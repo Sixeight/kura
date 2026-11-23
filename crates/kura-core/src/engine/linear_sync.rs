@@ -212,6 +212,7 @@ impl KuraEngine {
 
         self.state.repos = new_config.repositories();
         self.sync_worker_settings_snapshot();
+        self.sync_heartbeat_config();
         let note = if restart_notes.is_empty() {
             String::new()
         } else {

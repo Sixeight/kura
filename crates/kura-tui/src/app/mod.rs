@@ -189,6 +189,7 @@ pub struct App {
     pub board_col: usize,
     pub board_row: usize,
     pub usage_idx: usize,
+    pub monitor_idx: usize,
     pub usage_include_archived: bool,
     pub usage_sort: UsageSortMode,
     pub collapsed_parents: HashSet<IssueId>,
@@ -243,6 +244,7 @@ pub struct App {
     /// First visible item of each list in the last render. Reusing it keeps rows from
     /// shifting under the pointer when a click moves the selection within the viewport.
     pub tree_scroll: Cell<usize>,
+    pub monitor_scroll: Cell<usize>,
     pub inbox_scroll: Cell<usize>,
     /// (column, first visible card) of the active Board column.
     pub board_scroll: Cell<(usize, usize)>,
@@ -280,6 +282,7 @@ impl App {
             board_col: 0,
             board_row: 0,
             usage_idx: 0,
+            monitor_idx: 0,
             usage_include_archived: true,
             usage_sort: UsageSortMode::Tokens,
             collapsed_parents: HashSet::new(),
@@ -316,6 +319,7 @@ impl App {
             hit_map: HitMap::default(),
             link_map: LinkMap::default(),
             tree_scroll: Cell::new(0),
+            monitor_scroll: Cell::new(0),
             inbox_scroll: Cell::new(0),
             board_scroll: Cell::new((0, 0)),
         }
@@ -546,18 +550,20 @@ impl App {
             ViewMode::Inbox => ViewMode::Board,
             ViewMode::Board => ViewMode::Usage,
             ViewMode::Usage => ViewMode::Settings,
-            ViewMode::Settings => ViewMode::Tree,
+            ViewMode::Settings => ViewMode::Monitor,
+            ViewMode::Monitor => ViewMode::Tree,
         };
         self.clamp_selections();
     }
 
     pub fn cycle_view_prev(&mut self) {
         self.view = match self.view {
-            ViewMode::Tree => ViewMode::Settings,
+            ViewMode::Tree => ViewMode::Monitor,
             ViewMode::Inbox => ViewMode::Tree,
             ViewMode::Board => ViewMode::Inbox,
             ViewMode::Usage => ViewMode::Board,
             ViewMode::Settings => ViewMode::Usage,
+            ViewMode::Monitor => ViewMode::Settings,
         };
         self.clamp_selections();
     }

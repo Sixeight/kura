@@ -78,6 +78,15 @@ impl KuraEngine {
         Ok(result)
     }
 
+    /// Execute a global MCP tool call issued by the top-level Supervisor heartbeat agent.
+    pub fn handle_supervisor_mcp_call(
+        &mut self,
+        tool: &str,
+        _arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        bail!("Unknown supervisor MCP tool: {tool}")
+    }
+
     pub(super) fn resolve_scoped_issue(
         &self,
         parent: &Issue,
@@ -397,6 +406,7 @@ impl KuraEngine {
                     message: format!("Dispatched by Parent Orchestrator for {}", target.key),
                 }],
                 final_report: None,
+                progress: SessionProgress::default(),
             });
         } else {
             self.launch_live_worker_session_with_note(&target.id, None, instructions)?;

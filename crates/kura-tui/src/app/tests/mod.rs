@@ -33,6 +33,7 @@ pub(super) fn worker_with_backend(
         updated_at: now,
         logs: vec![],
         final_report: None,
+        progress: kura_core::SessionProgress::default(),
     }
 }
 

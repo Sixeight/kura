@@ -192,7 +192,9 @@ impl App {
                     entry.worker_tokens = entry.worker_tokens.saturating_add(tok);
                     entry.worker_sessions += 1;
                 }
-                SessionRole::ParentOrchestrator | SessionRole::Reviewer => {
+                SessionRole::ParentOrchestrator
+                | SessionRole::Reviewer
+                | SessionRole::Supervisor => {
                     entry.parent_tokens = entry.parent_tokens.saturating_add(tok);
                     entry.parent_sessions += 1;
                 }

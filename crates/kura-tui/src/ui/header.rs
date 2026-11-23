@@ -158,6 +158,7 @@ pub(super) fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         ViewMode::Board,
         ViewMode::Usage,
         ViewMode::Settings,
+        ViewMode::Monitor,
     ]
     .iter()
     .enumerate()

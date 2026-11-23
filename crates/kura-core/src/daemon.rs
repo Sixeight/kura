@@ -152,6 +152,13 @@ pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Res
                     };
                     let _ = incoming.reply_tx.send(DaemonReply::Response(resp));
                 }
+                IpcRequest::SupervisorMcpCall { tool, arguments } => {
+                    let resp = match engine.handle_supervisor_mcp_call(&tool, arguments) {
+                        Ok(val) => IpcResponse::McpResult(val),
+                        Err(e) => IpcResponse::Error(format!("{e:#}")),
+                    };
+                    let _ = incoming.reply_tx.send(DaemonReply::Response(resp));
+                }
                 IpcRequest::Shutdown => {
                     engine.shutdown_all_running();
                     let _ = incoming
@@ -189,7 +196,10 @@ fn handle_connection(mut stream: UnixStream, tx: mpsc::Sender<IncomingMessage>) 
 
     let resp = match serde_json::from_str::<IpcRequest>(&line) {
         Ok(req) => {
-            let reply_timeout = if matches!(req, IpcRequest::McpCall { .. }) {
+            let reply_timeout = if matches!(
+                req,
+                IpcRequest::McpCall { .. } | IpcRequest::SupervisorMcpCall { .. }
+            ) {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                 Duration::from_secs(30)
             } else {
@@ -333,6 +343,10 @@ mod tests {
             serde_json::json!({ "issue_key": "NONEXISTENT-999" }),
         );
         assert!(scope_err.is_err());
+
+        let supervisor_err =
+            client.supervisor_mcp_call("unknown_supervisor_tool", serde_json::json!({}));
+        assert!(supervisor_err.is_err());
 
         client.shutdown().unwrap();
         handle.join().unwrap();
