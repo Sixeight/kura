@@ -373,6 +373,7 @@ pub struct AvailableActions {
     pub request_changes: bool,
     pub resolve_conflicts: bool,
     pub approve: bool,
+    pub move_to_todo: bool,
     pub has_pr: bool,
 }
 
@@ -395,6 +396,8 @@ pub struct App {
     pub search: TextInput,
     /// True while `/` search input has keyboard focus.
     pub search_editing: bool,
+    /// False hides Backlog issues (and Sub Issues of a Backlog parent) from Tree and Board.
+    pub backlog_visible: bool,
     pub show_help: bool,
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
@@ -447,6 +450,7 @@ impl App {
             collapsed_parents: HashSet::new(),
             search: TextInput::new(),
             search_editing: false,
+            backlog_visible: true,
             show_help: false,
             modal: None,
             review_modal: None,
@@ -592,6 +596,7 @@ impl App {
         let has_conflicts = !self.conflicts_for_issue(&issue_id).is_empty();
 
         actions.has_pr = issue.pr_url.is_some();
+        actions.move_to_todo = issue.status == IssueStatus::Backlog;
         actions.resolve_attention = state.pending_attention_for_issue(&issue_id).is_some();
         actions.fold_parent = self.view == ViewMode::Tree && is_container && !self.is_searching();
 
@@ -1035,6 +1040,44 @@ impl App {
         self.clamp_selections();
     }
 
+    pub fn toggle_backlog_visible(&mut self) {
+        self.backlog_visible = !self.backlog_visible;
+        self.set_toast(if self.backlog_visible {
+            "Backlog: shown"
+        } else {
+            "Backlog: hidden"
+        });
+        self.clamp_selections();
+    }
+
+    pub fn move_selected_issue_to_todo(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id) else {
+            return;
+        };
+        if issue.status != IssueStatus::Backlog {
+            self.set_toast("Only Backlog issues can move to Todo");
+            return;
+        }
+        let key = issue.key.clone();
+        match self.backend.dispatch(Command::MoveIssueToTodo { issue_id }) {
+            Ok(()) => self.set_toast(format!("Moved {key} to Todo")),
+            Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
+    /// True when the Backlog toggle hides this issue: it or its parent is in Backlog.
+    fn is_hidden_backlog(&self, issue: &kura_core::Issue) -> bool {
+        !self.backlog_visible
+            && (issue.status == IssueStatus::Backlog
+                || issue
+                    .parent_id()
+                    .and_then(|pid| self.state().issue_by_id(pid))
+                    .is_some_and(|parent| parent.status == IssueStatus::Backlog))
+    }
+
     pub fn sync_linear(&mut self) {
         match self.backend.dispatch(Command::SyncLinear) {
             Ok(()) => {
@@ -1111,10 +1154,14 @@ impl App {
         let searching = self.is_searching();
         let mut rows = Vec::new();
         for parent in state.visible_parent_issues(rf) {
+            if self.is_hidden_backlog(parent) {
+                continue;
+            }
             let parent_hit = !searching || self.issue_matches_search(parent);
             let subs: Vec<_> = state
                 .visible_sub_issues(&parent.id, rf)
                 .into_iter()
+                .filter(|sub| !self.is_hidden_backlog(sub))
                 .filter(|sub| parent_hit || self.issue_matches_search(sub))
                 .collect();
             if !parent_hit && subs.is_empty() {
@@ -1146,6 +1193,9 @@ impl App {
                 continue;
             }
             if self.is_searching() && !self.issue_or_parent_matches_search(issue) {
+                continue;
+            }
+            if self.is_hidden_backlog(issue) {
                 continue;
             }
             let col_idx = match issue.status {

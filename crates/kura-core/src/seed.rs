@@ -53,6 +53,7 @@ pub fn demo_snapshot() -> StateSnapshot {
 
     // Parent 4: no sub-issues; its own worker implements it
     let p4 = IssueId("issue-cli-50".into());
+    let p5 = IssueId("issue-cli-60".into());
 
     let issues = vec![
         // --- Parent 1 ---
@@ -243,6 +244,20 @@ pub fn demo_snapshot() -> StateSnapshot {
             pr_url: None,
             review_summary: None,
             linear_fields: None,
+        },
+        // --- Parent 5 (Backlog) ---
+        Issue {
+            id: p5.clone(),
+            key: "CLI-60".into(),
+            title: "kura status コマンドの JSON 出力".into(),
+            description: "Backlog のタスク。[b] で表示を切り替え、[T] で Todo に変更できる。".into(),
+            repo_id: repo_cli.clone(),
+            kind: IssueKind::Parent,
+            status: IssueStatus::Backlog,
+            linear_url: "https://linear.app/acme/issue/CLI-60".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
         },
     ];
 

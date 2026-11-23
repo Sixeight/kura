@@ -104,9 +104,18 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             app.active_repo_filter_label(),
             Style::default().fg(Color::Cyan),
         ),
+    ];
+    if !app.backlog_visible {
+        right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+        right.push(Span::styled(
+            "backlog hidden",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    right.extend([
         Span::styled("  |  ", Style::default().fg(Color::DarkGray)),
         Span::styled("parent ", Style::default().fg(Color::DarkGray)),
-    ];
+    ]);
 
     if awake_parents > 0 {
         right.push(Span::styled(
@@ -316,6 +325,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.start_parent {
                 pairs.push(("s", "start", Some(Color::Green)));
             }
+            if actions.move_to_todo {
+                pairs.push(("T", "todo", None));
+            }
             if actions.resolve_conflicts {
                 pairs.push(("M", "conflicts", Some(Color::Yellow)));
             }
@@ -377,6 +389,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.start_parent {
                 pairs.push(("s", "start", Some(Color::Green)));
+            }
+            if actions.move_to_todo {
+                pairs.push(("T", "todo", None));
             }
             if actions.resolve_conflicts {
                 pairs.push(("M", "conflicts", Some(Color::Yellow)));

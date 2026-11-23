@@ -293,6 +293,8 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `A` | Approve & merge selected Sub Issue (GitHub PR or local branch) + cleanup worktree |
 | `r` | Cycle repository filter (`All Repos` → individual repos) |
 | `R` | Trigger immediate Linear sync |
+| `b` | Show / hide `Backlog` issues (and Sub Issues of a `Backlog` parent) in Tree / Board |
+| `T` | Move the selected `Backlog` issue to `Ready` and its Linear state to Todo |
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
 | `s` | Start orchestration for the selected Linear Parent Issue |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
