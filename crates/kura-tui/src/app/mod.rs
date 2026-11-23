@@ -13,9 +13,9 @@ mod tests;
 pub use attach::plan_attach;
 pub use attach::{AgentBinaries, plan_attach_with_text};
 pub use types::{
-    ActiveModal, AttentionModal, AvailableActions, DetailTab, ExternalViewerLaunch, InboxItem,
-    IssueUsageRow, NotificationsModal, ParentMessageModal, ReviewModal, TextInput, TreeRow,
-    UsageSortMode, ViewMode, WorkerConfigField, WorkerConfigModal,
+    ActiveModal, AttentionModal, AvailableActions, DetailTab, ExternalViewerLaunch, HeartbeatModal,
+    InboxItem, IssueUsageRow, NotificationsModal, ParentMessageModal, ReviewModal, TextInput,
+    TreeRow, UsageSortMode, ViewMode, WorkerConfigField, WorkerConfigModal,
 };
 
 use crate::backend::KuraBackend;

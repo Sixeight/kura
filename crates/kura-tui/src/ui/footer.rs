@@ -103,6 +103,16 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                     .overridden
                     .then_some(Color::Yellow),
             ));
+            pairs.push((
+                "H",
+                t.action_heartbeat(),
+                match app.state().heartbeat.state {
+                    kura_core::HeartbeatState::Running => Some(Color::Magenta),
+                    kura_core::HeartbeatState::Error => Some(Color::Red),
+                    _ if app.state().heartbeat.enabled => Some(Color::Green),
+                    _ => None,
+                },
+            ));
             pairs.push(("?", t.action_help(), None));
             pairs.push(("Q", t.action_quit(), None));
         }

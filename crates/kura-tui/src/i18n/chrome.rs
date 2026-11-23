@@ -68,6 +68,26 @@ impl Text {
         self.pick("  |  syncing...", "  |  同期中...")
     }
 
+    pub const fn header_hb_run(self) -> &'static str {
+        "HB: RUN"
+    }
+
+    pub const fn header_hb_err(self) -> &'static str {
+        "HB: ERR"
+    }
+
+    pub const fn header_hb_on(self) -> &'static str {
+        "HB: ON"
+    }
+
+    pub const fn header_hb_off(self) -> &'static str {
+        "HB: OFF"
+    }
+
+    pub const fn action_heartbeat(self) -> &'static str {
+        self.pick("heartbeat", "ハートビート")
+    }
+
     pub const fn action_clear(self) -> &'static str {
         self.pick("clear", "解除")
     }

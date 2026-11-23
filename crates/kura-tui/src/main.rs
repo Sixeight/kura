@@ -11,6 +11,7 @@ use crossterm::terminal::{
 };
 use kura_core::{
     IssueId, KuraConfig, KuraEngine, RepoId, ReviewConfig, ReviewMode, UiConfig, run_mcp_server,
+    run_supervisor_mcp_server,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -41,8 +42,8 @@ mod tests;
 use app::App;
 use backend::KuraBackend;
 use cli::{
-    Cli, CliCommand, WorkerAction, connect_or_spawn_daemon, handle_daemon_command,
-    handle_message_command, handle_worker_command,
+    Cli, CliCommand, HeartbeatAction, WorkerAction, connect_or_spawn_daemon, handle_daemon_command,
+    handle_heartbeat_command, handle_message_command, handle_worker_command,
 };
 use doctor::run_doctor;
 use input::handle_key;
@@ -83,8 +84,15 @@ fn main() -> Result<()> {
             CliCommand::Worker { action } => {
                 return handle_worker_command(&config_path, action.unwrap_or(WorkerAction::Status));
             }
+            CliCommand::Heartbeat { action } => {
+                return handle_heartbeat_command(
+                    &config_path,
+                    action.unwrap_or(HeartbeatAction::Status),
+                );
+            }
             CliCommand::Mcp {
                 parent_issue,
+                supervisor,
                 socket,
             } => {
                 let socket_path = match socket {
@@ -93,6 +101,12 @@ fn main() -> Result<()> {
                         .map(|c| c.socket_path())
                         .unwrap_or_else(|_| KuraConfig::default_socket_path()),
                 };
+                if supervisor {
+                    return run_supervisor_mcp_server(&socket_path);
+                }
+                let parent_issue = parent_issue.ok_or_else(|| {
+                    anyhow::anyhow!("Either --parent-issue or --supervisor is required")
+                })?;
                 return run_mcp_server(IssueId(parent_issue), &socket_path);
             }
         }

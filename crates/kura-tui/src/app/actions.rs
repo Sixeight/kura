@@ -621,6 +621,33 @@ impl App {
         self.modal = Some(ActiveModal::Notifications(NotificationsModal::default()));
     }
 
+    pub fn open_heartbeat_modal(&mut self) {
+        self.modal = Some(ActiveModal::Heartbeat(HeartbeatModal::default()));
+    }
+
+    pub fn trigger_heartbeat(&mut self) {
+        let t = self.t();
+        match self.backend.dispatch(Command::TriggerHeartbeat) {
+            Ok(()) => self.set_toast(t.toast_heartbeat_triggered()),
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
+    pub fn toggle_heartbeat_enabled(&mut self) {
+        let next_enabled = !self.backend.state().heartbeat.enabled;
+        let t = self.t();
+        match self.backend.dispatch(Command::SetHeartbeatEnabled {
+            enabled: next_enabled,
+        }) {
+            Ok(()) => self.set_toast(if next_enabled {
+                t.toast_heartbeat_enabled()
+            } else {
+                t.toast_heartbeat_disabled()
+            }),
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
     #[cfg(test)]
     pub fn record_notification_history_for_test(&mut self, entries: &[(&str, &str)]) {
         let new: Vec<Notification> = entries

@@ -170,6 +170,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('w') if app.view != app::ViewMode::Settings => app.wake_selected_parent(),
         KeyCode::Char('W') if app.view != app::ViewMode::Settings => app.open_worker_config_modal(),
+        KeyCode::Char('H') if app.view != app::ViewMode::Settings => app.open_heartbeat_modal(),
         KeyCode::Char('n') if app.view != app::ViewMode::Settings => app.open_notifications_modal(),
         KeyCode::Char('c') if app.view != app::ViewMode::Settings => {
             app.open_parent_message_modal()

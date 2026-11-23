@@ -462,4 +462,25 @@ impl Text {
             Language::Ja => format!("{label} の起動に失敗しました: {err}"),
         }
     }
+
+    pub const fn toast_heartbeat_triggered(self) -> &'static str {
+        self.pick(
+            "Supervisor heartbeat triggered",
+            "統括ハートビートを実行しました",
+        )
+    }
+
+    pub const fn toast_heartbeat_enabled(self) -> &'static str {
+        self.pick(
+            "Supervisor heartbeat enabled",
+            "統括ハートビートを有効にしました",
+        )
+    }
+
+    pub const fn toast_heartbeat_disabled(self) -> &'static str {
+        self.pick(
+            "Supervisor heartbeat disabled",
+            "統括ハートビートを無効にしました",
+        )
+    }
 }

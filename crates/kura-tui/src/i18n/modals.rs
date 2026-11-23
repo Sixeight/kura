@@ -272,6 +272,84 @@ impl Text {
         self.pick("j/k scroll · esc close", "j/k スクロール · esc で閉じる")
     }
 
+    pub const fn modal_heartbeat_title(self) -> &'static str {
+        self.pick(" Supervisor Heartbeat ", " 統括ハートビート ")
+    }
+
+    pub const fn modal_heartbeat_status_label(self) -> &'static str {
+        self.pick("Status: ", "状態: ")
+    }
+
+    pub const fn modal_heartbeat_enabled(self) -> &'static str {
+        self.pick("ON", "有効")
+    }
+
+    pub const fn modal_heartbeat_disabled(self) -> &'static str {
+        self.pick("OFF", "無効")
+    }
+
+    pub const fn modal_heartbeat_interval_label(self) -> &'static str {
+        self.pick("Interval: ", "間隔: ")
+    }
+
+    pub const fn modal_heartbeat_beats_label(self) -> &'static str {
+        self.pick("Beats: ", "回数: ")
+    }
+
+    pub const fn modal_heartbeat_tokens_label(self) -> &'static str {
+        self.pick("Tokens: ", "トークン: ")
+    }
+
+    pub const fn modal_heartbeat_last_beat_label(self) -> &'static str {
+        self.pick("Last beat: ", "最終実行: ")
+    }
+
+    pub const fn modal_heartbeat_next_beat_label(self) -> &'static str {
+        self.pick("Next beat: ", "次回予定: ")
+    }
+
+    pub const fn modal_heartbeat_never(self) -> &'static str {
+        self.pick("never", "未実行")
+    }
+
+    pub const fn modal_heartbeat_latest_summary(self) -> &'static str {
+        self.pick("Latest Summary", "最新サマリー")
+    }
+
+    pub const fn modal_heartbeat_no_summary(self) -> &'static str {
+        self.pick(
+            "No heartbeat summary yet. Press [r] to run now.",
+            "まだハートビートの実行結果はありません。[r] で手動実行できます。",
+        )
+    }
+
+    pub const fn modal_heartbeat_recent_actions(self) -> &'static str {
+        self.pick("Recent Actions", "直近アクション")
+    }
+
+    pub const fn modal_heartbeat_handoff_notes(self) -> &'static str {
+        self.pick("Handoff Notes", "引き継ぎメモ")
+    }
+
+    pub const fn modal_heartbeat_history(self) -> &'static str {
+        self.pick("History", "履歴")
+    }
+
+    pub const fn modal_heartbeat_no_history(self) -> &'static str {
+        self.pick(
+            "No heartbeat runs recorded yet.",
+            "実行履歴はまだありません。",
+        )
+    }
+
+    pub const fn hint_heartbeat_run(self) -> &'static str {
+        self.pick(" run now   ", " 今すぐ実行   ")
+    }
+
+    pub const fn hint_heartbeat_toggle(self) -> &'static str {
+        self.pick(" toggle on/off   ", " 有効/無効切替   ")
+    }
+
     pub const fn modal_help_heading(self) -> &'static str {
         self.pick("kura — Keybindings", "kura — キー操作一覧")
     }
@@ -284,7 +362,7 @@ impl Text {
         self.pick(" to close", " で閉じる")
     }
 
-    pub const fn help_bindings(self) -> [(&'static str, &'static str); 33] {
+    pub const fn help_bindings(self) -> [(&'static str, &'static str); 34] {
         match self.lang {
             Language::En => [
                 (
@@ -323,6 +401,7 @@ impl Text {
                 ("p", "Pause / resume selected worker"),
                 ("t", "Attach to worker's agent session"),
                 ("W", "Switch worker harness, model, and effort"),
+                ("H", "Supervisor heartbeat status & controls"),
                 ("n", "Notification history"),
                 ("Q / Ctrl+C", "Quit"),
                 ("?", "Toggle this help"),
@@ -364,6 +443,7 @@ impl Text {
                 ("p", "選択中のワーカーを一時停止・再開"),
                 ("t", "ワーカーのエージェントセッションに接続"),
                 ("W", "ワーカーのハーネス・モデル・強度を切替"),
+                ("H", "統括ハートビートの状況確認・操作"),
                 ("n", "通知の履歴"),
                 ("Q / Ctrl+C", "終了"),
                 ("?", "このヘルプを表示・閉じる"),

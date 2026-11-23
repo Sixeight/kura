@@ -1,4 +1,5 @@
 mod actions;
+mod heartbeat;
 mod keybindings;
 mod search;
 

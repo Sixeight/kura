@@ -1,4 +1,5 @@
 mod attention;
+mod heartbeat;
 mod help;
 mod notifications;
 mod parent_message;
@@ -6,6 +7,7 @@ mod review;
 mod worker_config;
 
 pub use attention::render_attention_modal;
+pub use heartbeat::render_heartbeat_modal;
 pub use help::render_help_modal;
 pub use notifications::render_notifications_modal;
 pub use parent_message::render_parent_message_modal;

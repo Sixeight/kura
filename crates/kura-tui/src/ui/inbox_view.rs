@@ -3,7 +3,9 @@ use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
 use crate::ui::markdown::render_markdown;
 use crate::ui::{push_hit, session_status_color, sticky_scroll};
-use kura_core::{AttentionRequest, AttentionSeverity, Issue};
+use kura_core::{
+    AttentionRequest, AttentionSeverity, InboxPriority, InboxPriorityLevel, Issue, SessionRole,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -93,9 +95,17 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(inbox_block, cols[0]);
     push_hit(app, cols[0], cols[0], MouseTarget::InboxList);
 
-    // Render each inbox item as a crisp rounded card (4 lines tall)
-    const CARD_HEIGHT: u16 = 4;
-    let visible_slots = (inbox_inner.height / CARD_HEIGHT).max(1) as usize;
+    let any_priority_reason = items.iter().any(|item| {
+        let prio = match item {
+            InboxItem::Attention(att_id) => state.inbox_priority_for_attention(att_id),
+            InboxItem::Review(issue_id) => state.inbox_priority_for_review(issue_id),
+        };
+        prio.is_some_and(|p| !p.reason.trim().is_empty())
+    });
+
+    // Render each inbox item as a crisp rounded card (4 lines tall, or 5 when priority reasons exist)
+    let card_height: u16 = if any_priority_reason { 5 } else { 4 };
+    let visible_slots = (inbox_inner.height / card_height).max(1) as usize;
     let selected_idx = app.inbox_idx.min(items.len().saturating_sub(1));
     let scroll_start = sticky_scroll(
         app.inbox_scroll.get(),
@@ -112,15 +122,15 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
         .take(visible_slots)
         .enumerate()
     {
-        let y = inbox_inner.y + (slot_idx as u16) * CARD_HEIGHT;
-        if y + CARD_HEIGHT > inbox_inner.y + inbox_inner.height {
+        let y = inbox_inner.y + (slot_idx as u16) * card_height;
+        if y + card_height > inbox_inner.y + inbox_inner.height {
             break;
         }
         let card_area = Rect {
             x: inbox_inner.x,
             y,
             width: inbox_inner.width,
-            height: CARD_HEIGHT,
+            height: card_height,
         };
         push_hit(app, inbox_inner, card_area, MouseTarget::InboxCard(idx));
 
@@ -128,12 +138,19 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
         match item {
             InboxItem::Attention(att_id) => {
                 if let Some(att) = state.attentions.iter().find(|a| &a.id == att_id) {
-                    render_attention_card(frame, app, att, selected, card_area);
+                    render_attention_card(
+                        frame,
+                        app,
+                        att,
+                        selected,
+                        card_area,
+                        any_priority_reason,
+                    );
                 }
             }
             InboxItem::Review(issue_id) => {
                 if let Some(issue) = state.issue_by_id(issue_id) {
-                    render_review_card(frame, app, issue, selected, card_area);
+                    render_review_card(frame, app, issue, selected, card_area, any_priority_reason);
                 }
             }
         }
@@ -154,23 +171,73 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn inbox_priority_color(level: InboxPriorityLevel) -> Color {
+    match level {
+        InboxPriorityLevel::Critical => Color::Red,
+        InboxPriorityLevel::High => Color::Yellow,
+        InboxPriorityLevel::Medium => Color::Cyan,
+        InboxPriorityLevel::Low => Color::DarkGray,
+    }
+}
+
+fn priority_badge_span(t: crate::i18n::Text, prio: &InboxPriority) -> Span<'static> {
+    let color = inbox_priority_color(prio.level);
+    Span::styled(
+        format!("[#{} {}] ", prio.rank, t.inbox_priority_badge(prio.level)),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    )
+}
+
+fn priority_detail_lines(t: crate::i18n::Text, prio: &InboxPriority) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(vec![
+        priority_badge_span(t, prio),
+        Span::styled(
+            t.inbox_priority_heading(),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ])];
+    let reason = prio.reason.trim();
+    if !reason.is_empty() {
+        lines.push(Line::from(Span::styled(
+            reason.to_string(),
+            Style::default().fg(inbox_priority_color(prio.level)),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines
+}
+
 fn render_attention_card(
     frame: &mut Frame,
     app: &App,
     att: &AttentionRequest,
     selected: bool,
     card_area: Rect,
+    show_reason_line: bool,
 ) {
     let state = app.state();
     let t = app.t();
     let issue_key = state
         .issue_by_id(&att.issue_id)
         .map(|i| i.key.as_str())
-        .unwrap_or("?");
+        .unwrap_or_else(|| {
+            if att.role == SessionRole::Supervisor || att.issue_id.0.is_empty() {
+                "SUPERVISOR"
+            } else {
+                "?"
+            }
+        });
     let repo_name = state
         .repo_by_id(&att.repo_id)
         .map(|r| r.name.as_str())
-        .unwrap_or("?");
+        .unwrap_or_else(|| {
+            if att.role == SessionRole::Supervisor {
+                t.supervisor_global_scope()
+            } else {
+                "?"
+            }
+        });
+    let priority = state.inbox_priority_for_attention(&att.id);
     let sev_color = match att.severity {
         AttentionSeverity::Blocker => Color::Red,
         AttentionSeverity::Approval => Color::Yellow,
@@ -192,8 +259,11 @@ fn render_attention_card(
         Span::raw("  ")
     };
 
-    let line1 = Line::from(vec![
-        pointer,
+    let mut line1_spans = vec![pointer];
+    if let Some(prio) = priority {
+        line1_spans.push(priority_badge_span(t, prio));
+    }
+    line1_spans.extend([
         Span::styled(
             format!("! {:<9} ", t.attention_severity(att.severity)),
             Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
@@ -204,6 +274,7 @@ fn render_attention_card(
         ),
         Span::styled(repo_name, Style::default().fg(Color::DarkGray)),
     ]);
+    let line1 = Line::from(line1_spans);
 
     let line2 = Line::from(vec![
         Span::raw("  "),
@@ -217,7 +288,26 @@ fn render_attention_card(
         ),
     ]);
 
-    let card = Paragraph::new(vec![line1, line2]).block(
+    let mut card_lines = vec![line1, line2];
+    if show_reason_line {
+        let reason_line = priority
+            .map(|p| p.reason.trim())
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                let max_chars = usize::from(card_area.width).saturating_sub(8).max(8);
+                Line::from(vec![
+                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        crate::ui::truncate_chars(r, max_chars),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ])
+            })
+            .unwrap_or_else(|| Line::from(""));
+        card_lines.push(reason_line);
+    }
+
+    let card = Paragraph::new(card_lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -233,6 +323,7 @@ fn render_review_card(
     issue: &Issue,
     selected: bool,
     card_area: Rect,
+    show_reason_line: bool,
 ) {
     let state = app.state();
     let t = app.t();
@@ -240,6 +331,7 @@ fn render_review_card(
         .repo_by_id(&issue.repo_id)
         .map(|r| r.name.as_str())
         .unwrap_or("?");
+    let priority = state.inbox_priority_for_review(&issue.id);
     let has_conflicts = !app.conflicts_for_issue(&issue.id).is_empty();
     let (badge, color) = if has_conflicts {
         (t.card_badge_conflict(), Color::Red)
@@ -262,8 +354,11 @@ fn render_review_card(
         Span::raw("  ")
     };
 
-    let mut line1_spans = vec![
-        pointer,
+    let mut line1_spans = vec![pointer];
+    if let Some(prio) = priority {
+        line1_spans.push(priority_badge_span(t, prio));
+    }
+    line1_spans.extend([
         Span::styled(
             format!("{badge} "),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -273,7 +368,7 @@ fn render_review_card(
             Style::default().add_modifier(Modifier::BOLD),
         ),
         Span::styled(repo_name, Style::default().fg(Color::DarkGray)),
-    ];
+    ]);
     if let Some(pr) = &issue.pr_url {
         let pr_label = format_pr_label(pr);
         app.link_map
@@ -296,7 +391,26 @@ fn render_review_card(
         ),
     ]);
 
-    let card = Paragraph::new(vec![Line::from(line1_spans), line2]).block(
+    let mut card_lines = vec![Line::from(line1_spans), line2];
+    if show_reason_line {
+        let reason_line = priority
+            .map(|p| p.reason.trim())
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                let max_chars = usize::from(card_area.width).saturating_sub(8).max(8);
+                Line::from(vec![
+                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        crate::ui::truncate_chars(r, max_chars),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ])
+            })
+            .unwrap_or_else(|| Line::from(""));
+        card_lines.push(reason_line);
+    }
+
+    let card = Paragraph::new(card_lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -307,8 +421,38 @@ fn render_review_card(
 }
 
 fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest, area: Rect) {
+    let state = app.state();
     let t = app.t();
-    let mut lines = vec![
+    let issue_key = state
+        .issue_by_id(&att.issue_id)
+        .map(|i| i.key.as_str())
+        .unwrap_or_else(|| {
+            if att.role == SessionRole::Supervisor || att.issue_id.0.is_empty() {
+                "SUPERVISOR"
+            } else {
+                "?"
+            }
+        });
+    let mut lines = Vec::new();
+    if let Some(prio) = state.inbox_priority_for_attention(&att.id) {
+        lines.extend(priority_detail_lines(t, prio));
+    }
+    if att.role == SessionRole::Supervisor {
+        lines.push(Line::from(vec![
+            Span::styled(
+                issue_key,
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                t.session_role(att.role),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+    }
+    lines.extend([
         Line::from(Span::styled(
             att.title.clone(),
             Style::default().add_modifier(Modifier::BOLD),
@@ -336,7 +480,7 @@ fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest
                 Style::default().fg(Color::Yellow),
             ),
         ]),
-    ];
+    ]);
     for (idx, opt) in att.options.iter().enumerate() {
         lines.push(Line::from(vec![
             Span::styled(format!("  {}  ", idx + 1), Style::default().fg(Color::Cyan)),
@@ -366,7 +510,11 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
         Color::Red
     };
 
-    let mut lines = vec![
+    let mut lines = Vec::new();
+    if let Some(prio) = state.inbox_priority_for_review(&issue.id) {
+        lines.extend(priority_detail_lines(t, prio));
+    }
+    lines.extend([
         Line::from(vec![
             Span::styled(
                 if conflicts.is_empty() {
@@ -386,7 +534,7 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
             issue.title.clone(),
             Style::default().add_modifier(Modifier::BOLD),
         )),
-    ];
+    ]);
 
     if issue.branch_name.is_some() || issue.pr_url.is_some() {
         let mut meta = Vec::new();
@@ -572,11 +720,23 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
             let key = state
                 .issue_by_id(&s.issue_id)
                 .map(|i| i.key.clone())
-                .unwrap_or_else(|| "?".into());
+                .unwrap_or_else(|| {
+                    if s.role == SessionRole::Supervisor || s.issue_id.0.is_empty() {
+                        "SUPERVISOR".into()
+                    } else {
+                        "?".into()
+                    }
+                });
             let repo = state
                 .repo_by_id(&s.repo_id)
                 .map(|r| r.name.clone())
-                .unwrap_or_else(|| "?".into());
+                .unwrap_or_else(|| {
+                    if s.role == SessionRole::Supervisor {
+                        t.supervisor_global_scope().into()
+                    } else {
+                        "?".into()
+                    }
+                });
             let effort = s.display_effort();
             let effort_style = if effort == "-" {
                 Style::default().fg(Color::DarkGray)

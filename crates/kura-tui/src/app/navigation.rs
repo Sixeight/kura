@@ -200,7 +200,29 @@ impl App {
                 .into_iter()
                 .map(|i| InboxItem::Review(i.id.clone())),
         );
-        items
+        if state.inbox_priorities.is_empty() {
+            return items;
+        }
+        let mut keyed: Vec<(u8, u32, usize, InboxItem)> = items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let rank = match &item {
+                    InboxItem::Attention(att_id) => {
+                        state.inbox_priority_for_attention(att_id).map(|p| p.rank)
+                    }
+                    InboxItem::Review(issue_id) => {
+                        state.inbox_priority_for_review(issue_id).map(|p| p.rank)
+                    }
+                };
+                match rank {
+                    Some(r) => (0, r, idx, item),
+                    None => (1, u32::MAX, idx, item),
+                }
+            })
+            .collect();
+        keyed.sort_by_key(|(bucket, rank, idx, _)| (*bucket, *rank, *idx));
+        keyed.into_iter().map(|(_, _, _, item)| item).collect()
     }
 
     pub fn selected_inbox_item(&self) -> Option<InboxItem> {

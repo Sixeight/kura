@@ -1,4 +1,5 @@
 #![allow(unused_imports)]
+mod heartbeat;
 mod inbox;
 mod layout;
 mod modals;
