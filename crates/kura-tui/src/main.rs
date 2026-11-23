@@ -860,7 +860,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    if matches!(key.code, KeyCode::Char('q' | 'Q'))
+    if key.code == KeyCode::Char('Q')
         && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         && !app.is_text_input_active()
     {
@@ -870,7 +870,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
     if app.show_help {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('?') => app.show_help = false,
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => app.show_help = false,
             _ => {}
         }
         return;
@@ -973,53 +973,46 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
+    fn press_shift_q(app: &mut App) {
+        handle_key(app, press(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+    }
+
     fn press_q(app: &mut App) {
         handle_key(app, press(KeyCode::Char('q'), KeyModifiers::NONE));
     }
 
-    #[test]
-    fn q_quits_from_every_view() {
-        for view in [
-            app::ViewMode::Tree,
-            app::ViewMode::Inbox,
-            app::ViewMode::Board,
+    /// One app per screen where letter keys act as shortcuts: each view, help, and the selection modals.
+    fn shortcut_screens() -> Vec<(&'static str, App)> {
+        let mut screens = Vec::new();
+        for (name, view) in [
+            ("tree", app::ViewMode::Tree),
+            ("inbox", app::ViewMode::Inbox),
+            ("board", app::ViewMode::Board),
         ] {
             let mut app = App::new(KuraEngine::with_demo_data());
             app.set_view(view);
-            press_q(&mut app);
-            assert!(app.should_quit);
+            screens.push((name, app));
         }
 
-        let mut app = App::new(KuraEngine::with_demo_data());
-        handle_key(&mut app, press(KeyCode::Char('Q'), KeyModifiers::SHIFT));
-        assert!(app.should_quit);
-    }
-
-    #[test]
-    fn q_quits_from_help_and_selection_modals() {
         let mut app = App::new(KuraEngine::with_demo_data());
         app.show_help = true;
-        press_q(&mut app);
-        assert!(app.should_quit);
+        screens.push(("help", app));
 
+        let mut app = App::new(KuraEngine::with_demo_data());
         let issue_id = app.selected_issue_id().unwrap();
-        let selection_modals = [
-            app::ReviewModal::CreatePr {
-                issue_id: issue_id.clone(),
-                selected_option: 0,
-            },
-            app::ReviewModal::Approve {
-                issue_id: issue_id.clone(),
-                selected_option: 0,
-                warn_no_pr_on_github: true,
-            },
-        ];
-        for modal in selection_modals {
-            let mut app = App::new(KuraEngine::with_demo_data());
-            app.review_modal = Some(modal);
-            press_q(&mut app);
-            assert!(app.should_quit);
-        }
+        app.review_modal = Some(app::ReviewModal::CreatePr {
+            issue_id: issue_id.clone(),
+            selected_option: 0,
+        });
+        screens.push(("create pr modal", app));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.review_modal = Some(app::ReviewModal::Approve {
+            issue_id,
+            selected_option: 0,
+            warn_no_pr_on_github: true,
+        });
+        screens.push(("approve modal", app));
 
         let mut app = App::new(KuraEngine::with_demo_data());
         app.modal = Some(app::ActiveModal::Attention(app::AttentionModal {
@@ -1028,32 +1021,62 @@ mod tests {
             custom_mode: false,
             custom_input: app::TextInput::new(),
         }));
-        press_q(&mut app);
+        screens.push(("decision modal", app));
+
+        screens
+    }
+
+    #[test]
+    fn shift_q_quits_from_every_screen() {
+        for (name, mut app) in shortcut_screens() {
+            press_shift_q(&mut app);
+            assert!(app.should_quit, "Q should quit from {name}");
+        }
+
+        // Some terminals report Shift+q as an uppercase char without the SHIFT modifier.
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('Q'), KeyModifiers::NONE));
         assert!(app.should_quit);
     }
 
     #[test]
-    fn q_is_typed_into_text_inputs() {
+    fn lowercase_q_does_not_quit() {
+        for (name, mut app) in shortcut_screens() {
+            press_q(&mut app);
+            assert!(!app.should_quit, "q should not quit from {name}");
+        }
+    }
+
+    #[test]
+    fn lowercase_q_closes_help() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.show_help = true;
+        press_q(&mut app);
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn shift_q_is_typed_into_text_inputs() {
         let mut app = App::new(KuraEngine::with_demo_data());
         let issue_id = app.selected_issue_id().unwrap();
         app.review_modal = Some(app::ReviewModal::RequestChanges {
             issue_id,
             feedback: String::new(),
         });
-        press_q(&mut app);
+        press_shift_q(&mut app);
         assert!(!app.should_quit);
         assert!(matches!(
             &app.review_modal,
-            Some(app::ReviewModal::RequestChanges { feedback, .. }) if feedback == "q"
+            Some(app::ReviewModal::RequestChanges { feedback, .. }) if feedback == "Q"
         ));
 
         let mut app = App::new(KuraEngine::with_demo_data());
         app.open_parent_message_modal();
-        press_q(&mut app);
+        press_shift_q(&mut app);
         assert!(!app.should_quit);
         assert!(matches!(
             &app.modal,
-            Some(app::ActiveModal::ParentMessage(m)) if m.input.value == "q"
+            Some(app::ActiveModal::ParentMessage(m)) if m.input.value == "Q"
         ));
 
         let mut app = App::new(KuraEngine::with_demo_data());
@@ -1063,11 +1086,11 @@ mod tests {
             custom_mode: true,
             custom_input: app::TextInput::new(),
         }));
-        press_q(&mut app);
+        press_shift_q(&mut app);
         assert!(!app.should_quit);
         assert!(matches!(
             &app.modal,
-            Some(app::ActiveModal::Attention(m)) if m.custom_input.value == "q"
+            Some(app::ActiveModal::Attention(m)) if m.custom_input.value == "Q"
         ));
     }
 
