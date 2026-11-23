@@ -2,6 +2,7 @@ mod conflict_resolution;
 mod harnesses;
 mod heartbeat;
 mod linear;
+mod linear_comments;
 mod mcp;
 mod parent;
 mod pr_poll;
@@ -147,6 +148,7 @@ pub(super) fn worker_queue_fixture(name: &str) -> QueueFixture {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: Some(1),

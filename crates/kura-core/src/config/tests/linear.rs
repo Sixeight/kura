@@ -170,3 +170,61 @@ linear_team = "ERR"
     assert_eq!(default_repos[0].id, "personal");
     assert_eq!(cfg.repos_in_linear_workspace(Some("work")).len(), 2);
 }
+
+#[test]
+fn linear_comments_defaults_to_all_enabled_and_parses_overrides() {
+    let unset: KuraConfig = toml::from_str("").unwrap();
+    assert_eq!(unset.linear.comments, LinearCommentsConfig::default());
+    assert!(unset.linear.comments.enabled);
+    assert!(unset.linear.comments.on_worker_completed);
+    assert!(unset.linear.comments.on_pr_created);
+    assert!(unset.linear.comments.on_review_completed);
+    assert!(unset.linear.comments.on_approved);
+
+    let partial: KuraConfig = toml::from_str(
+        r#"
+[linear.comments]
+on_pr_created = false
+on_review_completed = false
+"#,
+    )
+    .unwrap();
+    assert!(partial.linear.comments.enabled);
+    assert!(partial.linear.comments.on_worker_completed);
+    assert!(!partial.linear.comments.on_pr_created);
+    assert!(!partial.linear.comments.on_review_completed);
+    assert!(partial.linear.comments.on_approved);
+
+    let disabled: KuraConfig = toml::from_str(
+        r#"
+[linear.comments]
+enabled = false
+"#,
+    )
+    .unwrap();
+    assert!(!disabled.linear.comments.enabled);
+    assert!(disabled.linear.comments.on_worker_completed);
+}
+
+#[test]
+fn linear_comments_persists_across_save_and_reload() {
+    let dir = std::env::temp_dir().join(format!(
+        "kura-linear-comments-save-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+
+    let mut cfg = KuraConfig::default();
+    cfg.linear.comments.on_review_completed = false;
+    cfg.linear.comments.on_approved = false;
+    cfg.save_preserving_comments(&path).unwrap();
+
+    let reloaded = KuraConfig::load(&path).unwrap();
+    assert_eq!(reloaded.linear.comments, cfg.linear.comments);
+
+    let _ = fs::remove_dir_all(&dir);
+}

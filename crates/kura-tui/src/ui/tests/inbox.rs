@@ -32,6 +32,7 @@ fn inbox_sessions_table_shows_harness_model_and_effort() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,

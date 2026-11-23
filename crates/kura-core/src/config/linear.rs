@@ -104,6 +104,42 @@ impl ResolvedLinearWorkspace {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Settings for automatic lifecycle summary comments posted to Linear issues (`[linear.comments]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearCommentsConfig {
+    /// Master switch for automatic lifecycle comments on Linear issues (default: true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Post a summary comment when a worker finishes implementation (default: true).
+    #[serde(default = "default_true")]
+    pub on_worker_completed: bool,
+    /// Post a comment when a GitHub PR is created (default: true).
+    #[serde(default = "default_true")]
+    pub on_pr_created: bool,
+    /// Post a summary comment when AI review completes (default: true).
+    #[serde(default = "default_true")]
+    pub on_review_completed: bool,
+    /// Post a comment when an issue is approved / merged (default: true).
+    #[serde(default = "default_true")]
+    pub on_approved: bool,
+}
+
+impl Default for LinearCommentsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            on_worker_completed: true,
+            on_pr_created: true,
+            on_review_completed: true,
+            on_approved: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinearConfig {
     /// Linear API key directly (optional; prefer `api_key_env`)
@@ -124,6 +160,9 @@ pub struct LinearConfig {
     /// Named Linear workspaces (`[linear.workspaces.<name>]`), referenced by `[[repos]] linear_workspace`.
     #[serde(default)]
     pub workspaces: BTreeMap<String, LinearWorkspaceConfig>,
+    /// Automatic lifecycle summary comments posted to Linear issues (`[linear.comments]`).
+    #[serde(default)]
+    pub comments: LinearCommentsConfig,
 }
 
 impl Default for LinearConfig {
@@ -135,6 +174,7 @@ impl Default for LinearConfig {
             assignee: Vec::new(),
             sync_interval_secs: default_sync_interval(),
             workspaces: BTreeMap::new(),
+            comments: LinearCommentsConfig::default(),
         }
     }
 }
