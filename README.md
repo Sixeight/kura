@@ -178,8 +178,8 @@ Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"antigravity"` | Path or command name for the Antigravity CLI. |
-| `parent_model` | `""` | Model passed to `--model` for parent wakes. Empty uses the CLI default (see `antigravity models`). |
-| `worker_model` | `""` | Model passed to `--model` for Sub Workers. Empty uses the CLI default. |
+| `parent_model` | `"gemini-4-neon-medium"` | Model passed to `--model` for parent wakes. Set to `""` to use the CLI default (see `antigravity models`). |
+| `worker_model` | `"gemini-4-neon-high"` | Model passed to `--model` for Sub Workers. Set to `""` to use the CLI default. |
 | `mode` | `""` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty uses the CLI default. Headless `accept-edits` auto-denies shell commands, so workers cannot run tests under it. |
 | `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Use it only when the CLI default mode still denies commands your workers need; allowing them in Antigravity's `settings.json` is narrower. |
 | `sandbox_profile` | *(unset)* | nono profile used when `harness = "antigravity"`. Overrides `[sandbox] profile`. |
@@ -191,8 +191,8 @@ Parent wakes run with `--settings` deny rules for file writes and shell commands
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"codex"` | Path or command name for the Codex CLI. |
-| `parent_model` | `""` | Model passed to `-m` for parent wakes. Empty uses the model in `~/.codex/config.toml`. |
-| `worker_model` | `""` | Model passed to `-m` for Sub Workers. Empty uses the model in `~/.codex/config.toml`. |
+| `parent_model` | `"gpt-6.2-sol"` | Model passed to `-m` for parent wakes. Set to `""` to use the model in `~/.codex/config.toml`. |
+| `worker_model` | `"gpt-6.2-astra"` | Model passed to `-m` for Sub Workers. Set to `""` to use the model in `~/.codex/config.toml`. |
 | `sandbox` | `"workspace-write"` | Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`). `workspace-write` has no network and keeps `.git` read-only, so workers cannot fetch dependencies or commit inside a kura worktree; use `danger-full-access` to allow both. |
 | `sandbox_profile` | *(unset)* | nono profile used when `harness = "codex"`. Overrides `[sandbox] profile`. The parent's `--output-schema` file is written to the system temp directory, so the profile must allow reading it. |
 

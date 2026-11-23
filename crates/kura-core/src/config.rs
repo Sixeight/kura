@@ -232,11 +232,11 @@ impl Default for ClaudeConfig {
 pub struct AntigravityConfig {
     #[serde(default = "default_antigravity_bin")]
     pub binary: String,
-    /// Empty means the CLI's default model.
-    #[serde(default)]
+    /// Empty uses the CLI's default model.
+    #[serde(default = "default_antigravity_parent_model")]
     pub parent_model: String,
-    /// Empty means the CLI's default model.
-    #[serde(default)]
+    /// Empty uses the CLI's default model.
+    #[serde(default = "default_antigravity_worker_model")]
     pub worker_model: String,
     /// Passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`); empty uses the CLI default.
     #[serde(default)]
@@ -253,8 +253,8 @@ impl Default for AntigravityConfig {
     fn default() -> Self {
         Self {
             binary: default_antigravity_bin(),
-            parent_model: String::new(),
-            worker_model: String::new(),
+            parent_model: default_antigravity_parent_model(),
+            worker_model: default_antigravity_worker_model(),
             mode: String::new(),
             dangerously_skip_permissions: false,
             sandbox_profile: None,
@@ -266,11 +266,11 @@ impl Default for AntigravityConfig {
 pub struct CodexConfig {
     #[serde(default = "default_codex_bin")]
     pub binary: String,
-    /// Empty means the model from `~/.codex/config.toml`.
-    #[serde(default)]
+    /// Empty uses the model from `~/.codex/config.toml`.
+    #[serde(default = "default_codex_parent_model")]
     pub parent_model: String,
-    /// Empty means the model from `~/.codex/config.toml`.
-    #[serde(default)]
+    /// Empty uses the model from `~/.codex/config.toml`.
+    #[serde(default = "default_codex_worker_model")]
     pub worker_model: String,
     /// Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`).
     /// Parents always run `read-only`.
@@ -285,8 +285,8 @@ impl Default for CodexConfig {
     fn default() -> Self {
         Self {
             binary: default_codex_bin(),
-            parent_model: String::new(),
-            worker_model: String::new(),
+            parent_model: default_codex_parent_model(),
+            worker_model: default_codex_worker_model(),
             sandbox: default_codex_sandbox(),
             sandbox_profile: None,
         }
@@ -508,17 +508,19 @@ parent_effort = "low"
 # worker_max_budget_usd = 5.0
 parent_max_decisions = 20
 
-# Used when harness = "antigravity". Empty models use the CLI default.
+# Used when harness = "antigravity". Set a model to "" to use the CLI default.
 # [antigravity]
 # binary = "antigravity"
+# parent_model = "gemini-4-neon-medium"
 # worker_model = "gemini-4-neon-high"
 # mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
 # dangerously_skip_permissions = false
 
-# Used when harness = "codex". Empty models use ~/.codex/config.toml.
+# Used when harness = "codex". Set a model to "" to use ~/.codex/config.toml.
 # `workspace-write` cannot commit inside a git worktree; use "danger-full-access" to allow it.
 # [codex]
 # binary = "codex"
+# parent_model = "gpt-6.2-sol"
 # worker_model = "gpt-6.2-astra"
 # sandbox = "workspace-write"
 
@@ -621,8 +623,24 @@ fn default_antigravity_bin() -> String {
     "antigravity".into()
 }
 
+fn default_antigravity_parent_model() -> String {
+    "gemini-4-neon-medium".into()
+}
+
+fn default_antigravity_worker_model() -> String {
+    "gemini-4-neon-high".into()
+}
+
 fn default_codex_bin() -> String {
     "codex".into()
+}
+
+fn default_codex_parent_model() -> String {
+    "gpt-6.2-sol".into()
+}
+
+fn default_codex_worker_model() -> String {
+    "gpt-6.2-astra".into()
 }
 
 fn default_codex_sandbox() -> String {
@@ -742,45 +760,72 @@ parent_max_decisions = 12
 
     #[test]
     fn antigravity_harness_uses_antigravity_settings() {
+        let defaults: KuraConfig = toml::from_str(r#"harness = "antigravity""#).unwrap();
+        assert_eq!(defaults.harness, AgentBackend::Antigravity);
+        assert_eq!(defaults.antigravity.binary, "antigravity");
+        assert!(!defaults.antigravity.dangerously_skip_permissions);
+        let ds = defaults.agent_settings();
+        assert_eq!(ds.backend, AgentBackend::Antigravity);
+        assert_eq!(ds.parent_model, "gemini-4-neon-medium");
+        assert_eq!(ds.worker_model, "gemini-4-neon-high");
+        // Headless `accept-edits` denies shell commands, so the default leaves the CLI's own mode.
+        assert_eq!(ds.permission_mode, "");
+
         let cfg: KuraConfig = toml::from_str(
             r#"
 harness = "antigravity"
 
 [antigravity]
-worker_model = "gemini-4-neon-high"
+parent_model = ""
+worker_model = "gemini-4-neon-xhigh"
 dangerously_skip_permissions = true
 "#,
         )
         .unwrap();
-        assert_eq!(cfg.harness, AgentBackend::Antigravity);
-        assert_eq!(cfg.antigravity.binary, "antigravity");
         assert!(cfg.antigravity.dangerously_skip_permissions);
         let s = cfg.agent_settings();
-        assert_eq!(s.backend, AgentBackend::Antigravity);
         assert_eq!(s.parent_model, "");
-        assert_eq!(s.worker_model, "gemini-4-neon-high");
-        // Headless `accept-edits` denies shell commands, so the default leaves the CLI's own mode.
-        assert_eq!(s.permission_mode, "");
+        assert_eq!(s.worker_model, "gemini-4-neon-xhigh");
     }
 
     #[test]
     fn codex_harness_uses_codex_settings() {
+        let defaults: KuraConfig = toml::from_str(r#"harness = "codex""#).unwrap();
+        assert_eq!(defaults.harness, AgentBackend::Codex);
+        assert_eq!(defaults.codex.binary, "codex");
+        let ds = defaults.agent_settings();
+        assert_eq!(ds.backend, AgentBackend::Codex);
+        assert_eq!(ds.parent_model, "gpt-6.2-sol");
+        assert_eq!(ds.worker_model, "gpt-6.2-astra");
+        assert_eq!(ds.permission_mode, "workspace-write");
+
         let cfg: KuraConfig = toml::from_str(
             r#"
 harness = "codex"
 
 [codex]
-worker_model = "gpt-6.2-astra"
+parent_model = ""
+worker_model = "gpt-6.2-sol"
 "#,
         )
         .unwrap();
-        assert_eq!(cfg.harness, AgentBackend::Codex);
-        assert_eq!(cfg.codex.binary, "codex");
         let s = cfg.agent_settings();
-        assert_eq!(s.backend, AgentBackend::Codex);
         assert_eq!(s.parent_model, "");
-        assert_eq!(s.worker_model, "gpt-6.2-astra");
-        assert_eq!(s.permission_mode, "workspace-write");
+        assert_eq!(s.worker_model, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn starter_config_lists_default_models_for_codex_and_antigravity() {
+        let dir = std::env::temp_dir().join(format!("kura-starter-cfg-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&path, Path::new("/tmp/example-repo")).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(content.contains(r#"# parent_model = "gemini-4-neon-medium""#));
+        assert!(content.contains(r#"# worker_model = "gemini-4-neon-high""#));
+        assert!(content.contains(r#"# parent_model = "gpt-6.2-sol""#));
+        assert!(content.contains(r#"# worker_model = "gpt-6.2-astra""#));
     }
 
     #[test]
