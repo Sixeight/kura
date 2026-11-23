@@ -638,6 +638,19 @@ impl StateSnapshot {
             .find(|a| a.is_pending() && &a.issue_id == issue_id)
     }
 
+    pub fn pending_reviews(&self, repo_filter: Option<&RepoId>) -> Vec<&Issue> {
+        self.issues
+            .iter()
+            .filter(|issue| {
+                issue.status == IssueStatus::InReview
+                    && !self.is_issue_archived(issue)
+                    && !self.has_sub_issues(&issue.id)
+                    && self.pending_attention_for_issue(&issue.id).is_none()
+                    && repo_filter.is_none_or(|rf| &issue.repo_id == rf)
+            })
+            .collect()
+    }
+
     pub fn parent_progress(&self, parent_id: &IssueId) -> (usize, usize) {
         let subs: Vec<&Issue> = self
             .issues
@@ -673,5 +686,137 @@ impl StateSnapshot {
         ids.into_iter()
             .filter_map(|id| self.repo_by_id(id).map(|r| r.name.clone()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_issue(id: &str, key: &str, repo: &str, kind: IssueKind, status: IssueStatus) -> Issue {
+        Issue {
+            id: IssueId(id.into()),
+            key: key.into(),
+            title: format!("Title {key}"),
+            description: String::new(),
+            repo_id: RepoId(repo.into()),
+            kind,
+            status,
+            linear_url: String::new(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+            linear_fields: None,
+        }
+    }
+
+    #[test]
+    fn pending_reviews_includes_leaf_in_review_issues_and_excludes_containers_archived_and_blocked()
+    {
+        let parent = IssueId("p1".into());
+        let archived_parent = IssueId("p2".into());
+        let blocked_sub = IssueId("s-blocked".into());
+
+        let snapshot = StateSnapshot {
+            issues: vec![
+                // Container parent in InReview -> excluded because it has sub-issues
+                make_issue(
+                    "p1",
+                    "ENG-1",
+                    "r1",
+                    IssueKind::Parent,
+                    IssueStatus::InReview,
+                ),
+                // Sub-issue in InReview -> included
+                make_issue(
+                    "s1",
+                    "ENG-2",
+                    "r1",
+                    IssueKind::Sub {
+                        parent_id: parent.clone(),
+                    },
+                    IssueStatus::InReview,
+                ),
+                // Sub-issue in InReview with pending attention -> excluded (already in inbox as attention)
+                make_issue(
+                    "s-blocked",
+                    "ENG-3",
+                    "r1",
+                    IssueKind::Sub {
+                        parent_id: parent.clone(),
+                    },
+                    IssueStatus::InReview,
+                ),
+                // Childless parent in InReview on another repo -> included
+                make_issue(
+                    "p-leaf",
+                    "ENG-4",
+                    "r2",
+                    IssueKind::Parent,
+                    IssueStatus::InReview,
+                ),
+                // Archived parent and its InReview child -> both excluded
+                make_issue(
+                    "p2",
+                    "ENG-5",
+                    "r1",
+                    IssueKind::Parent,
+                    IssueStatus::Archived,
+                ),
+                make_issue(
+                    "s-arch-child",
+                    "ENG-6",
+                    "r1",
+                    IssueKind::Sub {
+                        parent_id: archived_parent,
+                    },
+                    IssueStatus::InReview,
+                ),
+                // Non-InReview leaf -> excluded
+                make_issue(
+                    "s-done",
+                    "ENG-7",
+                    "r1",
+                    IssueKind::Sub { parent_id: parent },
+                    IssueStatus::Done,
+                ),
+            ],
+            attentions: vec![AttentionRequest {
+                id: AttentionId("att-1".into()),
+                issue_id: blocked_sub,
+                session_id: SessionId("sess-1".into()),
+                repo_id: RepoId("r1".into()),
+                role: SessionRole::SubWorker,
+                severity: AttentionSeverity::Decision,
+                title: "Need input".into(),
+                question: "Which?".into(),
+                context: String::new(),
+                options: vec!["A".into()],
+                created_at: Utc::now(),
+                status: AttentionStatus::Pending,
+            }],
+            ..Default::default()
+        };
+
+        let all_keys: Vec<&str> = snapshot
+            .pending_reviews(None)
+            .into_iter()
+            .map(|i| i.key.as_str())
+            .collect();
+        assert_eq!(all_keys, vec!["ENG-2", "ENG-4"]);
+
+        let r1_keys: Vec<&str> = snapshot
+            .pending_reviews(Some(&RepoId("r1".into())))
+            .into_iter()
+            .map(|i| i.key.as_str())
+            .collect();
+        assert_eq!(r1_keys, vec!["ENG-2"]);
+
+        let r2_keys: Vec<&str> = snapshot
+            .pending_reviews(Some(&RepoId("r2".into())))
+            .into_iter()
+            .map(|i| i.key.as_str())
+            .collect();
+        assert_eq!(r2_keys, vec!["ENG-4"]);
     }
 }

@@ -77,6 +77,12 @@ impl TreeRow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxItem {
+    Attention(AttentionId),
+    Review(IssueId),
+}
+
 /// Single-line UTF-8-safe text input state shared by modals.
 #[derive(Debug, Clone, Default)]
 pub struct TextInput {
@@ -584,10 +590,47 @@ impl App {
         let mut actions = AvailableActions::default();
 
         if self.view == ViewMode::Inbox {
-            let pending = state.pending_attentions(self.repo_filter.as_ref());
-            if !pending.is_empty() {
-                actions.resolve_attention = true;
-                actions.message_parent = self.selected_parent_id().is_some();
+            match self.selected_inbox_item() {
+                Some(InboxItem::Attention(_)) => {
+                    actions.resolve_attention = true;
+                    actions.message_parent = self.selected_parent_id().is_some();
+                }
+                Some(InboxItem::Review(issue_id)) => {
+                    if let Some(issue) = state.issue_by_id(&issue_id) {
+                        let worker_sess = state.latest_worker_session_for_issue(&issue_id);
+                        let has_worktree_or_branch = issue.branch_name.is_some()
+                            || issue.pr_url.is_some()
+                            || worker_sess.and_then(|s| s.worktree_path.as_ref()).is_some();
+                        let has_conflicts = !self.conflicts_for_issue(&issue_id).is_empty();
+
+                        actions.has_pr = issue.pr_url.is_some();
+                        actions.message_parent = self.selected_parent_id().is_some();
+                        actions.attach_worker = worker_sess.is_some_and(|s| {
+                            self.backend.is_demo()
+                                || (s.external_session_id.is_some()
+                                    && s.worktree_path
+                                        .as_deref()
+                                        .is_some_and(|p| Path::new(p).exists()))
+                        });
+                        actions.view_diff =
+                            has_worktree_or_branch || issue.review_summary.is_some();
+                        actions.open_viewer = issue.pr_url.is_some()
+                            || if self.backend.is_demo() {
+                                has_worktree_or_branch
+                            } else {
+                                worker_sess
+                                    .and_then(|s| s.worktree_path.as_deref())
+                                    .is_some_and(|p| Path::new(p).exists())
+                            };
+                        actions.create_pr = issue.pr_url.is_none()
+                            && has_worktree_or_branch
+                            && self.is_github_pr_available_for_issue(issue);
+                        actions.request_changes = true;
+                        actions.resolve_conflicts = has_conflicts;
+                        actions.approve = !has_conflicts;
+                    }
+                }
+                None => {}
             }
             return actions;
         }
@@ -1215,17 +1258,42 @@ impl App {
         cols
     }
 
+    pub fn inbox_items(&self) -> Vec<InboxItem> {
+        let state = self.state();
+        let rf = self.repo_filter.as_ref();
+        let mut items: Vec<InboxItem> = state
+            .pending_attentions(rf)
+            .into_iter()
+            .map(|a| InboxItem::Attention(a.id.clone()))
+            .collect();
+        items.extend(
+            state
+                .pending_reviews(rf)
+                .into_iter()
+                .map(|i| InboxItem::Review(i.id.clone())),
+        );
+        items
+    }
+
+    pub fn selected_inbox_item(&self) -> Option<InboxItem> {
+        self.inbox_items().get(self.inbox_idx).cloned()
+    }
+
     pub fn selected_issue_id(&self) -> Option<IssueId> {
         match self.view {
             ViewMode::Tree => self
                 .tree_rows()
                 .get(self.tree_idx)
                 .map(|r| r.issue_id().clone()),
-            ViewMode::Inbox => self
-                .state()
-                .pending_attentions(self.repo_filter.as_ref())
-                .get(self.inbox_idx)
-                .map(|a| a.issue_id.clone()),
+            ViewMode::Inbox => self.selected_inbox_item().and_then(|item| match item {
+                InboxItem::Attention(att_id) => self
+                    .state()
+                    .attentions
+                    .iter()
+                    .find(|a| a.id == att_id)
+                    .map(|a| a.issue_id.clone()),
+                InboxItem::Review(issue_id) => Some(issue_id),
+            }),
             ViewMode::Board => {
                 let cols = self.board_columns();
                 cols.get(self.board_col)
@@ -1263,10 +1331,7 @@ impl App {
             self.tree_idx = tree_len - 1;
         }
 
-        let inbox_len = self
-            .state()
-            .pending_attentions(self.repo_filter.as_ref())
-            .len();
+        let inbox_len = self.inbox_items().len();
         if inbox_len == 0 {
             self.inbox_idx = 0;
         } else if self.inbox_idx >= inbox_len {
@@ -1300,10 +1365,7 @@ impl App {
                 }
             }
             ViewMode::Inbox => {
-                let len = self
-                    .state()
-                    .pending_attentions(self.repo_filter.as_ref())
-                    .len();
+                let len = self.inbox_items().len();
                 if len > 0 {
                     self.inbox_idx = (self.inbox_idx + 1).min(len - 1);
                 }
@@ -1353,10 +1415,7 @@ impl App {
                 }
             }
             ViewMode::Inbox => {
-                let len = self
-                    .state()
-                    .pending_attentions(self.repo_filter.as_ref())
-                    .len();
+                let len = self.inbox_items().len();
                 if len > 0 {
                     self.inbox_idx = len - 1;
                 }
@@ -1387,10 +1446,7 @@ impl App {
                 }
             }
             ViewMode::Inbox => {
-                let len = self
-                    .state()
-                    .pending_attentions(self.repo_filter.as_ref())
-                    .len();
+                let len = self.inbox_items().len();
                 if len > 0 {
                     self.inbox_idx = (self.inbox_idx + STEP).min(len - 1);
                 }
@@ -1592,13 +1648,60 @@ impl App {
         self.pending_viewer = Some(plan.launch);
     }
 
+    pub fn open_diff_for_selection(&mut self) {
+        if self.view == ViewMode::Inbox
+            && let Some(InboxItem::Review(issue_id)) = self.selected_inbox_item()
+        {
+            self.jump_to_issue_diff(&issue_id);
+            return;
+        }
+        self.diff_scroll = 0;
+        self.detail_tab = DetailTab::Diff;
+    }
+
+    pub fn jump_to_issue_diff(&mut self, issue_id: &IssueId) {
+        if let Some(parent_id) = self
+            .state()
+            .issue_by_id(issue_id)
+            .and_then(|i| i.parent_id())
+            .cloned()
+        {
+            self.collapsed_parents.remove(&parent_id);
+        }
+        let mut pos = self
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == issue_id);
+        if pos.is_none() && self.is_searching() {
+            self.search.clear();
+            self.search_editing = false;
+            pos = self
+                .tree_rows()
+                .iter()
+                .position(|r| r.issue_id() == issue_id);
+        }
+        self.view = ViewMode::Tree;
+        if let Some(idx) = pos {
+            self.tree_idx = idx;
+        }
+        self.diff_scroll = 0;
+        self.detail_tab = DetailTab::Diff;
+        self.clamp_selections();
+    }
+
     pub fn open_attention_for_selection(&mut self) {
+        if self.view == ViewMode::Inbox
+            && let Some(InboxItem::Review(issue_id)) = self.selected_inbox_item()
+        {
+            self.jump_to_issue_diff(&issue_id);
+            return;
+        }
+
         let pending_id = match self.view {
-            ViewMode::Inbox => self
-                .state()
-                .pending_attentions(self.repo_filter.as_ref())
-                .get(self.inbox_idx)
-                .map(|a| a.id.clone()),
+            ViewMode::Inbox => match self.selected_inbox_item() {
+                Some(InboxItem::Attention(att_id)) => Some(att_id),
+                _ => None,
+            },
             ViewMode::Tree | ViewMode::Board | ViewMode::Usage => {
                 if let Some(issue_id) = self.selected_issue_id() {
                     self.state()
@@ -1635,15 +1738,11 @@ impl App {
             return;
         }
 
-        // Otherwise if there are any pending attentions, prompt user to check Inbox
-        if !self
-            .state()
-            .pending_attentions(self.repo_filter.as_ref())
-            .is_empty()
-        {
+        // Otherwise if there are any pending inbox items, prompt user to check Inbox
+        if !self.inbox_items().is_empty() {
             self.set_toast("No pending decision on this issue (press [2] for Inbox)");
         } else {
-            self.set_toast("No pending human decisions");
+            self.set_toast("No pending human decisions or reviews");
         }
     }
 
@@ -2356,6 +2455,7 @@ impl App {
                         }) {
                             Ok(()) => {
                                 self.invalidate_diff_cache();
+                                self.clamp_selections();
                                 self.set_toast("Review feedback sent — worker resumed");
                             }
                             Err(e) => self.set_toast(format!("Error: {e}")),
@@ -2432,6 +2532,7 @@ impl App {
         }) {
             Ok(()) => {
                 self.invalidate_diff_cache();
+                self.clamp_selections();
                 self.set_toast("Approved & merged task");
             }
             Err(e) => {
@@ -2460,6 +2561,7 @@ impl App {
         {
             Ok(()) => {
                 self.invalidate_diff_cache();
+                self.clamp_selections();
                 self.set_toast("Conflict resolution requested — worker resumed");
             }
             Err(e) => self.set_toast(format!("Error: {e}")),

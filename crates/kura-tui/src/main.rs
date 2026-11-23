@@ -348,6 +348,7 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                         .filter(|s| s.status == SessionStatus::Running)
                         .count();
                     let pending = status.state.pending_attentions(None).len();
+                    let reviews = status.state.pending_reviews(None).len();
                     println!("kura daemon: running (pid {})", status.pid);
                     println!("  socket:          {}", socket_path.display());
                     if let Some(daemon_cfg) = &status.config_path {
@@ -362,6 +363,7 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                     println!("  issues synced:   {}", status.state.issues.len());
                     println!("  running workers: {workers}");
                     println!("  needs human:     {pending}");
+                    println!("  in review:       {reviews}");
                 }
                 Err(_) => {
                     println!("kura daemon: stopped");
@@ -1028,10 +1030,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.diff_scroll = 0;
             app.detail_tab = app::DetailTab::ParentMemo;
         }
-        KeyCode::Char('d') => {
-            app.diff_scroll = 0;
-            app.detail_tab = app::DetailTab::Diff;
-        }
+        KeyCode::Char('d') => app.open_diff_for_selection(),
         KeyCode::Char('J') => app.scroll_diff_down(),
         KeyCode::Char('K') => app.scroll_diff_up(),
         KeyCode::Char('v') => app.open_external_viewer(),

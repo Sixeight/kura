@@ -1,7 +1,7 @@
-use crate::app::App;
+use crate::app::{App, InboxItem};
 use crate::mouse::MouseTarget;
 use crate::ui::{push_hit, session_status_color, sticky_scroll};
-use kura_core::AttentionSeverity;
+use kura_core::{AttentionRequest, AttentionSeverity, Issue};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -29,9 +29,9 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
-    let pending = state.pending_attentions(app.repo_filter.as_ref());
+    let items = app.inbox_items();
 
-    if pending.is_empty() {
+    if items.is_empty() {
         let block = Block::default()
             .title(" Attention Inbox (0) ")
             .borders(Borders::ALL)
@@ -42,7 +42,7 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(vec![
                 Span::styled("✓ ", Style::default().fg(Color::Green)),
                 Span::styled(
-                    "Inbox clear — no pending human decisions",
+                    "Inbox clear — no pending decisions or reviews",
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
             ]),
@@ -63,39 +63,46 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Fill(45), Constraint::Fill(55)])
         .split(area);
 
+    let has_attention = items
+        .iter()
+        .any(|item| matches!(item, InboxItem::Attention(_)));
+    let accent = if has_attention {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+
     let inbox_block = Block::default()
         .title(Line::from(vec![
             Span::raw(" "),
             Span::styled(
-                format!("Attention Inbox ({})", pending.len()),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                format!("Attention Inbox ({})", items.len()),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Yellow))
+        .border_style(Style::default().fg(accent))
         .padding(Padding::new(1, 1, 1, 0));
 
     let inbox_inner = inbox_block.inner(cols[0]);
     frame.render_widget(inbox_block, cols[0]);
     push_hit(app, cols[0], cols[0], MouseTarget::InboxList);
 
-    // Render each pending attention request as a crisp rounded card (4 lines tall)
+    // Render each inbox item as a crisp rounded card (4 lines tall)
     const CARD_HEIGHT: u16 = 4;
     let visible_slots = (inbox_inner.height / CARD_HEIGHT).max(1) as usize;
-    let selected_idx = app.inbox_idx.min(pending.len().saturating_sub(1));
+    let selected_idx = app.inbox_idx.min(items.len().saturating_sub(1));
     let scroll_start = sticky_scroll(
         app.inbox_scroll.get(),
         selected_idx,
         visible_slots,
-        pending.len(),
+        items.len(),
     );
     app.inbox_scroll.set(scroll_start);
 
-    for (slot_idx, (idx, att)) in pending
+    for (slot_idx, (idx, item)) in items
         .iter()
         .enumerate()
         .skip(scroll_start)
@@ -115,117 +122,385 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
         push_hit(app, inbox_inner, card_area, MouseTarget::InboxCard(idx));
 
         let selected = idx == selected_idx;
-        let issue_key = state
-            .issue_by_id(&att.issue_id)
-            .map(|i| i.key.as_str())
-            .unwrap_or("?");
-        let repo_name = state
-            .repo_by_id(&att.repo_id)
-            .map(|r| r.name.as_str())
-            .unwrap_or("?");
-        let sev_color = match att.severity {
-            AttentionSeverity::Blocker => Color::Red,
-            AttentionSeverity::Approval => Color::Yellow,
-            AttentionSeverity::Decision => Color::Cyan,
-        };
-
-        let border_style = if selected {
-            Style::default().fg(sev_color)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-
-        let pointer = if selected {
-            Span::styled(
-                "❯ ",
-                Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::raw("  ")
-        };
-
-        let line1 = Line::from(vec![
-            pointer,
-            Span::styled(
-                format!("! {:<9} ", att.severity.label()),
-                Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{issue_key}  "),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(repo_name, Style::default().fg(Color::DarkGray)),
-        ]);
-
-        let line2 = Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                att.title.clone(),
-                if selected {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                },
-            ),
-        ]);
-
-        let card = Paragraph::new(vec![line1, line2]).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(border_style)
-                .padding(Padding::horizontal(1)),
-        );
-        frame.render_widget(card, card_area);
-    }
-
-    if let Some(att) = pending.get(selected_idx) {
-        let mut lines = vec![
-            Line::from(Span::styled(
-                att.title.clone(),
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Question",
-                Style::default().fg(Color::DarkGray),
-            )),
-            Line::from(att.question.clone()),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Context",
-                Style::default().fg(Color::DarkGray),
-            )),
-            Line::from(Span::styled(
-                att.context.clone(),
-                Style::default().add_modifier(Modifier::DIM),
-            )),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("Options  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "(press Enter or a to answer)",
-                    Style::default().fg(Color::Yellow),
-                ),
-            ]),
-        ];
-        for (idx, opt) in att.options.iter().enumerate() {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {}  ", idx + 1), Style::default().fg(Color::Cyan)),
-                Span::raw(opt.clone()),
-            ]));
+        match item {
+            InboxItem::Attention(att_id) => {
+                if let Some(att) = state.attentions.iter().find(|a| &a.id == att_id) {
+                    render_attention_card(frame, app, att, selected, card_area);
+                }
+            }
+            InboxItem::Review(issue_id) => {
+                if let Some(issue) = state.issue_by_id(issue_id) {
+                    render_review_card(frame, app, issue, selected, card_area);
+                }
+            }
         }
-
-        let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .title(" Decision Details ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::DarkGray))
-                .padding(Padding::new(2, 2, 1, 1)),
-        );
-        frame.render_widget(preview, cols[1]);
     }
+
+    match items.get(selected_idx) {
+        Some(InboxItem::Attention(att_id)) => {
+            if let Some(att) = state.attentions.iter().find(|a| &a.id == att_id) {
+                render_attention_details(frame, att, cols[1]);
+            }
+        }
+        Some(InboxItem::Review(issue_id)) => {
+            if let Some(issue) = state.issue_by_id(issue_id) {
+                render_review_details(frame, app, issue, cols[1]);
+            }
+        }
+        None => {}
+    }
+}
+
+fn render_attention_card(
+    frame: &mut Frame,
+    app: &App,
+    att: &AttentionRequest,
+    selected: bool,
+    card_area: Rect,
+) {
+    let state = app.state();
+    let issue_key = state
+        .issue_by_id(&att.issue_id)
+        .map(|i| i.key.as_str())
+        .unwrap_or("?");
+    let repo_name = state
+        .repo_by_id(&att.repo_id)
+        .map(|r| r.name.as_str())
+        .unwrap_or("?");
+    let sev_color = match att.severity {
+        AttentionSeverity::Blocker => Color::Red,
+        AttentionSeverity::Approval => Color::Yellow,
+        AttentionSeverity::Decision => Color::Cyan,
+    };
+
+    let border_style = if selected {
+        Style::default().fg(sev_color)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    let pointer = if selected {
+        Span::styled(
+            "❯ ",
+            Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::raw("  ")
+    };
+
+    let line1 = Line::from(vec![
+        pointer,
+        Span::styled(
+            format!("! {:<9} ", att.severity.label()),
+            Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{issue_key}  "),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(repo_name, Style::default().fg(Color::DarkGray)),
+    ]);
+
+    let line2 = Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            att.title.clone(),
+            if selected {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        ),
+    ]);
+
+    let card = Paragraph::new(vec![line1, line2]).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(border_style)
+            .padding(Padding::horizontal(1)),
+    );
+    frame.render_widget(card, card_area);
+}
+
+fn render_review_card(
+    frame: &mut Frame,
+    app: &App,
+    issue: &Issue,
+    selected: bool,
+    card_area: Rect,
+) {
+    let state = app.state();
+    let repo_name = state
+        .repo_by_id(&issue.repo_id)
+        .map(|r| r.name.as_str())
+        .unwrap_or("?");
+    let has_conflicts = !app.conflicts_for_issue(&issue.id).is_empty();
+    let (badge, color) = if has_conflicts {
+        ("! CONFLICT ", Color::Red)
+    } else {
+        ("◈ REVIEW   ", Color::Green)
+    };
+
+    let border_style = if selected {
+        Style::default().fg(color)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    let pointer = if selected {
+        Span::styled(
+            "❯ ",
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::raw("  ")
+    };
+
+    let mut line1_spans = vec![
+        pointer,
+        Span::styled(
+            format!("{badge} "),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{}  ", issue.key),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(repo_name, Style::default().fg(Color::DarkGray)),
+    ];
+    if issue.pr_url.is_some() {
+        line1_spans.push(Span::styled("  PR", Style::default().fg(Color::Cyan)));
+    }
+
+    let line2 = Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            issue.title.clone(),
+            if selected {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        ),
+    ]);
+
+    let card = Paragraph::new(vec![Line::from(line1_spans), line2]).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(border_style)
+            .padding(Padding::horizontal(1)),
+    );
+    frame.render_widget(card, card_area);
+}
+
+fn render_attention_details(frame: &mut Frame, att: &AttentionRequest, area: Rect) {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            att.title.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Question",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(att.question.clone()),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Context",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(Span::styled(
+            att.context.clone(),
+            Style::default().add_modifier(Modifier::DIM),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Options  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "(press Enter or a to answer)",
+                Style::default().fg(Color::Yellow),
+            ),
+        ]),
+    ];
+    for (idx, opt) in att.options.iter().enumerate() {
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {}  ", idx + 1), Style::default().fg(Color::Cyan)),
+            Span::raw(opt.clone()),
+        ]));
+    }
+
+    let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .title(" Decision Details ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .padding(Padding::new(2, 2, 1, 1)),
+    );
+    frame.render_widget(preview, area);
+}
+
+fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let state = app.state();
+    let conflicts = app.conflicts_for_issue(&issue.id);
+    let actions = app.available_actions();
+    let accent = if conflicts.is_empty() {
+        Color::Green
+    } else {
+        Color::Red
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                if conflicts.is_empty() {
+                    "◈ READY FOR REVIEW"
+                } else {
+                    "! MERGE CONFLICT"
+                },
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                issue.key.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(
+            issue.title.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    if issue.branch_name.is_some() || issue.pr_url.is_some() {
+        let mut meta = Vec::new();
+        if let Some(branch) = &issue.branch_name {
+            meta.push(Span::styled(
+                branch.clone(),
+                Style::default().fg(Color::Green),
+            ));
+        }
+        if let Some(pr) = &issue.pr_url {
+            if !meta.is_empty() {
+                meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            }
+            meta.push(Span::styled(pr.clone(), Style::default().fg(Color::Cyan)));
+        }
+        lines.push(Line::from(meta));
+    }
+
+    if let Some(summary) = &issue.review_summary {
+        lines.push(Line::from(vec![
+            Span::raw(format!(
+                "{} commit(s) · {} file(s)  ",
+                summary.commits_ahead, summary.files_changed
+            )),
+            Span::styled(
+                format!("+{}", summary.insertions),
+                Style::default().fg(Color::Green),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("-{}", summary.deletions),
+                Style::default().fg(Color::Red),
+            ),
+        ]));
+    }
+
+    if !conflicts.is_empty() {
+        let preview = if conflicts.len() <= 3 {
+            conflicts.join(", ")
+        } else {
+            format!(
+                "{} (+{} more)",
+                conflicts[..3].join(", "),
+                conflicts.len() - 3
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            format!("Conflicting files: {preview} — approve disabled until resolved"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    if let Some(report) = state
+        .latest_worker_session_for_issue(&issue.id)
+        .and_then(|s| s.final_report.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Worker Report",
+            Style::default().fg(Color::DarkGray),
+        )));
+        for line in report.lines().take(6) {
+            lines.push(Line::from(line.to_string()));
+        }
+    } else if !issue.description.trim().is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Description",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(Span::styled(
+            issue.description.clone(),
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+
+    let mut action_items: Vec<(&str, &str, Color)> = Vec::new();
+    if actions.view_diff {
+        action_items.push(("⏎/d", "Diff", Color::Cyan));
+    }
+    if actions.open_viewer {
+        action_items.push((
+            "v",
+            if actions.has_pr { "Open PR" } else { "Viewer" },
+            Color::Cyan,
+        ));
+    }
+    if actions.resolve_conflicts {
+        action_items.push(("M", "Resolve conflicts", Color::Yellow));
+    }
+    if actions.create_pr {
+        action_items.push(("P", "Create PR", Color::Cyan));
+    }
+    if actions.request_changes {
+        action_items.push(("C", "Request changes", Color::Yellow));
+    }
+    if actions.approve {
+        action_items.push(("A", "Approve & merge", Color::Green));
+    }
+
+    if !action_items.is_empty() {
+        lines.push(Line::from(""));
+        let mut action_spans = Vec::new();
+        for (idx, (k, label, color)) in action_items.iter().enumerate() {
+            if idx > 0 {
+                action_spans.push(Span::raw("   "));
+            }
+            action_spans.push(Span::styled(
+                format!("{k} "),
+                Style::default().fg(*color).add_modifier(Modifier::BOLD),
+            ));
+            action_spans.push(Span::styled(*label, Style::default().fg(*color)));
+        }
+        lines.push(Line::from(action_spans));
+    }
+
+    let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .title(" Review Details ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .padding(Padding::new(2, 2, 1, 1)),
+    );
+    frame.render_widget(preview, area);
 }
 
 fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
