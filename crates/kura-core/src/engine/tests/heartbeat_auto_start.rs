@@ -648,3 +648,196 @@ fn heartbeat_fallback_start_issues_respects_guardrails_and_available_slots() {
             .any(|a| a.contains("SIX-31") || a.contains("SIX-32"))
     );
 }
+
+#[test]
+fn active_heartbeat_enforces_worker_slots_across_mcp_and_fallback_calls() {
+    let initial = StateSnapshot {
+        repos: vec![test_repo()],
+        issues: vec![
+            make_issue(
+                "p-1",
+                "SIX-40",
+                "Ready parent 1",
+                "Spec 1",
+                IssueKind::Parent,
+                IssueStatus::Ready,
+                None,
+            ),
+            make_issue(
+                "p-2",
+                "SIX-41",
+                "Ready parent 2",
+                "Spec 2",
+                IssueKind::Parent,
+                IssueStatus::Ready,
+                None,
+            ),
+            make_issue(
+                "p-3",
+                "SIX-42",
+                "Ready parent 3",
+                "Spec 3",
+                IssueKind::Parent,
+                IssueStatus::Ready,
+                None,
+            ),
+        ],
+        ..Default::default()
+    };
+
+    let (mut engine, launched, events) = build_engine(initial, true, 1);
+    engine.dispatch(Command::TriggerHeartbeat).unwrap();
+    let sup_sid = launched.lock().unwrap()[0].session_id.clone();
+
+    let overview_before = engine
+        .handle_supervisor_mcp_call("kura_supervisor_overview", serde_json::json!({}))
+        .unwrap();
+    assert_eq!(overview_before["capacity"]["available_worker_slots"], 1);
+
+    // 1st MCP start succeeds and consumes the single available slot
+    let first = engine
+        .handle_supervisor_mcp_call(
+            "kura_supervisor_start_issue",
+            serde_json::json!({ "issue_key": "SIX-40", "reason": "Highest priority" }),
+        )
+        .unwrap();
+    assert_eq!(first["ok"], true);
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("p-1".into()))
+            .unwrap()
+            .status,
+        IssueStatus::InProgress
+    );
+
+    // Overview immediately reflects 0 remaining slots even before a SubWorker is spawned
+    let overview_after = engine
+        .handle_supervisor_mcp_call("kura_supervisor_overview", serde_json::json!({}))
+        .unwrap();
+    assert_eq!(overview_after["capacity"]["available_worker_slots"], 0);
+
+    // 2nd MCP start in the same heartbeat must be rejected due to slot exhaustion
+    let second_err = engine
+        .handle_supervisor_mcp_call(
+            "kura_supervisor_start_issue",
+            serde_json::json!({ "issue_key": "SIX-41" }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        second_err.contains("No available worker slots"),
+        "unexpected error: {second_err}"
+    );
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("p-2".into()))
+            .unwrap()
+            .status,
+        IssueStatus::Ready
+    );
+
+    // Fallback `start_issues` in the same heartbeat's decision output must also be rejected
+    events.lock().unwrap().push(RunnerEvent::Finished {
+        session_id: sup_sid,
+        success: true,
+        final_text: String::new(),
+        structured_output: Some(serde_json::json!({
+            "summary": "Started SIX-40 via MCP; trying SIX-42 via fallback",
+            "notes_to_record": [],
+            "inbox_priorities": [],
+            "actions_taken": ["Started SIX-40 via MCP"],
+            "start_issues": ["SIX-42"]
+        })),
+        error: None,
+    });
+    engine.dispatch(Command::Tick).unwrap();
+
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("p-3".into()))
+            .unwrap()
+            .status,
+        IssueStatus::Ready
+    );
+    let report = engine.state().heartbeat.recent_reports.last().unwrap();
+    assert!(!report.actions_taken.iter().any(|a| a.contains("SIX-42")));
+}
+
+#[test]
+fn waiting_human_ready_parent_is_excluded_from_startable_and_rejected() {
+    let past = Utc::now() - chrono::Duration::seconds(600);
+    let initial = StateSnapshot {
+        repos: vec![test_repo()],
+        issues: vec![make_issue(
+            "p-refine",
+            "SIX-50",
+            "Refining spec parent",
+            "",
+            IssueKind::Parent,
+            IssueStatus::Ready,
+            None,
+        )],
+        parent_contexts: vec![ParentContext {
+            issue_id: IssueId("p-refine".into()),
+            state: ParentState::WaitingHuman,
+            summary: "Awaiting operator spec approval".into(),
+            plan: vec![],
+            decisions: vec![],
+            messages: vec![],
+            wake_count: 1,
+            total_tokens: 100,
+            last_woke_reason: Some("Refine specification".into()),
+            last_woke_at: Some(past),
+            awake_ticks_remaining: 0,
+        }],
+        heartbeat: HeartbeatContext {
+            enabled: true,
+            interval_secs: 60,
+            state: HeartbeatState::Idle,
+            last_beat_at: Some(past),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (mut engine, launched, _) = build_engine(initial, true, 2);
+
+    // Excluded from overview & prompt
+    let overview = engine
+        .handle_supervisor_mcp_call("kura_supervisor_overview", serde_json::json!({}))
+        .unwrap();
+    assert!(
+        overview["startable_ready_issues"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let prompt = engine.build_heartbeat_prompt("Periodic heartbeat");
+    assert!(prompt.contains("Startable Ready (Todo) Issues (0):"));
+    assert!(!prompt.contains("SIX-50 (parent"));
+
+    // Periodic tick treats system as idle (no startable Ready issue)
+    engine.dispatch(Command::Tick).unwrap();
+    assert!(launched.lock().unwrap().is_empty());
+
+    // Rejected by kura_supervisor_start_issue
+    let err = engine
+        .handle_supervisor_mcp_call(
+            "kura_supervisor_start_issue",
+            serde_json::json!({ "issue_key": "SIX-50" }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Waiting Human"), "unexpected error: {err}");
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("p-refine".into()))
+            .unwrap()
+            .status,
+        IssueStatus::Ready
+    );
+}

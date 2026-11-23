@@ -101,8 +101,15 @@ impl KuraEngine {
     }
 
     pub(super) fn available_worker_slots(&self) -> usize {
-        let used = self.running_worker_count() + self.queued_worker_sessions().count();
-        self.max_concurrent_workers().saturating_sub(used)
+        let running = self.running_worker_count();
+        let queued = self.queued_worker_sessions().count();
+        let pending_auto_started = self
+            .active_heartbeat_auto_started
+            .iter()
+            .filter(|id| !self.has_active_or_queued_worker(id))
+            .count();
+        self.max_concurrent_workers()
+            .saturating_sub(running + queued + pending_auto_started)
     }
 
     pub(super) fn startable_ready_issues(&self) -> Vec<&Issue> {
@@ -115,10 +122,9 @@ impl KuraEngine {
                     && i.status == IssueStatus::Ready
                     && !self.has_active_or_queued_worker(&i.id)
                     && (!i.is_parent()
-                        || self
-                            .state
-                            .parent_context(&i.id)
-                            .is_none_or(|c| c.state != ParentState::Awake))
+                        || self.state.parent_context(&i.id).is_none_or(|c| {
+                            !matches!(c.state, ParentState::Awake | ParentState::WaitingHuman)
+                        }))
             })
             .collect();
         issues.sort_by_key(|i| {
@@ -167,12 +173,10 @@ impl KuraEngine {
             );
         }
         if target.is_parent()
-            && self
-                .state
-                .parent_context(&target.id)
-                .is_some_and(|c| c.state == ParentState::Awake)
+            && let Some(ctx) = self.state.parent_context(&target.id)
+            && matches!(ctx.state, ParentState::Awake | ParentState::WaitingHuman)
         {
-            bail!("Parent {} is already awake", target.key);
+            bail!("Parent {} is {}", target.key, ctx.state.label());
         }
 
         if target.is_parent() {
@@ -180,6 +184,7 @@ impl KuraEngine {
         } else {
             self.start_sub_issue(&target.id)?;
         }
+        self.active_heartbeat_auto_started.insert(target.id.clone());
 
         if let Some(note) = reason.map(str::trim).filter(|s| !s.is_empty()) {
             self.push_event(
@@ -394,6 +399,7 @@ impl KuraEngine {
 
         self.state.heartbeat.state = HeartbeatState::Running;
         self.active_heartbeat_reason = Some(trigger_reason.to_string());
+        self.active_heartbeat_auto_started.clear();
 
         self.state.sessions.push(AgentSession {
             id: session_id,
@@ -645,6 +651,7 @@ impl KuraEngine {
         self.state.heartbeat.state = HeartbeatState::Idle;
 
         if !success {
+            self.active_heartbeat_auto_started.clear();
             let err_msg = error.unwrap_or_else(|| "Supervisor heartbeat failed".into());
             self.push_heartbeat_report(
                 HeartbeatReport {
@@ -671,6 +678,7 @@ impl KuraEngine {
             .or_else(|| serde_json::from_str(final_text.trim()).ok());
 
         let Some(dec) = decision else {
+            self.active_heartbeat_auto_started.clear();
             let summary = if final_text.trim().is_empty() {
                 "Supervisor heartbeat completed".to_string()
             } else {
@@ -726,6 +734,7 @@ impl KuraEngine {
             &dec.start_issues,
             &mut actions_taken,
         );
+        self.active_heartbeat_auto_started.clear();
 
         if let Some(att) = dec.attention_request {
             self.raise_attention(issue_id, session_id, repo_id, SessionRole::Supervisor, att);
@@ -909,25 +918,14 @@ impl KuraEngine {
         }
 
         if !start_issues.is_empty() {
-            let mut remaining_slots = self.available_worker_slots();
             let mut seen_keys = HashSet::new();
             for raw_key in start_issues {
                 let key = raw_key.trim();
                 if key.is_empty() || !seen_keys.insert(key.to_ascii_lowercase()) {
                     continue;
                 }
-                if remaining_slots == 0 {
-                    self.push_event(
-                        None,
-                        Some(key.to_string()),
-                        "Supervisor skipped start_issue: no remaining available worker slots"
-                            .into(),
-                    );
-                    continue;
-                }
                 match self.supervisor_start_ready_issue(key, Some("heartbeat decision")) {
                     Ok(started) => {
-                        remaining_slots = remaining_slots.saturating_sub(1);
                         actions_taken.push(format!("Started issue {}", started.key));
                     }
                     Err(e) => {
