@@ -733,11 +733,13 @@ impl App {
 
         if self.backend.is_demo() {
             if let Some(pr) = &issue.pr_url {
-                let cmd = self
-                    .review_config
-                    .pr_viewer_command
-                    .as_deref()
-                    .unwrap_or("gh pr view --web");
+                let cmd = self.review_config.pr_viewer_command.as_deref().unwrap_or(
+                    if self.review_config.rui_enabled {
+                        "rui"
+                    } else {
+                        "gh pr view --web"
+                    },
+                );
                 self.set_toast(t.toast_demo_open_pr_via(pr, cmd));
             } else {
                 let cmd = self
@@ -750,62 +752,33 @@ impl App {
             return;
         }
 
-        // Case 1: PR exists -> configured pr_viewer_command -> fallback `gh pr view --web`
+        // Case 1: PR exists -> pr_viewer_command -> running rui (control.sock) -> rui launch -> browser -> gh
         if let Some(pr_url) = &issue.pr_url {
             let working_dir = wt_path
                 .clone()
                 .filter(|p| Path::new(p).exists())
                 .unwrap_or_else(|| repo_path.clone());
 
-            if let Some(tpl) = &self.review_config.pr_viewer_command {
-                let cmd_str = expand_viewer_template(
-                    tpl,
-                    &working_dir,
-                    &repo_path,
-                    &base_branch,
-                    &branch,
-                    pr_url,
-                    &issue.key,
-                );
-                self.pending_viewer = Some(ExternalViewerLaunch {
-                    working_dir,
-                    program: "sh".into(),
-                    args: vec!["-c".into(), cmd_str],
-                    label: format!("PR viewer ({})", issue.key),
-                    interactive: true,
-                    prefer_rex_floating_pane: false,
-                    exit_note: None,
-                    resume_session_on_exit: None,
-                });
-                return;
+            match resolve_pr_viewer_in(
+                &self.review_config,
+                &working_dir,
+                &repo_path,
+                &base_branch,
+                &branch,
+                pr_url,
+                &issue.key,
+                std::env::var_os("PATH").as_deref(),
+            ) {
+                PrViewerResolution::OpenedInRunningRui(detail) => {
+                    self.set_toast(t.toast_opened_pr_in_rui(&issue.key, &detail));
+                }
+                PrViewerResolution::Launch(launch) => {
+                    self.pending_viewer = Some(launch);
+                }
+                PrViewerResolution::Unavailable => {
+                    self.set_toast(t.toast_no_browser_or_gh());
+                }
             }
-            if let Some((prog, args)) = browser_open_command(pr_url) {
-                self.pending_viewer = Some(ExternalViewerLaunch {
-                    working_dir,
-                    program: prog,
-                    args,
-                    label: format!("PR in browser ({})", issue.key),
-                    interactive: false,
-                    prefer_rex_floating_pane: false,
-                    exit_note: None,
-                    resume_session_on_exit: None,
-                });
-                return;
-            }
-            if binary_in_path("gh") {
-                self.pending_viewer = Some(ExternalViewerLaunch {
-                    working_dir,
-                    program: "gh".into(),
-                    args: vec!["pr".into(), "view".into(), "--web".into(), pr_url.clone()],
-                    label: format!("PR in browser ({})", issue.key),
-                    interactive: false,
-                    prefer_rex_floating_pane: false,
-                    exit_note: None,
-                    resume_session_on_exit: None,
-                });
-                return;
-            }
-            self.set_toast(t.toast_no_browser_or_gh());
             return;
         }
 
@@ -935,4 +908,114 @@ pub(super) fn browser_open_command_in(
 
 pub(super) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum PrViewerResolution {
+    OpenedInRunningRui(String),
+    Launch(ExternalViewerLaunch),
+    Unavailable,
+}
+
+pub(super) fn binary_in_path_in(name: &str, path_var: Option<&OsStr>) -> bool {
+    if name.contains('/') {
+        return is_executable_file(Path::new(name));
+    }
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join(name)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_pr_viewer_in(
+    review_config: &ReviewConfig,
+    working_dir: &str,
+    repo_path: &str,
+    base_branch: &str,
+    branch: &str,
+    pr_url: &str,
+    issue_key: &str,
+    path_var: Option<&OsStr>,
+) -> PrViewerResolution {
+    if let Some(tpl) = &review_config.pr_viewer_command {
+        let cmd_str = expand_viewer_template(
+            tpl,
+            working_dir,
+            repo_path,
+            base_branch,
+            branch,
+            pr_url,
+            issue_key,
+        );
+        return PrViewerResolution::Launch(ExternalViewerLaunch {
+            working_dir: working_dir.to_string(),
+            program: "sh".into(),
+            args: vec!["-c".into(), cmd_str],
+            label: format!("PR viewer ({issue_key})"),
+            interactive: true,
+            prefer_rex_floating_pane: false,
+            exit_note: None,
+            resume_session_on_exit: None,
+        });
+    }
+
+    if review_config.rui_enabled {
+        let (owner, repo) = kura_core::parse_github_owner_repo(pr_url)
+            .or_else(|| {
+                detect_github_remote(Path::new(repo_path))
+                    .and_then(|remote| kura_core::parse_github_owner_repo(&remote))
+            })
+            .unwrap_or_default();
+        if let Some(client) = kura_core::RuiClient::from_config(review_config, &owner, &repo)
+            && client.socket_path().exists()
+            && let Ok(reply) = client.open_pr(pr_url)
+        {
+            return PrViewerResolution::OpenedInRunningRui(reply);
+        }
+        if binary_in_path_in("rui", path_var) {
+            return PrViewerResolution::Launch(ExternalViewerLaunch {
+                working_dir: working_dir.to_string(),
+                program: "rui".into(),
+                args: vec![pr_url.to_string()],
+                label: format!("rui ({issue_key})"),
+                interactive: true,
+                prefer_rex_floating_pane: false,
+                exit_note: None,
+                resume_session_on_exit: None,
+            });
+        }
+    }
+
+    if let Some((prog, args)) = browser_open_command_in(pr_url, path_var) {
+        return PrViewerResolution::Launch(ExternalViewerLaunch {
+            working_dir: working_dir.to_string(),
+            program: prog,
+            args,
+            label: format!("PR in browser ({issue_key})"),
+            interactive: false,
+            prefer_rex_floating_pane: false,
+            exit_note: None,
+            resume_session_on_exit: None,
+        });
+    }
+    if binary_in_path_in("gh", path_var) {
+        return PrViewerResolution::Launch(ExternalViewerLaunch {
+            working_dir: working_dir.to_string(),
+            program: "gh".into(),
+            args: vec![
+                "pr".into(),
+                "view".into(),
+                "--web".into(),
+                pr_url.to_string(),
+            ],
+            label: format!("PR in browser ({issue_key})"),
+            interactive: false,
+            prefer_rex_floating_pane: false,
+            exit_note: None,
+            resume_session_on_exit: None,
+        });
+    }
+
+    PrViewerResolution::Unavailable
 }

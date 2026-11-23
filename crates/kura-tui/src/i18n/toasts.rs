@@ -374,6 +374,16 @@ impl Text {
         }
     }
 
+    pub fn toast_opened_pr_in_rui(self, key: &str, detail: &str) -> String {
+        let detail = detail.trim();
+        match (self.lang, detail.is_empty()) {
+            (Language::En, true) => format!("Opened {key} in rui"),
+            (Language::En, false) => format!("Opened {key} in rui ({detail})"),
+            (Language::Ja, true) => format!("{key} を rui で開きました"),
+            (Language::Ja, false) => format!("{key} を rui で開きました ({detail})"),
+        }
+    }
+
     pub const fn toast_no_browser_or_gh(self) -> &'static str {
         self.pick(
             "No browser opener or `gh` found in PATH (set review.pr_viewer_command in config.toml)",

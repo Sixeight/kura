@@ -1864,6 +1864,47 @@ impl KuraEngine {
         Ok(())
     }
 
+    pub(super) fn notify_rui_in_background(
+        &self,
+        repo_id: &RepoId,
+        pr_url: Option<&str>,
+        title: String,
+        message: String,
+    ) {
+        let EngineMode::Live { config, .. } = &self.mode else {
+            return;
+        };
+        if !config.review.rui_enabled {
+            return;
+        }
+        let review_cfg = config.review.clone();
+        let owner_repo_from_pr = pr_url.and_then(crate::rui::parse_github_owner_repo);
+        let repo_local_path = self
+            .state
+            .repo_by_id(repo_id)
+            .map(|r| PathBuf::from(&r.local_path));
+
+        thread::spawn(move || {
+            let (owner, repo) = owner_repo_from_pr
+                .or_else(|| {
+                    repo_local_path
+                        .as_deref()
+                        .and_then(detect_github_remote)
+                        .and_then(|u| crate::rui::parse_github_owner_repo(&u))
+                })
+                .unwrap_or_default();
+            let Some(client) = crate::rui::RuiClient::from_config(&review_cfg, &owner, &repo)
+            else {
+                return;
+            };
+            if !client.socket_path().exists() {
+                return;
+            }
+            let _ = client.refresh();
+            let _ = client.notify(&title, &message);
+        });
+    }
+
     pub(super) fn apply_review_job_result(&mut self, job: ReviewJobResult) {
         let now = Utc::now();
         match job {
@@ -1907,6 +1948,11 @@ impl KuraEngine {
                                 let _ = client.post_comment(&lin_id, &body);
                             });
                         }
+                        let rui_msg = match crate::rui::parse_pr_number(&url) {
+                            Ok(pr_num) => format!("PR #{pr_num} created ({issue_key})"),
+                            Err(_) => format!("PR created for {issue_key}: {url}"),
+                        };
+                        self.notify_rui_in_background(&repo_id, Some(&url), "kura".into(), rui_msg);
                     }
                     Err(err) => {
                         if let Some(sess) =
@@ -1950,9 +1996,26 @@ impl KuraEngine {
                             });
                         }
                         self.push_event(
-                            Some(repo_id),
+                            Some(repo_id.clone()),
                             Some(issue_key.clone()),
                             format!("Updated PR branch for {issue_key}"),
+                        );
+                        let pr_url = self
+                            .state
+                            .issue_by_id(&issue_id)
+                            .and_then(|i| i.pr_url.clone());
+                        let rui_msg = match pr_url
+                            .as_deref()
+                            .and_then(|u| crate::rui::parse_pr_number(u).ok())
+                        {
+                            Some(pr_num) => format!("PR #{pr_num} updated ({issue_key})"),
+                            None => format!("PR branch updated ({issue_key})"),
+                        };
+                        self.notify_rui_in_background(
+                            &repo_id,
+                            pr_url.as_deref(),
+                            "kura".into(),
+                            rui_msg,
                         );
                     }
                     Err(err) => {

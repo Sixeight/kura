@@ -5,6 +5,7 @@ mod linear;
 mod mcp;
 mod parent;
 mod review;
+mod rui;
 mod spec_refinement;
 mod worker;
 
