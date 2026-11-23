@@ -245,6 +245,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `Ctrl+d` / `Ctrl+u` | Move half-page (5 rows) down / up |
 | `{` / `}` | Jump to previous / next Parent Issue group (Tree) |
 | `Space` | Fold / unfold selected Parent Issue group (Tree) |
+| `/` | Search tasks (Tree / Board): filters by issue key or title as you type, case-insensitive; every space-separated word must match. A matching Parent Issue shows all its Sub Issues. `Enter` keeps the filter, `Esc` clears it |
 | `h` / `l` (`←` / `→`) | Switch detail tab (Tree) / move column (Board) |
 | `o` / `L` / `m` / `d` | Jump directly to Overview / Logs / Parent Memo / Diff tab (Tree) |
 | `J` / `K` | Scroll Diff tab down / up |
