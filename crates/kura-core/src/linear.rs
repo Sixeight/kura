@@ -240,6 +240,41 @@ impl LinearClient {
         Ok(())
     }
 
+    /// GraphQL を 1 回呼び、`data` を返す。HTTP エラーと GraphQL `errors` は Err にする。
+    pub(crate) fn graphql(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let payload = json!({ "query": query, "variables": variables });
+        let resp = self
+            .http
+            .post(LINEAR_GRAPHQL_URL)
+            .header("Authorization", &self.api_key)
+            .json(&payload)
+            .send()
+            .context("Failed to call Linear GraphQL API")?;
+        let status = resp.status();
+        let body: RawGraphQlResponse = resp
+            .json()
+            .context("Failed to decode Linear GraphQL response")?;
+        if !status.is_success() {
+            bail!("Linear API returned HTTP {status}");
+        }
+        if let Some(errors) = body.errors
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .into_iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("Linear GraphQL error: {msg}");
+        }
+        body.data
+            .context("Linear GraphQL response contained no data")
+    }
+
     pub fn diagnose(&self) -> Result<LinearDiagnosis> {
         let payload = json!({ "query": DIAGNOSE_QUERY });
         let resp = self
@@ -356,6 +391,12 @@ struct DiagnoseStateNode {
 #[derive(Debug, Deserialize)]
 struct GraphQlResponse {
     data: Option<SyncData>,
+    errors: Option<Vec<GraphQlError>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGraphQlResponse {
+    data: Option<serde_json::Value>,
     errors: Option<Vec<GraphQlError>>,
 }
 
@@ -514,13 +555,7 @@ fn resolve_repo_id(team_key: &str, labels: &[String], repos: &[RepoConfig]) -> R
 }
 
 fn map_linear_state(state_type: &str) -> IssueStatus {
-    match state_type {
-        "backlog" | "triage" => IssueStatus::Backlog,
-        "unstarted" => IssueStatus::Ready,
-        "started" => IssueStatus::InProgress,
-        "completed" => IssueStatus::Done,
-        _ => IssueStatus::Ready,
-    }
+    crate::linear_status::classify_linear_state(state_type, "")
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod engine;
 pub mod ipc;
 pub mod linear;
+pub mod linear_status;
 pub mod model;
 pub mod review;
 pub mod runner;

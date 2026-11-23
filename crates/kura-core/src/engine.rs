@@ -6,6 +6,9 @@ use crate::claude_runner::{
 use crate::command::Command;
 use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
 use crate::linear::LinearClient;
+use crate::linear_status::{
+    StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
+};
 use crate::model::*;
 use crate::review::{
     self, DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
@@ -111,6 +114,14 @@ enum EngineMode {
     },
 }
 
+/// kura 側の状態遷移を Linear に反映するための状態。
+struct LinearStatusSync {
+    /// 直前に判定した時点の各 issue の状態。kura 側の遷移だけを検出するため。
+    baseline: HashMap<IssueId, IssueStatus>,
+    /// Live モードだけが持つ。
+    pusher: Option<StatusPusher>,
+}
+
 /// UI から完全に独立したコアオーケストレーションエンジン。
 /// Demo モード（UX 検証用）と Live モード（SQLite + Linear GraphQL + Claude Code CLI）の両方を統一的に扱う。
 pub struct KuraEngine {
@@ -118,6 +129,7 @@ pub struct KuraEngine {
     state: StateSnapshot,
     mode: EngineMode,
     next_seq: u64,
+    linear_status: Box<LinearStatusSync>,
 }
 
 impl KuraEngine {
@@ -129,6 +141,10 @@ impl KuraEngine {
             state: initial,
             mode: EngineMode::Demo,
             next_seq: 100,
+            linear_status: Box::new(LinearStatusSync {
+                baseline: HashMap::new(),
+                pusher: None,
+            }),
         }
     }
 
@@ -201,6 +217,7 @@ impl KuraEngine {
         let (sync_tx, sync_rx) = mpsc::channel();
         let (review_tx, review_rx) = mpsc::channel();
         store.save(&state)?;
+        let linear_status_baseline = status_baseline(&state);
 
         let mut engine = Self {
             store,
@@ -219,6 +236,10 @@ impl KuraEngine {
                 pending_pr_drafts: HashMap::new(),
             },
             next_seq: Utc::now().timestamp_millis() as u64,
+            linear_status: Box::new(LinearStatusSync {
+                baseline: linear_status_baseline,
+                pusher: Some(StatusPusher::spawn()),
+            }),
         };
 
         // Trigger initial Linear sync automatically if API key is present
@@ -299,6 +320,14 @@ impl KuraEngine {
     }
 
     pub fn dispatch(&mut self, cmd: Command) -> Result<()> {
+        let result = self.apply_command(cmd);
+        self.push_status_changes_to_linear();
+        result?;
+        self.store.save(&self.state)?;
+        Ok(())
+    }
+
+    fn apply_command(&mut self, cmd: Command) -> Result<()> {
         match cmd {
             Command::SyncLinear => {
                 let reloaded = self.reload_config_if_changed();
@@ -327,8 +356,74 @@ impl KuraEngine {
             Command::DiscardWorktree { issue_id } => self.discard_worktree(&issue_id)?,
             Command::Tick => self.tick(),
         }
-        self.store.save(&self.state)?;
         Ok(())
+    }
+
+    /// 前回の判定以降に kura 側で変わった状態のうち、Linear に反映するものを返す。
+    fn take_linear_status_changes(&mut self) -> Vec<(IssueId, String, IssueStatus)> {
+        let changes = self
+            .state
+            .issues
+            .iter()
+            .filter(|i| is_pushed_to_linear(i.status))
+            .filter(|i| {
+                self.linear_status
+                    .baseline
+                    .get(&i.id)
+                    .is_some_and(|prev| *prev != i.status)
+            })
+            .map(|i| (i.id.clone(), i.key.clone(), i.status))
+            .collect();
+        self.linear_status.baseline = status_baseline(&self.state);
+        changes
+    }
+
+    fn push_status_changes_to_linear(&mut self) {
+        let changes = self.take_linear_status_changes();
+        let (
+            EngineMode::Live {
+                linear: Some(client),
+                ..
+            },
+            Some(pusher),
+        ) = (&self.mode, &self.linear_status.pusher)
+        else {
+            return;
+        };
+        for (issue_id, issue_key, desired) in changes {
+            let _ = pusher.jobs.send(StatusPushJob {
+                client: client.clone(),
+                issue_id: issue_id.0,
+                issue_key,
+                desired,
+            });
+        }
+    }
+
+    fn drain_linear_status_results(&mut self) {
+        let results: Vec<StatusPushResult> = match &self.linear_status.pusher {
+            Some(pusher) => pusher.results.try_iter().collect(),
+            None => return,
+        };
+        for r in results {
+            let message = match r.outcome {
+                Ok(StateChange::Update { state_name, .. }) => {
+                    format!("Linear status of {} -> {state_name}", r.issue_key)
+                }
+                Ok(StateChange::AlreadyInState) => continue,
+                Ok(StateChange::NoMatchingState) => format!(
+                    "Linear status of {} not updated: team has no state for {}",
+                    r.issue_key,
+                    r.desired.label()
+                ),
+                Err(err) => format!(
+                    "Failed to update Linear status of {} to {}: {err}",
+                    r.issue_key,
+                    r.desired.label()
+                ),
+            };
+            self.push_event(None, Some(r.issue_key), message);
+        }
     }
 
     /// Fetch the full git diff & commit list for an issue on demand (used by the TUI Diff tab).
@@ -2713,10 +2808,15 @@ impl KuraEngine {
 
         if let Some(res) = sync_result {
             match res {
-                Ok(issues) => self.merge_synced_issues(issues),
+                Ok(issues) => {
+                    self.merge_synced_issues(issues);
+                    // Linear 由来の変化は Linear に書き戻さない
+                    self.linear_status.baseline = status_baseline(&self.state);
+                }
                 Err(err) => self.push_event(None, None, format!("Linear sync failed: {err}")),
             }
         }
+        self.drain_linear_status_results();
 
         // If config changed while a sync was in flight, kick off a fresh sync immediately
         let run_pending_sync = match &mut self.mode {
@@ -3855,6 +3955,14 @@ impl KuraEngine {
 }
 
 const MAX_PARENT_MESSAGES: usize = 50;
+
+fn status_baseline(state: &StateSnapshot) -> HashMap<IssueId, IssueStatus> {
+    state
+        .issues
+        .iter()
+        .map(|i| (i.id.clone(), i.status))
+        .collect()
+}
 
 fn trim_parent_messages(messages: &mut Vec<ParentMessage>) {
     if messages.len() > MAX_PARENT_MESSAGES {
@@ -6014,5 +6122,137 @@ linear_team = "CORE"
         assert_eq!(engine.state().repos[0].id, RepoId("repo-3".into()));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn linear_push_test_engine() -> (KuraEngine, mpsc::Receiver<StatusPushJob>) {
+        struct NoopRunner;
+        impl AgentRunner for NoopRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[[repos]]
+id = "repo-1"
+name = "repo-one"
+path = "."
+default_branch = "main"
+linear_team = "ENG"
+"#,
+        )
+        .unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(NoopRunner)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        if let EngineMode::Live { linear, .. } = &mut engine.mode {
+            *linear = Some(LinearClient::new("test-key".into()).unwrap());
+        }
+        engine.linear_status.pusher.as_mut().unwrap().jobs = tx;
+        (engine, rx)
+    }
+
+    fn linear_test_issue(id: &str, status: IssueStatus) -> Issue {
+        Issue {
+            id: IssueId(id.into()),
+            key: id.to_uppercase(),
+            title: id.into(),
+            description: String::new(),
+            repo_id: RepoId("repo-1".into()),
+            kind: IssueKind::Parent,
+            status,
+            linear_url: String::new(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+        }
+    }
+
+    #[test]
+    fn kura_status_transitions_are_pushed_to_linear_in_order() {
+        let (mut engine, rx) = linear_push_test_engine();
+        let id = IssueId("eng-1".into());
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Ready));
+        engine.dispatch(Command::Tick).unwrap();
+        assert!(rx.try_recv().is_err(), "baseline must not push");
+
+        for status in [
+            IssueStatus::InProgress,
+            IssueStatus::WaitingHuman,
+            IssueStatus::InReview,
+            IssueStatus::Done,
+        ] {
+            engine
+                .state
+                .issues
+                .iter_mut()
+                .find(|i| i.id == id)
+                .unwrap()
+                .status = status;
+            engine.dispatch(Command::Tick).unwrap();
+        }
+
+        let pushed: Vec<IssueStatus> = rx.try_iter().map(|j| j.desired).collect();
+        assert_eq!(
+            pushed,
+            vec![
+                IssueStatus::InProgress,
+                IssueStatus::InReview,
+                IssueStatus::Done
+            ]
+        );
+    }
+
+    #[test]
+    fn linear_sync_changes_are_not_pushed_back() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Ready));
+        engine.dispatch(Command::Tick).unwrap();
+
+        let sync_tx = match &engine.mode {
+            EngineMode::Live { sync_tx, .. } => sync_tx.clone(),
+            _ => unreachable!(),
+        };
+        sync_tx
+            .send(Ok(vec![
+                linear_test_issue("eng-1", IssueStatus::Done),
+                linear_test_issue("eng-2", IssueStatus::InProgress),
+            ]))
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&IssueId("eng-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::Done
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "sync-originated changes must not push"
+        );
     }
 }
