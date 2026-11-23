@@ -9,10 +9,8 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-pub use fallback::render_inline;
-
 const MAT_BIN: &str = "mat";
-const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_CACHE_ENTRIES: usize = 512;
 
 type RenderKey = (u16, String);
 type RenderCache = HashMap<RenderKey, Vec<Line<'static>>>;
@@ -150,16 +148,124 @@ pub fn render_markdown_indented_nonblocking(
     indent: &str,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let indent_width = indent.chars().count() as u16;
+    let indent_width = Span::raw(indent).width() as u16;
     let content_width = width.saturating_sub(indent_width).max(1);
     let lines = render_markdown_nonblocking(input, content_width);
     indent_lines(lines, indent)
 }
 
+/// Renders Markdown text (non-blocking via `mat`) and prepends `first_prefix` to the first line
+/// and `cont_prefix` to subsequent lines.
+pub fn render_markdown_prefixed_nonblocking(
+    input: &str,
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let content_width = prefixed_content_width(&first_prefix, &cont_prefix, width);
+    let lines = render_markdown_nonblocking(input, content_width);
+    prefix_lines(lines, first_prefix, cont_prefix)
+}
+
+/// Computes the Markdown layout width for `render_markdown_nonblocking` when prepending prefixes.
+pub fn prefixed_content_width(
+    first_prefix: &[Span<'_>],
+    cont_prefix: &[Span<'_>],
+    total_width: u16,
+) -> u16 {
+    let first_w: u16 = first_prefix.iter().map(|s| s.width() as u16).sum();
+    let cont_w: u16 = cont_prefix.iter().map(|s| s.width() as u16).sum();
+    let subtract = if first_w <= cont_w {
+        cont_w
+    } else if first_w.saturating_mul(3) <= total_width {
+        first_w
+    } else {
+        cont_w
+    };
+    total_width.saturating_sub(subtract).max(1)
+}
+
+/// Prepends `first_prefix` to the first line and `cont_prefix` to every subsequent line.
+/// When `cont_prefix` is purely whitespace, empty continuation lines remain blank.
+pub fn prefix_lines(
+    lines: Vec<Line<'static>>,
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
+) -> Vec<Line<'static>> {
+    let cont_is_whitespace = cont_prefix.iter().all(|s| s.content.trim().is_empty());
+    let mut iter = lines.into_iter();
+    let mut out = Vec::new();
+    if let Some(first) = iter.next() {
+        let mut spans = Vec::with_capacity(first_prefix.len() + first.spans.len());
+        spans.extend(first_prefix);
+        spans.extend(first.spans);
+        out.push(Line::from(spans));
+    } else {
+        out.push(Line::from(first_prefix));
+        return out;
+    }
+    for line in iter {
+        let is_empty = line.spans.iter().all(|s| s.content.is_empty());
+        if is_empty && cont_is_whitespace {
+            out.push(line);
+        } else {
+            let mut spans = Vec::with_capacity(cont_prefix.len() + line.spans.len());
+            spans.extend(cont_prefix.iter().cloned());
+            spans.extend(line.spans);
+            out.push(Line::from(spans));
+        }
+    }
+    out
+}
+
+/// Adds a ratatui `Modifier` (e.g. `Modifier::DIM`) to every span in `lines`.
+pub fn add_modifier_to_lines(lines: Vec<Line<'static>>, modifier: Modifier) -> Vec<Line<'static>> {
+    if modifier.is_empty() {
+        return lines;
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            let spans = line
+                .spans
+                .into_iter()
+                .map(|span| Span::styled(span.content, span.style.add_modifier(modifier)))
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// Tints prose spans (spans without a background color, preserving inline code pills)
+/// with `fg` and adds `extra_modifier` to all spans.
+pub fn tint_plain_spans(
+    lines: Vec<Line<'static>>,
+    fg: Color,
+    extra_modifier: Modifier,
+) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let spans = line
+                .spans
+                .into_iter()
+                .map(|span| {
+                    let mut style = span.style.add_modifier(extra_modifier);
+                    if style.bg.is_none() {
+                        style = style.fg(fg);
+                    }
+                    Span::styled(span.content, style)
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
+}
+
 /// Renders Markdown text with a fixed prefix prepended to every non-empty line.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn render_markdown_indented(input: &str, indent: &str, width: u16) -> Vec<Line<'static>> {
-    let indent_width = indent.chars().count() as u16;
+    let indent_width = Span::raw(indent).width() as u16;
     let content_width = width.saturating_sub(indent_width).max(1);
     let lines = render_markdown(input, content_width);
     indent_lines(lines, indent)
