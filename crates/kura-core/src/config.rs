@@ -13,6 +13,10 @@ pub struct KuraConfig {
     /// Takes precedence over the legacy `[claude].max_concurrent_workers` if both are set.
     #[serde(default)]
     pub max_concurrent_workers: Option<usize>,
+    /// Language for agent messages, reports, and attention requests (e.g. `"ja"`, `"en"`, `"Japanese"`).
+    /// Defaults to `[ui] language` when unset or blank.
+    #[serde(default)]
+    pub agent_language: Option<String>,
     #[serde(default)]
     pub linear: LinearConfig,
     #[serde(default)]
@@ -40,12 +44,16 @@ pub struct UiConfig {
     /// Show Backlog issues in Tree and Board on startup (toggle anytime with `b`).
     #[serde(default = "default_show_backlog")]
     pub show_backlog: bool,
+    /// Display language for the UI (e.g. `"en"`, `"ja"`). Also used as the default for `agent_language`.
+    #[serde(default = "default_ui_language")]
+    pub language: String,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             show_backlog: default_show_backlog(),
+            language: default_ui_language(),
         }
     }
 }
@@ -439,6 +447,21 @@ impl KuraConfig {
             .unwrap_or_else(default_max_workers)
     }
 
+    /// Configured UI language, falling back to `"en"` when blank.
+    pub fn effective_ui_language(&self) -> &str {
+        let trimmed = self.ui.language.trim();
+        if trimmed.is_empty() { "en" } else { trimmed }
+    }
+
+    /// Effective language for agent prompts: `agent_language` when set and non-blank, otherwise `[ui] language`.
+    pub fn effective_agent_language(&self) -> &str {
+        self.agent_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.effective_ui_language())
+    }
+
     pub fn agent_settings(&self) -> AgentSettings {
         match self.harness {
             AgentBackend::Antigravity => AgentSettings {
@@ -538,6 +561,8 @@ impl KuraConfig {
 # harness = "codex"
 # Maximum number of Sub Workers running concurrently across all repositories
 max_concurrent_workers = 3
+# Language for agent messages, reports, and attention requests (defaults to `[ui] language`)
+# agent_language = "ja"
 
 [linear]
 # Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
@@ -600,6 +625,8 @@ cleanup_worktree_on_approve = true
 [ui]
 # Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
 show_backlog = true
+# UI display language (also used as the default for `agent_language`)
+language = "en"
 
 [sandbox]
 # Wrap the agent CLI in a sandbox tool: "none" | "nono" | "safehouse" (macOS only)
@@ -738,6 +765,40 @@ fn default_cleanup_worktree() -> bool {
 
 fn default_show_backlog() -> bool {
     true
+}
+
+fn default_ui_language() -> String {
+    "en".into()
+}
+
+/// Formats a configured language code or name (e.g. `"ja"`, `"zh-TW"`, `"日本語"`)
+/// into a clear label for LLM system prompts.
+pub fn format_language_for_prompt(lang: &str) -> String {
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        return "English".into();
+    }
+    let (base, has_subtag) = match trimmed.split_once(['-', '_']) {
+        Some((b, _)) => (b, true),
+        None => (trimmed, false),
+    };
+    let known_name = match base.to_ascii_lowercase().as_str() {
+        "en" => Some("English"),
+        "ja" => Some("Japanese"),
+        "zh" => Some("Chinese"),
+        "ko" => Some("Korean"),
+        "fr" => Some("French"),
+        "de" => Some("German"),
+        "es" => Some("Spanish"),
+        "pt" => Some("Portuguese"),
+        "it" => Some("Italian"),
+        _ => None,
+    };
+    match (known_name, has_subtag) {
+        (Some(name), false) => name.into(),
+        (Some(name), true) => format!("{name} ({trimmed})"),
+        (None, _) => trimmed.into(),
+    }
 }
 
 #[cfg(test)]
@@ -893,6 +954,11 @@ worker_model = "gpt-6.2-sol"
         assert_eq!(parsed.claude.max_concurrent_workers, None);
         assert_eq!(parsed.max_concurrent_workers(), 3);
         assert!(parsed.ui.show_backlog);
+        assert_eq!(parsed.ui.language, "en");
+        assert_eq!(parsed.agent_language, None);
+        assert_eq!(parsed.effective_agent_language(), "en");
+        let agent_lang_pos = content.find("# agent_language =").unwrap();
+        assert!(agent_lang_pos < first_section_pos);
     }
 
     #[test]
@@ -995,5 +1061,81 @@ show_backlog = false
         )
         .unwrap();
         assert!(!hidden.ui.show_backlog);
+    }
+
+    #[test]
+    fn agent_language_defaults_to_ui_language_and_can_be_overridden() {
+        let default_cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.ui.language, "en");
+        assert_eq!(default_cfg.agent_language, None);
+        assert_eq!(default_cfg.effective_ui_language(), "en");
+        assert_eq!(default_cfg.effective_agent_language(), "en");
+
+        let follows_ui: KuraConfig = toml::from_str(
+            r#"
+[ui]
+language = "ja"
+"#,
+        )
+        .unwrap();
+        assert_eq!(follows_ui.effective_ui_language(), "ja");
+        assert_eq!(follows_ui.effective_agent_language(), "ja");
+
+        let override_ja: KuraConfig = toml::from_str(
+            r#"
+agent_language = "ja"
+
+[ui]
+language = "en"
+"#,
+        )
+        .unwrap();
+        assert_eq!(override_ja.effective_ui_language(), "en");
+        assert_eq!(override_ja.effective_agent_language(), "ja");
+
+        let override_en: KuraConfig = toml::from_str(
+            r#"
+agent_language = "en"
+
+[ui]
+language = "ja"
+"#,
+        )
+        .unwrap();
+        assert_eq!(override_en.effective_ui_language(), "ja");
+        assert_eq!(override_en.effective_agent_language(), "en");
+
+        let blank_override: KuraConfig = toml::from_str(
+            r#"
+agent_language = "   "
+
+[ui]
+language = "ja"
+"#,
+        )
+        .unwrap();
+        assert_eq!(blank_override.effective_agent_language(), "ja");
+
+        let blank_ui: KuraConfig = toml::from_str(
+            r#"
+[ui]
+language = "   "
+"#,
+        )
+        .unwrap();
+        assert_eq!(blank_ui.effective_ui_language(), "en");
+        assert_eq!(blank_ui.effective_agent_language(), "en");
+    }
+
+    #[test]
+    fn format_language_for_prompt_maps_codes_and_preserves_custom_values() {
+        assert_eq!(format_language_for_prompt("en"), "English");
+        assert_eq!(format_language_for_prompt("ja"), "Japanese");
+        assert_eq!(format_language_for_prompt("JA"), "Japanese");
+        assert_eq!(format_language_for_prompt("ja-JP"), "Japanese (ja-JP)");
+        assert_eq!(format_language_for_prompt("zh-TW"), "Chinese (zh-TW)");
+        assert_eq!(format_language_for_prompt("Japanese"), "Japanese");
+        assert_eq!(format_language_for_prompt("日本語"), "日本語");
+        assert_eq!(format_language_for_prompt("  "), "English");
     }
 }

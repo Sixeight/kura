@@ -6,7 +6,7 @@ use crate::claude_runner::{
 };
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
-use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
+use crate::config::{KuraConfig, PrCreationMode, ReviewMode, format_language_for_prompt};
 use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
@@ -105,9 +105,13 @@ struct ConfigWatcher {
     last_error: Option<String>,
 }
 
-fn parent_system_prompt(backend: AgentBackend) -> String {
+fn parent_system_prompt(backend: AgentBackend, agent_language: &str) -> String {
+    let lang = format_language_for_prompt(agent_language);
+    let lang_rule = format!(
+        "Write all human-facing output (`summary`, `plan`, `decisions_to_record`, `reply`, and `attention_request` fields) in {lang}."
+    );
     match backend {
-        AgentBackend::ClaudeCode | AgentBackend::Simulated => {
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => format!(
             "You are kura's stateless Parent Orchestrator. \
              You have read-only codebase tools (`Read`, `Grep`, `Glob`) across the configured \
              repositories and active worktrees, plus `mcp__kura__*` tools to inspect worker \
@@ -118,11 +122,10 @@ fn parent_system_prompt(backend: AgentBackend) -> String {
              child workers improves accuracy. Workers already dispatched or messaged via MCP \
              tools do not need to be duplicated in `dispatch_sub_keys`. \
              Make concise, concrete decisions, answer operator messages directly in the `reply` \
-             field (matching the operator's language), and raise an `attention_request` only \
-             when human judgment is genuinely required."
-                .into()
-        }
-        AgentBackend::Codex | AgentBackend::Antigravity => {
+             field, and raise an `attention_request` only when human judgment is genuinely \
+             required. {lang_rule}"
+        ),
+        AgentBackend::Codex | AgentBackend::Antigravity => format!(
             "You are kura's stateless Parent Orchestrator. \
              You have read-only codebase access across the configured repositories and active \
              worktrees, plus the `kura` MCP server tools (`kura_get_context`, \
@@ -136,21 +139,35 @@ fn parent_system_prompt(backend: AgentBackend) -> String {
              child workers improves accuracy. Workers already dispatched or messaged via MCP \
              tools do not need to be duplicated in `dispatch_sub_keys`. \
              Make concise, concrete decisions, answer operator messages directly in the `reply` \
-             field (matching the operator's language), and raise an `attention_request` only \
-             when human judgment is genuinely required."
-                .into()
-        }
-        AgentBackend::GrokBuild => {
+             field, and raise an `attention_request` only when human judgment is genuinely \
+             required. {lang_rule}"
+        ),
+        AgentBackend::GrokBuild => format!(
             "You are kura's stateless Parent Orchestrator. \
              You have read-only access to the repository in your working directory and act by \
              returning the structured `ParentDecisionOutput` JSON (`summary`, `plan`, \
              `decisions_to_record`, `dispatch_sub_keys`, `all_done`, `reply`, `attention_request`). \
              Make concise, concrete decisions, answer operator messages directly in the `reply` \
-             field (matching the operator's language), and raise an `attention_request` only \
-             when human judgment is genuinely required."
-                .into()
-        }
+             field, and raise an `attention_request` only when human judgment is genuinely \
+             required. {lang_rule}"
+        ),
     }
+}
+
+fn worker_system_prompt(issue_key: &str, agent_language: &str) -> String {
+    let lang = format_language_for_prompt(agent_language);
+    format!(
+        "You are a kura Sub-Issue Worker operating inside an isolated git worktree for {issue_key}. \
+         Implement the issue cleanly, verify tests, and BEFORE FINISHING commit all your \
+         changes cleanly on your worktree branch with descriptive commit messages. \
+         If you hit an ambiguity, breaking schema change, or product decision requiring human \
+         input, DO NOT guess: output a single JSON object wrapped between \
+         {ATTENTION_START_MARKER} and {ATTENTION_END_MARKER} with fields \
+         severity (\"blocker\"|\"approval\"|\"decision\"), title, question, context, options (string[]), \
+         and stop immediately so the operator can reply via kura. \
+         Write all messages, final reports, and attention request text \
+         (title, question, context, options) in {lang}."
+    )
 }
 
 fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
@@ -1435,8 +1452,12 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (settings, socket_path) = match &self.mode {
-            EngineMode::Live { config, .. } => (config.agent_settings(), config.socket_path()),
+        let (settings, socket_path, agent_language) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.agent_settings(),
+                config.socket_path(),
+                config.effective_agent_language().to_string(),
+            ),
             EngineMode::Demo => return Ok(()),
         };
         let model = settings.parent_model;
@@ -1479,7 +1500,7 @@ impl KuraEngine {
             repo_dir: working_dir.clone(),
             working_dir,
             prompt,
-            append_system_prompt: Some(parent_system_prompt(settings.backend)),
+            append_system_prompt: Some(parent_system_prompt(settings.backend, &agent_language)),
             model: model.clone(),
             permission_mode,
             one_shot: true,
@@ -1578,15 +1599,17 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, settings, worker_max_budget_usd, max_decisions) = match &self.mode {
-            EngineMode::Live { config, .. } => (
-                config.worktree_root(),
-                config.agent_settings(),
-                config.claude.worker_max_budget_usd,
-                config.claude.parent_max_decisions,
-            ),
-            EngineMode::Demo => return Ok(()),
-        };
+        let (worktree_root, settings, worker_max_budget_usd, max_decisions, agent_language) =
+            match &self.mode {
+                EngineMode::Live { config, .. } => (
+                    config.worktree_root(),
+                    config.agent_settings(),
+                    config.claude.worker_max_budget_usd,
+                    config.claude.parent_max_decisions,
+                    config.effective_agent_language().to_string(),
+                ),
+                EngineMode::Demo => return Ok(()),
+            };
         let backend = settings.backend;
         let model = settings.worker_model;
         let worker_effort = settings.worker_effort;
@@ -1601,17 +1624,7 @@ impl KuraEngine {
         )?;
         let wt_str = wt_path.to_string_lossy().to_string();
 
-        let worker_sys = format!(
-            "You are a kura Sub-Issue Worker operating inside an isolated git worktree for {}. \
-             Implement the issue cleanly, verify tests, and BEFORE FINISHING commit all your \
-             changes cleanly on your worktree branch with descriptive commit messages. \
-             If you hit an ambiguity, breaking schema change, or product decision requiring human \
-             input, DO NOT guess: output a single JSON object wrapped between \
-             {ATTENTION_START_MARKER} and {ATTENTION_END_MARKER} with fields \
-             severity (\"blocker\"|\"approval\"|\"decision\"), title, question, context, options (string[]), \
-             and stop immediately so the operator can reply via kura.",
-            sub.key
-        );
+        let worker_sys = worker_system_prompt(&sub.key, &agent_language);
 
         let now = Utc::now();
         let build_fresh_prompt = |state: &StateSnapshot| {
@@ -5969,6 +5982,7 @@ mod tests {
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6199,6 +6213,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6447,6 +6462,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6654,6 +6670,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6973,6 +6990,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -7286,6 +7304,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: crate::config::ClaudeConfig {
                 worker_effort: Some("high".into()),
                 ..Default::default()
@@ -7521,6 +7540,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: crate::config::ClaudeConfig {
                 worker_effort: Some("high".into()),
                 ..Default::default()
@@ -7693,6 +7713,7 @@ linear_team = "ENG"
                 },
                 harness: Default::default(),
                 max_concurrent_workers: None,
+                agent_language: None,
                 claude: Default::default(),
                 antigravity: Default::default(),
                 review: Default::default(),
@@ -7917,6 +7938,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -8115,6 +8137,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: Default::default(),
@@ -8587,6 +8610,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: crate::config::ClaudeConfig::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -8747,6 +8771,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: crate::config::ClaudeConfig::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -9689,6 +9714,7 @@ linear_team = "ENG"
             },
             harness: Default::default(),
             max_concurrent_workers: Some(1),
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -10098,5 +10124,66 @@ linear_team = "ENG"
             IssueStatus::InProgress
         );
         assert_eq!(launched_keys(&launched), vec!["p-1"]);
+    }
+
+    #[test]
+    fn agent_language_flows_into_parent_and_worker_system_prompts() {
+        for (ui_lang, agent_lang, expected_lang) in [
+            ("ja", None, "Japanese"),
+            ("en", Some("ja"), "Japanese"),
+            ("ja", Some("en"), "English"),
+        ] {
+            let mut fx = worker_queue_fixture(&format!(
+                "agent-lang-{ui_lang}-{}",
+                agent_lang.unwrap_or("follow")
+            ));
+            fx.cfg.ui.language = ui_lang.into();
+            fx.cfg.agent_language = agent_lang.map(str::to_string);
+
+            let mut store = SqliteStore::open_in_memory().unwrap();
+            store.save(&fx.initial).unwrap();
+            let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+            engine
+                .dispatch(Command::WakeParent {
+                    issue_id: IssueId("p-1".into()),
+                    reason: "test language".into(),
+                })
+                .unwrap();
+            engine
+                .launch_live_worker_session(&IssueId("s-1".into()), None)
+                .unwrap();
+
+            let specs = launched.lock().unwrap();
+            assert_eq!(specs.len(), 2);
+            let parent_sys = specs[0].append_system_prompt.as_deref().unwrap();
+            let worker_sys = specs[1].append_system_prompt.as_deref().unwrap();
+            assert!(
+                parent_sys.contains(expected_lang),
+                "parent prompt missing {expected_lang}: {parent_sys}"
+            );
+            assert!(
+                !parent_sys.contains("matching the operator's language"),
+                "parent prompt should use configured language instead of operator's language"
+            );
+            assert!(
+                worker_sys.contains(expected_lang),
+                "worker prompt missing {expected_lang}: {worker_sys}"
+            );
+        }
+
+        for backend in [
+            AgentBackend::ClaudeCode,
+            AgentBackend::Codex,
+            AgentBackend::Antigravity,
+            AgentBackend::GrokBuild,
+        ] {
+            let prompt = parent_system_prompt(backend, "ja");
+            assert!(
+                prompt.contains("Japanese"),
+                "{backend:?} parent prompt missing Japanese: {prompt}"
+            );
+            assert!(!prompt.contains("matching the operator's language"));
+        }
     }
 }

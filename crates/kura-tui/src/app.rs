@@ -3000,7 +3000,10 @@ mod tests {
                 KuraBackend::local(kura_core::KuraEngine::with_demo_data()),
                 ReviewConfig::default(),
                 HashMap::new(),
-                kura_core::UiConfig { show_backlog },
+                kura_core::UiConfig {
+                    show_backlog,
+                    ..UiConfig::default()
+                },
             )
         };
 
