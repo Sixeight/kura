@@ -4,6 +4,7 @@ mod heartbeat;
 mod linear;
 mod mcp;
 mod parent;
+mod pr_poll;
 mod review;
 mod spec_refinement;
 mod worker;

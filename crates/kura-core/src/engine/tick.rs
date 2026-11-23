@@ -117,11 +117,26 @@ impl KuraEngine {
             }
             EngineMode::Demo => Vec::new(),
         };
-        if !review_jobs.is_empty() {
-            changed = true;
-            for job in review_jobs {
-                self.apply_review_job_result(job);
+        for job in review_jobs {
+            if self.apply_review_job_result(job) {
+                changed = true;
             }
+        }
+
+        // 4b) Periodic GitHub PR status & review polling based on config.review.pr_poll_interval_secs (4 ticks ≈ 1s)
+        let should_poll_prs = match &self.mode {
+            EngineMode::Live {
+                config,
+                pr_poll_in_flight: false,
+                ..
+            } => {
+                let secs = config.review.pr_poll_interval_secs;
+                secs > 0 && self.state.tick_count.is_multiple_of(secs * 4)
+            }
+            _ => false,
+        };
+        if should_poll_prs {
+            self.spawn_pr_poll();
         }
         // 5) Sample activity sparkline buckets (~2s) and probe live worktree diff stats (~5s)
         if self.state.tick_count.is_multiple_of(8) {
@@ -175,6 +190,76 @@ impl KuraEngine {
                     let _ = tx.send(ReviewJobResult::LiveWorktreeSummary { issue_id, summary });
                 }
             }
+        });
+    }
+
+    pub(super) fn spawn_pr_poll(&mut self) {
+        let targets: Vec<(IssueId, RepoId, String, String, PathBuf)> = self
+            .state
+            .issues
+            .iter()
+            .filter(|issue| {
+                issue.status == IssueStatus::InReview
+                    && !self.state.is_issue_archived(issue)
+                    && !self.state.has_sub_issues(&issue.id)
+            })
+            .filter_map(|issue| {
+                let pr_url = issue.pr_url.as_deref()?.trim();
+                if pr_url.is_empty() {
+                    return None;
+                }
+                let work_dir = self
+                    .resolve_issue_worktree_path(issue)
+                    .filter(|p| p.exists())
+                    .or_else(|| {
+                        self.state
+                            .repo_by_id(&issue.repo_id)
+                            .map(|r| PathBuf::from(&r.local_path))
+                            .filter(|p| p.exists())
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."));
+                Some((
+                    issue.id.clone(),
+                    issue.repo_id.clone(),
+                    issue.key.clone(),
+                    pr_url.to_string(),
+                    work_dir,
+                ))
+            })
+            .collect();
+
+        if targets.is_empty() {
+            return;
+        }
+
+        let tx = match &mut self.mode {
+            EngineMode::Live {
+                review_tx,
+                pr_poll_in_flight,
+                ..
+            } => {
+                if *pr_poll_in_flight {
+                    return;
+                }
+                *pr_poll_in_flight = true;
+                review_tx.clone()
+            }
+            EngineMode::Demo => return,
+        };
+
+        std::thread::spawn(move || {
+            let mut results = Vec::with_capacity(targets.len());
+            for (issue_id, repo_id, issue_key, pr_url, work_dir) in targets {
+                let result = poll_github_pr(&work_dir, &pr_url).map_err(|e| format!("{e:#}"));
+                results.push(PrPollIssueResult {
+                    issue_id,
+                    repo_id,
+                    issue_key,
+                    pr_url,
+                    result,
+                });
+            }
+            let _ = tx.send(ReviewJobResult::PrPollCompleted { results });
         });
     }
 
