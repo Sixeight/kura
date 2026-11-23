@@ -1,8 +1,8 @@
-use crate::app::{App, AttentionModal, ParentMessageModal};
+use crate::app::{App, AttentionModal, ParentMessageModal, TextInput};
 use crate::ui::{parent_state_color, spinner_char};
 use kura_core::{ParentMessageSender, ParentState};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
@@ -83,27 +83,53 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
         }
     }
 
-    lines.push(Line::from(""));
-    if modal.custom_mode {
-        lines.push(Line::from(Span::styled(
-            "Custom Reply",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(Color::Cyan)),
-            Span::raw(modal.custom_input.clone()),
-            Span::styled("▍", Style::default().fg(Color::Cyan)),
-        ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" send   ", Style::default().fg(Color::DarkGray)),
-            Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" back to options", Style::default().fg(Color::DarkGray)),
-        ]));
+    let outer = Block::default()
+        .title(" Human Decision / Approval ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Yellow))
+        .padding(Padding::new(3, 3, 1, 1));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    if modal.custom_mode && inner.height >= 6 {
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),    // details + options
+                Constraint::Length(1), // "Custom Reply" label
+                Constraint::Length(3), // input box
+                Constraint::Length(1), // hints
+            ])
+            .split(inner);
+
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            sections[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Custom Reply",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            sections[1],
+        );
+        render_single_line_input(frame, sections[2], &modal.custom_input, Color::Cyan);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" send   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("ctrl+u", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" clear   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" back to options", Style::default().fg(Color::DarkGray)),
+            ])),
+            sections[3],
+        );
     } else {
+        lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
@@ -114,17 +140,8 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
             Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
         ]));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
-
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .title(" Human Decision / Approval ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Yellow))
-            .padding(Padding::new(3, 3, 1, 1)),
-    );
-    frame.render_widget(p, area);
 }
 
 pub fn render_parent_message_modal(
@@ -280,37 +297,8 @@ pub fn render_parent_message_modal(
     let scroll_y = max_scroll.saturating_sub(modal.scroll_offset.min(max_scroll));
     frame.render_widget(history_paragraph.scroll((scroll_y, 0)), sections[1]);
 
-    // 3) Input box (with horizontal scrolling so long UTF-8 input keeps the cursor visible)
-    let (before_cursor, after_cursor) = modal.split_at_cursor();
-    let prefix_width = Line::from(vec![
-        Span::raw("❯ "),
-        Span::raw(before_cursor),
-        Span::raw("▍"),
-    ])
-    .width() as u16;
-    let input_inner_width = sections[2].width.saturating_sub(4).max(1);
-    let input_scroll_x = prefix_width.saturating_sub(input_inner_width);
-    let input_line = Line::from(vec![
-        Span::styled(
-            "❯ ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(before_cursor.to_string()),
-        Span::styled("▍", Style::default().fg(Color::Cyan)),
-        Span::raw(after_cursor.to_string()),
-    ]);
-    let input_widget = Paragraph::new(input_line)
-        .scroll((0, input_scroll_x))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan))
-                .padding(Padding::horizontal(1)),
-        );
-    frame.render_widget(input_widget, sections[2]);
+    // 3) Input box with exact hardware cursor positioning for IME preedit & candidate windows
+    render_single_line_input(frame, sections[2], &modal.input, Color::Cyan);
 
     // 4) Hints bar
     let hints = Line::from(vec![
@@ -383,6 +371,76 @@ pub fn render_help_modal(frame: &mut Frame) {
             .padding(Padding::new(3, 3, 1, 1)),
     );
     frame.render_widget(p, area);
+}
+
+/// Renders a single-line text input box with CJK-safe char-boundary horizontal windowing
+/// and positions the real terminal hardware cursor at the exact insertion point so OS/terminal
+/// IME preedit text and conversion candidate popups anchor accurately inside the box.
+fn render_single_line_input(frame: &mut Frame, area: Rect, input: &TextInput, border_color: Color) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 3 || inner.height == 0 {
+        return;
+    }
+
+    const PROMPT: &str = "❯ ";
+    let prompt_width = Span::raw(PROMPT).width();
+    let avail_width = usize::from(inner.width).saturating_sub(prompt_width);
+    // Reserve 1 cell so the hardware cursor always stays strictly inside `inner`.
+    let max_before_width = avail_width.saturating_sub(1);
+
+    let (before, after) = input.split_at_cursor();
+
+    // Advance on whole char boundaries so double-width CJK chars are never split in half.
+    let mut visible_before = before;
+    while Span::raw(visible_before).width() > max_before_width {
+        let mut chars = visible_before.chars();
+        if chars.next().is_none() {
+            break;
+        }
+        visible_before = chars.as_str();
+    }
+    let visible_before_width = Span::raw(visible_before).width();
+
+    // Truncate `after` on whole char boundaries to fit the remaining width cleanly.
+    let remaining = avail_width.saturating_sub(visible_before_width);
+    let mut after_end = 0;
+    let mut after_width = 0;
+    for (idx, ch) in after.char_indices() {
+        let mut buf = [0u8; 4];
+        let ch_str: &str = ch.encode_utf8(&mut buf);
+        let ch_w = Span::raw(ch_str).width();
+        if after_width + ch_w > remaining {
+            break;
+        }
+        after_width += ch_w;
+        after_end = idx + ch.len_utf8();
+    }
+    let visible_after = &after[..after_end];
+
+    let line = Line::from(vec![
+        Span::styled(
+            PROMPT,
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(visible_before.to_string()),
+        Span::raw(visible_after.to_string()),
+    ]);
+    frame.render_widget(Paragraph::new(line), inner);
+
+    let cursor_x = inner
+        .x
+        .saturating_add((prompt_width + visible_before_width) as u16)
+        .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
+    frame.set_cursor_position(Position::new(cursor_x, inner.y));
 }
 
 fn estimate_wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {

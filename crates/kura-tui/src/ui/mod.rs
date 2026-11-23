@@ -371,6 +371,60 @@ mod tests {
     }
 
     #[test]
+    fn text_input_modals_position_hardware_cursor_accurately_for_ime() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::backend::Backend;
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+
+        // 1) ParentMessageModal: empty input -> hardware cursor at prompt end
+        app.set_view(ViewMode::Tree);
+        app.open_parent_message_modal();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let empty_pos = terminal.backend_mut().get_cursor_position().unwrap();
+
+        // Insert 2 Japanese wide chars ("進捗", display width = 4) + 1 ASCII char ('a', width = 1)
+        for ch in ['進', '捗', 'a'] {
+            app.handle_modal_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let typed_pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(typed_pos.y, empty_pos.y);
+        assert_eq!(typed_pos.x, empty_pos.x + 5);
+
+        // Move left across 'a' (-1) and '捗' (-2)
+        app.handle_modal_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_modal_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let moved_pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(moved_pos.y, empty_pos.y);
+        assert_eq!(moved_pos.x, empty_pos.x + 2);
+
+        // Long CJK text exceeding input width still keeps cursor strictly inside terminal width
+        app.handle_paste(&"日本語テスト入力".repeat(12));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let long_pos = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(long_pos.y, empty_pos.y);
+        assert!(long_pos.x < 120);
+
+        // 2) AttentionModal in custom_mode also sets hardware cursor accurately
+        app.modal = None;
+        app.set_view(ViewMode::Inbox);
+        app.open_attention_for_selection();
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let att_empty = terminal.backend_mut().get_cursor_position().unwrap();
+
+        app.handle_paste("承認します");
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let att_typed = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(att_typed.y, att_empty.y);
+        assert_eq!(att_typed.x, att_empty.x + 10);
+    }
+
+    #[test]
     fn right_edges_align_across_terminal_widths() {
         for width in [90u16, 101, 127, 140, 155, 193] {
             let backend = TestBackend::new(width, 36);
