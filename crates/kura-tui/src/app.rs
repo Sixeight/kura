@@ -387,6 +387,7 @@ pub struct AvailableActions {
     pub scroll_diff: bool,
     pub open_viewer: bool,
     pub create_pr: bool,
+    pub run_review: bool,
     pub request_changes: bool,
     pub resolve_conflicts: bool,
     pub approve: bool,
@@ -646,6 +647,9 @@ impl App {
                         actions.create_pr = issue.pr_url.is_none()
                             && has_worktree_or_branch
                             && self.is_github_pr_available_for_issue(issue);
+                        actions.run_review = issue.status == IssueStatus::InReview
+                            && !state.has_running_review(&issue_id)
+                            && (self.backend.is_demo() || has_worktree_or_branch);
                         actions.request_changes = true;
                         actions.resolve_conflicts = has_conflicts;
                         actions.approve = !has_conflicts;
@@ -758,6 +762,10 @@ impl App {
                 actions.create_pr = issue.pr_url.is_none()
                     && has_worktree_or_branch
                     && self.is_github_pr_available_for_issue(issue);
+
+                actions.run_review = issue.status == IssueStatus::InReview
+                    && !state.has_running_review(&issue_id)
+                    && (self.backend.is_demo() || has_worktree_or_branch);
 
                 actions.request_changes = issue.status == IssueStatus::InReview
                     || issue.status == IssueStatus::Failed
@@ -1047,7 +1055,7 @@ impl App {
                     entry.worker_tokens = entry.worker_tokens.saturating_add(tok);
                     entry.worker_sessions += 1;
                 }
-                SessionRole::ParentOrchestrator => {
+                SessionRole::ParentOrchestrator | SessionRole::Reviewer => {
                     entry.parent_tokens = entry.parent_tokens.saturating_add(tok);
                     entry.parent_sessions += 1;
                 }
@@ -1703,6 +1711,34 @@ impl App {
         }) {
             Ok(()) => self.set_toast("Parent agent woken (one-shot) — dispatching workers soon"),
             Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
+    pub fn run_review_for_selection(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            self.set_toast("Select an In Review issue to run AI review");
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            self.set_toast("Select an In Review issue to run AI review");
+            return;
+        };
+        if self.state().has_sub_issues(&issue.id) {
+            self.set_toast("AI review applies to individual Sub Issues");
+            return;
+        }
+        if issue.status != IssueStatus::InReview {
+            self.set_toast(format!("{} must be In Review to run AI review", issue.key));
+            return;
+        }
+        if self.state().has_running_review(&issue.id) {
+            self.set_toast(format!("Review agent is already running for {}", issue.key));
+            return;
+        }
+        let key = issue.key.clone();
+        match self.backend.dispatch(Command::RunReview { issue_id }) {
+            Ok(()) => self.set_toast(format!("Started AI review agent for {key}")),
+            Err(e) => self.set_toast(format!("Review error: {e}")),
         }
     }
 

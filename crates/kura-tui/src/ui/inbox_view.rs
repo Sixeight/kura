@@ -433,6 +433,45 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
         )));
     }
 
+    if let Some(review) = &issue.agent_review {
+        let (badge, color) = match review.verdict {
+            kura_core::ReviewVerdict::Approved => ("✓ AI Approved", Color::Green),
+            kura_core::ReviewVerdict::ChangesRequested => ("! AI Changes Requested", Color::Yellow),
+        };
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                badge,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  round {}", review.round),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        lines.push(Line::from(review.summary.clone()));
+        for f in review.findings.iter().take(4) {
+            let loc = f
+                .file
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| format!("{p}: "))
+                .unwrap_or_default();
+            lines.push(Line::from(Span::styled(
+                format!("  - [{}] {loc}{}", f.severity, f.message),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    } else if state.has_running_review(&issue.id) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "AI Review agent is currently reviewing this task...",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
     if let Some(report) = state
         .latest_worker_session_for_issue(&issue.id)
         .and_then(|s| s.final_report.as_deref())
@@ -475,6 +514,9 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
     }
     if actions.create_pr {
         action_items.push(("P", "Create PR", Color::Cyan));
+    }
+    if actions.run_review {
+        action_items.push(("V", "AI Review", Color::Magenta));
     }
     if actions.request_changes {
         action_items.push(("C", "Request changes", Color::Yellow));

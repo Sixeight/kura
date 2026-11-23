@@ -385,6 +385,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.create_pr {
                 pairs.push(("P", "PR", None));
             }
+            if actions.run_review {
+                pairs.push(("V", "review", Some(Color::Magenta)));
+            }
             if actions.request_changes {
                 pairs.push(("C", "changes", None));
             }
@@ -426,6 +429,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.create_pr {
                 pairs.push(("P", "PR", None));
             }
+            if actions.run_review {
+                pairs.push(("V", "review", Some(Color::Magenta)));
+            }
             if actions.request_changes {
                 pairs.push(("C", "changes", None));
             }
@@ -463,6 +469,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.create_pr {
                 pairs.push(("P", "PR", None));
+            }
+            if actions.run_review {
+                pairs.push(("V", "review", Some(Color::Magenta)));
             }
             if actions.request_changes {
                 pairs.push(("C", "changes", None));
@@ -824,6 +833,7 @@ mod tests {
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
+            ui: Default::default(),
             sandbox: Default::default(),
             storage: Default::default(),
             repos,

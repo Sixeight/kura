@@ -81,6 +81,41 @@ pub struct PrDraftOutput {
     pub body: String,
 }
 
+/// JSON Schema enforced on one-shot Review Agent runs (`--json-schema`).
+pub const REVIEW_DECISION_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "findings", "feedback_for_worker"],
+  "properties": {
+    "verdict": { "type": "string", "enum": ["approve", "request_changes"] },
+    "summary": { "type": "string" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "message"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["critical", "warning", "suggestion"] },
+          "file": { "type": ["string", "null"] },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    "feedback_for_worker": { "type": ["string", "null"] }
+  }
+}"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewDecisionOutput {
+    pub verdict: String,
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<crate::model::ReviewFinding>,
+    #[serde(default)]
+    pub feedback_for_worker: Option<String>,
+}
+
 /// Runs a CLI whose stdout is Claude Code `stream-json`: Claude Code itself, or Grok Build.
 /// Manages spawned child processes and streams structured events back via mpsc.
 pub struct ClaudeCodeRunner {

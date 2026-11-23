@@ -238,6 +238,8 @@ Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-me
 | `pr_creation` | `"manual"` | Per-Sub-Issue PR creation timing (drafted by the Parent Agent following repository conventions, PR templates, and the language of recently merged PRs): `"manual"` (press `P` in TUI), `"auto_draft"`, or `"auto"`. |
 | `local_merge_strategy` | `"merge"` | Merge strategy when approving locally: `"merge"`, `"squash"`, or `"ff_only"`. |
 | `cleanup_worktree_on_approve` | `true` | Remove the Sub Issue's worktree and branch after approving/merging. |
+| `auto_review` | `true` | Automatically launch a read-only Review Agent when a task moves to `In Review`. |
+| `max_auto_fix_rounds` | `2` | Maximum automatic worker fix rounds triggered when the Review Agent requests changes (`0` = report only). |
 | `viewer_command` | *(unset)* | Optional external command for local review (default: `git diff {base}...HEAD \| $PAGER`; e.g. `"rui --local"`, `"lazygit"`). Supports `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`. |
 | `pr_viewer_command` | *(unset)* | Optional external command for GitHub PR review (default: `gh pr view --web {pr_url}`; e.g. `"rui {pr_url}"`). |
 
@@ -308,6 +310,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `o` / `L` / `m` / `d` | Jump directly to Overview / Logs / Parent Memo / Diff tab (Tree) |
 | `J` / `K` | Scroll Diff tab down / up |
 | `v` | Open external review viewer (`viewer_command` / `pr_viewer_command`, or default `git diff` / `gh pr view --web`) |
+| `V` | Run / re-run the AI Review Agent on the selected `In Review` issue |
 | `O` | Open the selected issue's Linear URL in the browser (`open` / `xdg-open`) |
 | `P` | Create GitHub PR for selected Sub Issue (Draft or Ready) |
 | `C` | Request changes on selected Sub Issue (resumes worker via `claude --resume`) |

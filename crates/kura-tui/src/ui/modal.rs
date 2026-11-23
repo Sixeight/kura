@@ -814,6 +814,7 @@ pub fn render_help_modal(frame: &mut Frame) {
             "Select row, view, or tab / Move or scroll Diff",
         ),
         ("v", "Open external review viewer"),
+        ("V", "Run AI review agent on In Review issue"),
         ("O", "Open issue in Linear (browser)"),
         ("P", "Create GitHub PR for Sub Issue (manual)"),
         ("C", "Request changes (resume worker with feedback)"),

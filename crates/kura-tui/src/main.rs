@@ -394,7 +394,9 @@ impl ActiveSessions {
                 .map(|i| i.key.clone())
                 .unwrap_or_else(|| sess.issue_id.0.clone());
             match sess.role {
-                SessionRole::SubWorker => workers.push((sess.id.clone(), key)),
+                SessionRole::SubWorker | SessionRole::Reviewer => {
+                    workers.push((sess.id.clone(), key))
+                }
                 SessionRole::ParentOrchestrator => {
                     if !parents.iter().any(|(id, _)| id == &sess.issue_id) {
                         parents.push((sess.issue_id.clone(), key));
@@ -1093,6 +1095,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('J') => app.scroll_diff_down(),
         KeyCode::Char('K') => app.scroll_diff_up(),
         KeyCode::Char('v') => app.open_external_viewer(),
+        KeyCode::Char('V') => app.run_review_for_selection(),
         KeyCode::Char('O') => app.open_selected_in_linear(),
         KeyCode::Char('P') => app.open_create_pr_modal(),
         KeyCode::Char('A') => app.open_approve_modal(),
@@ -1542,7 +1545,7 @@ mod tests {
         assert_eq!(ctx.messages.len(), before + 1);
         assert_eq!(ctx.messages.last().unwrap().content, "進捗を教えて");
 
-        for _ in 0..6 {
+        for _ in 0..40 {
             app.on_tick();
         }
         let ctx = app.state().parent_context(&parent_id).unwrap();
@@ -1687,5 +1690,42 @@ mod tests {
             h2.join().unwrap();
         }
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn shift_v_runs_demo_review_agent_on_in_review_issue() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(app::ViewMode::Tree);
+        let core101 = app
+            .state()
+            .issues
+            .iter()
+            .find(|i| i.key == "CORE-101")
+            .unwrap()
+            .id
+            .clone();
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| r.issue_id() == &core101)
+            .unwrap();
+        assert!(app.available_actions().run_review);
+
+        handle_key(&mut app, press(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        assert!(app.state().has_running_review(&core101));
+        assert!(!app.available_actions().run_review);
+
+        for _ in 0..40 {
+            app.on_tick();
+        }
+        assert!(!app.state().has_running_review(&core101));
+        let review = app
+            .state()
+            .issue_by_id(&core101)
+            .unwrap()
+            .agent_review
+            .as_ref()
+            .expect("demo review completed");
+        assert_eq!(review.verdict, kura_core::ReviewVerdict::Approved);
     }
 }

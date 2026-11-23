@@ -60,6 +60,7 @@ impl SqliteStore {
                 branch_name TEXT,
                 pr_url TEXT,
                 review_json TEXT,
+                agent_review_json TEXT,
                 linear_fields_json TEXT,
                 sort_order INTEGER NOT NULL
             );
@@ -139,7 +140,7 @@ impl SqliteStore {
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
             cols.filter_map(Result::ok).collect()
         };
-        for col in ["review_json", "linear_fields_json"] {
+        for col in ["review_json", "agent_review_json", "linear_fields_json"] {
             if !issue_cols.iter().any(|c| c == col) {
                 conn.execute(&format!("ALTER TABLE issues ADD COLUMN {col} TEXT"), [])?;
             }
@@ -195,7 +196,7 @@ impl StateStore for SqliteStore {
             let mut stmt = conn.prepare(
                 "SELECT id, issue_key, title, description, repo_id, parent_id,
                         status_json, linear_url, branch_name, pr_url, review_json,
-                        linear_fields_json
+                        agent_review_json, linear_fields_json
                  FROM issues ORDER BY sort_order ASC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -214,6 +215,7 @@ impl StateStore for SqliteStore {
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
                 ))
             })?;
             for r in rows {
@@ -229,6 +231,7 @@ impl StateStore for SqliteStore {
                     branch_name,
                     pr_url,
                     review_json,
+                    agent_review_json,
                     linear_fields_json,
                 ) = r?;
                 let kind = match parent_id {
@@ -241,6 +244,8 @@ impl StateStore for SqliteStore {
                     Some(raw) => serde_json::from_str(&raw).ok(),
                     None => None,
                 };
+                let agent_review =
+                    agent_review_json.and_then(|raw| serde_json::from_str(&raw).ok());
                 let linear_fields =
                     linear_fields_json.and_then(|raw| serde_json::from_str(&raw).ok());
                 issues.push(Issue {
@@ -255,6 +260,7 @@ impl StateStore for SqliteStore {
                     branch_name,
                     pr_url,
                     review_summary,
+                    agent_review,
                     linear_fields,
                 });
             }
@@ -539,13 +545,18 @@ impl StateStore for SqliteStore {
                 "INSERT INTO issues (
                     id, issue_key, title, description, repo_id, parent_id,
                     status_json, linear_url, branch_name, pr_url, review_json,
-                    linear_fields_json, sort_order
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    agent_review_json, linear_fields_json, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             for (idx, issue) in state.issues.iter().enumerate() {
                 let parent_id = issue.parent_id().map(|p| p.0.as_str());
                 let review_json = issue
                     .review_summary
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                let agent_review_json = issue
+                    .agent_review
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?;
@@ -566,6 +577,7 @@ impl StateStore for SqliteStore {
                     issue.branch_name,
                     issue.pr_url,
                     review_json,
+                    agent_review_json,
                     linear_fields_json,
                     idx as i64,
                 ])?;
