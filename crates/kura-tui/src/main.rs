@@ -1,9 +1,13 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
     Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState,
@@ -141,7 +145,7 @@ fn main() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend)?;
 
@@ -508,7 +512,7 @@ fn handle_message_command(config_path: &Path, issue_key: &str, message: &str) ->
 
 fn restore_terminal() -> Result<()> {
     disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
+    execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen)?;
     Ok(())
 }
 
@@ -601,16 +605,35 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     let mut last_tick = Instant::now();
 
     loop {
-        terminal.draw(|frame| ui::render(frame, app))?;
+        // Wrap draw + hardware cursor placement in synchronized output (DEC mode 2026)
+        // so background spinner redraws never flicker or shift the IME preedit anchor.
+        let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
+        let draw_res = terminal.draw(|frame| ui::render(frame, app)).map(|_| ());
+        let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+        draw_res?;
 
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
-        if event::poll(timeout)?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            handle_key(app, key);
-            if app.should_quit {
-                break;
+        if event::poll(timeout)? {
+            // Drain all immediately-queued events (e.g. multi-character IME commits)
+            // before redrawing so committed text renders cleanly in a single frame.
+            loop {
+                match event::read()? {
+                    Event::Key(key)
+                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                    {
+                        handle_key(app, key);
+                        if app.should_quit {
+                            return Ok(());
+                        }
+                    }
+                    Event::Paste(text) => {
+                        app.handle_paste(&text);
+                    }
+                    _ => {}
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
             }
         }
 
@@ -619,8 +642,6 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
             last_tick = Instant::now();
         }
     }
-
-    Ok(())
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
@@ -775,10 +796,20 @@ mod tests {
         // Modal stays open so operator can watch live reply, input cleared
         match &app.modal {
             Some(app::ActiveModal::ParentMessage(m)) => {
-                assert!(m.input.is_empty());
-                assert_eq!(m.cursor, 0);
+                assert!(m.input.value.is_empty());
+                assert_eq!(m.input.cursor, 0);
             }
             _ => panic!("Expected ParentMessage modal to stay open"),
+        }
+
+        // Verify bracketed paste / multi-char IME paste inserts cleanly with newlines normalized
+        app.handle_paste("日本語\nペースト");
+        match &app.modal {
+            Some(app::ActiveModal::ParentMessage(m)) => {
+                assert_eq!(m.input.value, "日本語 ペースト");
+                assert_eq!(m.input.cursor, 8);
+            }
+            _ => panic!("Expected ParentMessage modal"),
         }
 
         let ctx = app.state().parent_context(&parent_id).unwrap();

@@ -43,55 +43,53 @@ impl TreeRow {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct AttentionModal {
-    pub attention_id: AttentionId,
-    pub selected_option: usize,
-    pub custom_mode: bool,
-    pub custom_input: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParentMessageModal {
-    pub parent_id: IssueId,
-    pub input: String,
-    /// Character index (not byte index) within `input` for UTF-8-safe cursor editing.
+/// Single-line UTF-8-safe text input state shared by modals.
+#[derive(Debug, Clone, Default)]
+pub struct TextInput {
+    pub value: String,
+    /// Character index (not byte index) within `value`.
     pub cursor: usize,
-    /// Number of wrapped lines scrolled up from the bottom of the message history (0 = pinned to bottom).
-    pub scroll_offset: u16,
 }
 
-impl ParentMessageModal {
-    pub fn new(parent_id: IssueId) -> Self {
-        Self {
-            parent_id,
-            input: String::new(),
-            cursor: 0,
-            scroll_offset: 0,
-        }
+impl TextInput {
+    pub fn new() -> Self {
+        Self::default()
     }
 
     fn byte_idx(&self, char_idx: usize) -> usize {
-        self.input
+        self.value
             .char_indices()
             .nth(char_idx)
             .map(|(idx, _)| idx)
-            .unwrap_or(self.input.len())
+            .unwrap_or(self.value.len())
     }
 
     pub fn char_len(&self) -> usize {
-        self.input.chars().count()
+        self.value.chars().count()
     }
 
     pub fn split_at_cursor(&self) -> (&str, &str) {
         let b = self.byte_idx(self.cursor);
-        (&self.input[..b], &self.input[b..])
+        (&self.value[..b], &self.value[b..])
     }
 
     pub fn insert_char(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
         let b = self.byte_idx(self.cursor);
-        self.input.insert(b, c);
+        self.value.insert(b, c);
         self.cursor += 1;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        for c in s.chars() {
+            if c == '\r' || c == '\n' {
+                self.insert_char(' ');
+            } else if !c.is_control() {
+                self.insert_char(c);
+            }
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -100,7 +98,7 @@ impl ParentMessageModal {
         }
         let prev = self.byte_idx(self.cursor - 1);
         let curr = self.byte_idx(self.cursor);
-        self.input.replace_range(prev..curr, "");
+        self.value.replace_range(prev..curr, "");
         self.cursor -= 1;
     }
 
@@ -110,7 +108,7 @@ impl ParentMessageModal {
         }
         let curr = self.byte_idx(self.cursor);
         let next = self.byte_idx(self.cursor + 1);
-        self.input.replace_range(curr..next, "");
+        self.value.replace_range(curr..next, "");
     }
 
     pub fn move_left(&mut self) {
@@ -130,7 +128,7 @@ impl ParentMessageModal {
     }
 
     pub fn clear(&mut self) {
-        self.input.clear();
+        self.value.clear();
         self.cursor = 0;
     }
 
@@ -138,7 +136,7 @@ impl ParentMessageModal {
         if self.cursor == 0 {
             return;
         }
-        let chars: Vec<char> = self.input.chars().collect();
+        let chars: Vec<char> = self.value.chars().collect();
         let mut new_cursor = self.cursor;
         while new_cursor > 0 && chars[new_cursor - 1].is_whitespace() {
             new_cursor -= 1;
@@ -148,8 +146,91 @@ impl ParentMessageModal {
         }
         let start = self.byte_idx(new_cursor);
         let end = self.byte_idx(self.cursor);
-        self.input.replace_range(start..end, "");
+        self.value.replace_range(start..end, "");
         self.cursor = new_cursor;
+    }
+
+    /// Handle common single-line editing keys; returns `true` if handled.
+    pub fn handle_edit_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('a') => {
+                    self.move_home();
+                    return true;
+                }
+                KeyCode::Char('e') => {
+                    self.move_end();
+                    return true;
+                }
+                KeyCode::Char('u') => {
+                    self.clear();
+                    return true;
+                }
+                KeyCode::Char('w') => {
+                    self.delete_prev_word();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        match key.code {
+            KeyCode::Backspace => {
+                self.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                self.delete();
+                true
+            }
+            KeyCode::Left => {
+                self.move_left();
+                true
+            }
+            KeyCode::Right => {
+                self.move_right();
+                true
+            }
+            KeyCode::Home => {
+                self.move_home();
+                true
+            }
+            KeyCode::End => {
+                self.move_end();
+                true
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.insert_char(c);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AttentionModal {
+    pub attention_id: AttentionId,
+    pub selected_option: usize,
+    pub custom_mode: bool,
+    pub custom_input: TextInput,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParentMessageModal {
+    pub parent_id: IssueId,
+    pub input: TextInput,
+    /// Number of wrapped lines scrolled up from the bottom of the message history (0 = pinned to bottom).
+    pub scroll_offset: u16,
+}
+
+impl ParentMessageModal {
+    pub fn new(parent_id: IssueId) -> Self {
+        Self {
+            parent_id,
+            input: TextInput::new(),
+            scroll_offset: 0,
+        }
     }
 }
 
@@ -660,7 +741,7 @@ impl App {
                 attention_id,
                 selected_option: 0,
                 custom_mode: false,
-                custom_input: String::new(),
+                custom_input: TextInput::new(),
             }));
             return;
         }
@@ -710,6 +791,18 @@ impl App {
         }
     }
 
+    pub fn handle_paste(&mut self, text: &str) {
+        match &mut self.modal {
+            Some(ActiveModal::ParentMessage(modal)) => {
+                modal.input.insert_str(text);
+            }
+            Some(ActiveModal::Attention(modal)) if modal.custom_mode => {
+                modal.custom_input.insert_str(text);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_attention_modal_key(&mut self, key: KeyEvent) {
         let Some(ActiveModal::Attention(modal)) = &mut self.modal else {
             return;
@@ -729,11 +822,8 @@ impl App {
                 KeyCode::Esc => {
                     modal.custom_mode = false;
                 }
-                KeyCode::Backspace => {
-                    modal.custom_input.pop();
-                }
                 KeyCode::Enter => {
-                    let answer = modal.custom_input.trim().to_string();
+                    let answer = modal.custom_input.value.trim().to_string();
                     if !answer.is_empty() {
                         let attention_id = modal.attention_id.clone();
                         self.modal = None;
@@ -746,10 +836,9 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Char(c) => {
-                    modal.custom_input.push(c);
+                _ => {
+                    modal.custom_input.handle_edit_key(key);
                 }
-                _ => {}
             }
             return;
         }
@@ -805,26 +894,8 @@ impl App {
             return;
         };
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('a') => {
-                    modal.move_home();
-                    return;
-                }
-                KeyCode::Char('e') => {
-                    modal.move_end();
-                    return;
-                }
-                KeyCode::Char('u') => {
-                    modal.clear();
-                    return;
-                }
-                KeyCode::Char('w') => {
-                    modal.delete_prev_word();
-                    return;
-                }
-                _ => {}
-            }
+        if modal.input.handle_edit_key(key) {
+            return;
         }
 
         match key.code {
@@ -832,7 +903,7 @@ impl App {
                 self.modal = None;
             }
             KeyCode::Enter => {
-                let message = modal.input.trim().to_string();
+                let message = modal.input.value.trim().to_string();
                 if message.is_empty() {
                     return;
                 }
@@ -855,7 +926,7 @@ impl App {
                 }) {
                     Ok(()) => {
                         if let Some(ActiveModal::ParentMessage(m)) = &mut self.modal {
-                            m.clear();
+                            m.input.clear();
                             m.scroll_offset = 0;
                         }
                         if was_awake && !self.backend.is_demo() {
@@ -871,19 +942,10 @@ impl App {
                     Err(e) => self.set_toast(format!("Error: {e}")),
                 }
             }
-            KeyCode::Backspace => modal.backspace(),
-            KeyCode::Delete => modal.delete(),
-            KeyCode::Left => modal.move_left(),
-            KeyCode::Right => modal.move_right(),
-            KeyCode::Home => modal.move_home(),
-            KeyCode::End => modal.move_end(),
             KeyCode::Up => modal.scroll_offset = modal.scroll_offset.saturating_add(1),
             KeyCode::Down => modal.scroll_offset = modal.scroll_offset.saturating_sub(1),
             KeyCode::PageUp => modal.scroll_offset = modal.scroll_offset.saturating_add(5),
             KeyCode::PageDown => modal.scroll_offset = modal.scroll_offset.saturating_sub(5),
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) => {
-                modal.insert_char(c);
-            }
             _ => {}
         }
     }
