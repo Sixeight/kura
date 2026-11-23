@@ -1,9 +1,9 @@
 use crate::backend::KuraBackend;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
-    AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus, ParentState,
-    RepoId, ReviewConfig, ReviewMode, SessionStatus, StateSnapshot, binary_in_path,
-    collect_issue_diff, detect_github_remote,
+    AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
+    ParentState, RepoId, ReviewConfig, ReviewMode, SessionStatus, StateSnapshot, binary_in_path,
+    collect_issue_diff, detect_github_remote, detect_merge_conflicts,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -260,6 +260,13 @@ pub enum ReviewModal {
         issue_id: IssueId,
         feedback: String,
     },
+    ResolveConflicts {
+        issue_id: IssueId,
+        base_branch: String,
+        conflict_files: Vec<String>,
+        trigger_error: Option<String>,
+        selected_option: usize, // 0 = Ask worker to resolve, 1 = Cancel
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +279,8 @@ pub struct ExternalViewerLaunch {
     /// false for background openers (e.g. browser `xdg-open` / `gh pr view --web`) that must not
     /// tear down the TUI alternate screen.
     pub interactive: bool,
+    /// Appended to the toast shown when an interactive launch exits, whatever its status.
+    pub exit_note: Option<String>,
 }
 
 pub struct App {
@@ -295,6 +304,8 @@ pub struct App {
     pub diff_daemon_fallback: bool,
     diff_cache_tick: u64,
     pub pending_viewer: Option<ExternalViewerLaunch>,
+    /// `claude.binary` from config, used to attach to worker sessions interactively.
+    pub claude_binary: String,
     pub toast: Option<(String, u8)>,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
@@ -336,6 +347,7 @@ impl App {
             diff_daemon_fallback: false,
             diff_cache_tick: 0,
             pending_viewer: None,
+            claude_binary: "claude".into(),
             toast: None,
             pending_g_ttl: 0,
             should_quit: false,
@@ -358,8 +370,14 @@ impl App {
             return;
         };
         let current_tick = self.state().tick_count;
-        let cache_fresh = (self.cached_diff.as_ref().is_some_and(|d| d.issue_id == issue_id)
-            || self.diff_error.as_ref().is_some_and(|(id, _)| id == &issue_id))
+        let cache_fresh = (self
+            .cached_diff
+            .as_ref()
+            .is_some_and(|d| d.issue_id == issue_id)
+            || self
+                .diff_error
+                .as_ref()
+                .is_some_and(|(id, _)| id == &issue_id))
             && current_tick.saturating_sub(self.diff_cache_tick) < 8;
         if cache_fresh {
             return;
@@ -396,9 +414,7 @@ impl App {
         let state = self.state();
         let issue = state.issue_by_id(issue_id)?;
         let repo = state.repo_by_id(&issue.repo_id);
-        let default_branch = repo
-            .map(|r| r.default_branch.as_str())
-            .unwrap_or("main");
+        let default_branch = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
         let repo_path = repo
             .map(|r| Path::new(r.local_path.as_str()))
             .unwrap_or_else(|| Path::new("."));
@@ -568,10 +584,10 @@ impl App {
         let state = self.state();
         let rf = self.repo_filter.as_ref();
         let mut rows = Vec::new();
-        for parent in state.parent_issues(rf) {
+        for parent in state.visible_parent_issues(rf) {
             rows.push(TreeRow::Parent(parent.id.clone()));
             if !self.collapsed_parents.contains(&parent.id) {
-                for sub in state.sub_issues(&parent.id, rf) {
+                for sub in state.visible_sub_issues(&parent.id, rf) {
                     rows.push(TreeRow::Sub(sub.id.clone()));
                 }
             }
@@ -584,7 +600,10 @@ impl App {
         let rf = self.repo_filter.as_ref();
         let mut cols: [Vec<IssueId>; 4] = Default::default();
         for issue in &state.issues {
-            if issue.is_parent() {
+            if state.is_issue_archived(issue) {
+                continue;
+            }
+            if state.has_sub_issues(&issue.id) {
                 continue;
             }
             if let Some(f) = rf
@@ -597,6 +616,7 @@ impl App {
                 IssueStatus::Ready | IssueStatus::Backlog => 1,
                 IssueStatus::InProgress => 2,
                 IssueStatus::Done | IssueStatus::InReview => 3,
+                IssueStatus::Archived => continue,
             };
             cols[col_idx].push(issue.id.clone());
         }
@@ -634,6 +654,12 @@ impl App {
     }
 
     fn clamp_selections(&mut self) {
+        if let Some(rf) = &self.repo_filter
+            && self.state().repo_by_id(rf).is_none()
+        {
+            self.repo_filter = None;
+        }
+
         let tree_len = self.tree_rows().len();
         if tree_len == 0 {
             self.tree_idx = 0;
@@ -852,11 +878,10 @@ impl App {
             self.set_toast("Parent issue already started (press [w] to wake parent)");
             return;
         }
-        match self
-            .backend
-            .dispatch(Command::StartParentIssue { issue_id: parent_id })
-        {
-            Ok(()) => self.set_toast("Parent agent woken (one-shot) — dispatching sub-issues soon"),
+        match self.backend.dispatch(Command::StartParentIssue {
+            issue_id: parent_id,
+        }) {
+            Ok(()) => self.set_toast("Parent agent woken (one-shot) — dispatching workers soon"),
             Err(e) => self.set_toast(format!("Error: {e}")),
         }
     }
@@ -879,9 +904,11 @@ impl App {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
+        // A parent without sub-issues has both an orchestrator and a worker; pause the worker.
         let sess_info = self
             .state()
-            .latest_session_for_issue(&issue_id)
+            .latest_worker_session_for_issue(&issue_id)
+            .or_else(|| self.state().latest_session_for_issue(&issue_id))
             .map(|s| (s.id.clone(), s.status));
         let Some((session_id, status)) = sess_info else {
             self.set_toast("No active session for the selected issue");
@@ -897,6 +924,48 @@ impl App {
         {
             self.set_toast(format!("Error: {e}"));
         }
+    }
+
+    /// Opens the selected worker's Claude Code session interactively (`claude --resume`),
+    /// pausing the headless worker first if it is running.
+    pub fn attach_selected_worker(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue_key) = self.state().issue_by_id(&issue_id).map(|i| i.key.clone()) else {
+            return;
+        };
+        let Some(session) = self
+            .state()
+            .latest_worker_session_for_issue(&issue_id)
+            .cloned()
+        else {
+            self.set_toast(format!("{issue_key}: no worker session to attach to"));
+            return;
+        };
+        if self.backend.is_demo() {
+            self.set_toast(format!(
+                "Demo mode: would attach via `{} --resume` in the worktree",
+                self.claude_binary
+            ));
+            return;
+        }
+        let plan = match plan_attach(&session, &issue_key, &self.claude_binary) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                self.set_toast(msg);
+                return;
+            }
+        };
+        if plan.pause_first
+            && let Err(e) = self.backend.dispatch(Command::TogglePauseSession {
+                session_id: session.id.clone(),
+            })
+        {
+            self.set_toast(format!("Error: {e}"));
+            return;
+        }
+        self.pending_viewer = Some(plan.launch);
     }
 
     pub fn open_attention_for_selection(&mut self) {
@@ -927,8 +996,8 @@ impl App {
             return;
         }
 
-        // If on a Ready/Backlog/Idle parent in Tree view and user pressed Enter, start it!
-        if self.view == ViewMode::Tree
+        // If on a Ready/Backlog/Idle parent and user pressed Enter, start it!
+        if matches!(self.view, ViewMode::Tree | ViewMode::Board)
             && let Some(issue_id) = self.selected_issue_id()
             && let Some(issue) = self.state().issue_by_id(&issue_id)
             && issue.is_parent()
@@ -1138,7 +1207,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id) else {
             return;
         };
-        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
+        if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to create a Pull Request");
             return;
         }
@@ -1159,12 +1228,12 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
-        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
+        if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to approve");
             return;
         }
-        if issue.status == IssueStatus::Done {
-            self.set_toast(format!("{} is already Done", issue.key));
+        if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
+            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
             return;
         }
         if issue.status == IssueStatus::InProgress {
@@ -1187,9 +1256,9 @@ impl App {
                     if self.backend.is_demo() {
                         true
                     } else {
-                        self.state()
-                            .repo_by_id(&issue.repo_id)
-                            .is_some_and(|r| detect_github_remote(Path::new(&r.local_path)).is_some())
+                        self.state().repo_by_id(&issue.repo_id).is_some_and(|r| {
+                            detect_github_remote(Path::new(&r.local_path)).is_some()
+                        })
                     }
                 }
             }
@@ -1211,7 +1280,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id) else {
             return;
         };
-        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
+        if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to request changes");
             return;
         }
@@ -1225,6 +1294,82 @@ impl App {
         });
     }
 
+    pub fn open_resolve_conflicts_modal(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            return;
+        };
+        if self.state().has_sub_issues(&issue.id) {
+            self.set_toast("Select a Sub Issue to resolve conflicts");
+            return;
+        }
+        if issue.status == IssueStatus::Done {
+            self.set_toast(format!("{} is already Done", issue.key));
+            return;
+        }
+        if issue.status == IssueStatus::InProgress {
+            self.set_toast("Worker is already running");
+            return;
+        }
+        let (base_branch, conflict_files) = self.detect_issue_conflicts(&issue_id);
+        self.review_modal = Some(ReviewModal::ResolveConflicts {
+            issue_id,
+            base_branch,
+            conflict_files,
+            trigger_error: None,
+            selected_option: 0,
+        });
+    }
+
+    fn detect_issue_conflicts(&self, issue_id: &IssueId) -> (String, Vec<String>) {
+        let state = self.state();
+        let Some(issue) = state.issue_by_id(issue_id) else {
+            return ("main".into(), Vec::new());
+        };
+        let repo = state.repo_by_id(&issue.repo_id);
+        let base_branch = repo
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+
+        if !self.backend.is_demo() {
+            let wt_path = state
+                .latest_worker_session_for_issue(issue_id)
+                .and_then(|s| s.worktree_path.as_deref())
+                .map(Path::new);
+            if let Some(wt) = wt_path.filter(|p| p.exists()) {
+                let detected = detect_merge_conflicts(wt, &base_branch, "HEAD");
+                if !detected.is_empty() {
+                    return (base_branch, detected);
+                }
+            }
+            if let (Some(r), Some(branch)) = (repo, issue.branch_name.as_deref()) {
+                let detected =
+                    detect_merge_conflicts(Path::new(&r.local_path), &base_branch, branch);
+                if !detected.is_empty() {
+                    return (base_branch, detected);
+                }
+            }
+        }
+
+        if let Some(diff) = self
+            .cached_diff
+            .as_ref()
+            .filter(|d| &d.issue_id == issue_id)
+            && !diff.conflict_files.is_empty()
+        {
+            return (base_branch, diff.conflict_files.clone());
+        }
+        if let Some(summary) = &issue.review_summary
+            && !summary.conflict_files.is_empty()
+        {
+            return (base_branch, summary.conflict_files.clone());
+        }
+
+        (base_branch, Vec::new())
+    }
+
     pub fn open_external_viewer(&mut self) {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
@@ -1232,7 +1377,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
-        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
+        if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to open in review viewer");
             return;
         }
@@ -1240,7 +1385,7 @@ impl App {
         let repo = self.state().repo_by_id(&issue.repo_id).cloned();
         let wt_path = self
             .state()
-            .latest_session_for_issue(&issue_id)
+            .latest_worker_session_for_issue(&issue_id)
             .and_then(|s| s.worktree_path.clone());
         let base_branch = repo
             .as_ref()
@@ -1294,6 +1439,7 @@ impl App {
                     args: vec!["-c".into(), cmd_str],
                     label: format!("PR viewer ({})", issue.key),
                     interactive: true,
+                    exit_note: None,
                 });
                 return;
             }
@@ -1304,6 +1450,7 @@ impl App {
                     args,
                     label: format!("PR in browser ({})", issue.key),
                     interactive: false,
+                    exit_note: None,
                 });
                 return;
             }
@@ -1314,6 +1461,7 @@ impl App {
                     args: vec!["pr".into(), "view".into(), "--web".into(), pr_url.clone()],
                     label: format!("PR in browser ({})", issue.key),
                     interactive: false,
+                    exit_note: None,
                 });
                 return;
             }
@@ -1348,20 +1496,21 @@ impl App {
                 args: vec!["-c".into(), cmd_str],
                 label: format!("viewer ({})", issue.key),
                 interactive: true,
+                exit_note: None,
             });
             return;
         }
 
         let quoted_base = shell_quote(&base_branch);
-        let fallback_cmd = format!(
-            "git diff --color=always {quoted_base}...HEAD | ${{PAGER:-less -R}}"
-        );
+        let fallback_cmd =
+            format!("git diff --color=always {quoted_base}...HEAD | ${{PAGER:-less -R}}");
         self.pending_viewer = Some(ExternalViewerLaunch {
             working_dir,
             program: "sh".into(),
             args: vec!["-c".into(), fallback_cmd],
             label: format!("git diff ({})", issue.key),
             interactive: true,
+            exit_note: None,
         });
     }
 
@@ -1479,6 +1628,47 @@ impl App {
                 }
                 _ => {}
             },
+            ReviewModal::ResolveConflicts {
+                issue_id,
+                base_branch,
+                conflict_files,
+                trigger_error,
+                selected_option,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error,
+                        selected_option: (selected_option + 1).min(1),
+                    });
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error,
+                        selected_option: selected_option.saturating_sub(1),
+                    });
+                }
+                KeyCode::Char('1') => {
+                    self.review_modal = None;
+                    self.dispatch_resolve_conflicts(issue_id);
+                }
+                KeyCode::Char('2') => {
+                    self.review_modal = None;
+                }
+                KeyCode::Enter => {
+                    self.review_modal = None;
+                    if selected_option == 0 {
+                        self.dispatch_resolve_conflicts(issue_id);
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1490,17 +1680,47 @@ impl App {
         {
             Ok(()) => {
                 self.invalidate_diff_cache();
-                self.set_toast(format!("Creating GitHub {label}..."));
+                self.set_toast(format!("Parent agent drafting GitHub {label}..."));
             }
             Err(e) => self.set_toast(format!("Error: {e}")),
         }
     }
 
     fn dispatch_approve(&mut self, issue_id: IssueId) {
-        match self.backend.dispatch(Command::ApproveIssue { issue_id }) {
+        match self.backend.dispatch(Command::ApproveIssue {
+            issue_id: issue_id.clone(),
+        }) {
             Ok(()) => {
                 self.invalidate_diff_cache();
                 self.set_toast("Approved & merged task");
+            }
+            Err(e) => {
+                let err_str = format!("{e:#}");
+                if err_str.contains("Merge conflict") {
+                    self.invalidate_diff_cache();
+                    let (base_branch, conflict_files) = self.detect_issue_conflicts(&issue_id);
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error: Some(err_str),
+                        selected_option: 0,
+                    });
+                } else {
+                    self.set_toast(format!("Error: {e}"));
+                }
+            }
+        }
+    }
+
+    fn dispatch_resolve_conflicts(&mut self, issue_id: IssueId) {
+        match self
+            .backend
+            .dispatch(Command::ResolveConflicts { issue_id })
+        {
+            Ok(()) => {
+                self.invalidate_diff_cache();
+                self.set_toast("Conflict resolution requested — worker resumed");
             }
             Err(e) => self.set_toast(format!("Error: {e}")),
         }
@@ -1543,4 +1763,120 @@ fn browser_open_command(url: &str) -> Option<(String, Vec<String>)> {
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Interactive `claude --resume` launch for a worker session, plus whether the
+/// headless worker must be paused first so two processes never drive one session.
+#[derive(Debug)]
+pub struct AttachPlan {
+    pub pause_first: bool,
+    pub launch: ExternalViewerLaunch,
+}
+
+pub fn plan_attach(
+    session: &AgentSession,
+    issue_key: &str,
+    claude_binary: &str,
+) -> Result<AttachPlan, String> {
+    let Some(external_id) = session.external_session_id.clone() else {
+        return Err(format!(
+            "{issue_key}: worker has no Claude Code session to attach to yet"
+        ));
+    };
+    let Some(working_dir) = session
+        .worktree_path
+        .clone()
+        .filter(|p| Path::new(p).exists())
+    else {
+        return Err(format!("{issue_key}: worker worktree is not on disk"));
+    };
+    let pause_first = session.status == SessionStatus::Running;
+    let exit_note = matches!(
+        session.status,
+        SessionStatus::Running | SessionStatus::Paused
+    )
+    .then(|| "worker stays Paused, press p to resume it".to_string());
+    Ok(AttachPlan {
+        pause_first,
+        launch: ExternalViewerLaunch {
+            working_dir,
+            program: claude_binary.to_string(),
+            args: vec!["--resume".into(), external_id],
+            label: format!("Claude Code session ({issue_key})"),
+            interactive: true,
+            exit_note,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use kura_core::{AgentBackend, SessionId, SessionRole};
+
+    fn worker(status: SessionStatus, ext: Option<&str>, wt: Option<String>) -> AgentSession {
+        let now = Utc::now();
+        AgentSession {
+            id: SessionId("worker-1".into()),
+            issue_id: IssueId("sub-1".into()),
+            repo_id: RepoId("repo-1".into()),
+            role: SessionRole::SubWorker,
+            status,
+            backend: AgentBackend::ClaudeCode,
+            model: "opus".into(),
+            external_session_id: ext.map(String::from),
+            worktree_path: wt,
+            progress_pct: 40,
+            tokens_used: 0,
+            started_at: now,
+            updated_at: now,
+            logs: vec![],
+        }
+    }
+
+    fn existing_dir() -> Option<String> {
+        Some(std::env::temp_dir().to_string_lossy().to_string())
+    }
+
+    #[test]
+    fn attach_to_running_worker_pauses_then_resumes_session_in_worktree() {
+        let sess = worker(SessionStatus::Running, Some("ext-123"), existing_dir());
+        let plan = plan_attach(&sess, "ENG-2", "/opt/bin/claude").unwrap();
+        assert!(plan.pause_first);
+        assert_eq!(plan.launch.program, "/opt/bin/claude");
+        assert_eq!(plan.launch.args, vec!["--resume", "ext-123"]);
+        assert_eq!(Some(plan.launch.working_dir), existing_dir());
+        assert!(plan.launch.interactive);
+    }
+
+    #[test]
+    fn attach_to_stopped_worker_does_not_pause() {
+        for status in [
+            SessionStatus::Paused,
+            SessionStatus::WaitingHuman,
+            SessionStatus::Completed,
+            SessionStatus::Failed,
+        ] {
+            let sess = worker(status, Some("ext-123"), existing_dir());
+            let plan = plan_attach(&sess, "ENG-2", "claude").unwrap();
+            assert!(!plan.pause_first, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn attach_refuses_without_session_id_or_worktree() {
+        let no_ext = worker(SessionStatus::Running, None, existing_dir());
+        assert!(plan_attach(&no_ext, "ENG-2", "claude").is_err());
+
+        let no_wt = worker(SessionStatus::Running, Some("ext-123"), None);
+        assert!(plan_attach(&no_wt, "ENG-2", "claude").is_err());
+
+        let missing_wt = worker(
+            SessionStatus::Running,
+            Some("ext-123"),
+            Some("/nonexistent/kura/worktree".into()),
+        );
+        assert!(plan_attach(&missing_wt, "ENG-2", "claude").is_err());
+    }
 }

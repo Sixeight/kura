@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KuraConfig {
     #[serde(default)]
     pub linear: LinearConfig,
@@ -73,7 +73,7 @@ impl LocalMergeStrategy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewConfig {
     #[serde(default)]
     pub mode: ReviewMode,
@@ -117,7 +117,7 @@ pub enum SandboxBackendKind {
 }
 
 /// Sandbox tool that wraps every Claude Code process kura launches.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxConfig {
     #[serde(default)]
     pub backend: SandboxBackendKind,
@@ -133,7 +133,7 @@ pub struct SandboxConfig {
     pub extra_args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinearConfig {
     /// Linear API key directly (optional; prefer `api_key_env`)
     pub api_key: Option<String>,
@@ -172,7 +172,7 @@ impl LinearConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeConfig {
     #[serde(default = "default_claude_bin")]
     pub binary: String,
@@ -198,7 +198,7 @@ impl Default for ClaudeConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     #[serde(default = "default_db_path")]
     pub db_path: String,
@@ -221,7 +221,7 @@ impl Default for StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub id: String,
     pub name: String,
@@ -278,6 +278,10 @@ impl KuraConfig {
 
     pub fn socket_path(&self) -> PathBuf {
         expand_tilde(&self.storage.socket_path)
+    }
+
+    pub fn default_socket_path() -> PathBuf {
+        expand_tilde(&default_socket_path())
     }
 
     pub fn daemon_log_path(&self) -> PathBuf {

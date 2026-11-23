@@ -27,6 +27,7 @@
 - Rust toolchain (Edition 2024)
 - SQLite 3 (`libsqlite3` headers/library)
 - `git`
+- [`git-waku`](https://github.com/Sixeight/waku) available in `PATH` (used to create worktrees, so `waku.*` link/copy/hook settings apply)
 - `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`)
 - A Linear Personal API Key (for live mode)
 
@@ -164,7 +165,7 @@ linear_label = "repo:web"
 | Key | Default | Description |
 |---|---|---|
 | `db_path` | `"~/.local/share/kura/kura.db"` | SQLite (WAL mode) database path. Supports `~/` expansion. |
-| `worktree_root` | `"~/.local/share/kura/worktrees"` | Root directory for per-Sub-Issue git worktrees (`<worktree_root>/<repo>/<issue-key>`). |
+| `worktree_root` | `"~/.local/share/kura/worktrees"` | Root directory for per-Sub-Issue git worktrees created with `git waku create` (`<worktree_root>/<repo>/kura-<issue-key>`). |
 | `socket_path` | `"~/.local/share/kura/kura.sock"` | Unix Domain Socket path for daemon ↔ UI IPC. |
 | `daemon_log_path` | `"~/.local/share/kura/daemon.log"` | Stdout/stderr log file for the detached background daemon. |
 
@@ -173,7 +174,7 @@ linear_label = "repo:web"
 | Key | Default | Description |
 |---|---|---|
 | `mode` | `"auto"` | Review mode: `"auto"` (GitHub PR when origin is GitHub & `gh` is authenticated, else local), `"github_pr"`, or `"local"`. |
-| `pr_creation` | `"manual"` | Per-Sub-Issue PR creation timing: `"manual"` (press `P` in TUI), `"auto_draft"`, or `"auto"`. |
+| `pr_creation` | `"manual"` | Per-Sub-Issue PR creation timing (drafted by the Parent Agent in English following repository conventions & PR templates): `"manual"` (press `P` in TUI), `"auto_draft"`, or `"auto"`. |
 | `local_merge_strategy` | `"merge"` | Merge strategy when approving locally: `"merge"`, `"squash"`, or `"ff_only"`. |
 | `cleanup_worktree_on_approve` | `true` | Remove the Sub Issue's worktree and branch after approving/merging. |
 | `viewer_command` | *(unset)* | Optional external command for local review (default: `git diff {base}...HEAD \| $PAGER`; e.g. `"rui --local"`, `"lazygit"`). Supports `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`. |
@@ -248,6 +249,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
+| `t` | Attach to the selected worker's Claude Code session (`claude --resume` in its worktree). A running worker is paused first; press `p` after exiting to hand it back |
 | `?` | Toggle help overlay |
 | `q` / `Ctrl+c` | Quit |
 

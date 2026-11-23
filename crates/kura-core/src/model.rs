@@ -30,10 +30,15 @@ pub enum IssueStatus {
     WaitingHuman,
     InReview,
     Done,
+    Archived,
     Failed,
 }
 
 impl IssueStatus {
+    pub fn is_archived(self) -> bool {
+        matches!(self, Self::Archived)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Backlog => "Backlog",
@@ -42,6 +47,7 @@ impl IssueStatus {
             Self::WaitingHuman => "Needs Human",
             Self::InReview => "In Review",
             Self::Done => "Done",
+            Self::Archived => "Archived",
             Self::Failed => "Failed",
         }
     }
@@ -54,6 +60,7 @@ impl IssueStatus {
             Self::WaitingHuman => "!",
             Self::InReview => "◈",
             Self::Done => "✓",
+            Self::Archived => "▪",
             Self::Failed => "✗",
         }
     }
@@ -69,6 +76,8 @@ pub struct ReviewSummary {
     pub deletions: usize,
     pub has_uncommitted_changes: bool,
     pub commit_subjects: Vec<String>,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
 }
 
 /// Per-file diff statistics returned on demand by `GetIssueDiff`.
@@ -96,6 +105,8 @@ pub struct IssueDiff {
     pub truncated: bool,
     pub pr_url: Option<String>,
     pub github_pr_available: bool,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +128,10 @@ pub struct Issue {
 impl Issue {
     pub fn is_parent(&self) -> bool {
         matches!(self.kind, IssueKind::Parent)
+    }
+
+    pub fn is_archived(&self) -> bool {
+        self.status.is_archived()
     }
 
     pub fn parent_id(&self) -> Option<&IssueId> {
@@ -373,6 +388,59 @@ impl StateSnapshot {
         self.issues.iter().find(|i| &i.id == id)
     }
 
+    pub fn is_issue_archived(&self, issue: &Issue) -> bool {
+        issue.is_archived()
+            || issue
+                .parent_id()
+                .and_then(|pid| self.issue_by_id(pid))
+                .is_some_and(Issue::is_archived)
+    }
+
+    pub fn is_issue_id_archived(&self, id: &IssueId) -> bool {
+        self.issue_by_id(id)
+            .is_some_and(|issue| self.is_issue_archived(issue))
+    }
+
+    pub fn visible_parent_issues(&self, repo_filter: Option<&RepoId>) -> Vec<&Issue> {
+        self.issues
+            .iter()
+            .filter(|issue| {
+                if !issue.is_parent() || issue.is_archived() {
+                    return false;
+                }
+                match repo_filter {
+                    None => true,
+                    Some(rf) => {
+                        &issue.repo_id == rf
+                            || self.issues.iter().any(|sub| {
+                                !sub.is_archived()
+                                    && sub.parent_id() == Some(&issue.id)
+                                    && &sub.repo_id == rf
+                            })
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub fn visible_sub_issues(
+        &self,
+        parent_id: &IssueId,
+        repo_filter: Option<&RepoId>,
+    ) -> Vec<&Issue> {
+        if self.is_issue_id_archived(parent_id) {
+            return Vec::new();
+        }
+        self.issues
+            .iter()
+            .filter(|issue| {
+                !issue.is_archived()
+                    && issue.parent_id() == Some(parent_id)
+                    && repo_filter.is_none_or(|rf| &issue.repo_id == rf)
+            })
+            .collect()
+    }
+
     pub fn parent_issues(&self, repo_filter: Option<&RepoId>) -> Vec<&Issue> {
         self.issues
             .iter()
@@ -404,6 +472,17 @@ impl StateSnapshot {
             .collect()
     }
 
+    pub fn has_sub_issues(&self, parent_id: &IssueId) -> bool {
+        self.issues.iter().any(|i| i.parent_id() == Some(parent_id))
+    }
+
+    pub fn latest_worker_session_for_issue(&self, issue_id: &IssueId) -> Option<&AgentSession> {
+        self.sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+    }
+
     pub fn parent_context(&self, parent_id: &IssueId) -> Option<&ParentContext> {
         self.parent_contexts
             .iter()
@@ -418,23 +497,27 @@ impl StateSnapshot {
     }
 
     pub fn latest_session_for_issue(&self, issue_id: &IssueId) -> Option<&AgentSession> {
-        self.sessions
-            .iter()
-            .rev()
-            .find(|s| &s.issue_id == issue_id)
+        self.sessions.iter().rev().find(|s| &s.issue_id == issue_id)
     }
 
     pub fn pending_attentions(&self, repo_filter: Option<&RepoId>) -> Vec<&AttentionRequest> {
         let mut items: Vec<&AttentionRequest> = self
             .attentions
             .iter()
-            .filter(|a| a.is_pending() && repo_filter.is_none_or(|rf| &a.repo_id == rf))
+            .filter(|a| {
+                a.is_pending()
+                    && !self.is_issue_id_archived(&a.issue_id)
+                    && repo_filter.is_none_or(|rf| &a.repo_id == rf)
+            })
             .collect();
         items.sort_by_key(|a| a.severity);
         items
     }
 
     pub fn pending_attention_for_issue(&self, issue_id: &IssueId) -> Option<&AttentionRequest> {
+        if self.is_issue_id_archived(issue_id) {
+            return None;
+        }
         self.attentions
             .iter()
             .find(|a| a.is_pending() && &a.issue_id == issue_id)
@@ -448,7 +531,12 @@ impl StateSnapshot {
             .collect();
         let done = subs
             .iter()
-            .filter(|i| matches!(i.status, IssueStatus::Done | IssueStatus::InReview))
+            .filter(|i| {
+                matches!(
+                    i.status,
+                    IssueStatus::Done | IssueStatus::InReview | IssueStatus::Archived
+                )
+            })
             .count();
         (done, subs.len())
     }
@@ -458,7 +546,11 @@ impl StateSnapshot {
         if let Some(parent) = self.issue_by_id(parent_id) {
             ids.push(&parent.repo_id);
         }
-        for sub in self.issues.iter().filter(|i| i.parent_id() == Some(parent_id)) {
+        for sub in self
+            .issues
+            .iter()
+            .filter(|i| i.parent_id() == Some(parent_id))
+        {
             if !ids.contains(&&sub.repo_id) {
                 ids.push(&sub.repo_id);
             }

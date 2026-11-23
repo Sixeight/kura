@@ -63,7 +63,13 @@ impl KuraBackend {
     }
 
     pub fn is_disconnected(&self) -> bool {
-        matches!(self, Self::Daemon { disconnected: true, .. })
+        matches!(
+            self,
+            Self::Daemon {
+                disconnected: true,
+                ..
+            }
+        )
     }
 
     pub fn is_outdated_daemon(&self) -> bool {

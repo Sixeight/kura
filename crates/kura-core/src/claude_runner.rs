@@ -65,6 +65,23 @@ pub struct AttentionPayload {
     pub options: Vec<String>,
 }
 
+/// JSON Schema enforced on one-shot Parent Agent PR drafting runs (`--json-schema`).
+pub const PR_DRAFT_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "body"],
+  "properties": {
+    "title": { "type": "string" },
+    "body": { "type": "string" }
+  }
+}"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrDraftOutput {
+    pub title: String,
+    pub body: String,
+}
+
 /// Real Claude Code CLI runner (`claude -p ... --output-format stream-json --verbose`).
 /// Manages spawned child processes and streams structured events back via mpsc.
 pub struct ClaudeCodeRunner {
@@ -114,6 +131,28 @@ impl AgentRunner for ClaudeCodeRunner {
             cmd.arg("--permission-mode").arg(&spec.permission_mode);
         }
 
+        if let Some(tools) = &spec.builtin_tools {
+            cmd.arg("--tools").arg(tools);
+        }
+
+        if let Some(mcp_json) = &spec.mcp_config_json {
+            cmd.arg("--mcp-config")
+                .arg(mcp_json)
+                .arg("--strict-mcp-config");
+        }
+
+        if !spec.allowed_tools.is_empty() {
+            cmd.arg("--allowedTools").arg(spec.allowed_tools.join(","));
+        }
+
+        if let Some(prompts) = &spec.permission_prompts {
+            cmd.arg("--permission-prompts").arg(prompts);
+        }
+
+        for dir in &spec.add_dirs {
+            cmd.arg("--add-dir").arg(dir);
+        }
+
         if let Some(sys) = &spec.append_system_prompt {
             cmd.arg("--append-system-prompt").arg(sys);
         }
@@ -129,11 +168,14 @@ impl AgentRunner for ClaudeCodeRunner {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect(),
         };
-        let ctx = sandbox_context(
+        let mut ctx = sandbox_context(
             Path::new(&spec.working_dir),
             Path::new(&spec.repo_dir),
             &self.sandbox_config,
         );
+        // `--add-dir` directories are for reading other repos and worktrees.
+        ctx.readable_dirs
+            .extend(spec.add_dirs.iter().map(std::path::PathBuf::from));
         let wrapped = self.sandbox.wrap(inner, &ctx);
 
         let mut cmd = Command::new(&wrapped.program);
@@ -390,19 +432,26 @@ pub fn extract_attention_payload(text: &str) -> Option<AttentionPayload> {
 }
 
 fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
+    let display_name = name.strip_prefix("mcp__kura__").unwrap_or(name);
     let Some(obj) = input.and_then(Value::as_object) else {
-        return name.to_string();
+        return display_name.to_string();
     };
+    if let Some(issue_key) = obj.get("issue_key").and_then(Value::as_str) {
+        return format!("{display_name} ({issue_key})");
+    }
+    if let Some(title) = obj.get("title").and_then(Value::as_str) {
+        return format!("{display_name}: {}", truncate_line(title, 70));
+    }
     if let Some(path) = obj.get("file_path").and_then(Value::as_str) {
-        return format!("{name} {path}");
+        return format!("{display_name} {path}");
     }
     if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
-        return format!("{name}: {}", truncate_line(cmd, 90));
+        return format!("{display_name}: {}", truncate_line(cmd, 90));
     }
     if let Some(pattern) = obj.get("pattern").and_then(Value::as_str) {
-        return format!("{name} `{pattern}`");
+        return format!("{display_name} `{pattern}`");
     }
-    name.to_string()
+    display_name.to_string()
 }
 
 fn truncate_line(s: &str, max_chars: usize) -> String {
@@ -451,7 +500,10 @@ mod tests {
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            RunnerEvent::Tokens { tokens_used: 1500, .. }
+            RunnerEvent::Tokens {
+                tokens_used: 1500,
+                ..
+            }
         )));
 
         let att = extract_attention_payload(&final_text).unwrap();
@@ -471,7 +523,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("fake-claude");
-        std::fs::write(&fake, "#!/bin/sh\nsleep 300 &\necho $! > grandchild.pid\nwait\n").unwrap();
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nsleep 300 &\necho $! > grandchild.pid\nwait\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let runner = ClaudeCodeRunner::new(fake.to_string_lossy());
@@ -491,6 +547,11 @@ mod tests {
                 one_shot: false,
                 json_schema: None,
                 resume_session_id: None,
+                mcp_config_json: None,
+                builtin_tools: None,
+                allowed_tools: vec![],
+                add_dirs: vec![],
+                permission_prompts: None,
             })
             .unwrap();
 

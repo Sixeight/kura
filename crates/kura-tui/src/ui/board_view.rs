@@ -1,6 +1,6 @@
 use crate::app::App;
 use crate::ui::spinner_char;
-use kura_core::{IssueStatus, SessionStatus};
+use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -113,7 +113,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 .repo_by_id(&issue.repo_id)
                 .map(|r| r.name.as_str())
                 .unwrap_or("?");
-            let sess = state.latest_session_for_issue(&issue.id);
+            let sess = state.latest_worker_session_for_issue(&issue.id);
             let progress_badge = if issue.status == IssueStatus::Done {
                 "  done".into()
             } else if issue.status == IssueStatus::InReview {
@@ -131,6 +131,13 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                     }
                     Some(s) if s.status == SessionStatus::Paused => "  paused".into(),
                     Some(s) if s.status == SessionStatus::WaitingHuman => "  waiting".into(),
+                    _ if issue.is_parent()
+                        && state
+                            .parent_context(&issue.id)
+                            .is_some_and(|c| c.state == ParentState::Awake) =>
+                    {
+                        format!("  {}", spinner_char(state.tick_count))
+                    }
                     _ => String::new(),
                 }
             };
@@ -141,14 +148,13 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|p| p.key.as_str())
                 .unwrap_or("-");
 
-            let card_border_color = if is_selected {
-                *color
-            } else {
-                Color::DarkGray
-            };
+            let card_border_color = if is_selected { *color } else { Color::DarkGray };
 
             let pointer = if is_selected {
-                Span::styled("❯ ", Style::default().fg(*color).add_modifier(Modifier::BOLD))
+                Span::styled(
+                    "❯ ",
+                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                )
             } else {
                 Span::raw("  ")
             };
@@ -159,7 +165,10 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                     format!("{}  ", issue.key),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(progress_badge.trim_start().to_string(), Style::default().fg(*color)),
+                Span::styled(
+                    progress_badge.trim_start().to_string(),
+                    Style::default().fg(*color),
+                ),
             ]);
 
             let line2 = Line::from(vec![
@@ -234,9 +243,7 @@ mod tests {
 
         let backend = TestBackend::new(140, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| render(f, &app, f.area()))
-            .unwrap();
+        terminal.draw(|f| render(f, &app, f.area())).unwrap();
 
         let buf = terminal.backend().buffer();
         let header_row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
