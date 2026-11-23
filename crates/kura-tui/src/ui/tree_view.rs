@@ -418,7 +418,9 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             ),
         ]));
         lines.push(Line::from(""));
-    } else if !issue.is_parent() && issue.status == IssueStatus::InReview {
+    } else if (!issue.is_parent() || app.state().sub_issues(&issue.id, None).is_empty())
+        && issue.status == IssueStatus::InReview
+    {
         let mut header = vec![
             Span::styled("│ ", Style::default().fg(Color::Green)),
             Span::styled(

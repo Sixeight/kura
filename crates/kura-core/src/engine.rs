@@ -878,9 +878,8 @@ impl KuraEngine {
 
         let now = Utc::now();
         let build_fresh_prompt = |state: &StateSnapshot| {
-            let parent_decisions = sub
-                .parent_id()
-                .and_then(|pid| state.parent_context(pid))
+            let parent_decisions = state
+                .parent_context(sub.parent_id().unwrap_or(&sub.id))
                 .map(|ctx| {
                     if ctx.decisions.is_empty() {
                         String::new()
@@ -899,8 +898,16 @@ impl KuraEngine {
                 .unwrap_or_default();
 
             format!(
-                "Implement Linear sub-issue {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}{extra}",
-                sub.key, sub.title, sub.description, sub.linear_url
+                "Implement Linear {} {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}{extra}",
+                if sub.is_parent() {
+                    "issue"
+                } else {
+                    "sub-issue"
+                },
+                sub.key,
+                sub.title,
+                sub.description,
+                sub.linear_url
             )
         };
 
@@ -1074,6 +1081,17 @@ impl KuraEngine {
             out.push('\n');
         }
         out.push_str("Sub-Issues:\n");
+        if subs.is_empty()
+            && let Some(p) = parent
+        {
+            out.push_str(&format!(
+                "(none) This parent has no sub-issues. Implement it directly: dispatch the parent \
+                 key {} itself in `dispatch_sub_keys`. Set `all_done` only after its worker has \
+                 finished (status In Review or Done). Current status: {}\n",
+                p.key,
+                p.status.label()
+            ));
+        }
         for s in subs {
             let repo = self
                 .state
@@ -1303,7 +1321,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
             bail!("Pull requests are created per Sub Issue, not Parent Issue");
         }
         if self.has_active_worker(issue_id) {
@@ -1400,7 +1418,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
             bail!("Request changes applies to a Sub Issue");
         }
         if self.has_active_worker(issue_id) {
@@ -1505,7 +1523,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
             bail!("Approve applies to individual Sub Issues");
         }
         if issue.status == IssueStatus::Done {
@@ -1648,7 +1666,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
             bail!("Discard applies to Sub Issues");
         }
         if self.has_active_worker(issue_id) {
@@ -2098,7 +2116,7 @@ impl KuraEngine {
             .and_then(|v| serde_json::from_value(v).ok())
             .or_else(|| serde_json::from_str(final_text.trim()).ok());
 
-        let Some(dec) = decision else {
+        let Some(mut dec) = decision else {
             let trimmed_text = final_text.trim();
             if let Some(ctx) = self
                 .state
@@ -2130,6 +2148,18 @@ impl KuraEngine {
             self.wake_if_queued_operator_messages(parent_id);
             return;
         };
+
+        // A parent without sub-issues is implemented by its own worker; "all sub-issues done"
+        // is vacuously true for it, so require the worker to have finished first.
+        if dec.all_done
+            && self.state.sub_issues(parent_id, None).is_empty()
+            && !self
+                .state
+                .issue_by_id(parent_id)
+                .is_some_and(|p| matches!(p.status, IssueStatus::InReview | IssueStatus::Done))
+        {
+            dec.all_done = false;
+        }
 
         let reply_text = dec
             .reply
@@ -2213,6 +2243,7 @@ impl KuraEngine {
             .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
             .count();
         let mut slots = max_workers.saturating_sub(active_workers);
+        let has_sub_issues = !self.state.sub_issues(parent_id, None).is_empty();
         let mut dispatched_any = false;
 
         for raw_sub_key in dec.dispatch_sub_keys {
@@ -2234,7 +2265,9 @@ impl KuraEngine {
                 .issues
                 .iter()
                 .find(|i| {
-                    i.parent_id() == Some(parent_id) && i.key.eq_ignore_ascii_case(&sub_key)
+                    let in_scope = i.parent_id() == Some(parent_id)
+                        || (!has_sub_issues && &i.id == parent_id);
+                    in_scope && i.key.eq_ignore_ascii_case(&sub_key)
                 })
                 .map(|i| (i.id.clone(), i.repo_id.clone(), i.status));
 
@@ -2522,11 +2555,24 @@ impl KuraEngine {
                 Some(issue_key.clone()),
                 format!("Worker completed {issue_key} (In Review) -> waking Parent Orchestrator"),
             );
-            if let Some(pid) = parent_id {
-                let _ = self.wake_parent(
-                    &pid,
-                    format!("Sub-issue {issue_key} completed -> evaluate next steps"),
-                );
+            match parent_id {
+                Some(pid) => {
+                    let _ = self.wake_parent(
+                        &pid,
+                        format!("Sub-issue {issue_key} completed -> evaluate next steps"),
+                    );
+                }
+                // The worker implemented a parent without sub-issues: nothing left to schedule.
+                None => {
+                    if let Some(ctx) = self
+                        .state
+                        .parent_contexts
+                        .iter_mut()
+                        .find(|c| &c.issue_id == issue_id)
+                    {
+                        ctx.state = ParentState::Completed;
+                    }
+                }
             }
         } else {
             let err_msg = error.unwrap_or_else(|| "Claude Code worker exited with error".into());
@@ -4042,5 +4088,212 @@ mod tests {
         assert!(!Path::new(&wt_before).exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    mod childless_parent {
+        use super::*;
+        use std::fs;
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct SharedRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+            parent_output: Arc<Mutex<serde_json::Value>>,
+        }
+        impl AgentRunner for SharedRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                if spec.one_shot {
+                    self.events.lock().unwrap().push(RunnerEvent::Finished {
+                        session_id: spec.session_id.clone(),
+                        success: true,
+                        final_text: String::new(),
+                        structured_output: Some(self.parent_output.lock().unwrap().clone()),
+                        error: None,
+                    });
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        fn decision(dispatch: &[&str], all_done: bool) -> serde_json::Value {
+            serde_json::json!({
+                "summary": "s",
+                "plan": [],
+                "decisions_to_record": ["Implement directly"],
+                "dispatch_sub_keys": dispatch,
+                "all_done": all_done,
+                "attention_request": null
+            })
+        }
+
+        fn setup(
+            output: serde_json::Value,
+        ) -> (KuraEngine, SharedRunner, IssueId, std::path::PathBuf) {
+            let base = std::env::temp_dir().join(format!(
+                "kura-engine-childless-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let repo = base.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            fs::write(repo.join("README.md"), "hello\n").unwrap();
+            for args in [
+                &["init"][..],
+                &["config", "user.email", "test@kura.dev"][..],
+                &["config", "user.name", "Kura Test"][..],
+                &["add", "README.md"][..],
+                &["commit", "-m", "Initial commit"][..],
+            ] {
+                let out = ProcessCommand::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+            }
+
+            let cfg = KuraConfig {
+                linear: crate::config::LinearConfig {
+                    api_key: None,
+                    api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                    label: None,
+                    sync_interval_secs: 0,
+                },
+                claude: Default::default(),
+                review: Default::default(),
+                storage: crate::config::StorageConfig {
+                    worktree_root: base.join("worktrees").to_string_lossy().to_string(),
+                    ..Default::default()
+                },
+                repos: vec![crate::config::RepoConfig {
+                    id: "repo-1".into(),
+                    name: "demo-repo".into(),
+                    path: repo.to_string_lossy().to_string(),
+                    default_branch: "HEAD".into(),
+                    linear_team: "ENG".into(),
+                    linear_label: None,
+                    review_mode: None,
+                }],
+            };
+            let mut store = SqliteStore::open_in_memory().unwrap();
+            let parent_id = IssueId("lin-parent-1".into());
+            store
+                .save(&StateSnapshot {
+                    repos: cfg.repositories(),
+                    issues: vec![Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "Small task".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+            let runner = SharedRunner::default();
+            *runner.parent_output.lock().unwrap() = output;
+            let engine =
+                KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner.clone()))
+                    .unwrap();
+            (engine, runner, parent_id, base)
+        }
+
+        #[test]
+        fn parent_without_sub_issues_dispatches_worker_on_itself_and_completes() {
+            let (mut engine, runner, parent_id, base) = setup(decision(&["ENG-1"], false));
+
+            engine
+                .dispatch(Command::StartParentIssue {
+                    issue_id: parent_id.clone(),
+                })
+                .unwrap();
+            engine.dispatch(Command::Tick).unwrap();
+
+            let parent_prompt = runner.launched.lock().unwrap()[0].prompt.clone();
+            assert!(parent_prompt.contains("no sub-issues"));
+            let worker = runner
+                .launched
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.role == SessionRole::SubWorker)
+                .cloned()
+                .expect("worker launched on parent issue");
+            assert_eq!(worker.issue_id, parent_id);
+            assert!(worker.prompt.contains("Implement directly"));
+
+            runner.events.lock().unwrap().push(RunnerEvent::Finished {
+                session_id: worker.session_id.clone(),
+                success: true,
+                final_text: "done".into(),
+                structured_output: None,
+                error: None,
+            });
+            engine.dispatch(Command::Tick).unwrap();
+
+            assert_eq!(
+                engine.state().issue_by_id(&parent_id).unwrap().status,
+                IssueStatus::InReview
+            );
+            assert_eq!(
+                engine.state().parent_context(&parent_id).unwrap().state,
+                ParentState::Completed
+            );
+            assert_eq!(runner.launched.lock().unwrap().len(), 2);
+
+            engine
+                .dispatch(Command::ApproveIssue {
+                    issue_id: parent_id.clone(),
+                })
+                .unwrap();
+            assert_eq!(
+                engine.state().issue_by_id(&parent_id).unwrap().status,
+                IssueStatus::Done
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn all_done_is_ignored_before_childless_parent_is_implemented() {
+            let (mut engine, _runner, parent_id, base) = setup(decision(&[], true));
+
+            engine
+                .dispatch(Command::StartParentIssue {
+                    issue_id: parent_id.clone(),
+                })
+                .unwrap();
+            engine.dispatch(Command::Tick).unwrap();
+
+            assert_eq!(
+                engine.state().issue_by_id(&parent_id).unwrap().status,
+                IssueStatus::InProgress
+            );
+            assert_eq!(
+                engine.state().parent_context(&parent_id).unwrap().state,
+                ParentState::Sleeping
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

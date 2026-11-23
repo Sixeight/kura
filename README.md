@@ -10,6 +10,7 @@
 
 - **Linear as the Single Entry Point**
   Agent sessions are only spawned from Linear Parent Issues and their Sub Issues—no untracked ad-hoc sessions.
+  A Parent Issue without Sub Issues is implemented directly: the parent dispatches its own key and a single worker runs on it.
 - **Rate-Limit-Safe Parent Orchestrator (Stateless & One-Shot)**
   A parent agent never sits idle burning tokens. `kura-core` watches events in Rust (0 tokens/sec) and wakes the parent agent on demand (`claude -p --restricted --json-schema`) with only a structured handoff memo (`ParentContext`). The parent decides which Sub Issues to dispatch, updates its memo, and immediately sleeps.
 - **Isolated Sub-Issue Workers**
