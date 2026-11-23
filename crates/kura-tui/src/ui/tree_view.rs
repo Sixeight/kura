@@ -1,5 +1,6 @@
 use crate::app::{App, DetailTab, TreeRow};
 use crate::mouse::MouseTarget;
+use crate::ui::markdown::{render_inline, render_markdown, render_markdown_indented};
 use crate::ui::{
     format_tokens, format_usd, parent_state_color, progress_bar, push_hit, session_status_color,
     spinner_char, status_color, sticky_scroll,
@@ -692,7 +693,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             "Worker Report",
             Style::default().fg(Color::DarkGray),
         )));
-        lines.extend(report.lines().map(|l| Line::from(l.to_string())));
+        lines.extend(render_markdown(report));
         lines.push(Line::from(""));
     }
 
@@ -700,7 +701,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         "Description",
         Style::default().fg(Color::DarkGray),
     )));
-    lines.push(Line::from(issue.description.clone()));
+    lines.extend(render_markdown(&issue.description));
     lines.push(Line::from(""));
 
     if issue.is_parent()
@@ -733,7 +734,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             "Latest Summary",
             Style::default().fg(Color::DarkGray),
         )));
-        lines.push(Line::from(ctx.summary.clone()));
+        lines.extend(render_markdown(&ctx.summary));
         if let Some(last_msg) = ctx.messages.last() {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
@@ -749,13 +750,17 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             };
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{}: ", last_msg.sender.label()),
+                    last_msg.sender.label(),
                     Style::default()
                         .fg(sender_color)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(last_msg.content.clone()),
+                Span::styled(
+                    format!("  {}", last_msg.timestamp.format("%H:%M")),
+                    Style::default().fg(Color::DarkGray),
+                ),
             ]));
+            lines.extend(render_markdown_indented(&last_msg.content, "  "));
         } else {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -1006,21 +1011,55 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
             "Summary",
             Style::default().fg(Color::DarkGray),
         )));
-        lines.push(Line::from(ctx.summary.clone()));
+        lines.extend(render_markdown(&ctx.summary));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Execution Plan",
             Style::default().fg(Color::DarkGray),
         )));
         for step in &ctx.plan {
-            let style = if step.starts_with("[x]") {
-                Style::default().add_modifier(Modifier::DIM)
-            } else if step.starts_with("[!]") {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(Span::styled(format!("  {step}"), style)));
+            let (badge, badge_style, rest, text_style) =
+                if let Some(rest) = step.strip_prefix("[x]") {
+                    (
+                        "✓ ",
+                        Style::default().fg(Color::Green),
+                        rest.trim_start(),
+                        Style::default().add_modifier(Modifier::DIM),
+                    )
+                } else if let Some(rest) = step.strip_prefix("[!]") {
+                    (
+                        "! ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                        rest.trim_start(),
+                        Style::default().fg(Color::Yellow),
+                    )
+                } else if let Some(rest) = step.strip_prefix("[ ]") {
+                    (
+                        "☐ ",
+                        Style::default().fg(Color::DarkGray),
+                        rest.trim_start(),
+                        Style::default(),
+                    )
+                } else {
+                    (
+                        "• ",
+                        Style::default().fg(Color::Cyan),
+                        step.as_str(),
+                        Style::default(),
+                    )
+                };
+            let mut step_lines = rest.lines();
+            let first = step_lines.next().unwrap_or("");
+            let mut first_spans = vec![Span::raw("  "), Span::styled(badge, badge_style)];
+            first_spans.extend(render_inline(first, text_style));
+            lines.push(Line::from(first_spans));
+            for cont in step_lines {
+                let mut cont_spans = vec![Span::raw("    ")];
+                cont_spans.extend(render_inline(cont, text_style));
+                lines.push(Line::from(cont_spans));
+            }
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1034,10 +1073,18 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
             )));
         } else {
             for d in &ctx.decisions {
-                lines.push(Line::from(vec![
-                    Span::styled("  · ", Style::default().fg(Color::Cyan)),
-                    Span::raw(d.clone()),
-                ]));
+                let rendered = render_markdown(d);
+                if let Some((first, rest)) = rendered.split_first() {
+                    let mut first_spans =
+                        vec![Span::styled("  · ", Style::default().fg(Color::Cyan))];
+                    first_spans.extend(first.spans.iter().cloned());
+                    lines.push(Line::from(first_spans));
+                    for line in rest {
+                        let mut spans = vec![Span::raw("    ")];
+                        spans.extend(line.spans.iter().cloned());
+                        lines.push(Line::from(spans));
+                    }
+                }
             }
         }
         lines.push(Line::from(""));
@@ -1054,31 +1101,34 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
-            for msg in ctx.messages.iter().rev().take(6).rev() {
+            for (idx, msg) in ctx.messages.iter().rev().take(6).rev().enumerate() {
+                if idx > 0 {
+                    lines.push(Line::from(""));
+                }
                 let sender_color = match msg.sender {
                     ParentMessageSender::Operator => Color::Cyan,
                     ParentMessageSender::Parent => Color::Magenta,
                 };
-                let mut spans = vec![
+                let mut meta_spans = vec![
                     Span::styled(
                         format!("  {}  ", msg.timestamp.format("%H:%M")),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::styled(
-                        format!("{:<6}  ", msg.sender.label()),
+                        msg.sender.label(),
                         Style::default()
                             .fg(sender_color)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(msg.content.clone()),
                 ];
                 if msg.sender == ParentMessageSender::Operator && !msg.delivered {
-                    spans.push(Span::styled(
-                        " (queued)",
+                    meta_spans.push(Span::styled(
+                        "  (queued)",
                         Style::default().fg(Color::Yellow),
                     ));
                 }
-                lines.push(Line::from(spans));
+                lines.push(Line::from(meta_spans));
+                lines.extend(render_markdown_indented(&msg.content, "    "));
             }
         }
     } else {

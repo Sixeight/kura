@@ -1,5 +1,6 @@
 mod board_view;
 mod inbox_view;
+mod markdown;
 mod modal;
 mod tree_view;
 mod usage_view;
@@ -1786,6 +1787,141 @@ mod tests {
             line_of("CLI-60"),
             line_of("CLI-50") + 2,
             "spacer expected before expanded CLI-60 cluster:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn overview_latest_message_and_parent_memo_render_markdown_with_line_breaks() {
+        let mut snapshot = kura_core::seed::demo_snapshot();
+        let parent_id = snapshot.issues[0].id.clone();
+        let ctx = snapshot
+            .parent_contexts
+            .iter_mut()
+            .find(|c| c.issue_id == parent_id)
+            .expect("parent context exists");
+        ctx.summary = "## 進捗\n- **SIX-40** (`O` キー) 完了\n- `SIX-41` 確認中".into();
+        ctx.plan = vec![
+            "[x] **Step 1**: `main.rs` 更新".into(),
+            "[!] `tree_view.rs` の確認".into(),
+        ];
+        ctx.decisions = vec!["**Markdown** を `ratatui` の `Line` に変換する".into()];
+        ctx.messages.push(kura_core::ParentMessage {
+            sender: kura_core::ParentMessageSender::Parent,
+            content: "ソースコードを確認したところ、`main` に入っている。\n- **SIX-40 (`O` で Linear を開く) **: `30848e3b`\n1. **バイナリ未再ビルド**: 再起動が必要".into(),
+            timestamp: chrono::Utc::now(),
+            delivered: true,
+        });
+
+        let repos = snapshot
+            .repos
+            .iter()
+            .map(|r| kura_core::config::RepoConfig {
+                id: r.id.0.clone(),
+                name: r.name.clone(),
+                path: r.local_path.clone(),
+                default_branch: r.default_branch.clone(),
+                linear_team: r.linear_team.clone(),
+                linear_label: None,
+                review_mode: None,
+            })
+            .collect();
+        let cfg = kura_core::KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
+            linear: kura_core::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            harness: Default::default(),
+            claude: Default::default(),
+            antigravity: Default::default(),
+            review: Default::default(),
+            sandbox: Default::default(),
+            storage: Default::default(),
+            repos,
+        };
+        let store = kura_core::InMemoryStore::new(snapshot);
+        let runner = kura_core::ClaudeCodeRunner::new("claude");
+        let engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        let mut app = App::new(engine);
+        app.set_view(ViewMode::Tree);
+        app.detail_tab = DetailTab::Overview;
+
+        let backend = TestBackend::new(160, 46);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let overview_rows = buffer_rows(&terminal);
+        let overview_text = overview_rows.join("\n");
+        assert!(
+            !overview_text.contains("**SIX-40"),
+            "bold markers should be stripped in Overview:\n{overview_text}"
+        );
+        assert!(
+            !overview_text.contains("`main`"),
+            "inline code backticks should be stripped in Overview:\n{overview_text}"
+        );
+        let bullet_row = overview_rows
+            .iter()
+            .position(|r| r.contains("• SIX-40 (O ") && r.contains("30848e3b"))
+            .unwrap_or_else(|| {
+                panic!("bullet list line should render separately:\n{overview_text}")
+            });
+        let numbered_row = overview_rows
+            .iter()
+            .position(|r| r.contains("1. ") && r.contains("再 起 動"))
+            .unwrap_or_else(|| {
+                panic!("numbered list line should render separately:\n{overview_text}")
+            });
+        assert!(
+            numbered_row > bullet_row,
+            "numbered list must appear on a later line than bullet list:\n{overview_text}"
+        );
+
+        // Switch to Parent Memo tab and verify Summary, Plan, Decisions, and Messages
+        app.detail_tab = DetailTab::ParentMemo;
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let memo_rows = buffer_rows(&terminal);
+        let memo_text = memo_rows.join("\n");
+        assert!(
+            !memo_text.contains("**"),
+            "bold markers should be stripped in Parent Memo:\n{memo_text}"
+        );
+        assert!(
+            !memo_text.contains('`'),
+            "backticks should be stripped in Parent Memo:\n{memo_text}"
+        );
+        assert!(
+            memo_text.contains("進 捗") && !memo_text.contains("## "),
+            "heading prefix should be stripped in Parent Memo summary:\n{memo_text}"
+        );
+        assert!(
+            memo_text.contains("✓ Step 1: main.rs"),
+            "completed plan step should render formatted:\n{memo_text}"
+        );
+        assert!(
+            memo_text.contains("· Markdown ") && memo_text.contains("ratatui"),
+            "decision should render formatted:\n{memo_text}"
+        );
+        let memo_bullet_row = memo_rows
+            .iter()
+            .position(|r| r.contains("• SIX-40 (O ") && r.contains("30848e3b"))
+            .unwrap_or_else(|| panic!("message bullet list missing in Parent Memo:\n{memo_text}"));
+        let memo_numbered_row = memo_rows
+            .iter()
+            .position(|r| r.contains("1. ") && r.contains("再 起 動"))
+            .unwrap_or_else(|| {
+                panic!("message numbered list missing in Parent Memo:\n{memo_text}")
+            });
+        assert!(
+            memo_numbered_row > memo_bullet_row,
+            "message lines must keep line breaks in Parent Memo:\n{memo_text}"
         );
     }
 }
