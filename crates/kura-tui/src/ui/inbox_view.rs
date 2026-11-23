@@ -4,7 +4,8 @@ use crate::mouse::MouseTarget;
 use crate::ui::markdown::render_markdown_nonblocking as render_markdown;
 use crate::ui::{push_hit, session_status_color, sticky_scroll};
 use kura_core::{
-    AttentionRequest, AttentionSeverity, InboxPriority, InboxPriorityLevel, Issue, SessionRole,
+    AttentionRequest, AttentionSeverity, InboxPriority, InboxPriorityLevel, Issue, ParentState,
+    SessionRole, SessionStatus,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -12,14 +13,34 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Padding, Paragraph, Row, Table, Wrap};
 
+const EMPTY_INBOX_HEIGHT: u16 = 7;
+
+enum EmptyInboxState {
+    FilteredHidden {
+        repo_label: String,
+        hidden_count: usize,
+    },
+    Running {
+        running_sessions: usize,
+        awake_parents: usize,
+    },
+    Idle,
+}
+
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+    let items = app.inbox_items();
+    let vertical_constraints = if items.is_empty() {
+        [Constraint::Length(EMPTY_INBOX_HEIGHT), Constraint::Fill(1)]
+    } else {
+        [Constraint::Fill(56), Constraint::Fill(44)]
+    };
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .spacing(1)
-        .constraints([Constraint::Fill(56), Constraint::Fill(44)])
+        .constraints(vertical_constraints)
         .split(area);
 
-    render_attention_section(frame, app, vertical[0]);
+    render_attention_section(frame, app, &items, vertical[0]);
 
     let bottom = Layout::default()
         .direction(Direction::Horizontal)
@@ -31,34 +52,140 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     render_event_timeline(frame, app, bottom[1]);
 }
 
-fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
+fn classify_empty_inbox(app: &App) -> EmptyInboxState {
     let state = app.state();
-    let items = app.inbox_items();
+    let rf = app.repo_filter.as_ref();
+
+    if rf.is_some() {
+        let hidden_count = state.pending_attentions(None).len() + state.pending_reviews(None).len();
+        if hidden_count > 0 {
+            return EmptyInboxState::FilteredHidden {
+                repo_label: app.active_repo_filter_label(),
+                hidden_count,
+            };
+        }
+    }
+
+    let running_sessions = state
+        .sessions
+        .iter()
+        .filter(|s| {
+            s.status == SessionStatus::Running
+                && !state.is_issue_id_archived(&s.issue_id)
+                && rf.is_none_or(|f| &s.repo_id == f)
+        })
+        .count();
+    let awake_parents = state
+        .parent_contexts
+        .iter()
+        .filter(|c| {
+            c.state == ParentState::Awake
+                && !state.is_issue_id_archived(&c.issue_id)
+                && rf.is_none_or(|f| {
+                    state
+                        .issue_by_id(&c.issue_id)
+                        .is_some_and(|issue| &issue.repo_id == f)
+                })
+        })
+        .count();
+
+    if running_sessions > 0 || awake_parents > 0 {
+        EmptyInboxState::Running {
+            running_sessions,
+            awake_parents,
+        }
+    } else {
+        EmptyInboxState::Idle
+    }
+}
+
+fn render_empty_inbox(frame: &mut Frame, app: &App, area: Rect) {
+    let t = app.t();
+    let (border_color, icon, title, subtitle, hints): (
+        Color,
+        &'static str,
+        String,
+        String,
+        Vec<(&'static str, &'static str)>,
+    ) = match classify_empty_inbox(app) {
+        EmptyInboxState::FilteredHidden {
+            repo_label,
+            hidden_count,
+        } => (
+            Color::Yellow,
+            "! ",
+            t.inbox_empty_filtered_title(&repo_label),
+            t.inbox_empty_filtered_subtitle(hidden_count),
+            vec![
+                ("r", t.inbox_hint_switch_repo()),
+                ("1", t.inbox_hint_tree()),
+            ],
+        ),
+        EmptyInboxState::Running {
+            running_sessions,
+            awake_parents,
+        } => (
+            Color::Green,
+            "✓ ",
+            t.inbox_empty_running_title().into(),
+            t.inbox_empty_running_subtitle(running_sessions, awake_parents),
+            vec![("1", t.inbox_hint_tree()), ("6", t.inbox_hint_monitor())],
+        ),
+        EmptyInboxState::Idle => (
+            Color::DarkGray,
+            "· ",
+            t.inbox_empty_idle_title().into(),
+            t.inbox_empty_idle_subtitle().into(),
+            vec![
+                ("1", t.inbox_hint_start_in_tree()),
+                ("R", t.inbox_hint_sync_linear()),
+            ],
+        ),
+    };
+
+    let mut hint_spans = Vec::new();
+    for (idx, (key, label)) in hints.into_iter().enumerate() {
+        if idx > 0 {
+            hint_spans.push(Span::raw("   "));
+        }
+        hint_spans.push(Span::styled(
+            format!("{key} "),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+        hint_spans.push(Span::styled(label, Style::default().fg(Color::Gray)));
+    }
+
+    let block = Block::default()
+        .title(format!(" {} ", t.attention_inbox_title(0)))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .padding(Padding::new(2, 2, 1, 1));
+    let p = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled(
+                icon,
+                Style::default()
+                    .fg(border_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(Span::styled(subtitle, Style::default().fg(Color::DarkGray))),
+        Line::from(hint_spans),
+    ])
+    .block(block);
+    frame.render_widget(p, area);
+}
+
+fn render_attention_section(frame: &mut Frame, app: &App, items: &[InboxItem], area: Rect) {
+    let state = app.state();
     let t = app.t();
 
     if items.is_empty() {
-        let block = Block::default()
-            .title(format!(" {} ", t.attention_inbox_title(0)))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Green))
-            .padding(Padding::new(2, 2, 1, 1));
-        let p = Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled("✓ ", Style::default().fg(Color::Green)),
-                Span::styled(
-                    t.inbox_clear_title(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(""),
-            Line::from(Span::styled(
-                t.inbox_clear_subtitle(),
-                Style::default().fg(Color::DarkGray),
-            )),
-        ])
-        .block(block);
-        frame.render_widget(p, area);
+        render_empty_inbox(frame, app, area);
         return;
     }
 
