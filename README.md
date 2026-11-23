@@ -79,7 +79,7 @@ Options:
 In live mode (`kura`), `kura` automatically starts a detached background daemon (`setsid`, Unix socket at `~/.local/share/kura/kura.sock`) if one is not already running, and attaches the TUI to it:
 
 - Pressing `q` in the TUI **only detaches the UI**—Linear sync, parent wakeups, and Claude Code workers continue running in the background.
-- When an agent needs human judgment while the TUI is closed, the daemon sends an OS desktop notification via `notify-send` (best-effort) and queues the request in SQLite.
+- When an agent needs human judgment while the TUI is closed, the daemon sends an OS desktop notification (best-effort; `notify-send` on Linux, `osascript` on macOS) and queues the request in SQLite.
 - While the TUI is open, it reports each task's state (running, waiting on you, done, failed) to the terminal with the [Program Status Protocol (OSC 7501)](https://www.superlogical.com/rex/docs/build/program-status), so Rex shows it on tabs and in its notifications. Terminals without support ignore it. Not shown in `--demo`.
 - Re-run `kura` anytime to reattach, `kura daemon status` to inspect running workers, `kura daemon restart` (with `--force` if agents are active, automatically resuming interrupted workers via `--resume`), or `kura daemon stop` to gracefully stop the daemon and its child workers.
 
@@ -90,6 +90,9 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 Default location: `~/.config/kura/config.toml`
 
 ```toml
+# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", or "codex"
+harness = "claude-code"
+
 [linear]
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
@@ -155,6 +158,33 @@ linear_label = "repo:web"
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
 | `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. |
+
+### `harness`
+
+Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`), `"antigravity"` (uses `[antigravity]`), or `"codex"` (uses `[codex]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code. `max_concurrent_workers` is read from `[claude]` for every harness.
+
+### `[antigravity]`
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"antigravity"` | Path or command name for the Antigravity CLI. |
+| `parent_model` | `""` | Model passed to `--model` for parent wakes. Empty uses the CLI default (see `antigravity models`). |
+| `worker_model` | `""` | Model passed to `--model` for Sub Workers. Empty uses the CLI default. |
+| `mode` | `""` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty uses the CLI default. Headless `accept-edits` auto-denies shell commands, so workers cannot run tests under it. |
+| `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Use it only when the CLI default mode still denies commands your workers need; allowing them in Antigravity's `settings.json` is narrower. |
+
+Parent wakes run with `--settings` deny rules for file writes and shell commands (Antigravity has no `--restricted`).
+
+### `[codex]`
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"codex"` | Path or command name for the Codex CLI. |
+| `parent_model` | `""` | Model passed to `-m` for parent wakes. Empty uses the model in `~/.codex/config.toml`. |
+| `worker_model` | `""` | Model passed to `-m` for Sub Workers. Empty uses the model in `~/.codex/config.toml`. |
+| `sandbox` | `"workspace-write"` | Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`). `workspace-write` has no network and keeps `.git` read-only, so workers cannot fetch dependencies or commit inside a kura worktree; use `danger-full-access` to allow both. |
+
+Parent wakes always run with `sandbox_mode = "read-only"`.
 
 ### `[storage]`
 

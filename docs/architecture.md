@@ -22,6 +22,8 @@ kura/
 │  │     ├─ review.rs       # Git diff/commit/merge helpers, GitHub PR (gh) integration & auto-detection
 │  │     ├─ runner.rs       # AgentRunner trait & RunnerEvent stream
 │  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume)
+│  │     ├─ antigravity_runner.rs # Antigravity CLI runner (stream-json, --json-schema, --conversation)
+│  │     ├─ codex_runner.rs # Codex CLI runner (exec --json, --output-schema, exec resume)
 │  │     └─ seed.rs         # Demo dataset for `kura --demo`
 │  └─ kura-tui/             # Thin ratatui UI layer
 │     └─ src/
@@ -131,6 +133,45 @@ When the operator resolves an `AttentionRequest`:
 1. The answer is recorded in `ParentContext.decisions` (visible in the `Parent Memo` tab and injected into future workers).
 2. If the request came from a `SubWorker` with a bound `external_session_id`, `kura-core` resumes that exact Claude Code session via `--resume <external_session_id>` with the operator's answer.
 3. If the request came from a `ParentOrchestrator`, `kura-core` triggers a fresh one-shot parent wake with the operator's decision.
+
+### 4. Antigravity Harness
+
+With `harness = "antigravity"`, `AntigravityRunner` replaces `ClaudeCodeRunner` for both parents and workers:
+
+```bash
+antigravity -p "<kura instructions>\n\n<prompt>" \
+  --output-format stream-json \
+  [--model <antigravity.*_model>] \
+  [--settings '<deny write_file(*), command(*)>' --json-schema '<PARENT_DECISION_SCHEMA>']  # parent only
+  [--mode <antigravity.mode>] [--dangerously-skip-permissions]  # worker only
+  [--conversation <external_session_id>]            # resume
+```
+
+- Antigravity has no `--append-system-prompt`, so kura's instructions are prepended to the prompt.
+- Antigravity has no `--restricted`; parent runs pass `--settings` deny rules for file writes and shell commands instead. Only `write_file`, `edit_file`, and `run_command` were verified blocked; MCP, browser, subagent, and scheduling tools are not covered.
+- `add_dirs` maps to `--add-dir`. The Claude-specific launch fields (`mcp_config_json`, `builtin_tools`, `allowed_tools`, `permission_prompts`) are ignored, so Antigravity parents do not get kura's MCP tools.
+- `conversation_id` (from `init` / `result`) becomes `external_session_id`; `step_update` text deltas and tool steps become `LogEntry` items; `result.response`, `result.structured_output`, and `result.usage.total_tokens` feed the same `RunnerEvent`s as Claude Code.
+- Headless mode cannot prompt for permissions: a denied tool still exits 0 with `status: SUCCESS`. kura logs `denied_actions` as a warning and treats a run with denied actions and an empty response as failed.
+
+### 5. Codex Harness
+
+With `harness = "codex"`, `CodexRunner` replaces `ClaudeCodeRunner` for both parents and workers:
+
+```bash
+codex exec [resume] --json --skip-git-repo-check \
+  [-m <codex.*_model>] \
+  -c sandbox_mode="<read-only | codex.sandbox>" \
+  [--output-schema <tmp file>]                 # parent only
+  [-c mcp_servers.kura.command=... -c mcp_servers.kura.args=[...]]  # parent only
+  -- [<external_session_id>] "<kura instructions>\n\n<prompt>"
+```
+
+- Codex has no `--append-system-prompt`, so kura's instructions are prepended to the prompt.
+- The parent's kura MCP server (`--mcp-config` for Claude Code) is passed as `mcp_servers.<name>.command` / `args` overrides. Codex has no `--tools` / `--allowedTools`; the read-only sandbox stands in for the `Read`, `Grep`, `Glob` restriction, and `add_dirs` is not needed because the read-only sandbox can read every path.
+- Parents run with `sandbox_mode = "read-only"` in place of `--restricted`; this blocks file writes and network for shell commands. Whether it also blocks MCP tools from the user's Codex config is unverified. `codex exec resume` has no `--sandbox`, so the sandbox is always set with `-c`.
+- Codex requires every schema property to be in `required`, so `PARENT_DECISION_SCHEMA` is rewritten that way (optional fields stay nullable) and written to a temp file for `--output-schema`. The last `agent_message` is parsed as the structured output.
+- `thread.started.thread_id` becomes `external_session_id`; `command_execution`, `file_change`, and `mcp_tool_call` items become tool `LogEntry` items; all `agent_message` texts are joined into `final_text` so an attention marker in any message is found; `turn.completed.usage` is cumulative per thread, so `CodexRunner` remembers each session's last `input_tokens + output_tokens` and reports only the increase (`cached_input_tokens` is part of `input_tokens`). The totals live in memory, so the first resume after a daemon restart counts the earlier turns again.
+- Codex reports config and plugin warnings as `error` items on successful runs; kura logs them as warnings. A non-zero exit or `turn.failed` marks the run failed. Top-level `error` events (also sent for retried stream disconnects) only supply the failure message.
 
 ---
 

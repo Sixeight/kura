@@ -305,6 +305,24 @@ pub fn handle_stream_json_line(
                     level: LogLevel::Info,
                     message: format!("Claude Code session initialized ({model})"),
                 });
+                if let Some(servers) = json.get("mcp_servers").and_then(Value::as_array) {
+                    for srv in servers {
+                        let name = srv.get("name").and_then(Value::as_str).unwrap_or("mcp");
+                        let status = srv
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        if status != "connected" {
+                            let _ = tx.send(RunnerEvent::Log {
+                                session_id: session_id.clone(),
+                                level: LogLevel::Warn,
+                                message: format!(
+                                    "MCP server `{name}` failed to connect ({status})"
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         }
         "assistant" => {
@@ -412,7 +430,7 @@ fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
     display_name.to_string()
 }
 
-fn truncate_line(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_line(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let truncated: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
