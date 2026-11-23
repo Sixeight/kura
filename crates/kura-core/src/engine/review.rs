@@ -1390,6 +1390,40 @@ impl KuraEngine {
         }
     }
 
+    pub(super) fn detect_conflicts_for_issue(
+        &self,
+        issue: &Issue,
+        repo: Option<&Repository>,
+    ) -> (String, Vec<String>) {
+        let default_branch = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
+        let wt_path = self.resolve_issue_worktree_path(issue);
+        if let Some(ref wt) = wt_path
+            && wt.exists()
+        {
+            let base_ref = resolve_base_ref(wt, default_branch);
+            let conflicts = detect_merge_conflicts(wt, &base_ref, "HEAD");
+            return (base_ref, conflicts);
+        }
+        if let (Some(repo_ref), Some(branch)) = (repo, issue.branch_name.as_deref()) {
+            let repo_path = Path::new(&repo_ref.local_path);
+            let base_ref = resolve_base_ref(repo_path, default_branch);
+            let conflicts = detect_merge_conflicts(repo_path, &base_ref, branch);
+            return (base_ref, conflicts);
+        }
+        let base_ref = issue
+            .review_summary
+            .as_ref()
+            .map(|s| s.base_branch.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_branch.to_string());
+        let conflicts = issue
+            .review_summary
+            .as_ref()
+            .map(|s| s.conflict_files.clone())
+            .unwrap_or_default();
+        (base_ref, conflicts)
+    }
+
     pub(super) fn resolve_conflicts(&mut self, issue_id: &IssueId) -> Result<()> {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
@@ -1475,26 +1509,13 @@ impl KuraEngine {
             return Ok(());
         }
 
-        let wt_path = self.resolve_issue_worktree_path(&issue);
-        let conflict_files = if let Some(ref wt) = wt_path
-            && wt.exists()
-        {
-            detect_merge_conflicts(wt, &base_branch, "HEAD")
-        } else if let (Some(repo_ref), Some(branch)) = (&repo, issue.branch_name.as_deref()) {
-            detect_merge_conflicts(Path::new(&repo_ref.local_path), &base_branch, branch)
-        } else {
-            issue
-                .review_summary
-                .as_ref()
-                .map(|s| s.conflict_files.clone())
-                .unwrap_or_default()
-        };
+        let (base_ref, conflict_files) = self.detect_conflicts_for_issue(&issue, repo.as_ref());
 
         let log_summary = if conflict_files.is_empty() {
-            format!("Requested conflict resolution against `{base_branch}`")
+            format!("Requested conflict resolution against `{base_ref}`")
         } else {
             format!(
-                "Requested conflict resolution against `{base_branch}` ({})",
+                "Requested conflict resolution against `{base_ref}` ({})",
                 conflict_files.join(", ")
             )
         };
@@ -1508,19 +1529,22 @@ impl KuraEngine {
             .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
             .map(|s| (s.id.clone(), s.backend, s.external_session_id.clone()));
 
-        match latest_worker {
+        let launch_res = match latest_worker {
             Some((sid, prev_backend, Some(ext_id))) if prev_backend == conflict_backend => {
-                self.launch_live_worker_session(
+                let res = self.launch_live_worker_session(
                     issue_id,
                     Some(WorkerResumePrompt::ResolveConflicts {
                         session_id: sid.clone(),
                         external_session_id: ext_id,
-                        base_branch: base_branch.clone(),
+                        base_ref: base_ref.clone(),
                         conflict_files: conflict_files.clone(),
                         has_pr,
+                        operator_note: None,
                     }),
-                )?;
-                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                );
+                if res.is_ok()
+                    && let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid)
+                {
                     sess.status = SessionStatus::Running;
                     sess.progress_pct = 65;
                     sess.updated_at = now;
@@ -1530,18 +1554,75 @@ impl KuraEngine {
                         message: log_summary.clone(),
                     });
                 }
+                res
             }
-            _ => {
-                self.launch_live_worker_session(
-                    issue_id,
-                    Some(WorkerResumePrompt::ResolveConflictsFresh {
-                        base_branch: base_branch.clone(),
-                        conflict_files: conflict_files.clone(),
-                        has_pr,
-                    }),
-                )?;
+            _ => self.launch_live_worker_session(
+                issue_id,
+                Some(WorkerResumePrompt::ResolveConflictsFresh {
+                    reuse_session_id: None,
+                    base_ref: base_ref.clone(),
+                    conflict_files: conflict_files.clone(),
+                    has_pr,
+                    operator_note: None,
+                }),
+            ),
+        };
+
+        if let Err(e) = launch_res {
+            let err_msg = format!("{e:#}");
+            let repeat_count = self
+                .active_conflict_resolutions
+                .entry(issue_id.clone())
+                .or_insert_with(|| {
+                    ConflictResolutionContext::new(base_ref.clone(), conflict_files.clone(), has_pr)
+                })
+                .record_failure(&err_msg);
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .rev()
+                .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            {
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Warn,
+                    message: format!(
+                        "Conflict resolution launch failed (target `{base_ref}`): {err_msg}"
+                    ),
+                });
             }
+            self.push_event(
+                Some(issue.repo_id.clone()),
+                Some(issue.key.clone()),
+                format!(
+                    "Conflict resolution launch failed for {} (target `{base_ref}`): {err_msg}",
+                    issue.key
+                ),
+            );
+            if repeat_count >= MAX_CONFLICT_SAME_REASON_FAILURES {
+                self.push_event(
+                    Some(issue.repo_id.clone()),
+                    Some(issue.key.clone()),
+                    format!(
+                        "Stopped automatic conflict resolution retries for {}: repeated launch failure with the same reason ({err_msg})",
+                        issue.key
+                    ),
+                );
+            }
+            crate::desktop_notification::notify(
+                format!("kura [ERROR] {}", issue.key),
+                format!("Conflict resolution launch failed ({base_ref}): {err_msg}"),
+            );
+            return Err(e);
         }
+
+        // Fresh explicit ResolveConflicts launch succeeded; reset consecutive failure count.
+        self.active_conflict_resolutions.insert(
+            issue_id.clone(),
+            ConflictResolutionContext::new(base_ref, conflict_files, has_pr),
+        );
 
         if let Some(pid) = parent_id
             && let Some(ctx) = self
@@ -1746,6 +1827,7 @@ impl KuraEngine {
         if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
             i.status = IssueStatus::Done;
         }
+        self.active_conflict_resolutions.remove(issue_id);
         self.resolve_pending_attentions_for_issue(issue_id, None, "Superseded by issue approval");
         if let Some(sess) = self
             .state
@@ -1912,6 +1994,7 @@ impl KuraEngine {
                     if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
                         issue.status = IssueStatus::Done;
                     }
+                    self.active_conflict_resolutions.remove(&issue_id);
                     self.resolve_pending_attentions_for_issue(
                         &issue_id,
                         None,
