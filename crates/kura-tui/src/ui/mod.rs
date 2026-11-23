@@ -1991,7 +1991,7 @@ mod tests {
         ctx.decisions = vec!["**Markdown** を `ratatui` の `Line` に変換する".into()];
         ctx.messages.push(kura_core::ParentMessage {
             sender: kura_core::ParentMessageSender::Parent,
-            content: "ソースコードを確認したところ、`main` に入っている。\n- **SIX-40 (`O` で Linear を開く) **: `30848e3b`\n1. **バイナリ未再ビルド**: 再起動が必要".into(),
+            content: "ソースコードを確認したところ、`main` に入っている。\n- **SIX-40 (`O` で Linear を開く)**: `30848e3b`\n1. **バイナリ未再ビルド**: 再起動が必要".into(),
             timestamp: chrono::Utc::now(),
             delivered: true,
         });
@@ -2055,7 +2055,7 @@ mod tests {
         );
         let bullet_row = overview_rows
             .iter()
-            .position(|r| r.contains("• SIX-40 (O ") && r.contains("30848e3b"))
+            .position(|r| r.contains("• SIX-40 (") && r.contains("30848e3b"))
             .unwrap_or_else(|| {
                 panic!("bullet list line should render separately:\n{overview_text}")
             });
@@ -2099,7 +2099,7 @@ mod tests {
         );
         let memo_bullet_row = memo_rows
             .iter()
-            .position(|r| r.contains("• SIX-40 (O ") && r.contains("30848e3b"))
+            .position(|r| r.contains("• SIX-40 (") && r.contains("30848e3b"))
             .unwrap_or_else(|| panic!("message bullet list missing in Parent Memo:\n{memo_text}"));
         let memo_numbered_row = memo_rows
             .iter()

@@ -1,504 +1,305 @@
+mod fallback;
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Renders Markdown text into styled ratatui lines, preserving line breaks and
-/// formatting headings, lists, blockquotes, fenced code blocks, horizontal rules,
-/// and inline spans (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[label](url)`).
-pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
-    render_markdown_with_indent(input, "")
+pub use fallback::render_inline;
+
+const MAT_BIN: &str = "mat";
+const MAX_CACHE_ENTRIES: usize = 256;
+
+type RenderCache = HashMap<(u16, String), Vec<Line<'static>>>;
+
+static RENDER_CACHE: OnceLock<Mutex<RenderCache>> = OnceLock::new();
+
+/// Renders Markdown text into styled ratatui lines using the external `mat` CLI,
+/// falling back to the built-in renderer when `mat` is unavailable.
+pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
+    if input.trim().is_empty() {
+        return vec![Line::from("")];
+    }
+
+    let effective_width = width.max(1);
+    let cache = RENDER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (effective_width, input.to_string());
+
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+
+    let rendered = render_markdown_with_bin(MAT_BIN, input, effective_width);
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, rendered.clone());
+    }
+
+    rendered
 }
 
 /// Renders Markdown text with a fixed prefix prepended to every non-empty line.
-pub fn render_markdown_indented(input: &str, indent: &str) -> Vec<Line<'static>> {
-    render_markdown_with_indent(input, indent)
-}
+pub fn render_markdown_indented(input: &str, indent: &str, width: u16) -> Vec<Line<'static>> {
+    let indent_width = indent.chars().count() as u16;
+    let content_width = width.saturating_sub(indent_width).max(1);
+    let lines = render_markdown(input, content_width);
+    if indent.is_empty() {
+        return lines;
+    }
 
-fn render_markdown_with_indent(input: &str, indent: &str) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let mut in_code_block = false;
-    let mut code_fence_char = '`';
-    let mut code_fence_len = 3usize;
-    let mut prev_blank = false;
-
-    for raw_line in input.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let trimmed = line.trim();
-
-        if in_code_block {
-            if is_closing_fence(trimmed, code_fence_char, code_fence_len) {
-                in_code_block = false;
-                continue;
-            }
-            let mut spans = Vec::new();
-            if !indent.is_empty() {
+    lines
+        .into_iter()
+        .map(|line| {
+            let is_empty = line.spans.iter().all(|s| s.content.is_empty());
+            if is_empty {
+                line
+            } else {
+                let mut spans = Vec::with_capacity(line.spans.len() + 1);
                 spans.push(Span::raw(indent.to_string()));
+                spans.extend(line.spans);
+                Line::from(spans)
             }
-            spans.push(Span::styled("│ ", Style::default().fg(Color::DarkGray)));
-            spans.push(Span::styled(
-                line.to_string(),
-                Style::default().fg(Color::Yellow),
-            ));
-            out.push(Line::from(spans));
-            prev_blank = false;
-            continue;
-        }
-
-        if let Some((fence_char, fence_len, lang)) = parse_opening_fence(trimmed) {
-            in_code_block = true;
-            code_fence_char = fence_char;
-            code_fence_len = fence_len;
-            if !lang.is_empty() {
-                let mut spans = Vec::new();
-                if !indent.is_empty() {
-                    spans.push(Span::raw(indent.to_string()));
-                }
-                spans.push(Span::styled(
-                    format!("┌ {lang}"),
-                    Style::default().fg(Color::DarkGray),
-                ));
-                out.push(Line::from(spans));
-            }
-            prev_blank = false;
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            if !out.is_empty() && !prev_blank {
-                out.push(Line::from(""));
-                prev_blank = true;
-            }
-            continue;
-        }
-        prev_blank = false;
-
-        let mut spans = Vec::new();
-        if !indent.is_empty() {
-            spans.push(Span::raw(indent.to_string()));
-        }
-
-        if is_horizontal_rule(trimmed) {
-            spans.push(Span::styled(
-                "────────────────────────────────",
-                Style::default().fg(Color::DarkGray),
-            ));
-            out.push(Line::from(spans));
-            continue;
-        }
-
-        if let Some((level, heading_text)) = parse_heading(trimmed) {
-            let heading_style = match level {
-                1 => Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                2 => Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-                _ => Style::default().add_modifier(Modifier::BOLD),
-            };
-            spans.extend(render_inline(heading_text, heading_style));
-            out.push(Line::from(spans));
-            continue;
-        }
-
-        if let Some(quote_text) = parse_blockquote(line) {
-            spans.push(Span::styled("│ ", Style::default().fg(Color::DarkGray)));
-            spans.extend(render_inline(
-                quote_text,
-                Style::default().add_modifier(Modifier::ITALIC),
-            ));
-            out.push(Line::from(spans));
-            continue;
-        }
-
-        if let Some((leading_ws, task_state, item_text)) = parse_unordered_list_item(line) {
-            if !leading_ws.is_empty() {
-                spans.push(Span::raw(leading_ws.to_string()));
-            }
-            let (bullet, bullet_style, text_style) = match task_state {
-                Some(true) => (
-                    "✓ ",
-                    Style::default().fg(Color::Green),
-                    Style::default().add_modifier(Modifier::DIM),
-                ),
-                Some(false) => ("☐ ", Style::default().fg(Color::DarkGray), Style::default()),
-                None => {
-                    let glyph = if leading_ws.len() >= 2 {
-                        "◦ "
-                    } else {
-                        "• "
-                    };
-                    (glyph, Style::default().fg(Color::Cyan), Style::default())
-                }
-            };
-            spans.push(Span::styled(bullet, bullet_style));
-            spans.extend(render_inline(item_text, text_style));
-            out.push(Line::from(spans));
-            continue;
-        }
-
-        if let Some((leading_ws, number_marker, item_text)) = parse_ordered_list_item(line) {
-            if !leading_ws.is_empty() {
-                spans.push(Span::raw(leading_ws.to_string()));
-            }
-            spans.push(Span::styled(
-                format!("{number_marker} "),
-                Style::default().fg(Color::Cyan),
-            ));
-            spans.extend(render_inline(item_text, Style::default()));
-            out.push(Line::from(spans));
-            continue;
-        }
-
-        spans.extend(render_inline(line, Style::default()));
-        out.push(Line::from(spans));
-    }
-
-    if out.is_empty() {
-        out.push(Line::from(""));
-    }
-
-    out
+        })
+        .collect()
 }
 
-/// Parses inline Markdown spans on a single line using `base_style` as the default style.
-pub fn render_inline(input: &str, base_style: Style) -> Vec<Span<'static>> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut buf = String::new();
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
+fn render_markdown_with_bin(bin: &str, input: &str, width: u16) -> Vec<Line<'static>> {
+    match run_mat(bin, input, width) {
+        Some(ansi) => parse_ansi_lines(&ansi),
+        None => fallback::render_markdown_fallback(input),
+    }
+}
 
-    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>, style: Style| {
+fn run_mat(bin: &str, input: &str, width: u16) -> Option<String> {
+    let mut child = Command::new(bin)
+        .args([
+            "--color",
+            "always",
+            "--images",
+            "never",
+            "--width",
+            &width.max(1).to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdin = child.stdin.take();
+    // Write stdin on a scoped thread so large inputs cannot deadlock against stdout pipe buffering.
+    let output = std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(input.as_bytes());
+            }
+        });
+        let out = child.wait_with_output();
+        let _ = writer.join();
+        out
+    })
+    .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Converts ANSI-styled terminal output (such as from `mat --color always`) into ratatui lines.
+fn parse_ansi_lines(input: &str) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut style = Style::default();
+
+    for raw_line in input.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut buf = String::new();
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+
+        while i < len {
+            if bytes[i] == 0x1b {
+                if !buf.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut buf), style));
+                }
+                i = consume_escape_sequence(bytes, i, &mut style);
+                continue;
+            }
+
+            let Some(ch) = line[i..].chars().next() else {
+                break;
+            };
+            buf.push(ch);
+            i += ch.len_utf8();
+        }
+
         if !buf.is_empty() {
-            spans.push(Span::styled(std::mem::take(buf), style));
-        }
-    };
-
-    while i < len {
-        let rest = &input[i..];
-
-        // Backslash escape for ASCII punctuation
-        if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1].is_ascii_punctuation() {
-            buf.push(bytes[i + 1] as char);
-            i += 2;
-            continue;
+            spans.push(Span::styled(buf, style));
         }
 
-        // Inline code: `...` or ``...``
-        if bytes[i] == b'`' {
-            let tick_count = rest.bytes().take_while(|&b| b == b'`').count();
-            let delim = &rest[..tick_count];
-            if let Some(close_rel) = rest[tick_count..].find(delim) {
-                let code_content = &rest[tick_count..tick_count + close_rel];
-                let code_trimmed = if tick_count > 1
-                    && code_content.starts_with(' ')
-                    && code_content.ends_with(' ')
-                    && code_content.len() >= 2
-                {
-                    &code_content[1..code_content.len() - 1]
-                } else {
-                    code_content
-                };
-                flush(&mut buf, &mut spans, base_style);
-                spans.push(Span::styled(
-                    code_trimmed.to_string(),
-                    base_style.fg(Color::Yellow),
-                ));
-                i += tick_count + close_rel + tick_count;
-                continue;
-            }
-        }
-
-        // Bold + Italic: ***...***
-        if rest.starts_with("***")
-            && let Some(close_rel) = find_closing_delim(&rest[3..], "***")
-            && close_rel > 0
-        {
-            flush(&mut buf, &mut spans, base_style);
-            let inner = &rest[3..3 + close_rel];
-            spans.extend(render_inline(
-                inner,
-                base_style.add_modifier(Modifier::BOLD | Modifier::ITALIC),
-            ));
-            i += 3 + close_rel + 3;
-            continue;
-        }
-
-        // Bold: **...**
-        if rest.starts_with("**")
-            && let Some(close_rel) = find_closing_delim(&rest[2..], "**")
-            && close_rel > 0
-        {
-            flush(&mut buf, &mut spans, base_style);
-            let inner = &rest[2..2 + close_rel];
-            spans.extend(render_inline(
-                inner,
-                base_style.add_modifier(Modifier::BOLD),
-            ));
-            i += 2 + close_rel + 2;
-            continue;
-        }
-
-        // Bold: __...__ (only on non-alphanumeric boundaries to avoid snake_case)
-        if rest.starts_with("__")
-            && !prev_is_alnum(input, i)
-            && let Some(close_rel) = find_closing_delim(&rest[2..], "__")
-            && close_rel > 0
-            && !next_is_alnum(input, i + 2 + close_rel + 2)
-        {
-            flush(&mut buf, &mut spans, base_style);
-            let inner = &rest[2..2 + close_rel];
-            spans.extend(render_inline(
-                inner,
-                base_style.add_modifier(Modifier::BOLD),
-            ));
-            i += 2 + close_rel + 2;
-            continue;
-        }
-
-        // Strikethrough: ~~...~~
-        if rest.starts_with("~~")
-            && let Some(close_rel) = find_closing_delim(&rest[2..], "~~")
-            && close_rel > 0
-        {
-            flush(&mut buf, &mut spans, base_style);
-            let inner = &rest[2..2 + close_rel];
-            spans.extend(render_inline(
-                inner,
-                base_style.add_modifier(Modifier::CROSSED_OUT),
-            ));
-            i += 2 + close_rel + 2;
-            continue;
-        }
-
-        // Italic: *...* (must not start with whitespace)
-        if bytes[i] == b'*'
-            && !rest.starts_with("**")
-            && i + 1 < len
-            && !bytes[i + 1].is_ascii_whitespace()
-            && let Some(close_rel) = find_closing_single_star(&rest[1..])
-            && close_rel > 0
-        {
-            flush(&mut buf, &mut spans, base_style);
-            let inner = &rest[1..1 + close_rel];
-            spans.extend(render_inline(
-                inner,
-                base_style.add_modifier(Modifier::ITALIC),
-            ));
-            i += 1 + close_rel + 1;
-            continue;
-        }
-
-        // Markdown link: [label](url)
-        if bytes[i] == b'['
-            && let Some((label, url, consumed)) = parse_markdown_link(rest)
-        {
-            flush(&mut buf, &mut spans, base_style);
-            spans.push(Span::styled(
-                label.to_string(),
-                base_style
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::UNDERLINED),
-            ));
-            if !url.is_empty() && url != label {
-                spans.push(Span::styled(
-                    format!(" ({url})"),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
-            i += consumed;
-            continue;
-        }
-
-        let ch = rest.chars().next().unwrap();
-        buf.push(ch);
-        i += ch.len_utf8();
+        lines.push(Line::from(spans));
     }
 
-    flush(&mut buf, &mut spans, base_style);
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), base_style));
-    }
-    spans
-}
-
-fn find_closing_delim(s: &str, delim: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
-            i += 2;
-            continue;
-        }
-        // Skip inline code spans so delimiters inside `...` don't close outer formatting.
-        if bytes[i] == b'`' {
-            let tick_count = s[i..].bytes().take_while(|&b| b == b'`').count();
-            let tick_delim = &s[i..i + tick_count];
-            if let Some(close_rel) = s[i + tick_count..].find(tick_delim) {
-                i += tick_count + close_rel + tick_count;
-                continue;
-            }
-        }
-        if s[i..].starts_with(delim) {
-            return Some(i);
-        }
-        i += s[i..].chars().next().unwrap().len_utf8();
-    }
-    None
-}
-
-fn find_closing_single_star(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            let tick_count = s[i..].bytes().take_while(|&b| b == b'`').count();
-            let tick_delim = &s[i..i + tick_count];
-            if let Some(close_rel) = s[i + tick_count..].find(tick_delim) {
-                i += tick_count + close_rel + tick_count;
-                continue;
-            }
-        }
-        if bytes[i] == b'*' {
-            if s[i..].starts_with("**") {
-                i += 2;
-                continue;
-            }
-            if i > 0 && !bytes[i - 1].is_ascii_whitespace() {
-                return Some(i);
-            }
-        }
-        i += s[i..].chars().next().unwrap().len_utf8();
-    }
-    None
-}
-
-fn parse_markdown_link(s: &str) -> Option<(&str, &str, usize)> {
-    let after_open = s.strip_prefix('[')?;
-    let close_bracket = after_open.find(']')?;
-    let label = &after_open[..close_bracket];
-    if label.is_empty() || label.contains('[') {
-        return None;
-    }
-    let after_bracket = &after_open[close_bracket + 1..];
-    let after_paren = after_bracket.strip_prefix('(')?;
-    let close_paren = after_paren.find(')')?;
-    let url = after_paren[..close_paren].trim();
-    if url.is_empty() || url.contains(char::is_whitespace) {
-        return None;
-    }
-    let consumed = 1 + close_bracket + 1 + 1 + close_paren + 1;
-    Some((label, url, consumed))
-}
-
-fn prev_is_alnum(s: &str, idx: usize) -> bool {
-    s[..idx]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric())
-}
-
-fn next_is_alnum(s: &str, idx: usize) -> bool {
-    s.get(idx..)
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|c| c.is_ascii_alphanumeric())
-}
-
-fn parse_opening_fence(trimmed: &str) -> Option<(char, usize, &str)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    let lang = trimmed[count..].trim();
-    // Backtick fence info string cannot contain backticks (inline code on one line).
-    if first == '`' && lang.contains('`') {
-        return None;
-    }
-    Some((first, count, lang))
-}
-
-fn is_closing_fence(trimmed: &str, fence_char: char, min_len: usize) -> bool {
-    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
-    count >= min_len && trimmed[count..].trim().is_empty()
-}
-
-fn is_horizontal_rule(trimmed: &str) -> bool {
-    let mut chars = trimmed.chars().filter(|c| !c.is_whitespace());
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !matches!(first, '-' | '*' | '_') {
-        return false;
-    }
-    let mut count = 1usize;
-    for c in chars {
-        if c != first {
-            return false;
-        }
-        count += 1;
-    }
-    count >= 3
-}
-
-fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if hashes == 0 || hashes > 6 {
-        return None;
-    }
-    let rest = trimmed[hashes..].strip_prefix(' ')?;
-    Some((hashes, rest.trim_end_matches('#').trim()))
-}
-
-fn parse_blockquote(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix('>')?;
-    Some(rest.strip_prefix(' ').unwrap_or(rest))
-}
-
-fn parse_unordered_list_item(line: &str) -> Option<(&str, Option<bool>, &str)> {
-    let ws_len = line.len() - line.trim_start_matches(' ').len();
-    let leading_ws = &line[..ws_len];
-    let rest = &line[ws_len..];
-    let after_marker = rest
-        .strip_prefix("- ")
-        .or_else(|| rest.strip_prefix("* "))
-        .or_else(|| rest.strip_prefix("+ "))?;
-    if let Some(task) = after_marker
-        .strip_prefix("[x] ")
-        .or_else(|| after_marker.strip_prefix("[X] "))
+    while lines
+        .last()
+        .is_some_and(|l| l.spans.iter().all(|s| s.content.is_empty()))
     {
-        return Some((leading_ws, Some(true), task));
+        lines.pop();
     }
-    if let Some(task) = after_marker.strip_prefix("[ ] ") {
-        return Some((leading_ws, Some(false), task));
+
+    if lines.is_empty() {
+        lines.push(Line::from(""));
     }
-    Some((leading_ws, None, after_marker))
+
+    lines
 }
 
-fn parse_ordered_list_item(line: &str) -> Option<(&str, &str, &str)> {
-    let ws_len = line.len() - line.trim_start_matches(' ').len();
-    let leading_ws = &line[..ws_len];
-    let rest = &line[ws_len..];
-    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digit_len == 0 || digit_len > 9 {
-        return None;
+fn consume_escape_sequence(bytes: &[u8], start: usize, style: &mut Style) -> usize {
+    let len = bytes.len();
+    if start + 1 >= len {
+        return len;
     }
-    let after_digits = &rest[digit_len..];
-    let after_delim = after_digits
-        .strip_prefix(". ")
-        .or_else(|| after_digits.strip_prefix(") "))?;
-    let marker = &rest[..digit_len + 1];
-    Some((leading_ws, marker, after_delim))
+
+    match bytes[start + 1] {
+        // CSI: ESC [ params intermediates final_byte
+        b'[' => {
+            let mut j = start + 2;
+            let param_start = j;
+            while j < len && (0x30..=0x3f).contains(&bytes[j]) {
+                j += 1;
+            }
+            let param_end = j;
+            while j < len && (0x20..=0x2f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < len && (0x40..=0x7e).contains(&bytes[j]) {
+                if bytes[j] == b'm'
+                    && let Ok(params) = std::str::from_utf8(&bytes[param_start..param_end])
+                {
+                    apply_sgr(params, style);
+                }
+                j + 1
+            } else {
+                j
+            }
+        }
+        // OSC: ESC ] ... (BEL | ST)
+        b']' => {
+            let mut j = start + 2;
+            while j < len {
+                if bytes[j] == 0x07 {
+                    return j + 1;
+                }
+                if bytes[j] == 0x1b && j + 1 < len && bytes[j + 1] == b'\\' {
+                    return j + 2;
+                }
+                j += 1;
+            }
+            len
+        }
+        // Other 2-byte escape sequence
+        _ => start + 2,
+    }
+}
+
+fn apply_sgr(params_str: &str, style: &mut Style) {
+    if params_str.is_empty() {
+        *style = Style::default();
+        return;
+    }
+
+    let params: Vec<u16> = params_str
+        .split(';')
+        .map(|p| {
+            if p.is_empty() {
+                0
+            } else {
+                p.parse().unwrap_or(0)
+            }
+        })
+        .collect();
+
+    let mut i = 0;
+    while i < params.len() {
+        match params[i] {
+            0 => *style = Style::default(),
+            1 => *style = style.add_modifier(Modifier::BOLD),
+            2 => *style = style.add_modifier(Modifier::DIM),
+            3 => *style = style.add_modifier(Modifier::ITALIC),
+            4 => *style = style.add_modifier(Modifier::UNDERLINED),
+            5 => *style = style.add_modifier(Modifier::SLOW_BLINK),
+            7 => *style = style.add_modifier(Modifier::REVERSED),
+            8 => *style = style.add_modifier(Modifier::HIDDEN),
+            9 => *style = style.add_modifier(Modifier::CROSSED_OUT),
+            22 => *style = style.remove_modifier(Modifier::BOLD | Modifier::DIM),
+            23 => *style = style.remove_modifier(Modifier::ITALIC),
+            24 => *style = style.remove_modifier(Modifier::UNDERLINED),
+            25 => *style = style.remove_modifier(Modifier::SLOW_BLINK),
+            27 => *style = style.remove_modifier(Modifier::REVERSED),
+            28 => *style = style.remove_modifier(Modifier::HIDDEN),
+            29 => *style = style.remove_modifier(Modifier::CROSSED_OUT),
+            30..=37 => style.fg = Some(ansi_basic_color(params[i] - 30, false)),
+            38 => {
+                if let Some((color, consumed)) = parse_extended_color(&params[i + 1..]) {
+                    style.fg = Some(color);
+                    i += consumed;
+                }
+            }
+            39 => style.fg = None,
+            40..=47 => style.bg = Some(ansi_basic_color(params[i] - 40, false)),
+            48 => {
+                if let Some((color, consumed)) = parse_extended_color(&params[i + 1..]) {
+                    style.bg = Some(color);
+                    i += consumed;
+                }
+            }
+            49 => style.bg = None,
+            90..=97 => style.fg = Some(ansi_basic_color(params[i] - 90, true)),
+            100..=107 => style.bg = Some(ansi_basic_color(params[i] - 100, true)),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn parse_extended_color(rest: &[u16]) -> Option<(Color, usize)> {
+    match rest.first().copied()? {
+        5 if rest.len() >= 2 => Some((Color::Indexed(rest[1] as u8), 2)),
+        2 if rest.len() >= 4 => Some((Color::Rgb(rest[1] as u8, rest[2] as u8, rest[3] as u8), 4)),
+        _ => None,
+    }
+}
+
+fn ansi_basic_color(code: u16, bright: bool) -> Color {
+    match (code, bright) {
+        (0, false) => Color::Black,
+        (1, false) => Color::Red,
+        (2, false) => Color::Green,
+        (3, false) => Color::Yellow,
+        (4, false) => Color::Blue,
+        (5, false) => Color::Magenta,
+        (6, false) => Color::Cyan,
+        (7, false) => Color::Gray,
+        (0, true) => Color::DarkGray,
+        (1, true) => Color::LightRed,
+        (2, true) => Color::LightGreen,
+        (3, true) => Color::LightYellow,
+        (4, true) => Color::LightBlue,
+        (5, true) => Color::LightMagenta,
+        (6, true) => Color::LightCyan,
+        (7, true) => Color::White,
+        _ => Color::Reset,
+    }
 }
 
 #[cfg(test)]
@@ -510,88 +311,84 @@ mod tests {
     }
 
     #[test]
-    fn renders_bold_with_nested_inline_code_and_japanese() {
-        let input = "- **SIX-40 (`O` で Linear を開く) **: コミット `30848e3b` あり";
-        let lines = render_markdown(input);
+    fn parses_ansi_truecolor_indexed_basic_and_modifiers() {
+        let ansi = "\x1b[0;38;2;255;166;87;48;2;33;38;45;1mcode\x1b[0m \x1b[90mdim\x1b[0m \x1b[38;5;208;3;4;9mstyled\x1b[0m\n";
+        let lines = parse_ansi_lines(ansi);
         assert_eq!(lines.len(), 1);
-        let text = line_text(&lines[0]);
-        assert!(
-            text.starts_with("• SIX-40 (O で Linear を開く) : コミット 30848e3b あり"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("**"),
-            "bold markers must be stripped: {text}"
-        );
-        assert!(!text.contains('`'), "backticks must be stripped: {text}");
+        assert_eq!(line_text(&lines[0]), "code dim styled");
 
-        // `O` inside bold should be both BOLD and Yellow
-        let o_span = lines[0]
+        let code = lines[0].spans.iter().find(|s| s.content == "code").unwrap();
+        assert_eq!(code.style.fg, Some(Color::Rgb(255, 166, 87)));
+        assert_eq!(code.style.bg, Some(Color::Rgb(33, 38, 45)));
+        assert!(code.style.add_modifier.contains(Modifier::BOLD));
+
+        let dim = lines[0].spans.iter().find(|s| s.content == "dim").unwrap();
+        assert_eq!(dim.style.fg, Some(Color::DarkGray));
+
+        let styled = lines[0]
             .spans
             .iter()
-            .find(|s| s.content == "O")
-            .expect("inline code span O");
-        assert!(o_span.style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(o_span.style.fg, Some(Color::Yellow));
+            .find(|s| s.content == "styled")
+            .unwrap();
+        assert_eq!(styled.style.fg, Some(Color::Indexed(208)));
+        assert!(styled.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(styled.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(styled.style.add_modifier.contains(Modifier::CROSSED_OUT));
     }
 
     #[test]
-    fn preserves_multiline_lists_headings_quotes_and_code_blocks() {
-        let input = "\
-## Summary
-Paragraph line 1
-Paragraph line 2
-
-- item one
-  - nested item
-- [x] done task
-1. first **step**
-2. second `step`
-
-> quoted note
-
-```rust
-let x = 1;
-```";
-        let lines = render_markdown(input);
-        let texts: Vec<String> = lines.iter().map(line_text).collect();
-        assert_eq!(texts[0], "Summary");
-        assert_eq!(texts[1], "Paragraph line 1");
-        assert_eq!(texts[2], "Paragraph line 2");
-        assert_eq!(texts[3], "");
-        assert_eq!(texts[4], "• item one");
-        assert_eq!(texts[5], "  ◦ nested item");
-        assert_eq!(texts[6], "✓ done task");
-        assert_eq!(texts[7], "1. first step");
-        assert_eq!(texts[8], "2. second step");
-        assert_eq!(texts[9], "");
-        assert_eq!(texts[10], "│ quoted note");
-        assert_eq!(texts[11], "");
-        assert_eq!(texts[12], "┌ rust");
-        assert_eq!(texts[13], "│ let x = 1;");
+    fn strips_osc_and_non_sgr_csi_sequences() {
+        let ansi = "\x1b]8;;https://example.com\x07link\x1b]8;;\x07\x1b[2K plain\n";
+        let lines = parse_ansi_lines(ansi);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(line_text(&lines[0]), "link plain");
     }
 
     #[test]
-    fn snake_case_underscores_are_not_treated_as_bold() {
-        let spans = render_inline("foo__bar__baz and __real bold__", Style::default());
-        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "foo__bar__baz and real bold");
-        let bold = spans.iter().find(|s| s.content == "real bold").unwrap();
-        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
-    fn renders_links_and_strikethrough() {
-        let spans = render_inline(
-            "See [Linear](https://linear.app) and ~~old~~",
-            Style::default(),
+    fn falls_back_when_mat_binary_is_missing() {
+        let lines = render_markdown_with_bin(
+            "kura-nonexistent-mat-binary-for-test",
+            "## Heading\n- **bold** and `code`",
+            80,
         );
-        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "See Linear (https://linear.app) and old");
-        let link = spans.iter().find(|s| s.content == "Linear").unwrap();
-        assert_eq!(link.style.fg, Some(Color::Cyan));
-        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
-        let strike = spans.iter().find(|s| s.content == "old").unwrap();
-        assert!(strike.style.add_modifier.contains(Modifier::CROSSED_OUT));
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[0], "Heading");
+        assert_eq!(texts[1], "• bold and code");
+    }
+
+    #[test]
+    fn renders_markdown_via_mat_when_available() {
+        let input = "## Summary\n\n- **bold** and `code`\n\n| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let lines = render_markdown(input, 72);
+        let joined: String = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+
+        assert!(joined.contains("Summary"), "{joined}");
+        assert!(!joined.contains("## "), "{joined}");
+        assert!(!joined.contains("**"), "{joined}");
+        assert!(!joined.contains('`'), "{joined}");
+        assert!(joined.contains("bold"), "{joined}");
+        assert!(joined.contains("code"), "{joined}");
+
+        // When `mat` is installed, tables are rendered with box-drawing borders and RGB styles.
+        if run_mat(MAT_BIN, "hi", 40).is_some() {
+            assert!(
+                joined.contains('┌') && joined.contains('│'),
+                "expected mat table box drawing:\n{joined}"
+            );
+            let has_rgb = lines
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .any(|s| matches!(s.style.fg, Some(Color::Rgb(_, _, _))));
+            assert!(has_rgb, "expected RGB styles from mat");
+        }
+    }
+
+    #[test]
+    fn indents_non_empty_lines_only() {
+        let lines = render_markdown_indented("line 1\n\nline 2", "  ", 60);
+        assert!(lines.len() >= 3);
+        assert!(line_text(&lines[0]).starts_with("  "));
+        assert!(line_text(&lines[1]).is_empty());
+        assert!(line_text(lines.last().unwrap()).starts_with("  "));
     }
 }

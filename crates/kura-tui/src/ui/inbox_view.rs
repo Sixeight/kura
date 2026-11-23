@@ -1,6 +1,7 @@
 use crate::app::{App, InboxItem};
 use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
+use crate::ui::markdown::render_markdown;
 use crate::ui::{push_hit, session_status_color, sticky_scroll};
 use kura_core::{AttentionRequest, AttentionSeverity, Issue};
 use ratatui::Frame;
@@ -444,9 +445,8 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
             "Worker Report",
             Style::default().fg(Color::DarkGray),
         )));
-        for line in report.lines().take(6) {
-            lines.push(Line::from(line.to_string()));
-        }
+        let inner_width = area.width.saturating_sub(6).max(1);
+        lines.extend(render_markdown(report, inner_width).into_iter().take(6));
     } else if !issue.description.trim().is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(

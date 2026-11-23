@@ -734,7 +734,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             "Worker Report",
             Style::default().fg(Color::DarkGray),
         )));
-        lines.extend(render_markdown(report));
+        lines.extend(render_markdown(report, area.width));
         lines.push(Line::from(""));
     }
 
@@ -742,7 +742,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         "Description",
         Style::default().fg(Color::DarkGray),
     )));
-    lines.extend(render_markdown(&issue.description));
+    lines.extend(render_markdown(&issue.description, area.width));
     lines.push(Line::from(""));
 
     if issue.is_parent()
@@ -775,7 +775,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             "Latest Summary",
             Style::default().fg(Color::DarkGray),
         )));
-        lines.extend(render_markdown(&ctx.summary));
+        lines.extend(render_markdown(&ctx.summary, area.width));
         if let Some(last_msg) = ctx.messages.last() {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
@@ -801,7 +801,11 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                     Style::default().fg(Color::DarkGray),
                 ),
             ]));
-            lines.extend(render_markdown_indented(&last_msg.content, "  "));
+            lines.extend(render_markdown_indented(
+                &last_msg.content,
+                "  ",
+                area.width,
+            ));
         } else {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -1052,7 +1056,7 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
             "Summary",
             Style::default().fg(Color::DarkGray),
         )));
-        lines.extend(render_markdown(&ctx.summary));
+        lines.extend(render_markdown(&ctx.summary, area.width));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Execution Plan",
@@ -1113,8 +1117,9 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
+            let decision_width = area.width.saturating_sub(4).max(1);
             for d in &ctx.decisions {
-                let rendered = render_markdown(d);
+                let rendered = render_markdown(d, decision_width);
                 if let Some((first, rest)) = rendered.split_first() {
                     let mut first_spans =
                         vec![Span::styled("  · ", Style::default().fg(Color::Cyan))];
@@ -1169,7 +1174,7 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                     ));
                 }
                 lines.push(Line::from(meta_spans));
-                lines.extend(render_markdown_indented(&msg.content, "    "));
+                lines.extend(render_markdown_indented(&msg.content, "    ", area.width));
             }
         }
     } else {
