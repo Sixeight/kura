@@ -1,4 +1,5 @@
 use crate::config::{SandboxBackendKind, SandboxConfig, expand_tilde};
+use crate::review::binary_in_path;
 use crate::runner::AgentLaunchSpec;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -121,6 +122,140 @@ impl SandboxBackend for SafehouseSandbox {
     }
 }
 
+/// `hluk run [options] --mount ... [--net | --net-allow ...] [extra_args] -- <program> <args>`
+/// or `hluk snapshot run <snapshot> [options] ... -- <program> <args>`.
+pub struct HyperlightSandbox {
+    pub binary: String,
+    pub runtime: Option<String>,
+    pub initrd: Option<PathBuf>,
+    pub snapshot: Option<PathBuf>,
+    pub network: bool,
+    pub net_allow: Vec<String>,
+    pub scratch_mb: Option<String>,
+    pub guest_workdir: Option<String>,
+    pub env_passthrough: Vec<String>,
+    pub extra_args: Vec<String>,
+}
+
+impl HyperlightSandbox {
+    pub fn wrap_with_env<F>(
+        &self,
+        inner: CommandLine,
+        ctx: &SandboxContext,
+        mut env_lookup: F,
+    ) -> CommandLine
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut args = match &self.snapshot {
+            Some(snapshot) => vec![
+                "snapshot".into(),
+                "run".into(),
+                snapshot.to_string_lossy().into_owned(),
+            ],
+            None => vec!["run".into()],
+        };
+
+        if let Some(runtime) = self
+            .runtime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--runtime".into());
+            args.push(runtime.to_string());
+        }
+        if let Some(initrd) = &self.initrd {
+            args.push("--initrd".into());
+            args.push(initrd.to_string_lossy().into_owned());
+        }
+        if let Some(scratch_mb) = self
+            .scratch_mb
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--scratch-mb".into());
+            args.push(scratch_mb.to_string());
+        }
+
+        let wd = ctx.working_dir.to_string_lossy();
+        let guest_wd = self
+            .guest_workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        args.push("--mount".into());
+        args.push(match guest_wd {
+            Some(guest) => format!("{wd}:{guest}"),
+            None => format!("{wd}:{wd}"),
+        });
+
+        for dir in &ctx.writable_dirs {
+            if dir == &ctx.working_dir {
+                continue;
+            }
+            let p = dir.to_string_lossy();
+            args.push("--mount".into());
+            args.push(format!("{p}:{p}"));
+        }
+        for dir in &ctx.readable_dirs {
+            let p = dir.to_string_lossy();
+            args.push("--mount".into());
+            args.push(format!("{p}:{p}:ro"));
+        }
+
+        let net_allow: Vec<&str> = self
+            .net_allow
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !net_allow.is_empty() {
+            for host in net_allow {
+                args.push("--net-allow".into());
+                args.push(host.to_string());
+            }
+        } else if self.network {
+            args.push("--net".into());
+        }
+
+        for entry in &self.env_passthrough {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('=') {
+                args.push("--env".into());
+                args.push(trimmed.to_string());
+            } else if let Some(val) = env_lookup(trimmed) {
+                args.push("--env".into());
+                args.push(format!("{trimmed}={val}"));
+            }
+        }
+
+        args.extend(self.extra_args.iter().cloned());
+        args.push("--".into());
+        args.push(inner.program);
+        args.extend(inner.args);
+        CommandLine {
+            program: self.binary.clone(),
+            args,
+        }
+    }
+}
+
+impl SandboxBackend for HyperlightSandbox {
+    fn name(&self) -> &'static str {
+        "hyperlight"
+    }
+
+    fn wrap(&self, inner: CommandLine, ctx: &SandboxContext) -> CommandLine {
+        self.wrap_with_env(inner, ctx, |key| std::env::var(key).ok())
+    }
+}
+
 pub fn build_sandbox(cfg: &SandboxConfig) -> Box<dyn SandboxBackend> {
     match cfg.backend {
         SandboxBackendKind::None => Box::new(NoSandbox),
@@ -133,6 +268,162 @@ pub fn build_sandbox(cfg: &SandboxConfig) -> Box<dyn SandboxBackend> {
             binary: cfg.binary.clone().unwrap_or_else(|| "safehouse".into()),
             extra_args: cfg.extra_args.clone(),
         }),
+        SandboxBackendKind::Hyperlight => Box::new(HyperlightSandbox {
+            binary: cfg.binary.clone().unwrap_or_else(|| "hluk".into()),
+            runtime: cfg.hyperlight.runtime.clone(),
+            initrd: cfg
+                .hyperlight
+                .initrd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde),
+            snapshot: cfg
+                .hyperlight
+                .snapshot
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde),
+            network: cfg.hyperlight.network,
+            net_allow: cfg.hyperlight.net_allow.clone(),
+            scratch_mb: cfg.hyperlight.scratch_mb.clone(),
+            guest_workdir: cfg.hyperlight.guest_workdir.clone(),
+            env_passthrough: cfg.hyperlight.env_passthrough.clone(),
+            extra_args: cfg.extra_args.clone(),
+        }),
+    }
+}
+
+/// Diagnostic result for the configured `[sandbox]` backend (used by `kura doctor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxDiagnosis {
+    pub backend: SandboxBackendKind,
+    /// Resolved sandbox binary name or path (`None` when `backend == None`).
+    pub binary: Option<String>,
+    /// Whether the sandbox binary was found on PATH or at the configured path.
+    pub binary_found: bool,
+    /// Hypervisor availability check for VM backends (e.g. `/dev/kvm` on Linux).
+    pub hypervisor_ok: Option<bool>,
+    /// Hard configuration/environment problems that will prevent launches.
+    pub errors: Vec<String>,
+    /// Non-fatal warnings or hints for the operator.
+    pub warnings: Vec<String>,
+}
+
+fn sandbox_binary_exists(binary: &str) -> bool {
+    let expanded = expand_tilde(binary);
+    if binary.contains('/') || binary.contains('\\') {
+        expanded.is_file()
+    } else {
+        binary_in_path(binary)
+    }
+}
+
+/// Inspect the configured sandbox backend and report missing binaries, paths, or hypervisor access.
+pub fn diagnose_sandbox(cfg: &SandboxConfig) -> SandboxDiagnosis {
+    let binary = match cfg.backend {
+        SandboxBackendKind::None => None,
+        SandboxBackendKind::Nono => Some(cfg.binary.clone().unwrap_or_else(|| "nono".into())),
+        SandboxBackendKind::Safehouse => {
+            Some(cfg.binary.clone().unwrap_or_else(|| "safehouse".into()))
+        }
+        SandboxBackendKind::Hyperlight => Some(cfg.binary.clone().unwrap_or_else(|| "hluk".into())),
+    };
+
+    let Some(bin) = binary.as_deref() else {
+        return SandboxDiagnosis {
+            backend: cfg.backend,
+            binary: None,
+            binary_found: true,
+            hypervisor_ok: None,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        };
+    };
+
+    let binary_found = sandbox_binary_exists(bin);
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut hypervisor_ok = None;
+
+    if !binary_found {
+        let hint = match cfg.backend {
+            SandboxBackendKind::Hyperlight => {
+                " (install via `cargo install hyperlight-unikraft` or see https://hyperlight-dev.github.io/hyperlight-unikraft/)"
+            }
+            _ => "",
+        };
+        errors.push(format!("Sandbox binary `{bin}` not found in PATH{hint}."));
+    }
+
+    if cfg.backend == SandboxBackendKind::Hyperlight {
+        #[cfg(target_os = "linux")]
+        {
+            let kvm = Path::new("/dev/kvm").exists();
+            hypervisor_ok = Some(kvm);
+            if !kvm {
+                errors
+                    .push("/dev/kvm not found; hyperlight-unikraft requires KVM on Linux.".into());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            hypervisor_ok = Some(true);
+        }
+
+        let hl = &cfg.hyperlight;
+        let has_runtime = hl.runtime.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_initrd = hl.initrd.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_snapshot = hl.snapshot.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+        if let Some(initrd) = hl
+            .initrd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_tilde(initrd);
+            if !expanded.exists() {
+                errors.push(format!(
+                    "[sandbox.hyperlight] initrd path does not exist: {}",
+                    expanded.display()
+                ));
+            }
+        }
+        if let Some(snapshot) = hl
+            .snapshot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_tilde(snapshot);
+            if !expanded.exists() {
+                errors.push(format!(
+                    "[sandbox.hyperlight] snapshot path does not exist: {}",
+                    expanded.display()
+                ));
+            }
+        }
+        if !has_runtime && !has_initrd && !has_snapshot {
+            warnings.push(
+                "[sandbox.hyperlight] has no `runtime`, `initrd`, or `snapshot` set; `hluk run` will rely on a local hluk.toml or default runtime.".into(),
+            );
+        }
+        if !hl.network && hl.net_allow.iter().all(|s| s.trim().is_empty()) {
+            warnings.push(
+                "[sandbox.hyperlight] network is disabled (default-deny); set `network = true` or `net_allow = [...]` if the agent needs API access.".into(),
+            );
+        }
+    }
+
+    SandboxDiagnosis {
+        backend: cfg.backend,
+        binary,
+        binary_found,
+        hypervisor_ok,
+        errors,
+        warnings,
     }
 }
 
@@ -473,6 +764,131 @@ mod tests {
         assert_eq!(build_sandbox(&cfg).name(), "nono");
         cfg.backend = SandboxBackendKind::Safehouse;
         assert_eq!(build_sandbox(&cfg).name(), "safehouse");
+        cfg.backend = SandboxBackendKind::Hyperlight;
+        assert_eq!(build_sandbox(&cfg).name(), "hyperlight");
+    }
+
+    #[test]
+    fn hyperlight_wraps_run_with_mounts_network_and_options() {
+        let sb = HyperlightSandbox {
+            binary: "hluk".into(),
+            runtime: Some("bash".into()),
+            initrd: Some(PathBuf::from("/vm/rootfs.cpio")),
+            snapshot: None,
+            network: true,
+            net_allow: vec![],
+            scratch_mb: Some("512".into()),
+            guest_workdir: None,
+            env_passthrough: vec![
+                "ANTHROPIC_API_KEY".into(),
+                "MISSING_VAR".into(),
+                "EXPLICIT=1".into(),
+            ],
+            extra_args: vec!["--resolv-conf".into(), "/etc/resolv.conf".into()],
+        };
+        let got = sb.wrap_with_env(claude(), &ctx(), |k| {
+            (k == "ANTHROPIC_API_KEY").then(|| "sk-test".into())
+        });
+        assert_eq!(got.program, "hluk");
+        assert_eq!(
+            got.args,
+            [
+                "run",
+                "--runtime",
+                "bash",
+                "--initrd",
+                "/vm/rootfs.cpio",
+                "--scratch-mb",
+                "512",
+                "--mount",
+                "/wt/six-14:/wt/six-14",
+                "--mount",
+                "/repo/.git/refs:/repo/.git/refs",
+                "--mount",
+                "/tmp/x:/tmp/x",
+                "--mount",
+                "/repo/.git:/repo/.git:ro",
+                "--net",
+                "--env",
+                "ANTHROPIC_API_KEY=sk-test",
+                "--env",
+                "EXPLICIT=1",
+                "--resolv-conf",
+                "/etc/resolv.conf",
+                "--",
+                "claude",
+                "-p",
+                "hi",
+            ]
+        );
+    }
+
+    #[test]
+    fn hyperlight_uses_snapshot_run_guest_workdir_and_net_allow() {
+        let sb = HyperlightSandbox {
+            binary: "/opt/hluk".into(),
+            runtime: None,
+            initrd: None,
+            snapshot: Some(PathBuf::from("/vm/warm-snap")),
+            network: true,
+            net_allow: vec!["api.anthropic.com".into(), "github.com".into()],
+            scratch_mb: None,
+            guest_workdir: Some("/workspace".into()),
+            env_passthrough: vec![],
+            extra_args: vec![],
+        };
+        let c = SandboxContext {
+            working_dir: PathBuf::from("/wt/six-52"),
+            writable_dirs: vec![PathBuf::from("/wt/six-52")],
+            readable_dirs: vec![],
+            unix_sockets: vec![],
+        };
+        let got = sb.wrap(claude(), &c);
+        assert_eq!(got.program, "/opt/hluk");
+        assert_eq!(
+            got.args,
+            [
+                "snapshot",
+                "run",
+                "/vm/warm-snap",
+                "--mount",
+                "/wt/six-52:/workspace",
+                "--net-allow",
+                "api.anthropic.com",
+                "--net-allow",
+                "github.com",
+                "--",
+                "claude",
+                "-p",
+                "hi",
+            ]
+        );
+    }
+
+    #[test]
+    fn diagnose_sandbox_reports_hyperlight_missing_paths_and_warnings() {
+        let mut cfg = SandboxConfig {
+            backend: SandboxBackendKind::Hyperlight,
+            binary: Some("/nonexistent/hluk".into()),
+            ..SandboxConfig::default()
+        };
+        cfg.hyperlight.initrd = Some("/nonexistent/rootfs.cpio".into());
+        let diag = diagnose_sandbox(&cfg);
+        assert_eq!(diag.backend, SandboxBackendKind::Hyperlight);
+        assert!(!diag.binary_found);
+        assert!(diag.errors.iter().any(|e| e.contains("/nonexistent/hluk")));
+        assert!(
+            diag.errors
+                .iter()
+                .any(|e| e.contains("/nonexistent/rootfs.cpio"))
+        );
+        assert!(diag.warnings.iter().any(|w| w.contains("network")));
+
+        let none_diag = diagnose_sandbox(&SandboxConfig::default());
+        assert_eq!(none_diag.backend, SandboxBackendKind::None);
+        assert!(none_diag.binary_found);
+        assert!(none_diag.errors.is_empty());
+        assert!(none_diag.warnings.is_empty());
     }
 
     #[test]

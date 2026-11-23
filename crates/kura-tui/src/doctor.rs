@@ -1,5 +1,8 @@
 use anyhow::Result;
-use kura_core::{IPC_PROTOCOL_VERSION, IpcClient, KuraConfig, diagnose_repo_review};
+use kura_core::{
+    IPC_PROTOCOL_VERSION, IpcClient, KuraConfig, SandboxBackendKind, diagnose_repo_review,
+    diagnose_sandbox,
+};
 use std::path::{Path, PathBuf};
 
 fn diagnose_linear_workspace(
@@ -135,6 +138,48 @@ pub(crate) fn run_doctor(config_path: &Path) -> Result<()> {
             .as_deref()
             .unwrap_or("(none — all assignees)")
     );
+
+    let sb = diagnose_sandbox(&cfg.sandbox);
+    println!("\nSandbox:");
+    match sb.backend {
+        SandboxBackendKind::None => {
+            println!("  backend: none (agents run directly on host)");
+        }
+        _ => {
+            let bin = sb.binary.as_deref().unwrap_or("(default)");
+            let bin_status = if sb.binary_found { "OK" } else { "ERR" };
+            println!(
+                "  [{bin_status}] backend={}, binary={bin}",
+                sb.backend.label()
+            );
+            if let Some(hv_ok) = sb.hypervisor_ok {
+                let hv_status = if hv_ok { "OK" } else { "ERR" };
+                println!("  [{hv_status}] hypervisor available");
+            }
+            if sb.backend == SandboxBackendKind::Hyperlight {
+                let hl = &cfg.sandbox.hyperlight;
+                let net_desc = if !hl.net_allow.is_empty() {
+                    format!("allow-list ({})", hl.net_allow.join(", "))
+                } else if hl.network {
+                    "enabled (--net)".into()
+                } else {
+                    "disabled (default-deny)".into()
+                };
+                println!(
+                    "  hyperlight: runtime={}, initrd={}, snapshot={}, network={net_desc}",
+                    hl.runtime.as_deref().unwrap_or("(unset)"),
+                    hl.initrd.as_deref().unwrap_or("(unset)"),
+                    hl.snapshot.as_deref().unwrap_or("(unset)"),
+                );
+            }
+            for err in &sb.errors {
+                println!("  [ERR]  {err}");
+            }
+            for warn in &sb.warnings {
+                println!("  [WARN] {warn}");
+            }
+        }
+    }
 
     println!("\nRepositories & Review Modes:");
     println!(
