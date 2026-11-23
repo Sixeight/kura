@@ -100,6 +100,8 @@ max_concurrent_workers = 3
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
 label = "kura"
+# Optional: restrict synced parent issues to specific assignee(s): "me", email, display name, or name
+# assignee = "me"
 sync_interval_secs = 60
 
 [claude]
@@ -160,6 +162,7 @@ linear_label = "repo:web"
 | `api_key_env` | `"LINEAR_API_KEY"` | Environment variable name holding your Linear Personal API Key (recommended). |
 | `api_key` | *(unset)* | Direct API key string (takes precedence over `api_key_env` if set). |
 | `label` | *(unset)* | If set, only syncs Linear parent issues that have this exact label name (e.g. `"kura"`). |
+| `assignee` | *(unset)* | If set, only syncs Linear parent issues assigned to the specified user(s). Accepts a single string or a list of strings: `"me"` (API key owner), email address, display name, or full name. |
 | `sync_interval_secs` | `60` | Background polling interval in seconds. Set to `0` to disable automatic polling (manual `R` still works). |
 
 ### `[claude]`
@@ -324,7 +327,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
-| `t` | Attach to the selected worker's interactive agent session (`claude --resume`, `codex resume`, `antigravity --conversation`, or `grok --resume` in its worktree). Opens in a floating pane when running inside Rex. A running worker is paused first; press `p` after exiting to hand it back |
+| `t` | Attach to the selected worker's interactive agent session (`claude --resume`, `codex resume`, `antigravity --conversation`, or `grok --resume` in its worktree). Opens in a floating pane when running inside Rex. A running worker is paused while attached and automatically resumed when the session/pane closes |
 | `?` | Toggle help overlay |
 | Mouse click | Select a task, Inbox card, or Board card; switch view (header) or detail tab (Tree). Ignored while a modal is open |
 | Mouse wheel | Move selection in the list under the pointer; scroll the Diff tab or the parent message history. In most terminals, hold `Shift` to select text |

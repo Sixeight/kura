@@ -7,13 +7,15 @@ use crate::notification::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AgentBackend, AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId,
-    IssueStatus, KuraConfig, ParentState, RepoId, ReviewConfig, ReviewMode, SessionRole,
+    IssueStatus, KuraConfig, ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole,
     SessionStatus, StateSnapshot, TokenUsage, UiConfig, binary_in_path, collect_issue_diff,
     detect_github_remote, detect_merge_conflicts,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -363,6 +365,9 @@ pub struct ExternalViewerLaunch {
     pub prefer_rex_floating_pane: bool,
     /// Appended to the toast shown when an interactive launch exits (or opens in a floating pane).
     pub exit_note: Option<String>,
+    /// Worker session that was paused for this attach and should be resumed automatically
+    /// once the interactive session / floating pane exits (if still Paused).
+    pub resume_session_on_exit: Option<SessionId>,
 }
 
 /// Contextual actions available for the currently selected view/item.
@@ -422,6 +427,9 @@ pub struct App {
     /// Cached live merge-conflict probe for the currently selected reviewable issue.
     conflict_cache: Option<(IssueId, Vec<String>, u64)>,
     pub pending_viewer: Option<ExternalViewerLaunch>,
+    /// Background notifications from Rex floating panes that exited and should auto-resume a worker.
+    attach_resume_tx: mpsc::Sender<(SessionId, String)>,
+    attach_resume_rx: mpsc::Receiver<(SessionId, String)>,
     /// Configured CLI binaries per agent backend, used to attach to worker sessions interactively.
     pub agent_binaries: AgentBinaries,
     pub toast: Option<(String, u8)>,
@@ -458,6 +466,7 @@ impl App {
         repo_review_modes: HashMap<RepoId, ReviewMode>,
         ui_config: UiConfig,
     ) -> Self {
+        let (attach_resume_tx, attach_resume_rx) = mpsc::channel();
         Self {
             backend,
             review_config,
@@ -486,6 +495,8 @@ impl App {
             diff_cache_tick: 0,
             conflict_cache: None,
             pending_viewer: None,
+            attach_resume_tx,
+            attach_resume_rx,
             agent_binaries: AgentBinaries::default(),
             toast: None,
             notifications: Vec::new(),
@@ -880,6 +891,38 @@ impl App {
         self.toast = Some((msg.into(), 16));
     }
 
+    pub fn attach_resume_sender(&self) -> mpsc::Sender<(SessionId, String)> {
+        self.attach_resume_tx.clone()
+    }
+
+    /// Resumes `session_id` only if it is currently `Paused`, returning `Ok(true)` when resumed.
+    pub fn resume_session_if_paused(&mut self, session_id: &SessionId) -> Result<bool, String> {
+        let is_paused = self
+            .state()
+            .sessions
+            .iter()
+            .any(|s| &s.id == session_id && s.status == SessionStatus::Paused);
+        if !is_paused {
+            return Ok(false);
+        }
+        self.backend
+            .dispatch(Command::TogglePauseSession {
+                session_id: session_id.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    fn drain_attach_resumes(&mut self) {
+        while let Ok((session_id, label)) = self.attach_resume_rx.try_recv() {
+            match self.resume_session_if_paused(&session_id) {
+                Ok(true) => self.set_toast(format!("Closed {label} — resumed worker")),
+                Ok(false) => {}
+                Err(e) => self.set_toast(format!("Failed to resume worker: {e}")),
+            }
+        }
+    }
+
     pub fn on_tick(&mut self) {
         if self.pending_g_ttl > 0 {
             self.pending_g_ttl -= 1;
@@ -893,6 +936,7 @@ impl App {
         }
         expire_notifications(&mut self.notifications);
         self.backend.poll_tick();
+        self.drain_attach_resumes();
         let new = self.notification_tracker.observe(self.backend.state());
         push_notifications(&mut self.notifications, new);
         self.clamp_selections();
@@ -2303,6 +2347,7 @@ impl App {
             interactive: false,
             prefer_rex_floating_pane: false,
             exit_note: None,
+            resume_session_on_exit: None,
         });
     }
 
@@ -2391,6 +2436,7 @@ impl App {
                     interactive: true,
                     prefer_rex_floating_pane: false,
                     exit_note: None,
+                    resume_session_on_exit: None,
                 });
                 return;
             }
@@ -2403,6 +2449,7 @@ impl App {
                     interactive: false,
                     prefer_rex_floating_pane: false,
                     exit_note: None,
+                    resume_session_on_exit: None,
                 });
                 return;
             }
@@ -2415,6 +2462,7 @@ impl App {
                     interactive: false,
                     prefer_rex_floating_pane: false,
                     exit_note: None,
+                    resume_session_on_exit: None,
                 });
                 return;
             }
@@ -2451,6 +2499,7 @@ impl App {
                 interactive: true,
                 prefer_rex_floating_pane: false,
                 exit_note: None,
+                resume_session_on_exit: None,
             });
             return;
         }
@@ -2466,6 +2515,7 @@ impl App {
             interactive: true,
             prefer_rex_floating_pane: false,
             exit_note: None,
+            resume_session_on_exit: None,
         });
     }
 
@@ -2703,16 +2753,58 @@ fn expand_viewer_template(
         .replace("{issue_key}", &shell_quote(issue_key))
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_linux_openvt(path: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n == "openvt"))
+        .unwrap_or(false)
+}
+
 fn browser_open_command(url: &str) -> Option<(String, Vec<String>)> {
+    browser_open_command_in(url, std::env::var_os("PATH").as_deref())
+}
+
+fn browser_open_command_in(url: &str, path_var: Option<&OsStr>) -> Option<(String, Vec<String>)> {
+    let path_var = path_var?;
     #[cfg(target_os = "macos")]
     {
-        if binary_in_path("open") {
+        if std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join("open"))) {
             return Some(("open".into(), vec![url.to_string()]));
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if binary_in_path("xdg-open") {
+        // Prefer a macOS-compatible `open` wrapper (e.g. forwarding from Rex/SSH to macOS)
+        // over `xdg-open`, skipping `kbd`'s `openvt` symlink.
+        if let Some(open_path) = std::env::split_paths(path_var)
+            .map(|dir| dir.join("open"))
+            .find(|p| is_executable_file(p) && !is_linux_openvt(p))
+        {
+            return Some((
+                open_path.to_string_lossy().into_owned(),
+                vec![url.to_string()],
+            ));
+        }
+        if std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join("xdg-open"))) {
             return Some(("xdg-open".into(), vec![url.to_string()]));
         }
     }
@@ -2811,11 +2903,9 @@ pub fn plan_attach(
         AgentBackend::Simulated => unreachable!("handled above"),
     };
     let pause_first = session.status == SessionStatus::Running;
-    let exit_note = matches!(
-        session.status,
-        SessionStatus::Running | SessionStatus::Paused
-    )
-    .then(|| "worker stays Paused, press p to resume it".to_string());
+    let resume_session_on_exit = pause_first.then(|| session.id.clone());
+    let exit_note = (session.status == SessionStatus::Paused)
+        .then(|| "worker stays Paused, press p to resume it".to_string());
     Ok(AttachPlan {
         pause_first,
         launch: ExternalViewerLaunch {
@@ -2826,6 +2916,7 @@ pub fn plan_attach(
             interactive: true,
             prefer_rex_floating_pane: true,
             exit_note,
+            resume_session_on_exit,
         },
     })
 }
@@ -2904,6 +2995,8 @@ mod tests {
         let sess = worker(SessionStatus::Running, Some("ext-123"), existing_dir());
         let plan = plan_attach(&sess, "ENG-2", &custom_binaries()).unwrap();
         assert!(plan.pause_first);
+        assert_eq!(plan.launch.resume_session_on_exit, Some(sess.id));
+        assert_eq!(plan.launch.exit_note, None);
         assert_eq!(plan.launch.program, "/opt/bin/claude");
         assert_eq!(plan.launch.args, vec!["--resume", "ext-123"]);
         assert_eq!(plan.launch.label, "Claude Code session (ENG-2)");
@@ -2973,7 +3066,73 @@ mod tests {
             let sess = worker(status, Some("ext-123"), existing_dir());
             let plan = plan_attach(&sess, "ENG-2", &bins).unwrap();
             assert!(!plan.pause_first, "{status:?}");
+            assert_eq!(plan.launch.resume_session_on_exit, None, "{status:?}");
+            assert_eq!(
+                plan.launch.exit_note.is_some(),
+                status == SessionStatus::Paused,
+                "{status:?}"
+            );
         }
+    }
+
+    #[test]
+    fn on_tick_resumes_paused_worker_when_attach_exit_arrives_and_ignores_running() {
+        let mut app = App::new(kura_core::KuraEngine::with_demo_data());
+        let session_id = app
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .expect("demo data has a running worker")
+            .id
+            .clone();
+
+        // Pause the worker as attach_selected_worker would.
+        app.backend
+            .dispatch(Command::TogglePauseSession {
+                session_id: session_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            app.state()
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .unwrap()
+                .status,
+            SessionStatus::Paused
+        );
+
+        let tx = app.attach_resume_sender();
+        tx.send((session_id.clone(), "Codex session (CORE-103)".into()))
+            .unwrap();
+        app.on_tick();
+
+        assert_eq!(
+            app.state()
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .unwrap()
+                .status,
+            SessionStatus::Running
+        );
+        let (toast, _) = app.toast.clone().unwrap();
+        assert!(toast.contains("resumed worker"), "{toast}");
+
+        // A second exit notification when already Running must not toggle it back to Paused.
+        tx.send((session_id.clone(), "Codex session (CORE-103)".into()))
+            .unwrap();
+        app.on_tick();
+        assert_eq!(
+            app.state()
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .unwrap()
+                .status,
+            SessionStatus::Running
+        );
     }
 
     #[test]
@@ -3033,5 +3192,125 @@ mod tests {
             let issue = hidden.state().issue_by_id(r.issue_id()).unwrap();
             issue.status == IssueStatus::Backlog && !issue.is_parent()
         }));
+    }
+
+    struct TempBinDir(std::path::PathBuf);
+
+    impl TempBinDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kura-browser-open-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn add_file(&self, name: &str, executable: bool) -> std::path::PathBuf {
+            let file = self.0.join(name);
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if executable { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            file
+        }
+    }
+
+    impl Drop for TempBinDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn browser_open_command_prefers_open_over_xdg_open_on_non_macos() {
+        let dir = TempBinDir::new("prefer-open");
+        let open_bin = dir.add_file("open", true);
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, open_bin.to_string_lossy());
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn browser_open_command_skips_openvt_symlink_and_falls_back_to_xdg_open() {
+        let dir = TempBinDir::new("skip-openvt");
+        let openvt = dir.add_file("openvt", true);
+        std::os::unix::fs::symlink(&openvt, dir.0.join("open")).unwrap();
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn browser_open_command_finds_real_open_after_openvt_in_path() {
+        let sys_dir = TempBinDir::new("sys-openvt");
+        let openvt = sys_dir.add_file("openvt", true);
+        std::os::unix::fs::symlink(&openvt, sys_dir.0.join("open")).unwrap();
+        sys_dir.add_file("xdg-open", true);
+
+        let user_dir = TempBinDir::new("user-open");
+        let user_open = user_dir.add_file("open", true);
+
+        let joined = std::env::join_paths([&sys_dir.0, &user_dir.0]).unwrap();
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(joined.as_os_str())).unwrap();
+        assert_eq!(prog, user_open.to_string_lossy());
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn browser_open_command_falls_back_to_xdg_open_when_open_missing() {
+        let dir = TempBinDir::new("only-xdg");
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn browser_open_command_ignores_non_executable_open() {
+        let dir = TempBinDir::new("non-exec-open");
+        dir.add_file("open", false);
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![url]);
+    }
+
+    #[test]
+    fn browser_open_command_returns_none_when_no_opener_in_path() {
+        let dir = TempBinDir::new("empty");
+        assert_eq!(
+            browser_open_command_in(
+                "https://linear.app/sixeight/issue/SIX-48",
+                Some(dir.0.as_os_str())
+            ),
+            None
+        );
+        assert_eq!(
+            browser_open_command_in("https://linear.app/sixeight/issue/SIX-48", None),
+            None
+        );
     }
 }

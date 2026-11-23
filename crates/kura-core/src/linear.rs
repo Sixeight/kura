@@ -9,58 +9,10 @@ use std::time::Duration;
 const LINEAR_GRAPHQL_URL: &str = "https://api.linear.app/graphql";
 
 const SYNC_QUERY: &str = r#"
-query KuraSyncIssues($teamKeys: [String!]!, $labelName: String) {
+query KuraSyncIssues($filter: IssueFilter!) {
   issues(
     first: 50
-    filter: {
-      parent: { null: true }
-      team: { key: { in: $teamKeys } }
-      state: { type: { nin: ["completed", "canceled"] } }
-      labels: { name: { eqIgnoreCase: $labelName } }
-    }
-    orderBy: updatedAt
-  ) {
-    nodes {
-      id
-      identifier
-      title
-      description
-      url
-      branchName
-      priority
-      assignee { name }
-      team { key }
-      state { name type }
-      labels { nodes { name } }
-      children(first: 30) {
-        nodes {
-          id
-          identifier
-          title
-          description
-          url
-          branchName
-          priority
-          assignee { name }
-          team { key }
-          state { name type }
-          labels { nodes { name } }
-        }
-      }
-    }
-  }
-}
-"#;
-
-const SYNC_QUERY_NO_LABEL: &str = r#"
-query KuraSyncIssuesAll($teamKeys: [String!]!) {
-  issues(
-    first: 50
-    filter: {
-      parent: { null: true }
-      team: { key: { in: $teamKeys } }
-      state: { type: { nin: ["completed", "canceled"] } }
-    }
+    filter: $filter
     orderBy: updatedAt
   ) {
     nodes {
@@ -200,6 +152,7 @@ query KuraDiagnose {
       parent { identifier }
       team { key }
       state { name type }
+      assignee { name }
       labels { nodes { name } }
     }
   }
@@ -221,6 +174,7 @@ pub struct DiagnoseIssue {
     pub parent_key: Option<String>,
     pub state_name: String,
     pub state_type: String,
+    pub assignee: Option<String>,
     pub labels: Vec<String>,
 }
 
@@ -322,28 +276,14 @@ impl LinearClient {
         team_keys.sort();
         team_keys.dedup();
 
-        let payload = if let Some(label) = config
-            .linear
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            json!({
-                "query": SYNC_QUERY,
-                "variables": {
-                    "teamKeys": team_keys,
-                    "labelName": label,
-                }
-            })
-        } else {
-            json!({
-                "query": SYNC_QUERY_NO_LABEL,
-                "variables": {
-                    "teamKeys": team_keys,
-                }
-            })
-        };
+        let assignees = config.linear.normalized_assignees();
+        let filter = build_sync_filter(&team_keys, config.linear.label.as_deref(), &assignees);
+        let payload = json!({
+            "query": SYNC_QUERY,
+            "variables": {
+                "filter": filter,
+            }
+        });
 
         let resp = self
             .http
@@ -656,6 +596,7 @@ impl LinearClient {
                     parent_key: i.parent.map(|p| p.identifier),
                     state_name: i.state.name,
                     state_type: i.state.type_field,
+                    assignee: i.assignee.map(|u| u.name),
                     labels: i.labels.nodes.into_iter().map(|l| l.name).collect(),
                 })
                 .collect(),
@@ -705,6 +646,7 @@ struct DiagnoseIssueNode {
     parent: Option<DiagnoseParentRef>,
     team: LinearTeam,
     state: DiagnoseStateNode,
+    assignee: Option<LinearUser>,
     labels: LabelConnection,
 }
 
@@ -827,6 +769,49 @@ struct LabelConnection {
 #[derive(Debug, Deserialize)]
 struct LabelNode {
     name: String,
+}
+
+fn build_sync_filter(team_keys: &[String], label: Option<&str>, assignees: &[&str]) -> Value {
+    let mut filter = Map::new();
+    filter.insert("parent".into(), json!({ "null": true }));
+    filter.insert("team".into(), json!({ "key": { "in": team_keys } }));
+    filter.insert(
+        "state".into(),
+        json!({ "type": { "nin": ["completed", "canceled"] } }),
+    );
+    if let Some(label) = label.map(str::trim).filter(|s| !s.is_empty()) {
+        filter.insert(
+            "labels".into(),
+            json!({ "name": { "eqIgnoreCase": label } }),
+        );
+    }
+    if let Some(assignee_filter) = build_assignee_filter(assignees) {
+        filter.insert("assignee".into(), assignee_filter);
+    }
+    Value::Object(filter)
+}
+
+fn build_assignee_filter(assignees: &[&str]) -> Option<Value> {
+    let mut clauses = Vec::new();
+    for raw in assignees {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if value.eq_ignore_ascii_case("me") || value.eq_ignore_ascii_case("@me") {
+            clauses.push(json!({ "isMe": { "eq": true } }));
+        } else if value.contains('@') {
+            clauses.push(json!({ "email": { "eqIgnoreCase": value } }));
+        } else {
+            clauses.push(json!({ "name": { "eqIgnoreCase": value } }));
+            clauses.push(json!({ "displayName": { "eqIgnoreCase": value } }));
+        }
+    }
+    match clauses.len() {
+        0 => None,
+        1 => clauses.into_iter().next(),
+        _ => Some(json!({ "or": clauses })),
+    }
 }
 
 fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -> Vec<Issue> {
@@ -1460,7 +1445,6 @@ mod tests {
         assert_eq!(issues[0].status, IssueStatus::InProgress);
         assert_eq!(issues[1].status, IssueStatus::InReview);
         assert!(SYNC_QUERY.contains("state { name type }"));
-        assert!(SYNC_QUERY_NO_LABEL.contains("state { name type }"));
     }
 
     #[test]
@@ -1664,20 +1648,73 @@ mod tests {
 
     #[test]
     fn sync_queries_request_fields_shown_in_tui() {
-        for query in [SYNC_QUERY, SYNC_QUERY_NO_LABEL] {
-            assert_eq!(query.matches("state { name type }").count(), 2);
-            assert_eq!(query.matches("priority").count(), 2);
-            assert_eq!(query.matches("assignee { name }").count(), 2);
-        }
+        assert_eq!(SYNC_QUERY.matches("state { name type }").count(), 2);
+        assert_eq!(SYNC_QUERY.matches("priority").count(), 2);
+        assert_eq!(SYNC_QUERY.matches("assignee { name }").count(), 2);
     }
 
     #[test]
-    fn sync_queries_exclude_completed_and_canceled_issues() {
-        for query in [SYNC_QUERY, SYNC_QUERY_NO_LABEL] {
-            assert!(
-                query.contains(r#"nin: ["completed", "canceled"]"#),
-                "sync query must exclude completed and canceled issues from Linear fetch"
-            );
-        }
+    fn sync_filter_excludes_completed_and_canceled_issues() {
+        let filter = build_sync_filter(&["SIX".into()], None, &[]);
+        assert_eq!(
+            filter,
+            json!({
+                "parent": { "null": true },
+                "team": { "key": { "in": ["SIX"] } },
+                "state": { "type": { "nin": ["completed", "canceled"] } },
+            })
+        );
+    }
+
+    #[test]
+    fn sync_filter_adds_label_and_assignee_conditions() {
+        let me_filter = build_sync_filter(&["SIX".into()], Some("kura"), &["me"]);
+        assert_eq!(
+            me_filter,
+            json!({
+                "parent": { "null": true },
+                "team": { "key": { "in": ["SIX"] } },
+                "state": { "type": { "nin": ["completed", "canceled"] } },
+                "labels": { "name": { "eqIgnoreCase": "kura" } },
+                "assignee": { "isMe": { "eq": true } },
+            })
+        );
+
+        let at_me = build_sync_filter(&["SIX".into()], None, &["@ME"]);
+        assert_eq!(at_me["assignee"], json!({ "isMe": { "eq": true } }));
+
+        let by_email = build_sync_filter(&["SIX".into()], None, &["alice@example.com"]);
+        assert_eq!(
+            by_email["assignee"],
+            json!({ "email": { "eqIgnoreCase": "alice@example.com" } })
+        );
+
+        let by_name = build_sync_filter(&["SIX".into()], None, &["Sixeight"]);
+        assert_eq!(
+            by_name["assignee"],
+            json!({
+                "or": [
+                    { "name": { "eqIgnoreCase": "Sixeight" } },
+                    { "displayName": { "eqIgnoreCase": "Sixeight" } },
+                ]
+            })
+        );
+
+        let multi = build_sync_filter(&["SIX".into()], None, &["me", "bob@example.com", "Carol"]);
+        assert_eq!(
+            multi["assignee"],
+            json!({
+                "or": [
+                    { "isMe": { "eq": true } },
+                    { "email": { "eqIgnoreCase": "bob@example.com" } },
+                    { "name": { "eqIgnoreCase": "Carol" } },
+                    { "displayName": { "eqIgnoreCase": "Carol" } },
+                ]
+            })
+        );
+
+        let blank = build_sync_filter(&["SIX".into()], Some("  "), &["", "   "]);
+        assert!(blank.get("labels").is_none());
+        assert!(blank.get("assignee").is_none());
     }
 }

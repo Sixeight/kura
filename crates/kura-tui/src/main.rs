@@ -601,6 +601,13 @@ fn run_doctor(config_path: &Path) -> Result<()> {
             .as_deref()
             .unwrap_or("(none — all parent issues)")
     );
+    println!(
+        "  Configured parent assignee filter: {}",
+        cfg.linear
+            .assignee_filter_display()
+            .as_deref()
+            .unwrap_or("(none — all assignees)")
+    );
 
     println!("\nRepositories & Review Modes:");
     println!(
@@ -690,9 +697,10 @@ fn run_doctor(config_path: &Path) -> Result<()> {
         } else {
             i.labels.join(", ")
         };
+        let assignee = i.assignee.as_deref().unwrap_or("(unassigned)");
         println!(
-            "  - {:<10} [team:{} | {} | {}] labels=[{}] {}",
-            i.identifier, i.team_key, kind, i.state_name, labels, i.title
+            "  - {:<10} [team:{} | {} | {} | assignee:{}] labels=[{}] {}",
+            i.identifier, i.team_key, kind, i.state_name, assignee, labels, i.title
         );
     }
 
@@ -904,13 +912,26 @@ fn run_external_viewer(
     }
 
     if launch.prefer_rex_floating_pane
-        && let Some(session_id) = rex_pane::current_session_id()
-        && rex_pane::open_floating_pane(&session_id, &launch).is_ok()
+        && let Some(rex_session_id) = rex_pane::current_session_id()
+        && let Ok(block_id) = rex_pane::open_floating_pane(&rex_session_id, &launch)
     {
         let msg = format!("Opened {} in Rex floating pane", launch.label);
-        match launch.exit_note {
-            Some(note) => app.set_toast(format!("{msg} — {note}")),
-            None => app.set_toast(msg),
+        if let Some(worker_session_id) = launch.resume_session_on_exit {
+            if let Some(block_id) = block_id {
+                let tx = app.attach_resume_sender();
+                let label = launch.label.clone();
+                rex_pane::spawn_wait_for_block(rex_session_id, block_id, move || {
+                    let _ = tx.send((worker_session_id, label));
+                });
+                app.set_toast(format!("{msg} — worker will auto-resume when closed"));
+            } else {
+                app.set_toast(format!("{msg} — worker stays Paused, press p to resume it"));
+            }
+        } else {
+            match launch.exit_note {
+                Some(note) => app.set_toast(format!("{msg} — {note}")),
+                None => app.set_toast(msg),
+            }
         }
         return Ok(false);
     }
@@ -947,7 +968,16 @@ fn run_external_viewer(
         ),
         Err(e) => format!("Failed to launch {}: {e}", launch.label),
     };
-    match launch.exit_note {
+    let note = if let Some(worker_session_id) = launch.resume_session_on_exit {
+        match app.resume_session_if_paused(&worker_session_id) {
+            Ok(true) => Some("resumed worker".to_string()),
+            Ok(false) => None,
+            Err(e) => Some(format!("failed to resume worker: {e}")),
+        }
+    } else {
+        launch.exit_note
+    };
+    match note {
         Some(note) => app.set_toast(format!("{msg} — {note}")),
         None => app.set_toast(msg),
     }
