@@ -72,7 +72,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent
    - Operator manually wakes the parent (`w`)
-   - A GitHub Pull Request is requested (`P` or `pr_creation = "auto_draft" | "auto"`), where a one-shot parent run (`PR_DRAFT_SCHEMA`) inspects the worktree commits, git diff, PR template, repo guidelines, and recent commit style to author the PR title & body in English following the repository's conventions before `kura-core` pushes and calls `gh pr create`
+   - A GitHub Pull Request is requested (`P` or `pr_creation = "auto_draft" | "auto"`), where a one-shot parent run (`PR_DRAFT_SCHEMA`) inspects the worktree commits, git diff, PR template, repo guidelines, and recent commit style to author the PR title & body following the repository's conventions (language and format taken from recently merged PRs) before `kura-core` pushes and calls `gh pr create`
    - Operator sends a message to the parent (`c` in TUI or `kura message <KEY> <MSG>`)
 3. On wake, `ClaudeCodeRunner` executes:
    ```bash

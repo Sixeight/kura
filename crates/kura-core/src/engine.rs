@@ -2902,8 +2902,7 @@ impl KuraEngine {
                 "You are kura's Parent Agent drafting a GitHub Pull Request title and description. \
                  Follow the target repository's conventions (PR template, commit/title style, \
                  CLAUDE.md / AGENTS.md / CONTRIBUTING.md guidelines). \
-                 Write in clear, concise English by default unless the repository's PR template \
-                 or explicit guidelines mandate another language. \
+                 Write in the same language as the repository's recent PRs and commits. \
                  Base the summary strictly on the actual commits and git diff — never invent \
                  changes or test runs. Return valid JSON matching the required schema."
                     .into(),
@@ -3052,6 +3051,15 @@ impl KuraEngine {
             }
         }
 
+        if !pr_ctx.recent_prs.is_empty() {
+            out.push_str(
+                "\nRecent merged Pull Requests in this repository (match their language, title format, and body structure):\n",
+            );
+            for (title, body) in &pr_ctx.recent_prs {
+                out.push_str(&format!("\n--- {title} ---\n{body}\n"));
+            }
+        }
+
         if !pr_ctx.branch_commits.is_empty() {
             out.push_str(&format!(
                 "\nCommits on this PR branch ({} commit(s) ahead of `{}`):\n{}\n",
@@ -3078,7 +3086,7 @@ impl KuraEngine {
 
         out.push_str(
             "\nInstructions:\n\
-             - Write both `title` and `body` in English by default, unless the repository's PR template or guidelines explicitly require another language.\n\
+             - Write `title` and `body` in the same language as the repository's recent merged PRs (or, if none are shown, its recent commits and PR template). Explicit language rules in the guidelines take precedence. Use English only when there is no signal.\n\
              - Follow the repository's PR title & body conventions (use the PR template if provided above; match Conventional Commits / scope style if recent commits use it).\n\
              - Summarize the actual code changes and intent clearly (e.g., `## Summary` with concise bullet points and `## Verification` / testing notes based only on what is evident in the commits/diff).\n\
              - Include the Linear issue link in the body.\n\
@@ -7136,8 +7144,26 @@ linear_team = "ENG"
         assert!(specs[0].prompt.contains("Follow Conventional Commits."));
         assert!(specs[0].prompt.contains("Use stateless JWT refresh"));
         assert!(specs[0].prompt.contains("pub fn refresh_token()"));
-        assert!(specs[0].prompt.contains("English by default"));
+        assert!(!specs[0].prompt.contains("English by default"));
+        assert!(specs[0].prompt.contains("same language"));
         drop(specs);
+
+        // Recent merged PRs are shown so the draft matches their language and structure
+        let parent_snap = engine.state().issue_by_id(&parent_id).unwrap().clone();
+        let ctx_with_prs = PrDraftContext {
+            base_branch: "main".into(),
+            commits_ahead: 1,
+            recent_prs: vec![(
+                "SIX-21: Rexの通知プロトコルに対応する".into(),
+                "## 概要\n- 通知を送る".into(),
+            )],
+            ..Default::default()
+        };
+        let prompt =
+            engine.build_parent_pr_prompt(&issue_snap, &parent_snap.id, &ctx_with_prs, true);
+        assert!(prompt.contains("Recent merged Pull Requests"));
+        assert!(prompt.contains("SIX-21: Rexの通知プロトコルに対応する"));
+        assert!(prompt.contains("## 概要"));
 
         // Drain parent-pr Finished event -> parses PR draft and logs drafted title
         engine.dispatch(Command::Tick).unwrap();

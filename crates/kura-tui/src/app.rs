@@ -471,12 +471,9 @@ impl App {
             return;
         }
         let current_tick = state.tick_count;
-        let cache_fresh = self
-            .conflict_cache
-            .as_ref()
-            .is_some_and(|(id, _, tick)| {
-                id == &issue_id && current_tick.saturating_sub(*tick) < 12
-            });
+        let cache_fresh = self.conflict_cache.as_ref().is_some_and(|(id, _, tick)| {
+            id == &issue_id && current_tick.saturating_sub(*tick) < 12
+        });
         if cache_fresh {
             return;
         }
@@ -491,7 +488,11 @@ impl App {
         {
             return files.clone();
         }
-        if let Some(diff) = self.cached_diff.as_ref().filter(|d| &d.issue_id == issue_id) {
+        if let Some(diff) = self
+            .cached_diff
+            .as_ref()
+            .filter(|d| &d.issue_id == issue_id)
+        {
             return diff.conflict_files.clone();
         }
         self.state()
@@ -514,9 +515,9 @@ impl App {
                 if self.backend.is_demo() {
                     true
                 } else {
-                    self.state().repo_by_id(&issue.repo_id).is_some_and(|r| {
-                        detect_github_remote(Path::new(&r.local_path)).is_some()
-                    })
+                    self.state()
+                        .repo_by_id(&issue.repo_id)
+                        .is_some_and(|r| detect_github_remote(Path::new(&r.local_path)).is_some())
                 }
             }
         }
@@ -550,9 +551,7 @@ impl App {
         let worker_sess = state.latest_worker_session_for_issue(&issue_id);
         let has_worktree_or_branch = issue.branch_name.is_some()
             || issue.pr_url.is_some()
-            || worker_sess
-                .and_then(|s| s.worktree_path.as_ref())
-                .is_some();
+            || worker_sess.and_then(|s| s.worktree_path.as_ref()).is_some();
         let has_conflicts = !self.conflicts_for_issue(&issue_id).is_empty();
 
         actions.has_pr = issue.pr_url.is_some();
@@ -563,8 +562,10 @@ impl App {
             actions.message_parent = true;
             let parent_status = state.issue_by_id(&parent_id).map(|i| i.status);
             let parent_state = state.parent_context(&parent_id).map(|c| c.state);
-            let can_start = matches!(parent_status, Some(IssueStatus::Ready | IssueStatus::Backlog))
-                || matches!(parent_state, Some(ParentState::Idle) | None);
+            let can_start = matches!(
+                parent_status,
+                Some(IssueStatus::Ready | IssueStatus::Backlog)
+            ) || matches!(parent_state, Some(ParentState::Idle) | None);
             actions.start_parent = can_start;
             actions.wake_parent = !can_start
                 && matches!(
@@ -1518,10 +1519,7 @@ impl App {
             return;
         }
         if !self.is_github_pr_available_for_issue(&issue) {
-            self.set_toast(format!(
-                "GitHub PR is not configured for {}",
-                issue.key
-            ));
+            self.set_toast(format!("GitHub PR is not configured for {}", issue.key));
             return;
         }
         self.review_modal = Some(ReviewModal::CreatePr {
@@ -1627,7 +1625,10 @@ impl App {
                 .latest_worker_session_for_issue(&issue_id)
                 .is_some();
         if !has_work {
-            self.set_toast(format!("No worker session or changes yet for {}", issue.key));
+            self.set_toast(format!(
+                "No worker session or changes yet for {}",
+                issue.key
+            ));
             return;
         }
         self.review_modal = Some(ReviewModal::RequestChanges {
