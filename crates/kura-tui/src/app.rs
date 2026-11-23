@@ -1,10 +1,14 @@
 use crate::backend::KuraBackend;
+use crate::notification::{
+    Notification, NotificationTracker, expire_notifications, push_notifications,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
     ParentState, RepoId, ReviewConfig, ReviewMode, SessionStatus, StateSnapshot, binary_in_path,
     collect_issue_diff, detect_github_remote, detect_merge_conflicts,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -225,7 +229,11 @@ pub struct ParentMessageModal {
     pub parent_id: IssueId,
     pub input: TextInput,
     /// Number of wrapped lines scrolled up from the bottom of the message history (0 = pinned to bottom).
-    pub scroll_offset: u16,
+    scroll_offset: Cell<u16>,
+    /// Maximum valid `scroll_offset` observed during the most recent render (`None` before first render).
+    max_scroll: Cell<Option<u16>>,
+    /// Visible height of the message history viewport from the most recent render.
+    viewport_height: Cell<u16>,
 }
 
 impl ParentMessageModal {
@@ -233,7 +241,44 @@ impl ParentMessageModal {
         Self {
             parent_id,
             input: TextInput::new(),
-            scroll_offset: 0,
+            scroll_offset: Cell::new(0),
+            max_scroll: Cell::new(None),
+            viewport_height: Cell::new(0),
+        }
+    }
+
+    pub fn scroll_offset(&self) -> u16 {
+        self.scroll_offset.get()
+    }
+
+    pub fn reset_scroll(&self) {
+        self.scroll_offset.set(0);
+    }
+
+    pub fn scroll_up(&self, lines: u16) {
+        let next = self.scroll_offset.get().saturating_add(lines);
+        let clamped = match self.max_scroll.get() {
+            Some(max) => next.min(max),
+            None => next,
+        };
+        self.scroll_offset.set(clamped);
+    }
+
+    pub fn scroll_down(&self, lines: u16) {
+        let next = self.scroll_offset.get().saturating_sub(lines);
+        self.scroll_offset.set(next);
+    }
+
+    pub fn page_step(&self) -> u16 {
+        let h = self.viewport_height.get();
+        if h == 0 { 5 } else { (h / 2).max(5) }
+    }
+
+    pub fn sync_scroll_metrics(&self, max_scroll: u16, viewport_height: u16) {
+        self.max_scroll.set(Some(max_scroll));
+        self.viewport_height.set(viewport_height);
+        if self.scroll_offset.get() > max_scroll {
+            self.scroll_offset.set(max_scroll);
         }
     }
 }
@@ -283,6 +328,29 @@ pub struct ExternalViewerLaunch {
     pub exit_note: Option<String>,
 }
 
+/// Contextual actions available for the currently selected view/item.
+/// Used by the footer, Overview banner, Diff action bar, and modal guards so the UI
+/// only advertises actions that can actually be performed right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AvailableActions {
+    pub resolve_attention: bool,
+    pub start_parent: bool,
+    pub wake_parent: bool,
+    pub message_parent: bool,
+    /// `Some("pause")` when Running, `Some("resume")` when Paused.
+    pub toggle_pause_label: Option<&'static str>,
+    pub attach_worker: bool,
+    pub fold_parent: bool,
+    pub view_diff: bool,
+    pub scroll_diff: bool,
+    pub open_viewer: bool,
+    pub create_pr: bool,
+    pub request_changes: bool,
+    pub resolve_conflicts: bool,
+    pub approve: bool,
+    pub has_pr: bool,
+}
+
 pub struct App {
     pub backend: KuraBackend,
     pub review_config: ReviewConfig,
@@ -303,10 +371,14 @@ pub struct App {
     pub diff_error: Option<(IssueId, String)>,
     pub diff_daemon_fallback: bool,
     diff_cache_tick: u64,
+    /// Cached live merge-conflict probe for the currently selected reviewable issue.
+    conflict_cache: Option<(IssueId, Vec<String>, u64)>,
     pub pending_viewer: Option<ExternalViewerLaunch>,
     /// `claude.binary` from config, used to attach to worker sessions interactively.
     pub claude_binary: String,
     pub toast: Option<(String, u8)>,
+    pub notifications: Vec<Notification>,
+    notification_tracker: NotificationTracker,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
 }
@@ -346,9 +418,12 @@ impl App {
             diff_error: None,
             diff_daemon_fallback: false,
             diff_cache_tick: 0,
+            conflict_cache: None,
             pending_viewer: None,
             claude_binary: "claude".into(),
             toast: None,
+            notifications: Vec::new(),
+            notification_tracker: NotificationTracker::default(),
             pending_g_ttl: 0,
             should_quit: false,
         }
@@ -358,6 +433,202 @@ impl App {
         self.cached_diff = None;
         self.diff_error = None;
         self.diff_daemon_fallback = false;
+        self.conflict_cache = None;
+    }
+
+    /// Refresh live merge-conflict detection for the currently selected reviewable issue
+    /// at most once every ~3 seconds (12 ticks) or whenever selection changes, so Overview
+    /// and Board reflect conflicts against the latest base branch without stalling rendering.
+    pub fn ensure_selected_conflicts_checked(&mut self) {
+        if self.backend.is_demo() {
+            return;
+        }
+        let Some(issue_id) = self.selected_issue_id() else {
+            self.conflict_cache = None;
+            return;
+        };
+        let state = self.state();
+        let Some(issue) = state.issue_by_id(&issue_id) else {
+            self.conflict_cache = None;
+            return;
+        };
+        let is_checkable = !state.has_sub_issues(&issue.id)
+            && !matches!(
+                issue.status,
+                IssueStatus::Done | IssueStatus::Archived | IssueStatus::InProgress
+            )
+            && (issue.status == IssueStatus::InReview
+                || issue.branch_name.is_some()
+                || issue.pr_url.is_some());
+        if !is_checkable {
+            if self
+                .conflict_cache
+                .as_ref()
+                .is_some_and(|(id, _, _)| id == &issue_id)
+            {
+                self.conflict_cache = None;
+            }
+            return;
+        }
+        let current_tick = state.tick_count;
+        let cache_fresh = self
+            .conflict_cache
+            .as_ref()
+            .is_some_and(|(id, _, tick)| {
+                id == &issue_id && current_tick.saturating_sub(*tick) < 12
+            });
+        if cache_fresh {
+            return;
+        }
+        let (_, conflicts) = self.detect_issue_conflicts(&issue_id);
+        self.conflict_cache = Some((issue_id, conflicts, current_tick));
+    }
+
+    /// Return currently known merge-conflict files for `issue_id` without spawning git.
+    pub fn conflicts_for_issue(&self, issue_id: &IssueId) -> Vec<String> {
+        if let Some((id, files, _)) = &self.conflict_cache
+            && id == issue_id
+        {
+            return files.clone();
+        }
+        if let Some(diff) = self.cached_diff.as_ref().filter(|d| &d.issue_id == issue_id) {
+            return diff.conflict_files.clone();
+        }
+        self.state()
+            .issue_by_id(issue_id)
+            .and_then(|i| i.review_summary.as_ref())
+            .map(|s| s.conflict_files.clone())
+            .unwrap_or_default()
+    }
+
+    fn is_github_pr_available_for_issue(&self, issue: &kura_core::Issue) -> bool {
+        let mode = self
+            .repo_review_modes
+            .get(&issue.repo_id)
+            .copied()
+            .unwrap_or(self.review_config.mode);
+        match mode {
+            ReviewMode::Local => false,
+            ReviewMode::GithubPr => true,
+            ReviewMode::Auto => {
+                if self.backend.is_demo() {
+                    true
+                } else {
+                    self.state().repo_by_id(&issue.repo_id).is_some_and(|r| {
+                        detect_github_remote(Path::new(&r.local_path)).is_some()
+                    })
+                }
+            }
+        }
+    }
+
+    /// Compute the exact set of actions currently available for the active view & selection.
+    pub fn available_actions(&self) -> AvailableActions {
+        let state = self.state();
+        let mut actions = AvailableActions::default();
+
+        if self.view == ViewMode::Inbox {
+            let pending = state.pending_attentions(self.repo_filter.as_ref());
+            if !pending.is_empty() {
+                actions.resolve_attention = true;
+                actions.message_parent = self.selected_parent_id().is_some();
+            }
+            return actions;
+        }
+
+        let Some(issue_id) = self.selected_issue_id() else {
+            return actions;
+        };
+        let Some(issue) = state.issue_by_id(&issue_id) else {
+            return actions;
+        };
+
+        let is_container = state.has_sub_issues(&issue.id);
+        let is_leaf = !is_container;
+        let is_terminal = matches!(issue.status, IssueStatus::Done | IssueStatus::Archived);
+        let is_running = issue.status == IssueStatus::InProgress;
+        let worker_sess = state.latest_worker_session_for_issue(&issue_id);
+        let has_worktree_or_branch = issue.branch_name.is_some()
+            || issue.pr_url.is_some()
+            || worker_sess
+                .and_then(|s| s.worktree_path.as_ref())
+                .is_some();
+        let has_conflicts = !self.conflicts_for_issue(&issue_id).is_empty();
+
+        actions.has_pr = issue.pr_url.is_some();
+        actions.resolve_attention = state.pending_attention_for_issue(&issue_id).is_some();
+        actions.fold_parent = self.view == ViewMode::Tree && is_container;
+
+        if let Some(parent_id) = self.selected_parent_id() {
+            actions.message_parent = true;
+            let parent_status = state.issue_by_id(&parent_id).map(|i| i.status);
+            let parent_state = state.parent_context(&parent_id).map(|c| c.state);
+            let can_start = matches!(parent_status, Some(IssueStatus::Ready | IssueStatus::Backlog))
+                || matches!(parent_state, Some(ParentState::Idle) | None);
+            actions.start_parent = can_start;
+            actions.wake_parent = !can_start
+                && matches!(
+                    parent_state,
+                    Some(ParentState::Sleeping | ParentState::WaitingHuman)
+                );
+        }
+
+        let active_sess = worker_sess.or_else(|| state.latest_session_for_issue(&issue_id));
+        actions.toggle_pause_label = match active_sess.map(|s| s.status) {
+            Some(SessionStatus::Running) => Some("pause"),
+            Some(SessionStatus::Paused) => Some("resume"),
+            _ => None,
+        };
+
+        if is_leaf {
+            actions.attach_worker = worker_sess.is_some_and(|s| {
+                self.backend.is_demo()
+                    || (s.external_session_id.is_some()
+                        && s.worktree_path
+                            .as_deref()
+                            .is_some_and(|p| Path::new(p).exists()))
+            });
+
+            actions.view_diff = self.view == ViewMode::Tree
+                && self.detail_tab != DetailTab::Diff
+                && (has_worktree_or_branch || issue.review_summary.is_some());
+
+            actions.scroll_diff = self.view == ViewMode::Tree
+                && self.detail_tab == DetailTab::Diff
+                && self.cached_diff.as_ref().is_some_and(|d| {
+                    d.issue_id == issue_id
+                        && (!d.unified_diff.is_empty()
+                            || !d.files.is_empty()
+                            || !d.commits.is_empty())
+                });
+
+            actions.open_viewer = issue.pr_url.is_some()
+                || if self.backend.is_demo() {
+                    has_worktree_or_branch
+                } else {
+                    worker_sess
+                        .and_then(|s| s.worktree_path.as_deref())
+                        .is_some_and(|p| Path::new(p).exists())
+                };
+
+            if !is_terminal && !is_running {
+                actions.create_pr = issue.pr_url.is_none()
+                    && has_worktree_or_branch
+                    && self.is_github_pr_available_for_issue(issue);
+
+                actions.request_changes = issue.status == IssueStatus::InReview
+                    || issue.status == IssueStatus::Failed
+                    || has_worktree_or_branch
+                    || worker_sess.is_some();
+
+                actions.resolve_conflicts = has_conflicts;
+
+                actions.approve = !has_conflicts
+                    && (issue.status == IssueStatus::InReview || has_worktree_or_branch);
+            }
+        }
+
+        actions
     }
 
     pub fn ensure_diff_loaded(&mut self) {
@@ -488,7 +759,10 @@ impl App {
                 *ttl -= 1;
             }
         }
+        expire_notifications(&mut self.notifications);
         self.backend.poll_tick();
+        let new = self.notification_tracker.observe(self.backend.state());
+        push_notifications(&mut self.notifications, new);
         self.clamp_selections();
     }
 
@@ -1033,6 +1307,13 @@ impl App {
         )));
     }
 
+    /// True while a modal is capturing typed characters, so letter keys must not act as shortcuts.
+    pub fn is_text_input_active(&self) -> bool {
+        matches!(self.modal, Some(ActiveModal::ParentMessage(_)))
+            || matches!(&self.modal, Some(ActiveModal::Attention(m)) if m.custom_mode)
+            || matches!(self.review_modal, Some(ReviewModal::RequestChanges { .. }))
+    }
+
     pub fn handle_modal_key(&mut self, key: KeyEvent) {
         match self.modal {
             Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),
@@ -1177,7 +1458,7 @@ impl App {
                     Ok(()) => {
                         if let Some(ActiveModal::ParentMessage(m)) = &mut self.modal {
                             m.input.clear();
-                            m.scroll_offset = 0;
+                            m.reset_scroll();
                         }
                         if was_awake && !self.backend.is_demo() {
                             self.set_toast(format!(
@@ -1192,10 +1473,10 @@ impl App {
                     Err(e) => self.set_toast(format!("Error: {e}")),
                 }
             }
-            KeyCode::Up => modal.scroll_offset = modal.scroll_offset.saturating_add(1),
-            KeyCode::Down => modal.scroll_offset = modal.scroll_offset.saturating_sub(1),
-            KeyCode::PageUp => modal.scroll_offset = modal.scroll_offset.saturating_add(5),
-            KeyCode::PageDown => modal.scroll_offset = modal.scroll_offset.saturating_sub(5),
+            KeyCode::Up => modal.scroll_up(1),
+            KeyCode::Down => modal.scroll_down(1),
+            KeyCode::PageUp => modal.scroll_up(modal.page_step()),
+            KeyCode::PageDown => modal.scroll_down(modal.page_step()),
             _ => {}
         }
     }
@@ -1204,15 +1485,43 @@ impl App {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
-        let Some(issue) = self.state().issue_by_id(&issue_id) else {
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
         if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to create a Pull Request");
             return;
         }
+        if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
+            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
+            return;
+        }
         if issue.status == IssueStatus::InProgress {
             self.set_toast("Wait for the worker to finish before creating a PR");
+            return;
+        }
+        if issue.pr_url.is_some() {
+            self.set_toast(format!(
+                "PR already exists for {} (press [v] to open)",
+                issue.key
+            ));
+            return;
+        }
+        let has_branch = issue.branch_name.is_some()
+            || self
+                .state()
+                .latest_worker_session_for_issue(&issue_id)
+                .and_then(|s| s.worktree_path.as_ref())
+                .is_some();
+        if !has_branch {
+            self.set_toast(format!("No worktree branch yet for {}", issue.key));
+            return;
+        }
+        if !self.is_github_pr_available_for_issue(&issue) {
+            self.set_toast(format!(
+                "GitHub PR is not configured for {}",
+                issue.key
+            ));
             return;
         }
         self.review_modal = Some(ReviewModal::CreatePr {
@@ -1240,28 +1549,45 @@ impl App {
             self.set_toast("Wait for the worker to finish before approving");
             return;
         }
+        let has_work = issue.status == IssueStatus::InReview
+            || issue.branch_name.is_some()
+            || issue.pr_url.is_some()
+            || self
+                .state()
+                .latest_worker_session_for_issue(&issue_id)
+                .and_then(|s| s.worktree_path.as_ref())
+                .is_some();
+        if !has_work {
+            self.set_toast(format!("No changes to approve yet for {}", issue.key));
+            return;
+        }
+
+        let (_, conflict_files) = self.detect_issue_conflicts(&issue_id);
+        let tick = self.state().tick_count;
+        if !self.backend.is_demo() {
+            self.conflict_cache = Some((issue_id.clone(), conflict_files.clone(), tick));
+        }
+        if !conflict_files.is_empty() {
+            let preview = if conflict_files.len() <= 2 {
+                conflict_files.join(", ")
+            } else {
+                format!(
+                    "{} (+{} more)",
+                    conflict_files[..2].join(", "),
+                    conflict_files.len() - 2
+                )
+            };
+            self.set_toast(format!(
+                "Cannot approve {}: merge conflict in {preview} — press [M] to resolve",
+                issue.key
+            ));
+            return;
+        }
 
         let warn_no_pr_on_github = if issue.pr_url.is_some() {
             false
         } else {
-            let mode = self
-                .repo_review_modes
-                .get(&issue.repo_id)
-                .copied()
-                .unwrap_or(self.review_config.mode);
-            match mode {
-                ReviewMode::Local => false,
-                ReviewMode::GithubPr => true,
-                ReviewMode::Auto => {
-                    if self.backend.is_demo() {
-                        true
-                    } else {
-                        self.state().repo_by_id(&issue.repo_id).is_some_and(|r| {
-                            detect_github_remote(Path::new(&r.local_path)).is_some()
-                        })
-                    }
-                }
-            }
+            self.is_github_pr_available_for_issue(&issue)
         };
 
         // Default to Cancel (index 2) when warning is shown so pressing Enter hastily never bypasses PR/CI
@@ -1277,15 +1603,31 @@ impl App {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
-        let Some(issue) = self.state().issue_by_id(&issue_id) else {
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
         if self.state().has_sub_issues(&issue.id) {
             self.set_toast("Select a Sub Issue to request changes");
             return;
         }
+        if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
+            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
+            return;
+        }
         if issue.status == IssueStatus::InProgress {
             self.set_toast("Worker is already running");
+            return;
+        }
+        let has_work = issue.status == IssueStatus::InReview
+            || issue.status == IssueStatus::Failed
+            || issue.branch_name.is_some()
+            || issue.pr_url.is_some()
+            || self
+                .state()
+                .latest_worker_session_for_issue(&issue_id)
+                .is_some();
+        if !has_work {
+            self.set_toast(format!("No worker session or changes yet for {}", issue.key));
             return;
         }
         self.review_modal = Some(ReviewModal::RequestChanges {
@@ -1305,12 +1647,23 @@ impl App {
             self.set_toast("Select a Sub Issue to resolve conflicts");
             return;
         }
-        if issue.status == IssueStatus::Done {
-            self.set_toast(format!("{} is already Done", issue.key));
+        if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
+            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
             return;
         }
         if issue.status == IssueStatus::InProgress {
             self.set_toast("Worker is already running");
+            return;
+        }
+        let has_work = issue.branch_name.is_some()
+            || issue.pr_url.is_some()
+            || self
+                .state()
+                .latest_worker_session_for_issue(&issue_id)
+                .and_then(|s| s.worktree_path.as_ref())
+                .is_some();
+        if !has_work {
+            self.set_toast(format!("No branch or worktree yet for {}", issue.key));
             return;
         }
         let (base_branch, conflict_files) = self.detect_issue_conflicts(&issue_id);
@@ -1837,6 +2190,24 @@ mod tests {
 
     fn existing_dir() -> Option<String> {
         Some(std::env::temp_dir().to_string_lossy().to_string())
+    }
+
+    #[test]
+    fn ticking_shows_a_notification_for_a_status_change_and_expires_it() {
+        let mut app = App::new(kura_core::KuraEngine::with_demo_data());
+        let mut shown = None;
+        for _ in 0..200 {
+            app.on_tick();
+            if let Some(n) = app.notifications.first() {
+                shown = Some(n.issue_key.clone());
+                break;
+            }
+        }
+        let key = shown.expect("demo engine produces a status change within 200 ticks");
+        for _ in 0..crate::notification::NOTIFICATION_TTL {
+            app.on_tick();
+        }
+        assert!(app.notifications.iter().all(|n| n.issue_key != key));
     }
 
     #[test]

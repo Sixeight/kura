@@ -496,11 +496,8 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         ]));
         lines.push(Line::from(""));
     } else if !state.has_sub_issues(&issue.id) && issue.status == IssueStatus::InReview {
-        let conflicts = issue
-            .review_summary
-            .as_ref()
-            .map(|s| s.conflict_files.as_slice())
-            .unwrap_or(&[]);
+        let conflicts = app.conflicts_for_issue(&issue.id);
+        let actions = app.available_actions();
         let accent = if conflicts.is_empty() {
             Color::Green
         } else {
@@ -547,20 +544,57 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             lines.push(Line::from(vec![
                 Span::styled("│ ", Style::default().fg(Color::Red)),
                 Span::styled(
-                    format!("Conflicting files: {preview}  —  press [M] to ask worker to resolve"),
+                    format!("Conflicting files: {preview}  —  approve disabled until resolved"),
                     Style::default().fg(Color::Yellow),
                 ),
             ]));
         }
-        let actions = if issue.pr_url.is_some() {
-            "d Diff  ·  v Viewer  ·  C Changes  ·  M Conflicts  ·  A Approve & merge"
-        } else {
-            "d Diff  ·  v Viewer  ·  P Create PR  ·  C Changes  ·  M Conflicts  ·  A Approve"
-        };
-        lines.push(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(accent)),
-            Span::styled(actions, Style::default().fg(Color::Cyan)),
-        ]));
+
+        let mut action_items: Vec<(&str, &str, Color)> = Vec::new();
+        if actions.view_diff {
+            action_items.push(("d", "Diff", Color::Cyan));
+        }
+        if actions.open_viewer {
+            action_items.push((
+                "v",
+                if actions.has_pr { "Open PR" } else { "Viewer" },
+                Color::Cyan,
+            ));
+        }
+        if actions.resolve_conflicts {
+            action_items.push(("M", "Resolve conflicts", Color::Yellow));
+        }
+        if actions.create_pr {
+            action_items.push(("P", "Create PR", Color::Cyan));
+        }
+        if actions.request_changes {
+            action_items.push(("C", "Changes", Color::Cyan));
+        }
+        if actions.approve {
+            action_items.push((
+                "A",
+                if actions.has_pr {
+                    "Approve & merge"
+                } else {
+                    "Approve"
+                },
+                Color::Green,
+            ));
+        }
+        if !action_items.is_empty() {
+            let mut action_spans = vec![Span::styled("│ ", Style::default().fg(accent))];
+            for (idx, (key, label, color)) in action_items.iter().enumerate() {
+                if idx > 0 {
+                    action_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+                }
+                action_spans.push(Span::styled(
+                    format!("{key} "),
+                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                ));
+                action_spans.push(Span::styled(*label, Style::default().fg(*color)));
+            }
+            lines.push(Line::from(action_spans));
+        }
         lines.push(Line::from(""));
     }
 
@@ -1006,28 +1040,64 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     }
     lines.push(Line::from(meta));
 
-    lines.push(Line::from(vec![
-        Span::styled("v", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" viewer   ", Style::default().fg(Color::DarkGray)),
-        Span::styled("P", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" create PR   ", Style::default().fg(Color::DarkGray)),
-        Span::styled("C", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" changes   ", Style::default().fg(Color::DarkGray)),
-        Span::styled("M", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" conflicts   ", Style::default().fg(Color::DarkGray)),
-        Span::styled("A", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" approve   ", Style::default().fg(Color::DarkGray)),
-        Span::styled("J/K", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" scroll", Style::default().fg(Color::DarkGray)),
-    ]));
-    if !diff.conflict_files.is_empty() {
-        let preview = if diff.conflict_files.len() <= 3 {
-            diff.conflict_files.join(", ")
+    let actions = app.available_actions();
+    let conflicts = app.conflicts_for_issue(&issue.id);
+
+    let mut action_pairs: Vec<(&str, &str, Option<Color>)> = Vec::new();
+    if actions.open_viewer {
+        action_pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+    }
+    if actions.resolve_conflicts {
+        action_pairs.push(("M", "resolve conflicts", Some(Color::Yellow)));
+    }
+    if actions.create_pr {
+        action_pairs.push(("P", "create PR", None));
+    }
+    if actions.request_changes {
+        action_pairs.push(("C", "changes", None));
+    }
+    if actions.approve {
+        action_pairs.push((
+            "A",
+            if actions.has_pr {
+                "approve & merge"
+            } else {
+                "approve"
+            },
+            Some(Color::Green),
+        ));
+    }
+    if actions.scroll_diff {
+        action_pairs.push(("J/K", "scroll", None));
+    }
+    if !action_pairs.is_empty() {
+        let mut bar = Vec::new();
+        for (idx, (k, label, highlight)) in action_pairs.iter().enumerate() {
+            if idx > 0 {
+                bar.push(Span::raw("   "));
+            }
+            let key_style = match highlight {
+                Some(c) => Style::default().fg(*c).add_modifier(Modifier::BOLD),
+                None => Style::default().add_modifier(Modifier::BOLD),
+            };
+            let label_style = match highlight {
+                Some(c) => Style::default().fg(*c),
+                None => Style::default().fg(Color::DarkGray),
+            };
+            bar.push(Span::styled(*k, key_style));
+            bar.push(Span::raw(" "));
+            bar.push(Span::styled(*label, label_style));
+        }
+        lines.push(Line::from(bar));
+    }
+    if !conflicts.is_empty() {
+        let preview = if conflicts.len() <= 3 {
+            conflicts.join(", ")
         } else {
             format!(
                 "{} (+{} more)",
-                diff.conflict_files[..3].join(", "),
-                diff.conflict_files.len() - 3
+                conflicts[..3].join(", "),
+                conflicts.len() - 3
             )
         };
         lines.push(Line::from(""));
@@ -1041,7 +1111,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Red)),
             Span::styled(
-                "Press [M] to ask the worker to merge base & resolve conflicts.",
+                "Approve is disabled until conflicts are resolved — press [M] to ask worker to resolve.",
                 Style::default().fg(Color::Yellow),
             ),
         ]));

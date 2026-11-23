@@ -1,0 +1,591 @@
+use crate::claude_runner::truncate_line;
+use crate::model::{LogLevel, SessionId};
+use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+/// Antigravity CLI runner (`antigravity -p ... --output-format stream-json`).
+pub struct AntigravityRunner {
+    binary: String,
+    skip_permissions: bool,
+    tx: mpsc::Sender<RunnerEvent>,
+    rx: Mutex<mpsc::Receiver<RunnerEvent>>,
+    children: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Child>>>>>,
+}
+
+impl AntigravityRunner {
+    pub fn new(binary: impl Into<String>, skip_permissions: bool) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            binary: binary.into(),
+            skip_permissions,
+            tx,
+            rx: Mutex::new(rx),
+            children: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+/// Parent runs get these deny rules in place of Claude Code's `--restricted`.
+const PARENT_SETTINGS: &str = r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#;
+
+/// Builds CLI arguments. Antigravity has no `--append-system-prompt`, so the system prompt is prepended.
+/// `--mode` and `--dangerously-skip-permissions` apply only to Sub Workers, never to one-shot parents.
+pub fn build_args(spec: &AgentLaunchSpec, skip_permissions: bool) -> Vec<String> {
+    let prompt = match &spec.append_system_prompt {
+        Some(sys) => format!("{sys}\n\n{}", spec.prompt),
+        None => spec.prompt.clone(),
+    };
+    let mut args = vec![
+        "-p".to_string(),
+        prompt,
+        "--output-format".into(),
+        "stream-json".into(),
+    ];
+    if !spec.model.is_empty() {
+        args.extend(["--model".into(), spec.model.clone()]);
+    }
+    if spec.one_shot {
+        args.extend(["--settings".into(), PARENT_SETTINGS.into()]);
+        if let Some(schema) = &spec.json_schema {
+            args.extend(["--json-schema".into(), schema.clone()]);
+        }
+    } else {
+        if !spec.permission_mode.is_empty() {
+            args.extend(["--mode".into(), spec.permission_mode.clone()]);
+        }
+        if skip_permissions {
+            args.push("--dangerously-skip-permissions".into());
+        }
+    }
+    for dir in &spec.add_dirs {
+        args.extend(["--add-dir".into(), dir.clone()]);
+    }
+    if let Some(conversation_id) = &spec.resume_session_id {
+        args.extend(["--conversation".into(), conversation_id.clone()]);
+    }
+    args
+}
+
+/// Accumulates one Antigravity stream-json run into the values kura needs at exit.
+#[derive(Default)]
+pub struct StreamState {
+    pub final_text: String,
+    pub structured_output: Option<Value>,
+    pending_deltas: HashMap<u64, String>,
+    result_status: Option<String>,
+    result_response: String,
+    denied_actions: Vec<String>,
+}
+
+impl StreamState {
+    pub fn handle_line(
+        &mut self,
+        session_id: &SessionId,
+        json: &Value,
+        tx: &mpsc::Sender<RunnerEvent>,
+    ) {
+        let log = |level: LogLevel, message: String| {
+            let _ = tx.send(RunnerEvent::Log {
+                session_id: session_id.clone(),
+                level,
+                message,
+            });
+        };
+        let bind = |conversation_id: Option<&str>| {
+            if let Some(id) = conversation_id {
+                let _ = tx.send(RunnerEvent::SessionBound {
+                    session_id: session_id.clone(),
+                    external_session_id: id.to_string(),
+                });
+            }
+        };
+
+        match json.get("event").and_then(Value::as_str).unwrap_or("") {
+            "init" => {
+                bind(json.get("conversation_id").and_then(Value::as_str));
+                let model = json
+                    .pointer("/init/model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                log(
+                    LogLevel::Info,
+                    format!("Antigravity session initialized ({model})"),
+                );
+            }
+            "step_update" => {
+                let Some(step) = json.get("step_update") else {
+                    return;
+                };
+                let state = step.get("state").and_then(Value::as_str).unwrap_or("");
+                match step.get("step_type").and_then(Value::as_str).unwrap_or("") {
+                    "agent_response" => {
+                        let index = step.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+                        let buf = self.pending_deltas.entry(index).or_default();
+                        if let Some(delta) = step.get("text_delta").and_then(Value::as_str) {
+                            buf.push_str(delta);
+                        }
+                        if state == "DONE"
+                            && let Some(text) = self.pending_deltas.remove(&index)
+                        {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                if !self.final_text.is_empty() {
+                                    self.final_text.push('\n');
+                                }
+                                self.final_text.push_str(trimmed);
+                                let first_line = trimmed.lines().next().unwrap_or(trimmed);
+                                log(LogLevel::Info, truncate_line(first_line, 140));
+                            }
+                        }
+                    }
+                    "tool" if state == "ACTIVE" => {
+                        let name = step
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let params = step.pointer("/tool_info/parameters");
+                        log(LogLevel::Tool, summarize_tool(name, params));
+                    }
+                    _ => {}
+                }
+            }
+            "result" => {
+                let Some(result) = json.get("result") else {
+                    return;
+                };
+                bind(result.get("conversation_id").and_then(Value::as_str));
+                self.result_status = result
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(response) = result.get("response").and_then(Value::as_str) {
+                    self.result_response = response.to_string();
+                    if !response.trim().is_empty() {
+                        self.final_text = response.to_string();
+                    }
+                }
+                if let Some(so) = result.get("structured_output")
+                    && !so.is_null()
+                {
+                    self.structured_output = Some(so.clone());
+                }
+                if let Some(total) = result
+                    .pointer("/usage/total_tokens")
+                    .and_then(Value::as_u64)
+                    && total > 0
+                {
+                    let _ = tx.send(RunnerEvent::Tokens {
+                        session_id: session_id.clone(),
+                        tokens_used: total,
+                    });
+                }
+                if let Some(denied) = result.get("denied_actions").and_then(Value::as_array) {
+                    self.denied_actions = denied
+                        .iter()
+                        .map(|d| {
+                            let action = d.get("action").and_then(Value::as_str).unwrap_or("?");
+                            match d.get("display_name").and_then(Value::as_str) {
+                                Some(display) => format!("{action} ({display})"),
+                                None => action.to_string(),
+                            }
+                        })
+                        .collect();
+                    if !self.denied_actions.is_empty() {
+                        log(
+                            LogLevel::Warn,
+                            format!(
+                                "Headless mode denied permissions: {}",
+                                self.denied_actions.join(", ")
+                            ),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `(success, error)` once the process has exited.
+    /// Antigravity exits 0 even when a tool was auto-denied, so `status` and `denied_actions` decide too.
+    pub fn finish(&self, exit_ok: bool, stderr: &str) -> (bool, Option<String>) {
+        if !exit_ok {
+            let msg = if stderr.trim().is_empty() {
+                "Antigravity process exited with non-zero status".to_string()
+            } else {
+                truncate_line(stderr, 240)
+            };
+            return (false, Some(msg));
+        }
+        if let Some(status) = &self.result_status
+            && status != "SUCCESS"
+        {
+            return (
+                false,
+                Some(format!("Antigravity run ended with status {status}")),
+            );
+        }
+        if self.result_response.trim().is_empty() && !self.denied_actions.is_empty() {
+            return (
+                false,
+                Some(format!(
+                    "Antigravity produced no output because headless mode denied: {}. \
+                     Allow them in Antigravity settings or set antigravity.dangerously_skip_permissions",
+                    self.denied_actions.join(", ")
+                )),
+            );
+        }
+        (true, None)
+    }
+}
+
+fn summarize_tool(name: &str, params: Option<&Value>) -> String {
+    let Some(obj) = params.and_then(Value::as_object) else {
+        return name.to_string();
+    };
+    for key in [
+        "CommandLine",
+        "TargetFile",
+        "AbsolutePath",
+        "SearchPath",
+        "DirectoryPath",
+    ] {
+        if let Some(v) = obj.get(key).and_then(Value::as_str) {
+            return format!("{name}: {}", truncate_line(v, 90));
+        }
+    }
+    name.to_string()
+}
+
+impl AgentRunner for AntigravityRunner {
+    fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&spec.working_dir)
+            .args(build_args(spec, self.skip_permissions))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!("Failed to spawn `{}` in {}", self.binary, spec.working_dir)
+        })?;
+
+        let pid = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let child_arc = Arc::new(Mutex::new(child));
+        self.children
+            .lock()
+            .unwrap()
+            .insert(spec.session_id.clone(), Arc::clone(&child_arc));
+
+        let session_id = spec.session_id.clone();
+        let tx = self.tx.clone();
+        let children_map = Arc::clone(&self.children);
+
+        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_thread = stderr.map(|err_stream| {
+            let err_buf = Arc::clone(&stderr_lines);
+            thread::spawn(move || {
+                let reader = BufReader::new(err_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    if !line.trim().is_empty() {
+                        let mut guard = err_buf.lock().unwrap();
+                        if guard.len() < 20 {
+                            guard.push(line);
+                        }
+                    }
+                }
+            })
+        });
+
+        thread::spawn(move || {
+            let mut state = StreamState::default();
+            if let Some(out_stream) = stdout {
+                let reader = BufReader::new(out_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+                        state.handle_line(&session_id, &json, &tx);
+                    } else {
+                        let _ = tx.send(RunnerEvent::Log {
+                            session_id: session_id.clone(),
+                            level: LogLevel::Info,
+                            message: truncate_line(trimmed, 160),
+                        });
+                    }
+                }
+            }
+
+            let exit_ok = child_arc.lock().unwrap().wait().is_ok_and(|s| s.success());
+            children_map.lock().unwrap().remove(&session_id);
+            if let Some(handle) = stderr_thread {
+                let _ = handle.join();
+            }
+
+            let stderr_text = stderr_lines.lock().unwrap().join(" | ");
+            let (success, error) = state.finish(exit_ok, &stderr_text);
+            let _ = tx.send(RunnerEvent::Finished {
+                session_id,
+                success,
+                final_text: state.final_text,
+                structured_output: state.structured_output,
+                error,
+            });
+        });
+
+        Ok(RunnerHandle {
+            session_id: spec.session_id.clone(),
+            external_session_id: spec.resume_session_id.clone(),
+            pid: Some(pid),
+        })
+    }
+
+    fn stop(&self, session_id: &SessionId) -> Result<()> {
+        let child = self.children.lock().unwrap().remove(session_id);
+        if let Some(child_arc) = child {
+            let _ = child_arc.lock().unwrap().kill();
+        }
+        Ok(())
+    }
+
+    fn drain_events(&self) -> Vec<RunnerEvent> {
+        let rx = self.rx.lock().unwrap();
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claude_runner::extract_attention_payload;
+    use crate::model::{IssueId, RepoId, SessionRole};
+
+    fn spec() -> AgentLaunchSpec {
+        AgentLaunchSpec {
+            session_id: SessionId("s-1".into()),
+            issue_id: IssueId("i-1".into()),
+            repo_id: RepoId("r-1".into()),
+            role: SessionRole::SubWorker,
+            working_dir: "/tmp".into(),
+            repo_dir: "/tmp".into(),
+            prompt: "Implement SIX-1".into(),
+            append_system_prompt: Some("You are a worker.".into()),
+            model: "gemini-4-neon-high".into(),
+            permission_mode: "accept-edits".into(),
+            one_shot: false,
+            json_schema: None,
+            resume_session_id: None,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
+        }
+    }
+
+    fn feed(lines: &[&str]) -> (StreamState, Vec<RunnerEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let sid = SessionId("s-1".into());
+        let mut state = StreamState::default();
+        for line in lines {
+            let json: Value = serde_json::from_str(line).unwrap();
+            state.handle_line(&sid, &json, &tx);
+        }
+        (state, rx.try_iter().collect())
+    }
+
+    #[test]
+    fn worker_args_prepend_system_prompt_and_pass_mode() {
+        let args = build_args(&spec(), false);
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "You are a worker.\n\nImplement SIX-1",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-4-neon-high",
+                "--mode",
+                "accept-edits",
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_model_and_mode_are_omitted_and_skip_permissions_is_passed() {
+        let mut s = spec();
+        s.model = String::new();
+        s.permission_mode = String::new();
+        s.append_system_prompt = None;
+        let args = build_args(&s, true);
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "Implement SIX-1",
+                "--output-format",
+                "stream-json",
+                "--dangerously-skip-permissions",
+            ]
+        );
+    }
+
+    #[test]
+    fn parent_args_pass_schema_and_resume_uses_conversation() {
+        let mut s = spec();
+        s.one_shot = true;
+        s.json_schema = Some("{}".into());
+        s.resume_session_id = Some("conv-1".into());
+        let args = build_args(&s, true);
+        assert!(args.windows(2).any(|w| w == ["--json-schema", "{}"]));
+        assert!(args.windows(2).any(|w| w == ["--conversation", "conv-1"]));
+        // Parent runs never auto-approve tools or change mode.
+        assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(!args.iter().any(|a| a == "--mode"));
+        // Parent runs deny file writes and shell commands, like Claude Code's `--restricted`.
+        assert!(args.windows(2).any(|w| w
+            == [
+                "--settings",
+                r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#
+            ]));
+    }
+
+    #[test]
+    fn add_dirs_are_passed_as_add_dir() {
+        let mut s = spec();
+        s.add_dirs = vec!["/repo/a".into(), "/repo/b".into()];
+        let args = build_args(&s, false);
+        assert!(args.windows(2).any(|w| w == ["--add-dir", "/repo/a"]));
+        assert!(args.windows(2).any(|w| w == ["--add-dir", "/repo/b"]));
+    }
+
+    #[test]
+    fn worker_args_do_not_restrict_permissions() {
+        assert!(!build_args(&spec(), false).iter().any(|a| a == "--settings"));
+    }
+
+    #[test]
+    fn parses_stream_json_into_events_and_attention() {
+        let (state, events) = feed(&[
+            r#"{"event":"init","conversation_id":"conv-abc","init":{"model":"gemini-3.8-flash-low","cwd":"/tmp","tools":[],"permission_mode":"request-review"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-abc","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Need "}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-abc","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"choice\n"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-abc","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-abc","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}"#,
+            r#"{"event":"result","result":{"conversation_id":"conv-abc","status":"SUCCESS","response":"Need choice\n<<<KURA_ATTENTION_JSON>>>{\"severity\":\"decision\",\"title\":\"API\",\"question\":\"REST or gRPC?\",\"context\":\"Both work\",\"options\":[\"REST\",\"gRPC\"]}<<<END_KURA_ATTENTION_JSON>>>","usage":{"input_tokens":1200,"output_tokens":300,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":1500}}}"#,
+        ]);
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::SessionBound { external_session_id, .. } if external_session_id == "conv-abc"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Tokens {
+                tokens_used: 1500,
+                ..
+            }
+        )));
+        let tool_logs: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::Log {
+                    level: LogLevel::Tool,
+                    message,
+                    ..
+                } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_logs, vec!["run_command: cargo test"]);
+        let text_logs: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::Log {
+                    level: LogLevel::Info,
+                    message,
+                    ..
+                } if message == "Need choice" => Some(()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            text_logs.len(),
+            1,
+            "deltas are logged once per finished step"
+        );
+
+        let att = extract_attention_payload(&state.final_text).unwrap();
+        assert_eq!(att.options, vec!["REST", "gRPC"]);
+        assert_eq!(state.finish(true, ""), (true, None));
+    }
+
+    #[test]
+    fn structured_output_is_taken_from_result() {
+        let (state, _) = feed(&[
+            r#"{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"{\"count\":4}\n","structured_output":{"count":4},"usage":{"total_tokens":10}}}"#,
+        ]);
+        assert_eq!(
+            state.structured_output,
+            Some(serde_json::json!({"count": 4}))
+        );
+    }
+
+    #[test]
+    fn empty_response_falls_back_to_streamed_text() {
+        let (state, _) = feed(&[
+            r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"done"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"","usage":{"total_tokens":10}}}"#,
+        ]);
+        assert_eq!(state.final_text, "done");
+    }
+
+    #[test]
+    fn denied_actions_without_response_fail_the_run() {
+        // Antigravity exits 0 with status SUCCESS when headless mode auto-denies a tool.
+        let (state, events) = feed(&[
+            r#"{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"","usage":{"total_tokens":10},"denied_actions":[{"action":"command","display_name":"Bash"}]}}"#,
+        ]);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Log { level: LogLevel::Warn, message, .. } if message.contains("command")
+        )));
+        let (success, error) = state.finish(true, "");
+        assert!(!success);
+        assert!(error.unwrap().contains("command"));
+    }
+
+    #[test]
+    fn non_success_status_fails_even_with_zero_exit() {
+        let (state, _) = feed(&[
+            r#"{"event":"result","result":{"conversation_id":"c","status":"ERROR","response":"boom"}}"#,
+        ]);
+        let (success, error) = state.finish(true, "");
+        assert!(!success);
+        assert!(error.unwrap().contains("ERROR"));
+    }
+
+    #[test]
+    fn non_zero_exit_reports_stderr() {
+        let state = StreamState::default();
+        assert_eq!(
+            state.finish(false, "auth required"),
+            (false, Some("auth required".into()))
+        );
+    }
+}
