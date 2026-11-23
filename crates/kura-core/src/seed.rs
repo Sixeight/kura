@@ -68,6 +68,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p1_s1.clone(),
@@ -93,6 +94,12 @@ pub fn demo_snapshot() -> StateSnapshot {
                 ],
                 conflict_files: vec![],
             }),
+            linear_fields: Some(LinearFields {
+                state_name: "In Review".into(),
+                priority: 2,
+                assignee: Some("Tomohiro".into()),
+                labels: vec!["backend".into(), "auth".into()],
+            }),
         },
         Issue {
             id: p1_s2.clone(),
@@ -106,6 +113,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-102".into()),
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p1_s3.clone(),
@@ -119,6 +127,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-103".into()),
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p1_s4.clone(),
@@ -132,6 +141,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         // --- Parent 2 ---
         Issue {
@@ -146,6 +156,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p2_s1.clone(),
@@ -159,6 +170,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-121".into()),
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p2_s2.clone(),
@@ -172,6 +184,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: Some("kura/core-122".into()),
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         // --- Parent 3 (Idle / Ready to launch!) ---
         Issue {
@@ -186,6 +199,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p3_s1.clone(),
@@ -199,6 +213,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p3_s2.clone(),
@@ -212,6 +227,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         // --- Parent 4 (no sub-issues) ---
         Issue {
@@ -226,6 +242,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
     ];
 
