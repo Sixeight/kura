@@ -318,6 +318,7 @@ impl KuraEngine {
                         message: format!("Spawned {} worker in worktree {wt_str}", backend.label()),
                     }],
                     final_report: None,
+                    progress: SessionProgress::default(),
                 };
                 (sid, p, None, Some(sess))
             }
@@ -499,6 +500,7 @@ impl KuraEngine {
                         ),
                     }],
                     final_report: None,
+                    progress: SessionProgress::default(),
                 });
                 sid
             }
@@ -622,6 +624,7 @@ impl KuraEngine {
                 message: format!("Failed to launch worker: {err_msg}"),
             }],
             final_report: None,
+            progress: SessionProgress::default(),
         });
         if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
             issue.status = IssueStatus::WaitingHuman;
@@ -737,6 +740,7 @@ impl KuraEngine {
                         message: format!("Parent message: {}", truncate_preview(&message, 120)),
                     }],
                     final_report: None,
+                    progress: SessionProgress::default(),
                 });
             }
             self.push_event(

@@ -143,3 +143,110 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
         head
     }
 }
+
+pub fn phase_color(phase: kura_core::SessionPhase) -> Color {
+    match phase {
+        kura_core::SessionPhase::Starting => Color::DarkGray,
+        kura_core::SessionPhase::Exploring => Color::Blue,
+        kura_core::SessionPhase::Implementing => Color::Cyan,
+        kura_core::SessionPhase::Testing => Color::Yellow,
+        kura_core::SessionPhase::Reviewing => Color::Magenta,
+        kura_core::SessionPhase::WrappingUp => Color::Green,
+    }
+}
+
+/// Renders the 4-stage pipeline stepper: `✓ Explore ── ● Implement ── ○ Test ── ○ Finish`.
+pub fn phase_stepper_spans(
+    phase: kura_core::SessionPhase,
+    status: SessionStatus,
+    t: crate::i18n::Text,
+) -> Vec<ratatui::text::Span<'static>> {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::Span;
+
+    let steps = t.phase_steps();
+    let current = if status == SessionStatus::Completed {
+        4
+    } else {
+        phase.step_index()
+    };
+    let mut spans = Vec::new();
+    for (idx, label) in steps.iter().enumerate() {
+        if idx > 0 {
+            let link_color = if idx <= current {
+                Color::Green
+            } else {
+                Color::DarkGray
+            };
+            spans.push(Span::styled(" ── ", Style::default().fg(link_color)));
+        }
+        if idx < current {
+            spans.push(Span::styled(
+                format!("✓ {label}"),
+                Style::default().fg(Color::Green),
+            ));
+        } else if idx == current {
+            let active_color = match status {
+                SessionStatus::WaitingHuman => Color::Yellow,
+                SessionStatus::Failed => Color::Red,
+                SessionStatus::Paused => Color::Magenta,
+                _ => phase_color(phase),
+            };
+            spans.push(Span::styled(
+                format!("● {label}"),
+                Style::default()
+                    .fg(active_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("○ {label}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+    spans
+}
+
+/// Renders a compact Unicode block sparkline for recent activity velocity.
+pub fn sparkline_str(samples: &[u16]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if samples.is_empty() {
+        return String::new();
+    }
+    let max = samples.iter().copied().max().unwrap_or(1).max(1);
+    samples
+        .iter()
+        .map(|&v| {
+            let idx = ((u32::from(v) * 7) / u32::from(max)).min(7) as usize;
+            BARS[idx]
+        })
+        .collect()
+}
+
+/// Human-readable intent/status summary for a session, avoiding raw tool invocations.
+pub fn human_summary_text(sess: &kura_core::AgentSession) -> Option<&str> {
+    if let Some(summary) = sess
+        .progress
+        .current_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(summary);
+    }
+    if let Some(active_todo) = sess.progress.active_todo_label() {
+        return Some(active_todo);
+    }
+    sess.logs
+        .iter()
+        .rev()
+        .filter(|l| l.level != kura_core::LogLevel::Tool)
+        .map(|l| l.message.trim())
+        .find(|m| {
+            !m.is_empty()
+                && !m.starts_with("Agent session initialized")
+                && !m.starts_with("Codex thread started")
+                && !m.starts_with("Antigravity session initialized")
+        })
+}

@@ -464,6 +464,169 @@ impl TokenUsage {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionPhase {
+    #[default]
+    Starting,
+    Exploring,
+    Implementing,
+    Testing,
+    Reviewing,
+    WrappingUp,
+}
+
+impl SessionPhase {
+    /// Coarse step index on the 4-stage pipeline:
+    /// 0 = Explore, 1 = Implement, 2 = Test, 3 = Finish.
+    pub fn step_index(self) -> usize {
+        match self {
+            Self::Starting | Self::Exploring => 0,
+            Self::Implementing => 1,
+            Self::Testing | Self::Reviewing => 2,
+            Self::WrappingUp => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TodoStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub content: String,
+    pub status: TodoStatus,
+    #[serde(default)]
+    pub active_form: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMilestone {
+    pub timestamp: DateTime<Utc>,
+    pub phase: SessionPhase,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionProgress {
+    #[serde(default)]
+    pub phase: SessionPhase,
+    /// Human-readable intent / current work narrative from the agent (not raw tool names).
+    #[serde(default)]
+    pub current_summary: Option<String>,
+    /// Latest warning or blocker note, if any.
+    #[serde(default)]
+    pub blocker_note: Option<String>,
+    /// Structured checklist items from TodoWrite, when available.
+    #[serde(default)]
+    pub todos: Vec<TodoItem>,
+    /// Chronological list of meaningful phase transitions and milestones.
+    #[serde(default)]
+    pub milestones: Vec<SessionMilestone>,
+    /// Recent activity / velocity samples for sparkline rendering (up to 24 buckets).
+    #[serde(default)]
+    pub activity_history: Vec<u16>,
+    /// Events accumulated in the current sampling window (flushed into `activity_history` on tick).
+    #[serde(default)]
+    pub window_events: u16,
+}
+
+impl SessionProgress {
+    pub fn record_phase(&mut self, phase: SessionPhase, now: DateTime<Utc>, label: impl Into<String>) {
+        if self.phase != phase || self.milestones.is_empty() {
+            self.phase = phase;
+            self.milestones.push(SessionMilestone {
+                timestamp: now,
+                phase,
+                label: label.into(),
+            });
+            if self.milestones.len() > 12 {
+                let drop_n = self.milestones.len() - 12;
+                self.milestones.drain(0..drop_n);
+            }
+        }
+    }
+
+    pub fn push_activity_sample(&mut self) {
+        let sample = self.window_events;
+        self.window_events = 0;
+        self.activity_history.push(sample);
+        if self.activity_history.len() > 24 {
+            let drop_n = self.activity_history.len() - 24;
+            self.activity_history.drain(0..drop_n);
+        }
+    }
+
+    pub fn todo_counts(&self) -> (usize, usize) {
+        let done = self
+            .todos
+            .iter()
+            .filter(|t| t.status == TodoStatus::Completed)
+            .count();
+        (done, self.todos.len())
+    }
+
+    pub fn active_todo_label(&self) -> Option<&str> {
+        self.todos
+            .iter()
+            .find(|t| t.status == TodoStatus::InProgress)
+            .map(|t| t.active_form.as_deref().unwrap_or(t.content.as_str()))
+    }
+
+    /// Infer a coarse execution phase from a tool/log line.
+    pub fn infer_phase_from_log(level: LogLevel, message: &str) -> Option<SessionPhase> {
+        if level == LogLevel::Success {
+            return Some(SessionPhase::WrappingUp);
+        }
+        if level != LogLevel::Tool {
+            return None;
+        }
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("git commit") || lower.contains("gh pr") || lower.contains("git push") {
+            return Some(SessionPhase::WrappingUp);
+        }
+        if lower.contains("test")
+            || lower.contains("pytest")
+            || lower.contains("vitest")
+            || lower.contains("jest")
+            || lower.contains("clippy")
+            || lower.contains("cargo check")
+            || lower.contains("tsc")
+            || lower.contains("eslint")
+            || lower.contains("lint")
+            || lower.contains("build")
+        {
+            return Some(SessionPhase::Testing);
+        }
+        if lower.starts_with("edit")
+            || lower.starts_with("write")
+            || lower.starts_with("notebookedit")
+            || lower.starts_with("replace")
+            || lower.contains("実装ファイルを更新")
+        {
+            return Some(SessionPhase::Implementing);
+        }
+        if lower.starts_with("read")
+            || lower.starts_with("grep")
+            || lower.starts_with("glob")
+            || lower.starts_with("find")
+            || lower.starts_with("websearch")
+            || lower.starts_with("webfetch")
+            || lower.starts_with("agent")
+            || lower.starts_with("git diff")
+            || lower.starts_with("git status")
+            || lower.starts_with("git log")
+        {
+            return Some(SessionPhase::Exploring);
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSession {
     pub id: SessionId,
@@ -487,6 +650,9 @@ pub struct AgentSession {
     /// The agent's closing message from its last successful run.
     #[serde(default)]
     pub final_report: Option<String>,
+    /// Structured phase, intent summary, checklist, milestones, and activity sparkline.
+    #[serde(default)]
+    pub progress: SessionProgress,
 }
 
 impl AgentSession {

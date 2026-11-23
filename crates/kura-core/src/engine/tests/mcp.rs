@@ -321,6 +321,7 @@ fn mcp_enforces_scope_and_messages_wakes_child_workers() {
                 message: "Waiting for decision".into(),
             }],
             final_report: None,
+            progress: SessionProgress::default(),
         }],
         attentions: vec![AttentionRequest {
             id: AttentionId("att-w1".into()),

@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
 use crate::ui::{
-    format_elapsed, latest_activity_text, push_hit, spinner_char, sticky_scroll, truncate_chars,
+    format_elapsed, human_summary_text, push_hit, spinner_char, sticky_scroll, truncate_chars,
 };
 use chrono::Utc;
 use kura_core::{IssueStatus, ParentState, SessionStatus};
@@ -160,8 +160,9 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 let text = match sess {
                     Some(s) if s.status == SessionStatus::Running => {
                         format!(
-                            "  {} {}% · {}",
+                            "  {} {} · {}% · {}",
                             spinner_char(state.tick_count),
+                            t.session_phase(s.progress.phase),
                             s.progress_pct,
                             format_elapsed(s.started_at, now)
                         )
@@ -245,7 +246,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
             let active_note = sess
                 .filter(|s| s.status == SessionStatus::Running)
-                .and_then(latest_activity_text)
+                .and_then(human_summary_text)
                 .or_else(|| {
                     issue
                         .is_parent()

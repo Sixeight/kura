@@ -265,6 +265,7 @@ mod tests {
             updated_at: now,
             logs: vec![],
             final_report: None,
+            progress: kura_core::SessionProgress::default(),
         }
     }
 

@@ -232,7 +232,45 @@ impl App {
                 .usage_rows()
                 .get(self.usage_idx)
                 .map(|r| r.issue_id.clone()),
+            ViewMode::Monitor => self
+                .monitor_sessions()
+                .get(self.monitor_idx)
+                .map(|s| s.issue_id.clone()),
             ViewMode::Settings => None,
+        }
+    }
+
+    /// Sessions shown in the Monitor dashboard, ordered with active workers first.
+    pub fn monitor_sessions(&self) -> Vec<&kura_core::AgentSession> {
+        let state = self.state();
+        let rf = self.repo_filter.as_ref();
+        let mut list: Vec<&kura_core::AgentSession> = state
+            .sessions
+            .iter()
+            .filter(|s| !state.is_issue_id_archived(&s.issue_id))
+            .filter(|s| rf.is_none_or(|f| &s.repo_id == f))
+            .collect();
+        list.sort_by_key(|s| {
+            let rank = match s.status {
+                SessionStatus::Running => 0u8,
+                SessionStatus::WaitingHuman => 1,
+                SessionStatus::Paused => 2,
+                SessionStatus::Queued => 3,
+                SessionStatus::Failed => 4,
+                SessionStatus::Completed => 5,
+            };
+            (rank, std::cmp::Reverse(s.updated_at))
+        });
+        list
+    }
+
+    pub fn open_selected_monitor_issue(&mut self) {
+        if let Some(issue_id) = self
+            .monitor_sessions()
+            .get(self.monitor_idx)
+            .map(|s| s.issue_id.clone())
+        {
+            self.select_issue_in_tree(&issue_id);
         }
     }
 
@@ -282,6 +320,12 @@ impl App {
         } else if self.usage_idx >= usage_len {
             self.usage_idx = usage_len - 1;
         }
+        let monitor_len = self.monitor_sessions().len();
+        if monitor_len == 0 {
+            self.monitor_idx = 0;
+        } else if self.monitor_idx >= monitor_len {
+            self.monitor_idx = monitor_len - 1;
+        }
         self.settings.clamp();
     }
 
@@ -313,6 +357,12 @@ impl App {
                     self.usage_idx = (self.usage_idx + 1).min(len - 1);
                 }
             }
+            ViewMode::Monitor => {
+                let len = self.monitor_sessions().len();
+                if len > 0 {
+                    self.monitor_idx = (self.monitor_idx + 1).min(len - 1);
+                }
+            }
             ViewMode::Settings => self.settings.move_down(),
         }
     }
@@ -325,6 +375,7 @@ impl App {
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(1),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(1),
             ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(1),
+            ViewMode::Monitor => self.monitor_idx = self.monitor_idx.saturating_sub(1),
             ViewMode::Settings => self.settings.move_up(),
         }
     }
@@ -337,6 +388,7 @@ impl App {
             ViewMode::Inbox => self.inbox_idx = 0,
             ViewMode::Board => self.board_row = 0,
             ViewMode::Usage => self.usage_idx = 0,
+            ViewMode::Monitor => self.monitor_idx = 0,
             ViewMode::Settings => self.settings.move_top(),
         }
     }
@@ -367,6 +419,12 @@ impl App {
                 let len = self.usage_rows().len();
                 if len > 0 {
                     self.usage_idx = len - 1;
+                }
+            }
+            ViewMode::Monitor => {
+                let len = self.monitor_sessions().len();
+                if len > 0 {
+                    self.monitor_idx = len - 1;
                 }
             }
             ViewMode::Settings => self.settings.move_bottom(),
@@ -402,6 +460,12 @@ impl App {
                     self.usage_idx = (self.usage_idx + STEP).min(len - 1);
                 }
             }
+            ViewMode::Monitor => {
+                let len = self.monitor_sessions().len();
+                if len > 0 {
+                    self.monitor_idx = (self.monitor_idx + STEP).min(len - 1);
+                }
+            }
             ViewMode::Settings => {
                 for _ in 0..STEP {
                     self.settings.move_down();
@@ -419,6 +483,7 @@ impl App {
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(STEP),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(STEP),
             ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(STEP),
+            ViewMode::Monitor => self.monitor_idx = self.monitor_idx.saturating_sub(STEP),
             ViewMode::Settings => {
                 for _ in 0..STEP {
                     self.settings.move_up();
@@ -474,7 +539,7 @@ impl App {
                 };
             }
             ViewMode::Settings => self.settings.focus_sections(),
-            ViewMode::Inbox | ViewMode::Usage => {}
+            ViewMode::Inbox | ViewMode::Usage | ViewMode::Monitor => {}
         }
     }
 
@@ -499,49 +564,8 @@ impl App {
                     self.settings.focus_fields();
                 }
             }
-            ViewMode::Inbox | ViewMode::Usage => {}
+            ViewMode::Inbox | ViewMode::Usage | ViewMode::Monitor => {}
         }
-    }
-
-    /// Active non-archived issues (matching `repo_filter`) with a running worker or awake parent.
-    pub fn active_live_issue_ids(&self) -> Vec<IssueId> {
-        let state = self.state();
-        let rf = self.repo_filter.as_ref();
-        let mut ids: Vec<IssueId> = Vec::new();
-
-        for sess in state.sessions.iter().rev() {
-            if sess.status != SessionStatus::Running {
-                continue;
-            }
-            if state.is_issue_id_archived(&sess.issue_id) {
-                continue;
-            }
-            if rf.is_some_and(|f| &sess.repo_id != f) {
-                continue;
-            }
-            if !ids.contains(&sess.issue_id) {
-                ids.push(sess.issue_id.clone());
-            }
-        }
-
-        for ctx in &state.parent_contexts {
-            if ctx.state != ParentState::Awake {
-                continue;
-            }
-            if state.is_issue_id_archived(&ctx.issue_id) {
-                continue;
-            }
-            if let Some(issue) = state.issue_by_id(&ctx.issue_id)
-                && rf.is_some_and(|f| &issue.repo_id != f)
-            {
-                continue;
-            }
-            if !ids.contains(&ctx.issue_id) {
-                ids.push(ctx.issue_id.clone());
-            }
-        }
-
-        ids
     }
 
     /// Jump the Tree selection to `issue_id`, expanding its parent if currently folded.

@@ -241,6 +241,14 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("?", t.action_help(), None));
             pairs.push(("Q", t.action_quit(), None));
         }
+        ViewMode::Monitor => {
+            pairs.push(("1-6", t.action_view(), None));
+            pairs.push(("j/k", t.action_select(), None));
+            pairs.push(("⏎", t.monitor_open_hint(), Some(Color::Cyan)));
+            pairs.push(("r", t.action_repo(), None));
+            pairs.push(("?", t.action_help(), None));
+            pairs.push(("Q", t.action_quit(), None));
+        }
     }
 
     let mut spans = Vec::new();

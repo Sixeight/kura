@@ -412,6 +412,7 @@ impl KuraEngine {
                 message: format!("Parent agent drafting {kind} for {}", issue.key),
             }],
             final_report: None,
+            progress: SessionProgress::default(),
         });
 
         if let Some(sess) = self
@@ -905,6 +906,7 @@ impl KuraEngine {
                     message: format!("Review agent started for {} (round 1)", issue.key),
                 }],
                 final_report: None,
+                progress: SessionProgress::default(),
             });
             self.push_event(
                 Some(issue.repo_id),
@@ -1038,6 +1040,7 @@ impl KuraEngine {
                 ),
             }],
             final_report: None,
+            progress: SessionProgress::default(),
         });
 
         self.push_event(
@@ -1934,6 +1937,13 @@ impl KuraEngine {
                     );
                 }
             },
+            ReviewJobResult::LiveWorktreeSummary { issue_id, summary } => {
+                if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                    && issue.status == IssueStatus::InProgress
+                {
+                    issue.review_summary = Some(summary);
+                }
+            }
         }
     }
 }
