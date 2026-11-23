@@ -1349,7 +1349,10 @@ impl App {
             }
         }
 
-        if let Some(diff) = self.cached_diff.as_ref().filter(|d| &d.issue_id == issue_id)
+        if let Some(diff) = self
+            .cached_diff
+            .as_ref()
+            .filter(|d| &d.issue_id == issue_id)
             && !diff.conflict_files.is_empty()
         {
             return (base_branch, diff.conflict_files.clone());

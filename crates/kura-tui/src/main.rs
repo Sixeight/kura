@@ -12,7 +12,7 @@ use crossterm::terminal::{
 use kura_core::{
     Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
     ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
-    diagnose_repo_review, run_daemon_from_config_path, spawn_detached_daemon,
+    diagnose_repo_review, run_daemon_from_config_path, run_mcp_server, spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -69,6 +69,15 @@ enum CliCommand {
         #[arg(required = true, num_args = 1..)]
         message: Vec<String>,
     },
+    /// Run the stdio MCP server for Parent Orchestrator tool calls (used internally by kura)
+    Mcp {
+        /// Linear Parent Issue ID this MCP server is scoped to
+        #[arg(long)]
+        parent_issue: String,
+        /// Path to the kura daemon Unix socket (defaults to config storage.socket_path)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -120,6 +129,18 @@ fn main() -> Result<()> {
             CliCommand::Daemon { action } => return handle_daemon_command(&config_path, action),
             CliCommand::Message { issue_key, message } => {
                 return handle_message_command(&config_path, &issue_key, &message.join(" "));
+            }
+            CliCommand::Mcp {
+                parent_issue,
+                socket,
+            } => {
+                let socket_path = match socket {
+                    Some(p) => p,
+                    None => KuraConfig::load(&config_path)
+                        .map(|c| c.socket_path())
+                        .unwrap_or_else(|_| KuraConfig::default_socket_path()),
+                };
+                return run_mcp_server(IssueId(parent_issue), &socket_path);
             }
         }
     }

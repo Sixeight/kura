@@ -13,6 +13,8 @@ pub enum Command {
     WakeParent { issue_id: IssueId, reason: String },
     /// 親 Issue の管理エージェントへメッセージを送信し、短命起動して応答・反映させる
     SendParentMessage { issue_id: IssueId, message: String },
+    /// Sub Issue の Worker エージェントへメッセージ・追加指示を送信する（停止・完了・一時停止中なら再開する）
+    SendWorkerMessage { issue_id: IssueId, message: String },
     /// 実行中セッションの一時停止 / 再開をトグルする
     TogglePauseSession { session_id: SessionId },
     /// 人間の判断待ちリクエストに回答し、対象エージェントを再開させる

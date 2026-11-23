@@ -5,10 +5,11 @@ use crate::claude_runner::{
 };
 use crate::command::Command;
 use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
-use crate::linear::LinearClient;
+use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
 };
+use crate::mcp::build_parent_mcp_config_json;
 use crate::model::*;
 use crate::review::{
     self, DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
@@ -51,6 +52,11 @@ enum WorkerResumePrompt {
         base_branch: String,
         conflict_files: Vec<String>,
         has_pr: bool,
+    },
+    ParentMessage {
+        session_id: SessionId,
+        external_session_id: String,
+        message: String,
     },
     RestartInWorktree {
         session_id: SessionId,
@@ -339,6 +345,9 @@ impl KuraEngine {
             Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
             Command::SendParentMessage { issue_id, message } => {
                 self.send_parent_message(&issue_id, message)?
+            }
+            Command::SendWorkerMessage { issue_id, message } => {
+                self.send_worker_message(&issue_id, message)?
             }
             Command::TogglePauseSession { session_id } => self.toggle_pause_session(&session_id)?,
             Command::ResolveAttention {
@@ -1070,13 +1079,42 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (model, permission_mode) = match &self.mode {
+        let (model, permission_mode, socket_path) = match &self.mode {
             EngineMode::Live { config, .. } => (
                 config.claude.parent_model.clone(),
                 config.claude.permission_mode.clone(),
+                config.socket_path(),
             ),
             EngineMode::Demo => return Ok(()),
         };
+
+        let mut add_dirs: Vec<String> = Vec::new();
+        for repo in &self.state.repos {
+            if repo.local_path != working_dir
+                && Path::new(&repo.local_path).exists()
+                && !add_dirs.contains(&repo.local_path)
+            {
+                add_dirs.push(repo.local_path.clone());
+            }
+        }
+        for issue in self
+            .state
+            .issues
+            .iter()
+            .filter(|i| &i.id == parent_id || i.parent_id() == Some(parent_id))
+        {
+            if let Some(wt) = self.resolve_issue_worktree_path(issue)
+                && wt.exists()
+            {
+                let wt_str = wt.to_string_lossy().to_string();
+                if wt_str != working_dir && !add_dirs.contains(&wt_str) {
+                    add_dirs.push(wt_str);
+                }
+            }
+        }
+
+        let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kura"));
+        let mcp_config_json = build_parent_mcp_config_json(&exe_path, parent_id, &socket_path);
 
         let spec = AgentLaunchSpec {
             session_id: session_id.clone(),
@@ -1086,10 +1124,18 @@ impl KuraEngine {
             working_dir,
             prompt,
             append_system_prompt: Some(
-                "You are kura's stateless Parent Orchestrator. Make concise, concrete decisions, \
-                 dispatch ready sub-issues that can run safely in parallel, answer operator \
-                 messages directly in the `reply` field (matching the operator's language), and \
-                 raise an attention_request only when human judgment is genuinely required."
+                "You are kura's stateless Parent Orchestrator. \
+                 You have read-only codebase tools (`Read`, `Grep`, `Glob`) across the configured \
+                 repositories and active worktrees, plus `mcp__kura__*` tools to inspect worker \
+                 logs/diffs, control child workers (dispatch, message/wake, pause, resume, request \
+                 changes, discard worktree, create PR, approve), and read/create/update/comment on \
+                 this Linear parent issue and its sub-issues. \
+                 Use your tools when inspecting code, editing Linear issues, or messaging/managing \
+                 child workers improves accuracy. Workers already dispatched or messaged via MCP \
+                 tools do not need to be duplicated in `dispatch_sub_keys`. \
+                 Make concise, concrete decisions, answer operator messages directly in the `reply` \
+                 field (matching the operator's language), and raise an `attention_request` only \
+                 when human judgment is genuinely required."
                     .into(),
             ),
             model: model.clone(),
@@ -1097,6 +1143,16 @@ impl KuraEngine {
             one_shot: true,
             json_schema: Some(PARENT_DECISION_SCHEMA.to_string()),
             resume_session_id: None,
+            mcp_config_json: Some(mcp_config_json),
+            builtin_tools: Some("Read,Grep,Glob".into()),
+            allowed_tools: vec![
+                "Read".into(),
+                "Grep".into(),
+                "Glob".into(),
+                "mcp__kura__*".into(),
+            ],
+            add_dirs,
+            permission_prompts: Some("none".into()),
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -1281,6 +1337,18 @@ impl KuraEngine {
                 );
                 (session_id, p, Some(external_session_id), None)
             }
+            Some(WorkerResumePrompt::ParentMessage {
+                session_id,
+                external_session_id,
+                message,
+            }) => {
+                let p = format!(
+                    "Message from the Parent Orchestrator regarding {}:\n\n{message}\n\n\
+                     Please act on this in your worktree, verify tests, and commit any updates cleanly.",
+                    sub.key
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
             Some(WorkerResumePrompt::RestartInWorktree { session_id }) => {
                 let p = format!(
                     "{}\n\nNote: A previous worker session was interrupted before completion. \
@@ -1329,6 +1397,11 @@ impl KuraEngine {
             one_shot: false,
             json_schema: None,
             resume_session_id: resume_id,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -1452,6 +1525,964 @@ impl KuraEngine {
              otherwise), and set `attention_request` only if a human decision is needed.",
         );
         out
+    }
+
+    fn send_worker_message(&mut self, issue_id: &IssueId, message: String) -> Result<()> {
+        let message = message.trim().to_string();
+        if message.is_empty() {
+            bail!("Worker message cannot be empty");
+        }
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if self.state.has_sub_issues(&issue.id) {
+            bail!(
+                "Issue {} has sub-issues; message a specific sub-issue worker instead",
+                issue.key
+            );
+        }
+
+        let now = Utc::now();
+
+        // If this worker had a pending human attention request, resolve it as answered by Parent.
+        for att in &mut self.state.attentions {
+            if att.is_pending() && &att.issue_id == issue_id && att.role == SessionRole::SubWorker {
+                att.status = AttentionStatus::Resolved {
+                    answer: format!("[Parent] {message}"),
+                    resolved_at: now,
+                };
+            }
+        }
+
+        if self.is_demo() {
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::InProgress;
+            }
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .rev()
+                .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            {
+                sess.status = SessionStatus::Running;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: format!("Parent message: {}", truncate_preview(&message, 120)),
+                });
+            } else {
+                let sid = SessionId(self.next_id("worker"));
+                self.state.sessions.push(AgentSession {
+                    id: sid,
+                    issue_id: issue_id.clone(),
+                    repo_id: issue.repo_id.clone(),
+                    role: SessionRole::SubWorker,
+                    status: SessionStatus::Running,
+                    backend: AgentBackend::Simulated,
+                    model: "claude-opus-4-6".into(),
+                    external_session_id: None,
+                    worktree_path: None,
+                    progress_pct: 10,
+                    tokens_used: 0,
+                    started_at: now,
+                    updated_at: now,
+                    logs: vec![LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: format!("Parent message: {}", truncate_preview(&message, 120)),
+                    }],
+                });
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!(
+                    "Parent messaged worker {}: {}",
+                    issue.key,
+                    truncate_preview(&message, 80)
+                ),
+            );
+            return Ok(());
+        }
+
+        let latest_worker = self
+            .state
+            .sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            .map(|s| (s.id.clone(), s.status, s.external_session_id.clone()));
+
+        match latest_worker {
+            Some((sid, status, ext_id)) => {
+                if status == SessionStatus::Running
+                    && let EngineMode::Live { runner, .. } = &self.mode
+                {
+                    let _ = runner.stop(&sid);
+                }
+
+                match ext_id {
+                    Some(external_session_id) => {
+                        self.launch_live_worker_session(
+                            issue_id,
+                            Some(WorkerResumePrompt::ParentMessage {
+                                session_id: sid.clone(),
+                                external_session_id,
+                                message: message.clone(),
+                            }),
+                        )?;
+                    }
+                    None => {
+                        self.launch_live_worker_session_with_note(
+                            issue_id,
+                            Some(WorkerResumePrompt::RestartInWorktree {
+                                session_id: sid.clone(),
+                            }),
+                            Some(message.clone()),
+                        )?;
+                    }
+                }
+
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                    sess.status = SessionStatus::Running;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: format!("Parent message: {}", truncate_preview(&message, 120)),
+                    });
+                }
+            }
+            None => {
+                self.launch_live_worker_session_with_note(issue_id, None, Some(message.clone()))?;
+            }
+        }
+
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!(
+                "Parent messaged worker {}: {}",
+                issue.key,
+                truncate_preview(&message, 80)
+            ),
+        );
+        Ok(())
+    }
+
+    /// Execute a scoped MCP tool call issued by a Parent Orchestrator via `kura mcp`.
+    /// All reads and mutations are strictly scoped to `parent_issue_id` and its direct sub-issues.
+    pub fn handle_mcp_call(
+        &mut self,
+        parent_issue_id: &IssueId,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let parent = self
+            .state
+            .issue_by_id(parent_issue_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Parent issue `{}` not found", parent_issue_id.0))?;
+        if !parent.is_parent() {
+            bail!("Issue `{}` is not a parent issue", parent.key);
+        }
+
+        let mut mutated = false;
+        let result = match tool {
+            "kura_get_context" => self.mcp_get_context(&parent),
+            "kura_get_worker_logs" => self.mcp_get_worker_logs(&parent, &arguments),
+            "kura_get_issue_diff" => self.mcp_get_issue_diff(&parent, &arguments),
+            "kura_dispatch_worker" => {
+                mutated = true;
+                self.mcp_dispatch_worker(&parent, &arguments)
+            }
+            "kura_message_worker" => {
+                mutated = true;
+                self.mcp_message_worker(&parent, &arguments)
+            }
+            "kura_pause_worker" => {
+                mutated = true;
+                self.mcp_pause_worker(&parent, &arguments)
+            }
+            "kura_resume_worker" => {
+                mutated = true;
+                self.mcp_resume_worker(&parent, &arguments)
+            }
+            "kura_request_changes" => {
+                mutated = true;
+                self.mcp_request_changes(&parent, &arguments)
+            }
+            "kura_discard_worktree" => {
+                mutated = true;
+                self.mcp_discard_worktree(&parent, &arguments)
+            }
+            "kura_create_pr" => {
+                mutated = true;
+                self.mcp_create_pr(&parent, &arguments)
+            }
+            "kura_approve_issue" => {
+                mutated = true;
+                self.mcp_approve_issue(&parent, &arguments)
+            }
+            "kura_linear_get_issue" => self.mcp_linear_get_issue(&parent, &arguments),
+            "kura_linear_create_sub_issue" => {
+                mutated = true;
+                self.mcp_linear_create_sub_issue(&parent, &arguments)
+            }
+            "kura_linear_update_issue" => {
+                mutated = true;
+                self.mcp_linear_update_issue(&parent, &arguments)
+            }
+            "kura_linear_add_comment" => {
+                mutated = true;
+                self.mcp_linear_add_comment(&parent, &arguments)
+            }
+            other => bail!("Unknown MCP tool: {other}"),
+        }?;
+
+        if mutated {
+            self.store.save(&self.state)?;
+        }
+        Ok(result)
+    }
+
+    fn resolve_scoped_issue(
+        &self,
+        parent: &Issue,
+        issue_key: Option<&str>,
+        allow_parent: bool,
+    ) -> Result<Issue> {
+        let key_opt = issue_key.map(str::trim).filter(|s| !s.is_empty());
+        let Some(key) = key_opt else {
+            if allow_parent {
+                return Ok(parent.clone());
+            }
+            bail!("Missing required parameter `issue_key`");
+        };
+
+        if parent.key.eq_ignore_ascii_case(key) || parent.id.0 == key {
+            if allow_parent {
+                return Ok(parent.clone());
+            }
+            bail!(
+                "Operation applies to a sub-issue, not parent `{}` (parent has sub-issues)",
+                parent.key
+            );
+        }
+
+        if let Some(sub) = self.state.issues.iter().find(|i| {
+            i.parent_id() == Some(&parent.id) && (i.key.eq_ignore_ascii_case(key) || i.id.0 == key)
+        }) {
+            return Ok(sub.clone());
+        }
+
+        bail!(
+            "Issue `{key}` is not within parent `{}`'s scope (only `{}` and its sub-issues are accessible)",
+            parent.key,
+            parent.key
+        );
+    }
+
+    fn mcp_get_context(&self, parent: &Issue) -> Result<serde_json::Value> {
+        let ctx = self.state.parent_context(&parent.id);
+        let subs: Vec<serde_json::Value> = self
+            .state
+            .sub_issues(&parent.id, None)
+            .into_iter()
+            .map(|sub| {
+                let worker = self.state.latest_worker_session_for_issue(&sub.id);
+                let repo_name = self
+                    .state
+                    .repo_by_id(&sub.repo_id)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("?");
+                serde_json::json!({
+                    "id": sub.id.0,
+                    "key": sub.key,
+                    "title": sub.title,
+                    "description": sub.description,
+                    "status": sub.status.label(),
+                    "repo_id": sub.repo_id.0,
+                    "repo_name": repo_name,
+                    "linear_url": sub.linear_url,
+                    "branch_name": sub.branch_name,
+                    "pr_url": sub.pr_url,
+                    "review_summary": sub.review_summary,
+                    "worker": worker.map(|w| serde_json::json!({
+                        "session_id": w.id.0,
+                        "status": w.status.label(),
+                        "model": w.model,
+                        "worktree_path": w.worktree_path,
+                        "tokens_used": w.tokens_used,
+                        "has_external_session": w.external_session_id.is_some(),
+                        "updated_at": w.updated_at,
+                    })),
+                })
+            })
+            .collect();
+
+        let parent_worker = if subs.is_empty() {
+            self.state
+                .latest_worker_session_for_issue(&parent.id)
+                .map(|w| {
+                    serde_json::json!({
+                        "session_id": w.id.0,
+                        "status": w.status.label(),
+                        "model": w.model,
+                        "worktree_path": w.worktree_path,
+                        "tokens_used": w.tokens_used,
+                        "has_external_session": w.external_session_id.is_some(),
+                        "updated_at": w.updated_at,
+                    })
+                })
+        } else {
+            None
+        };
+
+        let pending_attentions: Vec<serde_json::Value> = self
+            .state
+            .attentions
+            .iter()
+            .filter(|a| {
+                a.is_pending()
+                    && (a.issue_id == parent.id
+                        || self
+                            .state
+                            .issue_by_id(&a.issue_id)
+                            .is_some_and(|i| i.parent_id() == Some(&parent.id)))
+            })
+            .map(|a| {
+                serde_json::json!({
+                    "id": a.id.0,
+                    "issue_key": self.state.issue_by_id(&a.issue_id).map(|i| i.key.as_str()).unwrap_or("?"),
+                    "role": a.role.label(),
+                    "severity": a.severity.label(),
+                    "title": a.title,
+                    "question": a.question,
+                    "context": a.context,
+                    "options": a.options,
+                })
+            })
+            .collect();
+
+        let repos: Vec<serde_json::Value> = match &self.mode {
+            EngineMode::Live { config, .. } => config
+                .repos
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "local_path": r.to_repository().local_path,
+                        "default_branch": r.default_branch,
+                        "linear_team": r.linear_team,
+                        "linear_label": r.linear_label,
+                    })
+                })
+                .collect(),
+            EngineMode::Demo => self
+                .state
+                .repos
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id.0,
+                        "name": r.name,
+                        "local_path": r.local_path,
+                        "default_branch": r.default_branch,
+                        "linear_team": r.linear_team,
+                    })
+                })
+                .collect(),
+        };
+
+        let max_concurrent_workers = match &self.mode {
+            EngineMode::Live { config, .. } => config.claude.max_concurrent_workers,
+            EngineMode::Demo => 3,
+        };
+        let running_workers = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .count();
+
+        Ok(serde_json::json!({
+            "parent": {
+                "id": parent.id.0,
+                "key": parent.key,
+                "title": parent.title,
+                "description": parent.description,
+                "status": parent.status.label(),
+                "repo_id": parent.repo_id.0,
+                "linear_url": parent.linear_url,
+                "branch_name": parent.branch_name,
+                "pr_url": parent.pr_url,
+                "worker": parent_worker,
+            },
+            "parent_context": ctx.map(|c| serde_json::json!({
+                "state": c.state.label(),
+                "summary": c.summary,
+                "plan": c.plan,
+                "decisions": c.decisions,
+                "wake_count": c.wake_count,
+                "total_tokens": c.total_tokens,
+            })),
+            "sub_issues": subs,
+            "pending_attentions": pending_attentions,
+            "repos": repos,
+            "capacity": {
+                "running_workers": running_workers,
+                "max_concurrent_workers": max_concurrent_workers,
+            }
+        }))
+    }
+
+    fn mcp_get_worker_logs(
+        &self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let limit = args
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+
+        let Some(worker) = self.state.latest_worker_session_for_issue(&target.id) else {
+            return Ok(serde_json::json!({
+                "issue_key": target.key,
+                "has_worker": false,
+                "logs": [],
+            }));
+        };
+
+        let start = worker.logs.len().saturating_sub(limit);
+        let logs: Vec<serde_json::Value> = worker.logs[start..]
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "timestamp": l.timestamp,
+                    "level": format!("{:?}", l.level),
+                    "message": l.message,
+                })
+            })
+            .collect();
+
+        Ok(serde_json::json!({
+            "issue_key": target.key,
+            "has_worker": true,
+            "session_id": worker.id.0,
+            "status": worker.status.label(),
+            "model": worker.model,
+            "branch_name": target.branch_name,
+            "worktree_path": worker.worktree_path,
+            "tokens_used": worker.tokens_used,
+            "total_log_count": worker.logs.len(),
+            "logs": logs,
+        }))
+    }
+
+    fn mcp_get_issue_diff(
+        &self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let diff = self.get_issue_diff(&target.id)?;
+        Ok(serde_json::to_value(diff)?)
+    }
+
+    fn mcp_dispatch_worker(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let instructions = args
+            .get("instructions")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if self.has_active_worker(&target.id) {
+            bail!(
+                "Worker for {} is already active; use `kura_message_worker` or `kura_resume_worker` instead",
+                target.key
+            );
+        }
+
+        let max_workers = match &self.mode {
+            EngineMode::Live { config, .. } => config.claude.max_concurrent_workers,
+            EngineMode::Demo => 3,
+        };
+        let running_workers = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .count();
+        if running_workers >= max_workers {
+            bail!(
+                "Worker capacity reached ({running_workers}/{max_workers} running). Pause or wait for a worker before dispatching {}.",
+                target.key
+            );
+        }
+
+        if self.is_demo() {
+            let now = Utc::now();
+            if let Some(i) = self.state.issues.iter_mut().find(|i| i.id == target.id) {
+                i.status = IssueStatus::InProgress;
+            }
+            let sid = SessionId(self.next_id("worker"));
+            self.state.sessions.push(AgentSession {
+                id: sid,
+                issue_id: target.id.clone(),
+                repo_id: target.repo_id.clone(),
+                role: SessionRole::SubWorker,
+                status: SessionStatus::Running,
+                backend: AgentBackend::Simulated,
+                model: "claude-opus-4-6".into(),
+                external_session_id: None,
+                worktree_path: None,
+                progress_pct: 5,
+                tokens_used: 0,
+                started_at: now,
+                updated_at: now,
+                logs: vec![LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Info,
+                    message: format!("Dispatched by Parent Orchestrator for {}", target.key),
+                }],
+            });
+        } else {
+            self.launch_live_worker_session_with_note(&target.id, None, instructions)?;
+        }
+
+        let worker = self.state.latest_worker_session_for_issue(&target.id);
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.map(|w| w.id.0.as_str()),
+            "worktree_path": worker.and_then(|w| w.worktree_path.as_deref()),
+        }))
+    }
+
+    fn mcp_message_worker(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let message = args
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `message`"))?;
+
+        self.send_worker_message(&target.id, message.to_string())?;
+        let worker = self.state.latest_worker_session_for_issue(&target.id);
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.map(|w| w.id.0.as_str()),
+            "status": worker.map(|w| w.status.label()),
+        }))
+    }
+
+    fn mcp_pause_worker(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let Some(worker) = self
+            .state
+            .latest_worker_session_for_issue(&target.id)
+            .cloned()
+        else {
+            bail!("No worker session exists for {}", target.key);
+        };
+        if worker.status != SessionStatus::Running {
+            bail!(
+                "Worker for {} is {} (not Running)",
+                target.key,
+                worker.status.label()
+            );
+        }
+        self.toggle_pause_session(&worker.id)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.id.0,
+            "status": "Paused",
+        }))
+    }
+
+    fn mcp_resume_worker(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let message = args
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(msg) = message {
+            self.send_worker_message(&target.id, msg.to_string())?;
+        } else {
+            let Some(worker) = self
+                .state
+                .latest_worker_session_for_issue(&target.id)
+                .cloned()
+            else {
+                bail!("No worker session exists for {}", target.key);
+            };
+            if worker.status != SessionStatus::Paused {
+                bail!(
+                    "Worker for {} is {} (not Paused; use `kura_message_worker` to wake completed/failed/waiting workers)",
+                    target.key,
+                    worker.status.label()
+                );
+            }
+            self.toggle_pause_session(&worker.id)?;
+        }
+
+        let worker = self.state.latest_worker_session_for_issue(&target.id);
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "session_id": worker.map(|w| w.id.0.as_str()),
+            "status": worker.map(|w| w.status.label()),
+        }))
+    }
+
+    fn mcp_request_changes(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let feedback = args
+            .get("feedback")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `feedback`"))?;
+        self.request_changes(&target.id, feedback.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "status": "Running",
+        }))
+    }
+
+    fn mcp_discard_worktree(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let force_stop = args
+            .get("force_stop")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        if force_stop {
+            let active_ids: Vec<SessionId> = self
+                .state
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.issue_id == target.id
+                        && s.role == SessionRole::SubWorker
+                        && matches!(
+                            s.status,
+                            SessionStatus::Running
+                                | SessionStatus::WaitingHuman
+                                | SessionStatus::Paused
+                        )
+                })
+                .map(|s| s.id.clone())
+                .collect();
+            for sid in active_ids {
+                if let EngineMode::Live { runner, .. } = &self.mode {
+                    let _ = runner.stop(&sid);
+                }
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                    sess.status = SessionStatus::Failed;
+                    sess.updated_at = Utc::now();
+                }
+            }
+        }
+
+        self.discard_worktree(&target.id)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "status": "Ready",
+        }))
+    }
+
+    fn mcp_create_pr(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        let draft = args
+            .get("draft")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        self.create_pull_request(&target.id, draft)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "draft": draft,
+            "message": "Pull request creation/push initiated",
+        }))
+    }
+
+    fn mcp_approve_issue(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let allow_parent = !self.state.has_sub_issues(&parent.id);
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
+        self.approve_issue(&target.id)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+            "message": "Issue approval/merge initiated",
+        }))
+    }
+
+    fn linear_client_and_repos(&self) -> Result<(LinearClient, Vec<crate::config::RepoConfig>)> {
+        match &self.mode {
+            EngineMode::Live {
+                linear: Some(client),
+                config,
+                ..
+            } => Ok((client.clone(), config.repos.clone())),
+            EngineMode::Live { linear: None, .. } => {
+                bail!("Linear API key is not configured in kura")
+            }
+            EngineMode::Demo => bail!("Linear API calls are unavailable in demo mode"),
+        }
+    }
+
+    fn mcp_linear_get_issue(
+        &self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, true)?;
+        let (client, _) = self.linear_client_and_repos()?;
+        let detail = client.fetch_issue_detail(&target.id.0)?;
+        Ok(serde_json::to_value(detail)?)
+    }
+
+    fn mcp_linear_create_sub_issue(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let title = args
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `title`"))?
+            .to_string();
+        let description = args
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let priority = args
+            .get("priority")
+            .and_then(serde_json::Value::as_i64)
+            .map(|p| p as i32);
+        let state_name = args
+            .get("state_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let mut labels: Vec<String> = args
+            .get("labels")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (client, repos) = self.linear_client_and_repos()?;
+        if let Some(repo_id) = args
+            .get("repo_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(repo) = repos.iter().find(|r| r.id == repo_id)
+            && let Some(label) = &repo.linear_label
+            && !labels.iter().any(|l| l.eq_ignore_ascii_case(label))
+        {
+            labels.push(label.clone());
+        }
+
+        let input = CreateSubIssueInput {
+            title,
+            description,
+            priority,
+            state_name,
+            labels,
+        };
+        let created = client.create_sub_issue(&parent.id.0, &parent.repo_id, &input, &repos)?;
+
+        if !self.state.issues.iter().any(|i| i.id == created.id) {
+            self.state.issues.push(created.clone());
+        }
+        self.push_event(
+            Some(created.repo_id.clone()),
+            Some(created.key.clone()),
+            format!(
+                "Parent {} created Linear sub-issue {}: {}",
+                parent.key, created.key, created.title
+            ),
+        );
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "id": created.id.0,
+            "key": created.key,
+            "title": created.title,
+            "repo_id": created.repo_id.0,
+            "status": created.status.label(),
+            "linear_url": created.linear_url,
+        }))
+    }
+
+    fn mcp_linear_update_issue(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, true)?;
+
+        let input = UpdateIssueInput {
+            title: args
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            description: args
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            priority: args
+                .get("priority")
+                .and_then(serde_json::Value::as_i64)
+                .map(|p| p as i32),
+            state_name: args
+                .get("state_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            labels: args
+                .get("labels")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                }),
+            add_labels: args
+                .get("add_labels")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+
+        let (client, repos) = self.linear_client_and_repos()?;
+        let updated = client.update_issue(&target.id.0, &input, &repos)?;
+
+        if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == target.id) {
+            existing.title = updated.title.clone();
+            existing.description = updated.description.clone();
+            existing.repo_id = updated.repo_id.clone();
+            if !matches!(
+                existing.status,
+                IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
+            ) || input.state_name.is_some()
+            {
+                existing.status = updated.status;
+            }
+        }
+
+        self.push_event(
+            Some(updated.repo_id.clone()),
+            Some(updated.key.clone()),
+            format!("Parent {} updated Linear issue {}", parent.key, updated.key),
+        );
+
+        Ok(serde_json::to_value(updated)?)
+    }
+
+    fn mcp_linear_add_comment(
+        &mut self,
+        parent: &Issue,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let target = self.resolve_scoped_issue(parent, key, true)?;
+        let body = args
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Comment `body` cannot be empty"))?;
+
+        let (client, _) = self.linear_client_and_repos()?;
+        client.post_comment(&target.id.0, body)?;
+        self.push_event(
+            Some(target.repo_id.clone()),
+            Some(target.key.clone()),
+            format!(
+                "Parent {} commented on Linear {}: {}",
+                parent.key,
+                target.key,
+                truncate_preview(body, 60)
+            ),
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_key": target.key,
+        }))
     }
 
     fn toggle_pause_session(&mut self, session_id: &SessionId) -> Result<()> {
@@ -1811,6 +2842,11 @@ impl KuraEngine {
             one_shot: true,
             json_schema: Some(PR_DRAFT_SCHEMA.to_string()),
             resume_session_id: None,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: Some("none".into()),
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -2392,8 +3428,7 @@ impl KuraEngine {
                 .iter_mut()
                 .find(|c| c.issue_id == pid)
         {
-            ctx.decisions
-                .push(format!("[{}] {log_summary}", issue.key));
+            ctx.decisions.push(format!("[{}] {log_summary}", issue.key));
         }
 
         self.push_event(
@@ -2503,8 +3538,11 @@ impl KuraEngine {
             strategy,
             &commit_msg,
         ) {
-            let conflicts =
-                detect_merge_conflicts(Path::new(&repo.local_path), &repo.default_branch, &branch_name);
+            let conflicts = detect_merge_conflicts(
+                Path::new(&repo.local_path),
+                &repo.default_branch,
+                &branch_name,
+            );
             if !conflicts.is_empty() {
                 if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                     if let Some(summary) = &mut i.review_summary {
@@ -2768,10 +3806,12 @@ impl KuraEngine {
                     );
                 }
                 Err(err) => {
-                    if let Some(sess) =
-                        self.state.sessions.iter_mut().rev().find(|s| {
-                            s.issue_id == issue_id && s.role == SessionRole::SubWorker
-                        })
+                    if let Some(sess) = self
+                        .state
+                        .sessions
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.issue_id == issue_id && s.role == SessionRole::SubWorker)
                     {
                         sess.updated_at = now;
                         sess.logs.push(LogEntry {
@@ -6293,5 +7333,409 @@ linear_team = "ENG"
         let mut pushed: Vec<String> = rx.try_iter().map(|j| j.issue_id).collect();
         pushed.sort();
         assert_eq!(pushed, vec!["eng-1".to_string(), "eng-2".to_string()]);
+    }
+
+    #[test]
+    fn parent_launch_spec_enables_mcp_and_readonly_codebase_tools() {
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+        }
+        impl AgentRunner for CaptureRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-parent-mcp-spec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+
+        let cfg = KuraConfig {
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: crate::config::ClaudeConfig::default(),
+            storage: crate::config::StorageConfig {
+                db_path: ":memory:".into(),
+                worktree_root: base.join("wt").to_string_lossy().to_string(),
+                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
+                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
+            },
+            review: crate::config::ReviewConfig::default(),
+            repos: vec![
+                crate::config::RepoConfig {
+                    id: "a".into(),
+                    name: "repo-a".into(),
+                    path: repo_a.to_string_lossy().to_string(),
+                    default_branch: "main".into(),
+                    linear_team: "ENG".into(),
+                    linear_label: Some("repo:a".into()),
+                    review_mode: None,
+                },
+                crate::config::RepoConfig {
+                    id: "b".into(),
+                    name: "repo-b".into(),
+                    path: repo_b.to_string_lossy().to_string(),
+                    default_branch: "main".into(),
+                    linear_team: "ENG".into(),
+                    linear_label: Some("repo:b".into()),
+                    review_mode: None,
+                },
+            ],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let initial = StateSnapshot {
+            repos: cfg.repositories(),
+            issues: vec![Issue {
+                id: IssueId("p-mcp".into()),
+                key: "ENG-50".into(),
+                title: "Parent MCP test".into(),
+                description: "Desc".into(),
+                repo_id: RepoId("a".into()),
+                kind: IssueKind::Parent,
+                status: IssueStatus::Ready,
+                linear_url: "https://linear.app/x/ENG-50".into(),
+                branch_name: None,
+                pr_url: None,
+                review_summary: None,
+            }],
+            ..Default::default()
+        };
+        store.save(&initial).unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = KuraEngine::live_with_backends(
+            cfg,
+            Box::new(store),
+            Box::new(CaptureRunner {
+                launched: Arc::clone(&launched),
+            }),
+        )
+        .unwrap();
+
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: IssueId("p-mcp".into()),
+            })
+            .unwrap();
+
+        let specs = launched.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        let spec = &specs[0];
+        assert!(spec.one_shot);
+        assert_eq!(spec.builtin_tools.as_deref(), Some("Read,Grep,Glob"));
+        assert_eq!(spec.permission_prompts.as_deref(), Some("none"));
+        assert!(spec.allowed_tools.iter().any(|t| t == "mcp__kura__*"));
+        assert!(spec.allowed_tools.iter().any(|t| t == "Read"));
+        assert!(
+            spec.add_dirs
+                .iter()
+                .any(|d| d == &repo_b.to_string_lossy().to_string())
+        );
+
+        let mcp_json: serde_json::Value =
+            serde_json::from_str(spec.mcp_config_json.as_deref().unwrap()).unwrap();
+        let args = mcp_json["mcpServers"]["kura"]["args"].as_array().unwrap();
+        assert_eq!(args[0], "mcp");
+        assert_eq!(args[1], "--parent-issue");
+        assert_eq!(args[2], "p-mcp");
+        assert_eq!(args[3], "--socket");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_enforces_scope_and_messages_wakes_child_workers() {
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        struct TrackingRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            stopped: Arc<Mutex<Vec<SessionId>>>,
+        }
+        impl AgentRunner for TrackingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, session_id: &SessionId) -> Result<()> {
+                self.stopped.lock().unwrap().push(session_id.clone());
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                vec![]
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-mcp-worker-ctrl-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_dir = base.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                ProcessCommand::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let cfg = KuraConfig {
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: crate::config::ClaudeConfig::default(),
+            storage: crate::config::StorageConfig {
+                db_path: ":memory:".into(),
+                worktree_root: base.join("wt").to_string_lossy().to_string(),
+                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
+                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
+            },
+            review: crate::config::ReviewConfig::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "r1".into(),
+                name: "repo".into(),
+                path: repo_dir.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let now = Utc::now();
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let initial = StateSnapshot {
+            repos: cfg.repositories(),
+            issues: vec![
+                Issue {
+                    id: IssueId("p-1".into()),
+                    key: "ENG-10".into(),
+                    title: "Parent 1".into(),
+                    description: "".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::InProgress,
+                    linear_url: "https://linear.app/x/ENG-10".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                },
+                Issue {
+                    id: IssueId("s-1".into()),
+                    key: "ENG-11".into(),
+                    title: "Sub 1".into(),
+                    description: "Build feature".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Sub {
+                        parent_id: IssueId("p-1".into()),
+                    },
+                    status: IssueStatus::WaitingHuman,
+                    linear_url: "https://linear.app/x/ENG-11".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                },
+                Issue {
+                    id: IssueId("p-2".into()),
+                    key: "ENG-20".into(),
+                    title: "Other Parent".into(),
+                    description: "".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/x/ENG-20".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                },
+                Issue {
+                    id: IssueId("s-2".into()),
+                    key: "ENG-21".into(),
+                    title: "Other Sub".into(),
+                    description: "".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Sub {
+                        parent_id: IssueId("p-2".into()),
+                    },
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/x/ENG-21".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                },
+            ],
+            sessions: vec![AgentSession {
+                id: SessionId("w-1".into()),
+                issue_id: IssueId("s-1".into()),
+                repo_id: RepoId("r1".into()),
+                role: SessionRole::SubWorker,
+                status: SessionStatus::WaitingHuman,
+                backend: AgentBackend::ClaudeCode,
+                model: "opus".into(),
+                external_session_id: Some("ext-worker-1".into()),
+                worktree_path: None,
+                progress_pct: 50,
+                tokens_used: 1200,
+                started_at: now,
+                updated_at: now,
+                logs: vec![LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Info,
+                    message: "Waiting for decision".into(),
+                }],
+            }],
+            attentions: vec![AttentionRequest {
+                id: AttentionId("att-w1".into()),
+                issue_id: IssueId("s-1".into()),
+                session_id: SessionId("w-1".into()),
+                repo_id: RepoId("r1".into()),
+                role: SessionRole::SubWorker,
+                severity: AttentionSeverity::Decision,
+                title: "Choice".into(),
+                question: "A or B?".into(),
+                context: "".into(),
+                options: vec!["A".into(), "B".into()],
+                created_at: now,
+                status: AttentionStatus::Pending,
+            }],
+            ..Default::default()
+        };
+        store.save(&initial).unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = KuraEngine::live_with_backends(
+            cfg,
+            Box::new(store),
+            Box::new(TrackingRunner {
+                launched: Arc::clone(&launched),
+                stopped: Arc::clone(&stopped),
+            }),
+        )
+        .unwrap();
+
+        // Scope enforcement: p-1 cannot touch p-2 or s-2
+        assert!(
+            engine
+                .handle_mcp_call(
+                    &IssueId("p-1".into()),
+                    "kura_dispatch_worker",
+                    serde_json::json!({ "issue_key": "ENG-21" }),
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .handle_mcp_call(
+                    &IssueId("p-1".into()),
+                    "kura_get_worker_logs",
+                    serde_json::json!({ "issue_key": "ENG-20" }),
+                )
+                .is_err()
+        );
+
+        // Messaging a WaitingHuman worker wakes it via --resume and resolves its pending attention
+        let msg_res = engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_message_worker",
+                serde_json::json!({ "issue_key": "ENG-11", "message": "Use option A" }),
+            )
+            .unwrap();
+        assert_eq!(msg_res["ok"], true);
+        assert_eq!(msg_res["status"], "Running");
+        assert!(
+            !engine
+                .state()
+                .attentions
+                .iter()
+                .find(|a| a.id == AttentionId("att-w1".into()))
+                .unwrap()
+                .is_pending()
+        );
+        {
+            let specs = launched.lock().unwrap();
+            assert_eq!(specs.len(), 1);
+            assert_eq!(specs[0].resume_session_id.as_deref(), Some("ext-worker-1"));
+            assert!(specs[0].prompt.contains("Use option A"));
+        }
+
+        // Messaging a Running worker stops the old process and resumes with the new message
+        engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_message_worker",
+                serde_json::json!({ "issue_key": "ENG-11", "message": "Also add a unit test" }),
+            )
+            .unwrap();
+        assert_eq!(stopped.lock().unwrap().len(), 1);
+        assert_eq!(launched.lock().unwrap().len(), 2);
+
+        // Pause & inspect logs
+        engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_pause_worker",
+                serde_json::json!({ "issue_key": "ENG-11" }),
+            )
+            .unwrap();
+        let logs = engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_get_worker_logs",
+                serde_json::json!({ "issue_key": "ENG-11", "limit": 10 }),
+            )
+            .unwrap();
+        assert_eq!(logs["status"], "Paused");
+        assert!(logs["logs"].as_array().unwrap().len() >= 3);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -535,7 +535,11 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             let preview = if conflicts.len() <= 3 {
                 conflicts.join(", ")
             } else {
-                format!("{} (+{} more)", conflicts[..3].join(", "), conflicts.len() - 3)
+                format!(
+                    "{} (+{} more)",
+                    conflicts[..3].join(", "),
+                    conflicts.len() - 3
+                )
             };
             lines.push(Line::from(vec![
                 Span::styled("│ ", Style::default().fg(Color::Red)),

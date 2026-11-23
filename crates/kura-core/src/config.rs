@@ -249,6 +249,10 @@ impl KuraConfig {
         expand_tilde(&self.storage.socket_path)
     }
 
+    pub fn default_socket_path() -> PathBuf {
+        expand_tilde(&default_socket_path())
+    }
+
     pub fn daemon_log_path(&self) -> PathBuf {
         expand_tilde(&self.storage.daemon_log_path)
     }

@@ -105,6 +105,17 @@ pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Res
                     };
                     let _ = incoming.reply_tx.send(resp);
                 }
+                IpcRequest::McpCall {
+                    parent_issue_id,
+                    tool,
+                    arguments,
+                } => {
+                    let resp = match engine.handle_mcp_call(&parent_issue_id, &tool, arguments) {
+                        Ok(val) => IpcResponse::McpResult(val),
+                        Err(e) => IpcResponse::Error(format!("{e:#}")),
+                    };
+                    let _ = incoming.reply_tx.send(resp);
+                }
                 IpcRequest::Shutdown => {
                     engine.shutdown_all_running();
                     let _ = incoming.reply_tx.send(IpcResponse::Ok);
@@ -140,10 +151,16 @@ fn handle_connection(mut stream: UnixStream, tx: mpsc::Sender<IncomingMessage>) 
 
     let resp = match serde_json::from_str::<IpcRequest>(&line) {
         Ok(req) => {
+            let reply_timeout = if matches!(req, IpcRequest::McpCall { .. }) {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(5)
+            };
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx.send(IncomingMessage { req, reply_tx }).is_ok() {
                 reply_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(reply_timeout)
                     .unwrap_or_else(|_| IpcResponse::Error("Daemon request timed out".into()))
             } else {
                 IpcResponse::Error("Daemon is shutting down".into())
@@ -259,6 +276,20 @@ mod tests {
             .find(|a| a.id == AttentionId("att-1".into()))
             .unwrap();
         assert!(!att.is_pending());
+
+        let first_parent_id = updated.state.parent_issues(None)[0].id.clone();
+        let ctx = client
+            .mcp_call(&first_parent_id, "kura_get_context", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(ctx["parent"]["id"], first_parent_id.0);
+        assert!(ctx["sub_issues"].as_array().is_some());
+
+        let scope_err = client.mcp_call(
+            &first_parent_id,
+            "kura_get_worker_logs",
+            serde_json::json!({ "issue_key": "NONEXISTENT-999" }),
+        );
+        assert!(scope_err.is_err());
 
         client.shutdown().unwrap();
         handle.join().unwrap();
