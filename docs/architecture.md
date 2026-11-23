@@ -64,7 +64,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
 1. `kura-core` stays resident in Rust (0 LLM tokens/sec).
 2. A parent agent wakes **only on concrete triggers**:
    - Operator starts a Parent Issue (`s`)
-   - Linear sync sees a Parent Issue move from Backlog to Todo (`unstarted`) while its parent is still `Idle` (auto-start), or a Sub Issue move from Backlog to Todo while its parent is `Sleeping`. Backlog Sub Issues are never dispatched; issues first seen already in Todo are not auto-started
+   - Linear sync sees a Parent Issue move from Backlog to Todo (`unstarted`) while its parent is still `Idle` (auto-start), or a Sub Issue move from Backlog to Todo while its parent is `Sleeping` (if the parent is `Awake`, it is woken again right after the current run). Backlog Sub Issues are never dispatched; issues first seen already in Todo are not auto-started
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent
    - Operator manually wakes the parent (`w`)
