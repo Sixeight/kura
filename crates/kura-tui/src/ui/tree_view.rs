@@ -813,9 +813,18 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                     ),
                 ]));
             }
+            let model_summary = match sess.display_effort() {
+                "-" => format!("{} ({})", sess.display_model(), sess.backend.label()),
+                effort => format!(
+                    "{} [{}] ({})",
+                    sess.display_model(),
+                    effort,
+                    sess.backend.label()
+                ),
+            };
             lines.push(Line::from(vec![
                 Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{} ({})", sess.model, sess.backend.label())),
+                Span::raw(model_summary),
             ]));
             if let Some(wt) = &sess.worktree_path {
                 lines.push(Line::from(vec![
@@ -905,7 +914,19 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  ·  {}", sess.model),
+                match sess.display_effort() {
+                    "-" => format!(
+                        "  ·  {} ({})",
+                        sess.display_model(),
+                        sess.backend.short_label()
+                    ),
+                    effort => format!(
+                        "  ·  {} [{}] ({})",
+                        sess.display_model(),
+                        effort,
+                        sess.backend.short_label()
+                    ),
+                },
                 Style::default().fg(Color::DarkGray),
             ),
         ]));

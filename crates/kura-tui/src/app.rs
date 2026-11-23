@@ -2565,6 +2565,7 @@ mod tests {
             status,
             backend: AgentBackend::ClaudeCode,
             model: "opus".into(),
+            effort: None,
             external_session_id: ext.map(String::from),
             worktree_path: wt,
             progress_pct: 40,

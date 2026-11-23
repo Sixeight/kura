@@ -1285,15 +1285,12 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (settings, socket_path, parent_effort) = match &self.mode {
-            EngineMode::Live { config, .. } => (
-                config.agent_settings(),
-                config.socket_path(),
-                config.claude.parent_effort.clone(),
-            ),
+        let (settings, socket_path) = match &self.mode {
+            EngineMode::Live { config, .. } => (config.agent_settings(), config.socket_path()),
             EngineMode::Demo => return Ok(()),
         };
         let model = settings.parent_model;
+        let parent_effort = settings.parent_effort;
         let permission_mode = settings.permission_mode;
 
         let mut add_dirs: Vec<String> = Vec::new();
@@ -1362,7 +1359,7 @@ impl KuraEngine {
             ],
             add_dirs,
             permission_prompts: Some("none".into()),
-            effort: parent_effort,
+            effort: parent_effort.clone(),
             max_budget_usd: None,
         };
 
@@ -1391,6 +1388,7 @@ impl KuraEngine {
             status: SessionStatus::Running,
             backend: settings.backend,
             model,
+            effort: parent_effort,
             external_session_id: None,
             worktree_path: None,
             progress_pct: 10,
@@ -1444,19 +1442,18 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, settings, worker_effort, worker_max_budget_usd, max_decisions) =
-            match &self.mode {
-                EngineMode::Live { config, .. } => (
-                    config.worktree_root(),
-                    config.agent_settings(),
-                    config.claude.worker_effort.clone(),
-                    config.claude.worker_max_budget_usd,
-                    config.claude.parent_max_decisions,
-                ),
-                EngineMode::Demo => return Ok(()),
-            };
+        let (worktree_root, settings, worker_max_budget_usd, max_decisions) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.worktree_root(),
+                config.agent_settings(),
+                config.claude.worker_max_budget_usd,
+                config.claude.parent_max_decisions,
+            ),
+            EngineMode::Demo => return Ok(()),
+        };
         let backend = settings.backend;
         let model = settings.worker_model;
+        let worker_effort = settings.worker_effort;
         let permission_mode = settings.permission_mode;
 
         let (wt_path, branch_name) = ensure_worktree(
@@ -1597,6 +1594,7 @@ impl KuraEngine {
                     status: SessionStatus::Running,
                     backend,
                     model: model.clone(),
+                    effort: worker_effort.clone(),
                     external_session_id: None,
                     worktree_path: Some(wt_str.clone()),
                     progress_pct: 5,
@@ -1736,12 +1734,12 @@ impl KuraEngine {
             Some(sid) => sid,
             None => {
                 let now = Utc::now();
-                let (backend, model) = match &self.mode {
+                let (backend, model, worker_effort) = match &self.mode {
                     EngineMode::Live { config, .. } => {
                         let settings = config.agent_settings();
-                        (settings.backend, settings.worker_model)
+                        (settings.backend, settings.worker_model, settings.worker_effort)
                     }
-                    EngineMode::Demo => (AgentBackend::Simulated, "claude-opus-4-6".into()),
+                    EngineMode::Demo => (AgentBackend::Simulated, "claude-opus-4-6".into(), None),
                 };
                 let max_workers = self.max_concurrent_workers();
                 let sid = SessionId(self.next_id("worker"));
@@ -1753,6 +1751,7 @@ impl KuraEngine {
                     status: SessionStatus::Queued,
                     backend,
                     model,
+                    effort: worker_effort,
                     external_session_id: None,
                     worktree_path: None,
                     progress_pct: 0,
@@ -1859,12 +1858,12 @@ impl KuraEngine {
     ) {
         let now = Utc::now();
         let failed_sid = SessionId(self.next_id("worker"));
-        let (backend, worker_model) = match &self.mode {
+        let (backend, worker_model, worker_effort) = match &self.mode {
             EngineMode::Live { config, .. } => {
                 let settings = config.agent_settings();
-                (settings.backend, settings.worker_model)
+                (settings.backend, settings.worker_model, settings.worker_effort)
             }
-            EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into()),
+            EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into(), None),
         };
         self.state.sessions.push(AgentSession {
             id: failed_sid.clone(),
@@ -1874,6 +1873,7 @@ impl KuraEngine {
             status: SessionStatus::Failed,
             backend,
             model: worker_model,
+            effort: worker_effort,
             external_session_id: None,
             worktree_path: None,
             progress_pct: 0,
@@ -2084,6 +2084,7 @@ impl KuraEngine {
                     status: SessionStatus::Running,
                     backend: AgentBackend::Simulated,
                     model: "claude-opus-4-6".into(),
+                    effort: Some("high".into()),
                     external_session_id: None,
                     worktree_path: None,
                     progress_pct: 10,
@@ -2551,6 +2552,7 @@ impl KuraEngine {
                 status: SessionStatus::Running,
                 backend: AgentBackend::Simulated,
                 model: "claude-opus-4-6".into(),
+                effort: Some("high".into()),
                 external_session_id: None,
                 worktree_path: None,
                 progress_pct: 5,
@@ -3313,14 +3315,13 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent-pr"));
         let now = Utc::now();
 
-        let (settings, parent_effort) = match &self.mode {
-            EngineMode::Live { config, .. } => {
-                (config.agent_settings(), config.claude.parent_effort.clone())
-            }
+        let settings = match &self.mode {
+            EngineMode::Live { config, .. } => config.agent_settings(),
             EngineMode::Demo => return Ok(()),
         };
         let backend = settings.backend;
         let model = settings.parent_model;
+        let parent_effort = settings.parent_effort;
         let permission_mode = settings.permission_mode;
 
         let spec = AgentLaunchSpec {
@@ -3350,7 +3351,7 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: Some("none".into()),
-            effort: parent_effort,
+            effort: parent_effort.clone(),
             max_budget_usd: None,
         };
 
@@ -3386,6 +3387,7 @@ impl KuraEngine {
             status: SessionStatus::Running,
             backend,
             model,
+            effort: parent_effort,
             external_session_id: None,
             worktree_path: Some(wt_path.to_string_lossy().to_string()),
             progress_pct: 15,
@@ -5425,6 +5427,7 @@ impl KuraEngine {
                 status: SessionStatus::Running,
                 backend: AgentBackend::Simulated,
                 model: "claude-opus-4-6".into(),
+                effort: Some("high".into()),
                 external_session_id: None,
                 worktree_path: Some(worktree.clone()),
                 progress_pct: 8,
@@ -5962,6 +5965,7 @@ linear_team = "ENG"
             .unwrap();
         assert_eq!(sess.backend, AgentBackend::Codex);
         assert_eq!(sess.model, "gpt-5.5");
+        assert_eq!(sess.effort, None);
     }
 
     #[test]
@@ -6572,6 +6576,7 @@ linear_team = "ENG"
                         status: SessionStatus::Running,
                         backend: AgentBackend::ClaudeCode,
                         model: "opus".into(),
+                        effort: None,
                         external_session_id: Some("claude-ext-123".into()),
                         worktree_path: None,
                         progress_pct: 40,
@@ -6590,6 +6595,7 @@ linear_team = "ENG"
                         status: SessionStatus::Running,
                         backend: AgentBackend::ClaudeCode,
                         model: "opus".into(),
+                        effort: None,
                         external_session_id: None,
                         worktree_path: None,
                         progress_pct: 5,
@@ -7974,6 +7980,7 @@ linear_team = "ENG"
             status: SessionStatus::Running,
             backend: AgentBackend::ClaudeCode,
             model: "opus".into(),
+            effort: None,
             external_session_id: Some("claude-ext-123".into()),
             worktree_path: None,
             progress_pct: 40,
@@ -8652,6 +8659,7 @@ linear_team = "ENG"
                 status: SessionStatus::WaitingHuman,
                 backend: AgentBackend::ClaudeCode,
                 model: "opus".into(),
+                effort: None,
                 external_session_id: Some("ext-worker-1".into()),
                 worktree_path: None,
                 progress_pct: 50,

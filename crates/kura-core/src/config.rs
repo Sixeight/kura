@@ -326,7 +326,17 @@ pub struct AgentSettings {
     pub backend: AgentBackend,
     pub parent_model: String,
     pub worker_model: String,
+    pub parent_effort: Option<String>,
+    pub worker_effort: Option<String>,
     pub permission_mode: String,
+}
+
+fn normalize_effort(effort: &Option<String>) -> Option<String> {
+    effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,24 +415,32 @@ impl KuraConfig {
                 backend: AgentBackend::Antigravity,
                 parent_model: self.antigravity.parent_model.clone(),
                 worker_model: self.antigravity.worker_model.clone(),
+                parent_effort: None,
+                worker_effort: None,
                 permission_mode: self.antigravity.mode.clone(),
             },
             AgentBackend::Codex => AgentSettings {
                 backend: AgentBackend::Codex,
                 parent_model: self.codex.parent_model.clone(),
                 worker_model: self.codex.worker_model.clone(),
+                parent_effort: None,
+                worker_effort: None,
                 permission_mode: self.codex.sandbox.clone(),
             },
             AgentBackend::GrokBuild => AgentSettings {
                 backend: AgentBackend::GrokBuild,
                 parent_model: self.grok.parent_model.clone(),
                 worker_model: self.grok.worker_model.clone(),
+                parent_effort: None,
+                worker_effort: None,
                 permission_mode: self.grok.permission_mode.clone(),
             },
             AgentBackend::ClaudeCode | AgentBackend::Simulated => AgentSettings {
                 backend: AgentBackend::ClaudeCode,
                 parent_model: self.claude.parent_model.clone(),
                 worker_model: self.claude.worker_model.clone(),
+                parent_effort: normalize_effort(&self.claude.parent_effort),
+                worker_effort: normalize_effort(&self.claude.worker_effort),
                 permission_mode: self.claude.permission_mode.clone(),
             },
         }
@@ -851,6 +869,8 @@ permission_mode = "bypassPermissions"
                 backend: AgentBackend::GrokBuild,
                 parent_model: "grok-4.7-build-fast".into(),
                 worker_model: "grok-4.6".into(),
+                parent_effort: None,
+                worker_effort: None,
                 permission_mode: "bypassPermissions".into(),
             }
         );

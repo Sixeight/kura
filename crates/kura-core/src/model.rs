@@ -310,6 +310,16 @@ impl AgentBackend {
             Self::Simulated => "claude-code (sim)",
         }
     }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::GrokBuild => "grok-build",
+            Self::Simulated => "sim",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +410,8 @@ pub struct AgentSession {
     pub status: SessionStatus,
     pub backend: AgentBackend,
     pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub external_session_id: Option<String>,
     pub worktree_path: Option<String>,
     pub progress_pct: u8,
@@ -415,6 +427,23 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
+    pub fn display_model(&self) -> &str {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            "default"
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn display_effort(&self) -> &str {
+        self.effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-")
+    }
+
     pub fn effective_total_tokens(&self) -> u64 {
         self.token_usage.total_tokens().max(self.tokens_used)
     }

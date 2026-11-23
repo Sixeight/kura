@@ -20,7 +20,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     let bottom = Layout::default()
         .direction(Direction::Horizontal)
         .spacing(1)
-        .constraints([Constraint::Fill(56), Constraint::Fill(44)])
+        .constraints([Constraint::Fill(64), Constraint::Fill(36)])
         .split(vertical[1]);
 
     render_sessions_table(frame, app, bottom[0]);
@@ -245,10 +245,19 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
                 .repo_by_id(&s.repo_id)
                 .map(|r| r.name.clone())
                 .unwrap_or_else(|| "?".into());
+            let effort = s.display_effort();
+            let effort_style = if effort == "-" {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::Yellow)
+            };
             Row::new(vec![
                 Cell::from(key).style(Style::default().add_modifier(Modifier::BOLD)),
                 Cell::from(repo).style(Style::default().fg(Color::Cyan)),
                 Cell::from(s.role.label()).style(Style::default().fg(Color::DarkGray)),
+                Cell::from(s.backend.short_label()).style(Style::default().fg(Color::Magenta)),
+                Cell::from(s.display_model()),
+                Cell::from(effort).style(effort_style),
                 Cell::from(s.status.label())
                     .style(Style::default().fg(session_status_color(s.status))),
                 Cell::from(format!("{:>3}%", s.progress_pct)),
@@ -261,19 +270,24 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
     let table = Table::new(
         rows,
         [
+            Constraint::Length(9),
             Constraint::Length(10),
-            Constraint::Length(12),
-            Constraint::Length(7),
-            Constraint::Length(14),
-            Constraint::Length(5),
+            Constraint::Length(6),
+            Constraint::Length(11),
+            Constraint::Fill(1),
+            Constraint::Length(6),
+            Constraint::Length(13),
+            Constraint::Length(4),
             Constraint::Length(6),
         ],
     )
-    .column_spacing(2)
+    .column_spacing(1)
     .header(
-        Row::new(vec!["Issue", "Repo", "Role", "Status", "Prog", "Tok"])
-            .style(Style::default().fg(Color::DarkGray))
-            .bottom_margin(1),
+        Row::new(vec![
+            "Issue", "Repo", "Role", "Harness", "Model", "Effort", "Status", "Prog", "Tok",
+        ])
+        .style(Style::default().fg(Color::DarkGray))
+        .bottom_margin(1),
     )
     .block(
         Block::default()
@@ -281,7 +295,7 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray))
-            .padding(Padding::new(2, 2, 1, 1)),
+            .padding(Padding::new(1, 1, 1, 1)),
     );
 
     frame.render_widget(table, area);
