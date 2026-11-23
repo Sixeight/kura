@@ -12,6 +12,7 @@ use kura_core::{
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2694,16 +2695,58 @@ fn expand_viewer_template(
         .replace("{issue_key}", &shell_quote(issue_key))
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_linux_openvt(path: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n == "openvt"))
+        .unwrap_or(false)
+}
+
 fn browser_open_command(url: &str) -> Option<(String, Vec<String>)> {
+    browser_open_command_in(url, std::env::var_os("PATH").as_deref())
+}
+
+fn browser_open_command_in(url: &str, path_var: Option<&OsStr>) -> Option<(String, Vec<String>)> {
+    let path_var = path_var?;
     #[cfg(target_os = "macos")]
     {
-        if binary_in_path("open") {
+        if std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join("open"))) {
             return Some(("open".into(), vec![url.to_string()]));
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if binary_in_path("xdg-open") {
+        // Prefer a macOS-compatible `open` wrapper (e.g. forwarding from Rex/SSH to macOS)
+        // over `xdg-open`, skipping `kbd`'s `openvt` symlink.
+        if let Some(open_path) = std::env::split_paths(path_var)
+            .map(|dir| dir.join("open"))
+            .find(|p| is_executable_file(p) && !is_linux_openvt(p))
+        {
+            return Some((
+                open_path.to_string_lossy().into_owned(),
+                vec![url.to_string()],
+            ));
+        }
+        if std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join("xdg-open"))) {
             return Some(("xdg-open".into(), vec![url.to_string()]));
         }
     }
@@ -3021,5 +3064,125 @@ mod tests {
             let issue = hidden.state().issue_by_id(r.issue_id()).unwrap();
             issue.status == IssueStatus::Backlog && !issue.is_parent()
         }));
+    }
+
+    struct TempBinDir(std::path::PathBuf);
+
+    impl TempBinDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kura-browser-open-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn add_file(&self, name: &str, executable: bool) -> std::path::PathBuf {
+            let file = self.0.join(name);
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if executable { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            file
+        }
+    }
+
+    impl Drop for TempBinDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn browser_open_command_prefers_open_over_xdg_open_on_non_macos() {
+        let dir = TempBinDir::new("prefer-open");
+        let open_bin = dir.add_file("open", true);
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, open_bin.to_string_lossy());
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn browser_open_command_skips_openvt_symlink_and_falls_back_to_xdg_open() {
+        let dir = TempBinDir::new("skip-openvt");
+        let openvt = dir.add_file("openvt", true);
+        std::os::unix::fs::symlink(&openvt, dir.0.join("open")).unwrap();
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn browser_open_command_finds_real_open_after_openvt_in_path() {
+        let sys_dir = TempBinDir::new("sys-openvt");
+        let openvt = sys_dir.add_file("openvt", true);
+        std::os::unix::fs::symlink(&openvt, sys_dir.0.join("open")).unwrap();
+        sys_dir.add_file("xdg-open", true);
+
+        let user_dir = TempBinDir::new("user-open");
+        let user_open = user_dir.add_file("open", true);
+
+        let joined = std::env::join_paths([&sys_dir.0, &user_dir.0]).unwrap();
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(joined.as_os_str())).unwrap();
+        assert_eq!(prog, user_open.to_string_lossy());
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn browser_open_command_falls_back_to_xdg_open_when_open_missing() {
+        let dir = TempBinDir::new("only-xdg");
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn browser_open_command_ignores_non_executable_open() {
+        let dir = TempBinDir::new("non-exec-open");
+        dir.add_file("open", false);
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![url]);
+    }
+
+    #[test]
+    fn browser_open_command_returns_none_when_no_opener_in_path() {
+        let dir = TempBinDir::new("empty");
+        assert_eq!(
+            browser_open_command_in(
+                "https://linear.app/sixeight/issue/SIX-48",
+                Some(dir.0.as_os_str())
+            ),
+            None
+        );
+        assert_eq!(
+            browser_open_command_in("https://linear.app/sixeight/issue/SIX-48", None),
+            None
+        );
     }
 }
