@@ -600,6 +600,13 @@ fn run_doctor(config_path: &Path) -> Result<()> {
             .as_deref()
             .unwrap_or("(none — all parent issues)")
     );
+    println!(
+        "  Configured parent assignee filter: {}",
+        cfg.linear
+            .assignee_filter_display()
+            .as_deref()
+            .unwrap_or("(none — all assignees)")
+    );
 
     println!("\nRepositories & Review Modes:");
     println!(
@@ -689,9 +696,10 @@ fn run_doctor(config_path: &Path) -> Result<()> {
         } else {
             i.labels.join(", ")
         };
+        let assignee = i.assignee.as_deref().unwrap_or("(unassigned)");
         println!(
-            "  - {:<10} [team:{} | {} | {}] labels=[{}] {}",
-            i.identifier, i.team_key, kind, i.state_name, labels, i.title
+            "  - {:<10} [team:{} | {} | {} | assignee:{}] labels=[{}] {}",
+            i.identifier, i.team_key, kind, i.state_name, assignee, labels, i.title
         );
     }
 

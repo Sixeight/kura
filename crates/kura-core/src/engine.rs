@@ -824,6 +824,7 @@ impl KuraEngine {
 
             let needs_sync = config.repos != new_config.repos
                 || config.linear.label != new_config.linear.label
+                || config.linear.assignee != new_config.linear.assignee
                 || api_key_changed;
 
             let mut restart_notes = Vec::new();
@@ -1042,7 +1043,11 @@ impl KuraEngine {
                     .map(|r| r.linear_team.as_str())
                     .collect();
                 let label = config.linear.label.as_deref().unwrap_or("(none)");
-                format!(" [filter: teams={teams:?}, label={label}]")
+                let assignee = config
+                    .linear
+                    .assignee_filter_display()
+                    .unwrap_or_else(|| "(none)".into());
+                format!(" [filter: teams={teams:?}, label={label}, assignee={assignee}]")
             }
             _ => String::new(),
         };
@@ -5965,6 +5970,7 @@ mod tests {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -6195,6 +6201,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -6443,6 +6450,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -6650,6 +6658,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -6969,6 +6978,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -7282,6 +7292,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -7517,6 +7528,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -7689,6 +7701,7 @@ linear_team = "ENG"
                     api_key: None,
                     api_key_env: "KURA_TEST_UNSET_KEY".into(),
                     label: None,
+                    assignee: vec![],
                     sync_interval_secs: 0,
                 },
                 harness: Default::default(),
@@ -7913,6 +7926,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -8111,6 +8125,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -8583,6 +8598,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -8743,6 +8759,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -9685,6 +9702,7 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
@@ -10098,5 +10116,87 @@ linear_team = "ENG"
             IssueStatus::InProgress
         );
         assert_eq!(launched_keys(&launched), vec!["p-1"]);
+    }
+
+    #[test]
+    fn empty_linear_sync_event_includes_assignee_filter_hint() {
+        let mut cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+label = "kura"
+assignee = "me"
+sync_interval_secs = 0
+
+[[repos]]
+id = "r1"
+name = "repo-1"
+path = "/tmp/repo-1"
+linear_team = "SIX"
+"#,
+        )
+        .unwrap();
+        cfg.storage.db_path = ":memory:".into();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let runner = ClaudeCodeRunner::new("claude");
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        engine.merge_synced_issues(vec![]);
+
+        let last_event = engine.state.events.last().unwrap();
+        assert!(
+            last_event
+                .message
+                .contains(r#"[filter: teams=["SIX"], label=kura, assignee=me]"#),
+            "unexpected event: {}",
+            last_event.message
+        );
+    }
+
+    #[test]
+    fn reloading_config_with_changed_linear_assignee_marks_sync_needed() {
+        let dir = std::env::temp_dir().join(format!("kura-reload-assignee-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        let base_toml = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[[repos]]
+id = "r1"
+name = "repo-1"
+path = "/tmp/repo-1"
+linear_team = "SIX"
+"#;
+        std::fs::write(&cfg_path, base_toml).unwrap();
+
+        let cfg = KuraConfig::load(&cfg_path).unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let runner = ClaudeCodeRunner::new("claude");
+        let mut engine = KuraEngine::live_with_backends_and_config_path(
+            cfg,
+            Some((cfg_path.clone(), base_toml.to_string())),
+            Box::new(store),
+            Box::new(runner),
+        )
+        .unwrap();
+
+        let updated_toml = base_toml.replace(
+            "sync_interval_secs = 0",
+            "assignee = \"me\"\nsync_interval_secs = 0",
+        );
+        std::fs::write(&cfg_path, updated_toml).unwrap();
+
+        assert!(engine.reload_config_if_changed());
+        let last_event = engine.state.events.last().unwrap();
+        assert!(
+            last_event.message.contains("-> syncing Linear"),
+            "expected sync trigger on assignee change, got: {}",
+            last_event.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

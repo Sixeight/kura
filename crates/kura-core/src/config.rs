@@ -172,6 +172,11 @@ pub struct LinearConfig {
     pub api_key_env: String,
     /// Optional Linear label filter (e.g. "kura") to scope synced parent issues
     pub label: Option<String>,
+    /// Optional Linear assignee filter to scope synced parent issues.
+    /// Accepts a single value or a list of values: `"me"` (API key viewer),
+    /// email address, display name, or full name.
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub assignee: Vec<String>,
     /// Auto-sync interval in seconds (0 disables periodic auto-sync)
     #[serde(default = "default_sync_interval")]
     pub sync_interval_secs: u64,
@@ -183,6 +188,7 @@ impl Default for LinearConfig {
             api_key: None,
             api_key_env: default_linear_env(),
             label: None,
+            assignee: Vec::new(),
             sync_interval_secs: default_sync_interval(),
         }
     }
@@ -200,6 +206,66 @@ impl LinearConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
+
+    pub fn normalized_assignees(&self) -> Vec<&str> {
+        self.assignee
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn assignee_filter_display(&self) -> Option<String> {
+        let assignees = self.normalized_assignees();
+        if assignees.is_empty() {
+            None
+        } else {
+            Some(assignees.join(", "))
+        }
+    }
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringOrVec;
+
+    impl<'de> serde::de::Visitor<'de> for StringOrVec {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string or a list of strings")
+        }
+
+        fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(vec![value.to_string()])
+        }
+
+        fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(vec![value])
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut values = Vec::new();
+            while let Some(item) = seq.next_element::<String>()? {
+                values.push(item);
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrVec)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -544,6 +610,8 @@ max_concurrent_workers = 3
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
 # label = "kura"
+# Optional: restrict synced parent issues to specific assignee(s): "me", email, display name, or name
+# assignee = "me"
 sync_interval_secs = 60
 
 [claude]
@@ -893,6 +961,8 @@ worker_model = "gpt-6.2-sol"
         assert_eq!(parsed.claude.max_concurrent_workers, None);
         assert_eq!(parsed.max_concurrent_workers(), 3);
         assert!(parsed.ui.show_backlog);
+        assert!(content.contains(r#"# assignee = "me""#));
+        assert!(parsed.linear.assignee.is_empty());
     }
 
     #[test]
@@ -995,5 +1065,43 @@ show_backlog = false
         )
         .unwrap();
         assert!(!hidden.ui.show_backlog);
+    }
+
+    #[test]
+    fn linear_assignee_parses_unset_single_and_list_from_toml() {
+        let unset: KuraConfig = toml::from_str("").unwrap();
+        assert!(unset.linear.assignee.is_empty());
+        assert!(unset.linear.normalized_assignees().is_empty());
+        assert_eq!(unset.linear.assignee_filter_display(), None);
+
+        let single: KuraConfig = toml::from_str(
+            r#"
+[linear]
+assignee = "me"
+"#,
+        )
+        .unwrap();
+        assert_eq!(single.linear.assignee, vec!["me"]);
+        assert_eq!(single.linear.normalized_assignees(), vec!["me"]);
+        assert_eq!(
+            single.linear.assignee_filter_display().as_deref(),
+            Some("me")
+        );
+
+        let list: KuraConfig = toml::from_str(
+            r#"
+[linear]
+assignee = [" me ", "", "alice@example.com", "  "]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            list.linear.normalized_assignees(),
+            vec!["me", "alice@example.com"]
+        );
+        assert_eq!(
+            list.linear.assignee_filter_display().as_deref(),
+            Some("me, alice@example.com")
+        );
     }
 }

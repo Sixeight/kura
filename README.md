@@ -98,6 +98,8 @@ max_concurrent_workers = 3
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
 label = "kura"
+# Optional: restrict synced parent issues to specific assignee(s): "me", email, display name, or name
+# assignee = "me"
 sync_interval_secs = 60
 
 [claude]
@@ -156,6 +158,7 @@ linear_label = "repo:web"
 | `api_key_env` | `"LINEAR_API_KEY"` | Environment variable name holding your Linear Personal API Key (recommended). |
 | `api_key` | *(unset)* | Direct API key string (takes precedence over `api_key_env` if set). |
 | `label` | *(unset)* | If set, only syncs Linear parent issues that have this exact label name (e.g. `"kura"`). |
+| `assignee` | *(unset)* | If set, only syncs Linear parent issues assigned to the specified user(s). Accepts a single string or a list of strings: `"me"` (API key owner), email address, display name, or full name. |
 | `sync_interval_secs` | `60` | Background polling interval in seconds. Set to `0` to disable automatic polling (manual `R` still works). |
 
 ### `[claude]`
