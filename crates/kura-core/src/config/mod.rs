@@ -7,7 +7,10 @@ mod ui;
 #[cfg(test)]
 mod tests;
 
-pub use agents::{AgentSettings, AntigravityConfig, ClaudeConfig, CodexConfig, GrokConfig};
+pub use agents::{
+    AgentSettings, AntigravityConfig, ClaudeConfig, CodexConfig, GrokConfig, HarnessPurpose,
+    HarnessesConfig,
+};
 pub use linear::{LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace};
 pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
 pub use sandbox::{SandboxBackendKind, SandboxConfig};
@@ -26,6 +29,10 @@ pub struct KuraConfig {
     /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
     #[serde(default)]
     pub harness: AgentBackend,
+    /// Optional per-purpose harness overrides (`[harnesses]`).
+    /// Unset purposes fall back to top-level `harness`.
+    #[serde(default)]
+    pub harnesses: HarnessesConfig,
     /// Maximum number of Sub Workers running concurrently across all repositories (default: 3).
     /// Takes precedence over the legacy `[claude].max_concurrent_workers` if both are set.
     #[serde(default)]
@@ -162,6 +169,16 @@ impl KuraConfig {
 
     pub fn agent_settings(&self) -> AgentSettings {
         self.agent_settings_for(self.harness)
+    }
+
+    /// Effective harness for `purpose`, falling back to top-level `harness`.
+    pub fn harness_for(&self, purpose: HarnessPurpose) -> AgentBackend {
+        self.harnesses.get(purpose).unwrap_or(self.harness)
+    }
+
+    /// Launch settings for the harness resolved for `purpose`.
+    pub fn agent_settings_for_purpose(&self, purpose: HarnessPurpose) -> AgentSettings {
+        self.agent_settings_for(self.harness_for(purpose))
     }
 
     pub fn agent_settings_for(&self, harness: AgentBackend) -> AgentSettings {
@@ -473,6 +490,29 @@ impl KuraConfig {
             doc.remove("agent_language");
         }
 
+        // [harnesses]
+        if doc.contains_key("harnesses") || self.harnesses != HarnessesConfig::default() {
+            let t = ensure_table(doc, "harnesses");
+            let set_opt_harness =
+                |table: &mut Table, key: &str, val: Option<AgentBackend>| match val {
+                    Some(b) => {
+                        table[key] = value(b.label());
+                    }
+                    None => {
+                        table.remove(key);
+                    }
+                };
+            set_opt_harness(t, "parent", self.harnesses.parent);
+            set_opt_harness(t, "planner", self.harnesses.planner);
+            set_opt_harness(t, "worker", self.harnesses.worker);
+            set_opt_harness(t, "review", self.harnesses.review);
+            set_opt_harness(t, "conflict", self.harnesses.conflict);
+            set_opt_harness(t, "pr_draft", self.harnesses.pr_draft);
+            if t.is_empty() && self.harnesses == HarnessesConfig::default() {
+                doc.remove("harnesses");
+            }
+        }
+
         // [linear]
         if doc.contains_key("linear") || self.linear != LinearConfig::default() {
             let t = ensure_table(doc, "linear");
@@ -712,6 +752,15 @@ sync_interval_secs = 60
 # api_key_env = "LINEAR_WORK_API_KEY"
 # label = "kura"       # optional override (inherits [linear].label if unset; "" disables)
 # assignee = "me"      # optional override (inherits [linear].assignee if unset; [] disables)
+
+# Optional: override the harness per purpose (unset purposes inherit top-level `harness`)
+# [harnesses]
+# parent = "claude-code"
+# planner = "claude-code"
+# worker = "codex"
+# review = "claude-code"
+# conflict = "codex"
+# pr_draft = "claude-code"
 
 [claude]
 binary = "claude"
