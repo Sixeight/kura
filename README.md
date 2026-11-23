@@ -183,7 +183,8 @@ linear_label = "repo:web"
 
 Wraps every Claude Code process (parent and workers) in a sandbox tool. The agent's working directory is always writable. For a worker's linked worktree, the repository's shared `.git` directory is readable, and only its `objects/`, `refs/`, `logs/` and `worktrees/<name>/` are writable, so the worker can commit but cannot change `.git/hooks` or `.git/config`.
 
-- With nono, git operations that rewrite `.git/packed-refs` (e.g. `git branch -D`) fail inside the sandbox.
+- With nono, git cannot create `.git/packed-refs.lock`. Commits, merges and rebases succeed but print `Unable to create '.../packed-refs.lock'`; deleting refs (`git branch -D`) fails, and `AUTO_MERGE` is left behind after a merge.
+- The parent orchestrator runs in the main checkout, so its whole `.git` is writable.
 - Agent Safehouse grants a linked worktree's whole shared `.git` read-write on its own, so the restriction above does not apply there.
 
 | Key | Default | Description |
