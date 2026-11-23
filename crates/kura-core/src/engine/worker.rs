@@ -145,13 +145,24 @@ impl KuraEngine {
             ),
             EngineMode::Demo => return Ok(()),
         };
-        let is_conflict_resolution = matches!(
-            resume,
+        let conflict_context_update = match &resume {
             Some(
-                WorkerResumePrompt::ResolveConflicts { .. }
-                    | WorkerResumePrompt::ResolveConflictsFresh { .. }
-            )
-        );
+                WorkerResumePrompt::ResolveConflicts {
+                    base_ref,
+                    conflict_files,
+                    has_pr,
+                    ..
+                }
+                | WorkerResumePrompt::ResolveConflictsFresh {
+                    base_ref,
+                    conflict_files,
+                    has_pr,
+                    ..
+                },
+            ) => Some((base_ref.clone(), conflict_files.clone(), *has_pr)),
+            _ => None,
+        };
+        let is_conflict_resolution = conflict_context_update.is_some();
         let (
             mut backend,
             mut model,
@@ -271,58 +282,71 @@ impl KuraEngine {
             Some(WorkerResumePrompt::ResolveConflicts {
                 session_id,
                 external_session_id,
-                base_branch,
+                base_ref,
                 conflict_files,
                 has_pr,
+                operator_note,
             }) => {
-                let p = build_conflict_resolution_prompt(
-                    &sub.key,
-                    &base_branch,
-                    &conflict_files,
-                    has_pr,
-                );
+                let mut p =
+                    build_conflict_resolution_prompt(&sub.key, &base_ref, &conflict_files, has_pr);
+                if let Some(note) = operator_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    p.push_str(&format!("\n\nAdditional operator guidance:\n{note}"));
+                }
                 (session_id, p, Some(external_session_id), None)
             }
             Some(WorkerResumePrompt::ResolveConflictsFresh {
-                base_branch,
+                reuse_session_id,
+                base_ref,
                 conflict_files,
                 has_pr,
+                operator_note,
             }) => {
-                let sid = SessionId(self.next_id("worker"));
-                let p = build_conflict_resolution_prompt(
-                    &sub.key,
-                    &base_branch,
-                    &conflict_files,
-                    has_pr,
-                );
-                let sess = AgentSession {
-                    id: sid.clone(),
-                    issue_id: sub_id.clone(),
-                    repo_id: sub.repo_id.clone(),
-                    role: SessionRole::SubWorker,
-                    status: SessionStatus::Running,
-                    backend,
-                    model: model.clone(),
-                    effort: worker_effort.clone(),
-                    external_session_id: None,
-                    worktree_path: Some(wt_str.clone()),
-                    progress_pct: 5,
-                    tokens_used: 0,
-                    token_usage: TokenUsage::default(),
-                    started_at: now,
-                    updated_at: now,
-                    logs: vec![LogEntry {
-                        timestamp: now,
-                        level: LogLevel::Info,
-                        message: format!(
-                            "Spawned {} conflict resolver in worktree {wt_str}",
-                            backend.label()
-                        ),
-                    }],
-                    final_report: None,
-                    progress: SessionProgress::default(),
-                };
-                (sid, p, None, Some(sess))
+                let mut p =
+                    build_conflict_resolution_prompt(&sub.key, &base_ref, &conflict_files, has_pr);
+                if let Some(note) = operator_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    p.push_str(&format!("\n\nAdditional operator guidance:\n{note}"));
+                }
+                if let Some(sid) = reuse_session_id {
+                    (sid, p, None, None)
+                } else {
+                    let sid = SessionId(self.next_id("worker"));
+                    let sess = AgentSession {
+                        id: sid.clone(),
+                        issue_id: sub_id.clone(),
+                        repo_id: sub.repo_id.clone(),
+                        role: SessionRole::SubWorker,
+                        status: SessionStatus::Running,
+                        backend,
+                        model: model.clone(),
+                        effort: worker_effort.clone(),
+                        external_session_id: None,
+                        worktree_path: Some(wt_str.clone()),
+                        progress_pct: 5,
+                        tokens_used: 0,
+                        token_usage: TokenUsage::default(),
+                        started_at: now,
+                        updated_at: now,
+                        logs: vec![LogEntry {
+                            timestamp: now,
+                            level: LogLevel::Info,
+                            message: format!(
+                                "Spawned {} conflict resolver in worktree {wt_str}",
+                                backend.label()
+                            ),
+                        }],
+                        final_report: None,
+                        progress: SessionProgress::default(),
+                    };
+                    (sid, p, None, Some(sess))
+                }
             }
             Some(WorkerResumePrompt::ParentMessage {
                 session_id,
@@ -413,6 +437,21 @@ impl KuraEngine {
         } = &mut self.mode
         {
             runners.launch(backend, config, &spec)?;
+        }
+
+        if let Some((base_ref, conflict_files, has_pr)) = conflict_context_update {
+            self.active_conflict_resolutions
+                .entry(sub_id.clone())
+                .and_modify(|ctx| {
+                    ctx.base_ref = base_ref.clone();
+                    ctx.conflict_files = conflict_files.clone();
+                    ctx.has_pr = has_pr;
+                })
+                .or_insert_with(|| {
+                    ConflictResolutionContext::new(base_ref, conflict_files, has_pr)
+                });
+        } else {
+            self.active_conflict_resolutions.remove(sub_id);
         }
 
         if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == sub_id) {
@@ -917,7 +956,7 @@ impl KuraEngine {
 
     pub(super) fn toggle_pause_session(&mut self, session_id: &SessionId) -> Result<()> {
         let now = Utc::now();
-        let (issue_id, repo_id, role, old_status, ext_id) =
+        let (issue_id, repo_id, role, old_status, ext_id, sess_backend) =
             match self.state.sessions.iter().find(|s| &s.id == session_id) {
                 Some(s) => (
                     s.issue_id.clone(),
@@ -925,6 +964,7 @@ impl KuraEngine {
                     s.role,
                     s.status,
                     s.external_session_id.clone(),
+                    s.backend,
                 ),
                 None => bail!("Session not found"),
             };
@@ -938,15 +978,42 @@ impl KuraEngine {
             }
             SessionStatus::Paused => {
                 if !self.is_demo() && role == SessionRole::SubWorker {
-                    let resume = match ext_id {
-                        Some(external_session_id) => WorkerResumePrompt::ContinueWork {
-                            session_id: session_id.clone(),
-                            external_session_id,
-                            reason: "Session resumed after pause/restart.".into(),
-                        },
-                        None => WorkerResumePrompt::RestartInWorktree {
-                            session_id: session_id.clone(),
-                        },
+                    let resume = if let Some(conflict_ctx) =
+                        self.active_conflict_resolutions.get(&issue_id).cloned()
+                    {
+                        let (base_ref, conflict_files) =
+                            self.refresh_conflict_context(&issue_id, &conflict_ctx);
+                        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings();
+                        match ext_id {
+                            Some(external_session_id) if sess_backend == conflict_backend => {
+                                WorkerResumePrompt::ResolveConflicts {
+                                    session_id: session_id.clone(),
+                                    external_session_id,
+                                    base_ref,
+                                    conflict_files,
+                                    has_pr: conflict_ctx.has_pr,
+                                    operator_note: None,
+                                }
+                            }
+                            _ => WorkerResumePrompt::ResolveConflictsFresh {
+                                reuse_session_id: Some(session_id.clone()),
+                                base_ref,
+                                conflict_files,
+                                has_pr: conflict_ctx.has_pr,
+                                operator_note: None,
+                            },
+                        }
+                    } else {
+                        match ext_id {
+                            Some(external_session_id) => WorkerResumePrompt::ContinueWork {
+                                session_id: session_id.clone(),
+                                external_session_id,
+                                reason: "Session resumed after pause/restart.".into(),
+                            },
+                            None => WorkerResumePrompt::RestartInWorktree {
+                                session_id: session_id.clone(),
+                            },
+                        }
                     };
                     self.launch_live_worker_session(&issue_id, Some(resume))?;
                 }
@@ -1018,22 +1085,75 @@ impl KuraEngine {
         }
 
         let is_demo = self.is_demo();
-        let (ext_session_id, prev_sess_status) = self
+        let (ext_session_id, prev_sess_status, prev_sess_backend) = self
             .state
             .sessions
             .iter()
             .find(|s| s.id == session_id)
-            .map(|s| (s.external_session_id.clone(), Some(s.status)))
-            .unwrap_or((None, None));
+            .map(|s| {
+                (
+                    s.external_session_id.clone(),
+                    Some(s.status),
+                    Some(s.backend),
+                )
+            })
+            .unwrap_or((None, None, None));
 
         let target_parent = parent_id.clone().unwrap_or_else(|| issue_id.clone());
         let escalate_to_parent = role == SessionRole::SubWorker
             && (answer.eq_ignore_ascii_case("Wake parent orchestrator")
                 || answer.eq_ignore_ascii_case("Escalate to Parent Orchestrator"));
+        let mut reused_existing_session =
+            role == SessionRole::SubWorker && ext_session_id.is_some() && !escalate_to_parent;
 
         if !is_demo {
             let launch_res = if role == SessionRole::SubWorker && !escalate_to_parent {
-                if let Some(ext_id) = ext_session_id.clone() {
+                if let Some(conflict_ctx) = self.active_conflict_resolutions.get(&issue_id).cloned()
+                {
+                    if conflict_ctx.is_retry_blocked() {
+                        Err(anyhow::anyhow!(
+                            "Conflict resolution retry blocked for {issue_key}: repeated failure with the same error ({})",
+                            conflict_ctx
+                                .last_failure_reason
+                                .as_deref()
+                                .unwrap_or("unknown error")
+                        ))
+                    } else {
+                        let (base_ref, conflict_files) =
+                            self.refresh_conflict_context(&issue_id, &conflict_ctx);
+                        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings();
+                        let operator_note =
+                            (!is_standard_resume_answer(&answer)).then(|| answer.clone());
+                        if let Some(ext_id) = ext_session_id.clone()
+                            && prev_sess_backend == Some(conflict_backend)
+                        {
+                            reused_existing_session = true;
+                            self.launch_live_worker_session(
+                                &issue_id,
+                                Some(WorkerResumePrompt::ResolveConflicts {
+                                    session_id: session_id.clone(),
+                                    external_session_id: ext_id,
+                                    base_ref,
+                                    conflict_files,
+                                    has_pr: conflict_ctx.has_pr,
+                                    operator_note,
+                                }),
+                            )
+                        } else {
+                            reused_existing_session = false;
+                            self.launch_live_worker_session(
+                                &issue_id,
+                                Some(WorkerResumePrompt::ResolveConflictsFresh {
+                                    reuse_session_id: None,
+                                    base_ref,
+                                    conflict_files,
+                                    has_pr: conflict_ctx.has_pr,
+                                    operator_note,
+                                }),
+                            )
+                        }
+                    }
+                } else if let Some(ext_id) = ext_session_id.clone() {
                     self.launch_live_worker_session(
                         &issue_id,
                         Some(WorkerResumePrompt::AttentionAnswer {
@@ -1046,6 +1166,9 @@ impl KuraEngine {
                     self.launch_live_worker_session(&issue_id, None)
                 }
             } else {
+                if escalate_to_parent {
+                    self.active_conflict_resolutions.remove(&issue_id);
+                }
                 let mode = self.followup_parent_wake_mode(&target_parent);
                 self.wake_parent_with_mode(
                     &target_parent,
@@ -1089,9 +1212,7 @@ impl KuraEngine {
             }
         }
 
-        if is_demo
-            || (role == SessionRole::SubWorker && ext_session_id.is_some() && !escalate_to_parent)
-        {
+        if is_demo || reused_existing_session {
             if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
                 && (role == SessionRole::SubWorker
                     || !matches!(issue.status, IssueStatus::Backlog | IssueStatus::Ready))
@@ -1171,6 +1292,7 @@ impl KuraEngine {
             .any(|a| a.is_pending() && a.issue_id == issue_id);
 
         if !has_other_pending {
+            self.active_conflict_resolutions.remove(&issue_id);
             if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
                 && issue.status == IssueStatus::WaitingHuman
             {
@@ -1275,6 +1397,7 @@ impl KuraEngine {
             i.review_summary = None;
             i.agent_review = None;
         }
+        self.active_conflict_resolutions.remove(issue_id);
         self.resolve_pending_attentions_for_issue(
             issue_id,
             Some(SessionRole::SubWorker),
@@ -1328,6 +1451,7 @@ impl KuraEngine {
         }
 
         if success {
+            self.active_conflict_resolutions.remove(issue_id);
             let worktree_path = self
                 .state
                 .sessions
@@ -1506,24 +1630,89 @@ impl KuraEngine {
                 return;
             }
             let err_msg = error.unwrap_or_else(|| "Worker process exited with error".into());
+            let conflict_failure = self
+                .active_conflict_resolutions
+                .get_mut(issue_id)
+                .map(|ctx| {
+                    let repeat_count = ctx.record_failure(&err_msg);
+                    (ctx.base_ref.clone(), repeat_count, ctx.is_retry_blocked())
+                });
+
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::Failed;
                 sess.updated_at = now;
+                let log_msg = match &conflict_failure {
+                    Some((base_ref, _, _)) => {
+                        format!("Conflict resolution against `{base_ref}` failed: {err_msg}")
+                    }
+                    None => err_msg.clone(),
+                };
                 sess.logs.push(LogEntry {
                     timestamp: now,
                     level: LogLevel::Warn,
-                    message: err_msg.clone(),
+                    message: log_msg,
                 });
+                if let Some((_, repeat_count, true)) = &conflict_failure {
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Warn,
+                        message: format!(
+                            "Stopped retrying conflict resolution after {repeat_count} consecutive failures with the same reason"
+                        ),
+                    });
+                }
             }
             if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 issue.status = IssueStatus::WaitingHuman;
             }
-            self.raise_attention(
-                issue_id,
-                session_id,
-                repo_id,
-                SessionRole::SubWorker,
-                AttentionPayload {
+            let attention_payload = match conflict_failure {
+                Some((base_ref, repeat_count, true)) => {
+                    self.push_event(
+                        Some(repo_id.clone()),
+                        Some(issue_key.clone()),
+                        format!(
+                            "Conflict resolution failed for {issue_key} (target `{base_ref}`): {err_msg}"
+                        ),
+                    );
+                    self.push_event(
+                        Some(repo_id.clone()),
+                        Some(issue_key.clone()),
+                        format!(
+                            "Stopped retrying conflict resolution for {issue_key}: repeated failure with the same reason ({repeat_count}x)"
+                        ),
+                    );
+                    AttentionPayload {
+                        severity: "blocker".into(),
+                        title: format!(
+                            "Conflict resolution failed repeatedly on {issue_key} (`{base_ref}`)"
+                        ),
+                        question: "Conflict resolution failed repeatedly with the same error. Automatic retry has been stopped to prevent a loop; resolve the underlying cause or escalate.".into(),
+                        context: format!(
+                            "Target ref: {base_ref}\nRepeated error ({repeat_count}x): {err_msg}"
+                        ),
+                        options: vec!["Escalate to Parent Orchestrator".into()],
+                    }
+                }
+                Some((base_ref, _, false)) => {
+                    self.push_event(
+                        Some(repo_id.clone()),
+                        Some(issue_key.clone()),
+                        format!(
+                            "Conflict resolution failed for {issue_key} (target `{base_ref}`): {err_msg}"
+                        ),
+                    );
+                    AttentionPayload {
+                        severity: "blocker".into(),
+                        title: format!("Conflict resolution failed on {issue_key} (`{base_ref}`)"),
+                        question: "The conflict-resolution worker exited with an error. How should we proceed?".into(),
+                        context: format!("Target ref: {base_ref}\nError: {err_msg}"),
+                        options: vec![
+                            "Retry conflict resolution".into(),
+                            "Escalate to Parent Orchestrator".into(),
+                        ],
+                    }
+                }
+                None => AttentionPayload {
                     severity: "blocker".into(),
                     title: format!("Worker failed on {issue_key}"),
                     question: "The worker exited with an error. How should we proceed?".into(),
@@ -1533,6 +1722,13 @@ impl KuraEngine {
                         "Escalate to Parent Orchestrator".into(),
                     ],
                 },
+            };
+            self.raise_attention(
+                issue_id,
+                session_id,
+                repo_id,
+                SessionRole::SubWorker,
+                attention_payload,
             );
         }
     }
@@ -1590,7 +1786,38 @@ impl KuraEngine {
         }
     }
 
+    fn refresh_conflict_context(
+        &self,
+        issue_id: &IssueId,
+        previous: &ConflictResolutionContext,
+    ) -> (String, Vec<String>) {
+        if let Some(issue) = self.state.issue_by_id(issue_id) {
+            let repo = self.state.repo_by_id(&issue.repo_id);
+            let (detected_ref, detected_files) = self.detect_conflicts_for_issue(issue, repo);
+            let base_ref = if detected_ref.is_empty() {
+                previous.base_ref.clone()
+            } else {
+                detected_ref
+            };
+            let conflict_files = if detected_files.is_empty() {
+                previous.conflict_files.clone()
+            } else {
+                detected_files
+            };
+            (base_ref, conflict_files)
+        } else {
+            (previous.base_ref.clone(), previous.conflict_files.clone())
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Demo Simulation Mode (used only with `kura --demo`)
     // -------------------------------------------------------------------------
+}
+
+fn is_standard_resume_answer(answer: &str) -> bool {
+    let trimmed = answer.trim();
+    trimmed.eq_ignore_ascii_case("Retry conflict resolution")
+        || trimmed.eq_ignore_ascii_case("Resume session and ask worker to diagnose & fix")
+        || trimmed.eq_ignore_ascii_case("Retry worker launch")
 }

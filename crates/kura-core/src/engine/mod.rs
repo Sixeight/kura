@@ -35,7 +35,7 @@ use crate::review::{
     collect_pr_draft_context, collect_review_summary, create_github_pr_with_content,
     detect_github_remote, detect_merge_conflicts, ensure_linear_url_in_body,
     ensure_worktree_committed, merge_github_pr, merge_local_branch, push_branch,
-    remove_worktree_and_branch, resolve_effective_review_mode,
+    remove_worktree_and_branch, resolve_base_ref, resolve_effective_review_mode,
 };
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent};
 use crate::sqlite_store::SqliteStore;
@@ -68,14 +68,17 @@ enum WorkerResumePrompt {
     ResolveConflicts {
         session_id: SessionId,
         external_session_id: String,
-        base_branch: String,
+        base_ref: String,
         conflict_files: Vec<String>,
         has_pr: bool,
+        operator_note: Option<String>,
     },
     ResolveConflictsFresh {
-        base_branch: String,
+        reuse_session_id: Option<SessionId>,
+        base_ref: String,
         conflict_files: Vec<String>,
         has_pr: bool,
+        operator_note: Option<String>,
     },
     ParentMessage {
         session_id: SessionId,
@@ -453,6 +456,45 @@ pub enum PreparedIssueDiff {
     Collect(Box<IssueDiffJob>),
 }
 
+const MAX_CONFLICT_SAME_REASON_FAILURES: u32 = 2;
+
+#[derive(Debug, Clone)]
+struct ConflictResolutionContext {
+    base_ref: String,
+    conflict_files: Vec<String>,
+    has_pr: bool,
+    consecutive_same_reason_failures: u32,
+    last_failure_reason: Option<String>,
+}
+
+impl ConflictResolutionContext {
+    fn new(base_ref: String, conflict_files: Vec<String>, has_pr: bool) -> Self {
+        Self {
+            base_ref,
+            conflict_files,
+            has_pr,
+            consecutive_same_reason_failures: 0,
+            last_failure_reason: None,
+        }
+    }
+
+    fn record_failure(&mut self, reason: &str) -> u32 {
+        let normalized = reason.trim();
+        if self.last_failure_reason.as_deref() == Some(normalized) {
+            self.consecutive_same_reason_failures =
+                self.consecutive_same_reason_failures.saturating_add(1);
+        } else {
+            self.consecutive_same_reason_failures = 1;
+            self.last_failure_reason = Some(normalized.to_string());
+        }
+        self.consecutive_same_reason_failures
+    }
+
+    fn is_retry_blocked(&self) -> bool {
+        self.consecutive_same_reason_failures >= MAX_CONFLICT_SAME_REASON_FAILURES
+    }
+}
+
 /// UI から完全に独立したコアオーケストレーションエンジン。
 /// Demo モード（UX 検証用）と Live モード（SQLite + Linear GraphQL + Claude Code CLI）の両方を統一的に扱う。
 pub struct KuraEngine {
@@ -469,6 +511,9 @@ pub struct KuraEngine {
     /// Instructions for queued worker dispatches, keyed by the `Queued` session.
     /// Kept in memory only: after a restart the queued worker starts without them.
     queued_worker_notes: HashMap<SessionId, String>,
+    /// Active conflict-resolution state per issue so failures/pauses preserve merge instructions
+    /// and stop retrying loops on repeated identical errors.
+    active_conflict_resolutions: HashMap<IssueId, ConflictResolutionContext>,
     /// Optional runtime override for Sub Worker harness, model, and effort (never writes `config.toml`).
     worker_override: Option<WorkerOverride>,
     /// Trigger reason recorded when the currently running Supervisor heartbeat session was launched.
@@ -491,6 +536,7 @@ impl KuraEngine {
             }),
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
+            active_conflict_resolutions: HashMap::new(),
             worker_override: None,
             active_heartbeat_reason: None,
         };
@@ -601,6 +647,7 @@ impl KuraEngine {
             }),
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
+            active_conflict_resolutions: HashMap::new(),
             worker_override: None,
             active_heartbeat_reason: None,
         };
@@ -1050,7 +1097,7 @@ fn insert_parent_reply(
 
 fn build_conflict_resolution_prompt(
     issue_key: &str,
-    base_branch: &str,
+    base_ref: &str,
     conflict_files: &[String],
     has_pr: bool,
 ) -> String {
@@ -1063,21 +1110,40 @@ fn build_conflict_resolution_prompt(
         )
     };
 
-    let git_instructions = if has_pr {
-        format!(
-            "1. Fetch the latest base branch (`git fetch origin {base_branch}`) and merge it into your current worktree branch (`git merge origin/{base_branch}`). Do NOT rebase or force-push published PR history."
+    let pr_note = if has_pr {
+        " Do NOT rebase or force-push published PR history."
+    } else {
+        ""
+    };
+
+    let (target_note, git_instructions) = if let Some(remote_branch) =
+        base_ref.strip_prefix("origin/")
+    {
+        (
+            format!(
+                "Comparison target ref: remote-tracking branch `{base_ref}` (conflicts were detected against `{base_ref}`)."
+            ),
+            format!(
+                "1. Fetch the latest base branch (`git fetch origin {remote_branch}`) and merge `{base_ref}` into your current worktree branch (`git merge {base_ref}`).{pr_note}"
+            ),
         )
     } else {
-        format!(
-            "1. Merge the latest local `{base_branch}` into your current worktree branch (`git merge {base_branch}`)."
+        (
+            format!(
+                "Comparison target ref: local branch `{base_ref}` (NOT `origin/{base_ref}`). Do NOT check `origin/{base_ref}..HEAD` alone and assume there are no conflicts — you MUST merge local `{base_ref}`."
+            ),
+            format!(
+                "1. Merge the latest local `{base_ref}` into your current worktree branch (`git merge {base_ref}`).{pr_note}"
+            ),
         )
     };
 
     format!(
-        "Merging your branch for {issue_key} into `{base_branch}` hit merge conflicts.{files_section}\n\n\
+        "Merging your branch for {issue_key} into `{base_ref}` hit merge conflicts.\n\
+         {target_note}{files_section}\n\n\
          Please resolve all conflicts cleanly inside this worktree:\n\
          {git_instructions}\n\
-         2. Resolve every conflict carefully so both the latest `{base_branch}` changes and your {issue_key} changes are preserved correctly.\n\
+         2. Resolve every conflict carefully so both the latest `{base_ref}` changes and your {issue_key} changes are preserved correctly.\n\
          3. Run the project's build/tests to confirm everything compiles and passes.\n\
          4. Commit the resolved merge cleanly with no remaining conflict markers or uncommitted files."
     )

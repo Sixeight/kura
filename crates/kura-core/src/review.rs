@@ -226,7 +226,7 @@ pub fn ensure_worktree_committed(
     Ok(true)
 }
 
-fn resolve_base_ref(worktree_path: &Path, default_branch: &str) -> String {
+pub fn resolve_base_ref(worktree_path: &Path, default_branch: &str) -> String {
     if crate::worktree::git_commit_exists(worktree_path, default_branch) {
         return default_branch.to_string();
     }

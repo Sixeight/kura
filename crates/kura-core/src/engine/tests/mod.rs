@@ -1,3 +1,4 @@
+mod conflict_resolution;
 mod harnesses;
 mod heartbeat;
 mod linear;
