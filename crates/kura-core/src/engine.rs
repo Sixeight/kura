@@ -4,6 +4,7 @@ use crate::claude_runner::{
     PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
     extract_attention_payload,
 };
+use crate::codex_runner::CodexRunner;
 use crate::command::Command;
 use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
 use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
@@ -111,6 +112,7 @@ fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
             &config.antigravity.binary,
             config.antigravity.dangerously_skip_permissions,
         )),
+        AgentBackend::Codex => Box::new(CodexRunner::new(&config.codex.binary)),
         AgentBackend::Simulated => bail!("harness \"Simulated\" is only available in demo mode"),
     })
 }
@@ -766,6 +768,9 @@ impl KuraEngine {
                     != new_config.antigravity.dangerously_skip_permissions
             {
                 restart_notes.push("antigravity");
+            }
+            if config.codex.binary != new_config.codex.binary {
+                restart_notes.push("codex.binary");
             }
 
             **config = new_config.clone();
@@ -5328,6 +5333,7 @@ mod tests {
             harness: Default::default(),
             claude: Default::default(),
             antigravity: Default::default(),
+            codex: Default::default(),
             storage: Default::default(),
             review: Default::default(),
             repos: vec![crate::config::RepoConfig {
@@ -5383,6 +5389,86 @@ mod tests {
         assert_eq!(ctx.total_tokens, 1_500);
         assert_eq!(ctx.summary, "Planned sub-issues and sleeping now");
         assert!(ctx.decisions.contains(&"Use SQLite WAL".to_string()));
+    }
+
+    #[test]
+    fn parent_wake_uses_selected_harness_settings() {
+        struct IdleRunner;
+        impl AgentRunner for IdleRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                Vec::new()
+            }
+        }
+
+        let mut cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "codex"
+
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[codex]
+parent_model = "gpt-5.5"
+
+[[repos]]
+id = "repo-1"
+name = "demo-repo"
+path = "."
+linear_team = "ENG"
+"#,
+        )
+        .unwrap();
+        cfg.storage = Default::default();
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-1".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![Issue {
+                    id: parent_id.clone(),
+                    key: "ENG-1".into(),
+                    title: "Parent task".into(),
+                    description: "Desc".into(),
+                    repo_id: RepoId("repo-1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/test/ENG-1".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(IdleRunner)).unwrap();
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+
+        let sess = engine
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.role == SessionRole::ParentOrchestrator)
+            .unwrap();
+        assert_eq!(sess.backend, AgentBackend::Codex);
+        assert_eq!(sess.model, "gpt-5.5");
     }
 
     #[test]
@@ -5455,6 +5541,7 @@ mod tests {
             harness: Default::default(),
             claude: Default::default(),
             antigravity: Default::default(),
+            codex: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -5696,6 +5783,7 @@ mod tests {
             harness: Default::default(),
             claude: Default::default(),
             antigravity: Default::default(),
+            codex: Default::default(),
             storage: Default::default(),
             review: Default::default(),
             repos: vec![crate::config::RepoConfig {
@@ -5897,6 +5985,7 @@ mod tests {
             harness: Default::default(),
             claude: Default::default(),
             antigravity: Default::default(),
+            codex: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -6191,6 +6280,7 @@ mod tests {
         }
 
         let cfg = KuraConfig {
+            codex: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -6477,6 +6567,7 @@ mod tests {
         }
 
         let cfg = KuraConfig {
+            codex: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -6718,6 +6809,7 @@ mod tests {
             }
 
             let cfg = KuraConfig {
+                codex: Default::default(),
                 linear: crate::config::LinearConfig {
                     api_key: None,
                     api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -6936,6 +7028,7 @@ mod tests {
         ensure_worktree_committed(&wt, "ENG-2", "トークン更新ヘルパーを追加").unwrap();
 
         let cfg = KuraConfig {
+            codex: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7109,6 +7202,7 @@ mod tests {
         }
 
         let cfg = KuraConfig {
+            codex: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7512,6 +7606,7 @@ linear_team = "ENG"
         fs::create_dir_all(&repo_b).unwrap();
 
         let cfg = KuraConfig {
+            codex: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7666,6 +7761,7 @@ linear_team = "ENG"
         git(&["commit", "-m", "init"]);
 
         let cfg = KuraConfig {
+            codex: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),

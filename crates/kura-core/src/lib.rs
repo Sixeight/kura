@@ -1,5 +1,6 @@
 pub mod antigravity_runner;
 pub mod claude_runner;
+pub mod codex_runner;
 pub mod command;
 pub mod config;
 pub mod daemon;
@@ -18,6 +19,7 @@ pub mod worktree;
 
 pub use antigravity_runner::AntigravityRunner;
 pub use claude_runner::ClaudeCodeRunner;
+pub use codex_runner::CodexRunner;
 pub use command::Command;
 pub use config::{KuraConfig, LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};

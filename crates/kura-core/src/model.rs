@@ -268,6 +268,8 @@ pub enum AgentBackend {
     ClaudeCode,
     #[serde(alias = "antigravity")]
     Antigravity,
+    #[serde(alias = "codex")]
+    Codex,
     Simulated,
 }
 
@@ -276,6 +278,7 @@ impl AgentBackend {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
             Self::Simulated => "claude-code (sim)",
         }
     }
