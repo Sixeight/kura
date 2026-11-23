@@ -4,8 +4,9 @@ use crate::claude_runner::{
     PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
     extract_attention_payload,
 };
+use crate::codex_runner::CodexRunner;
 use crate::command::Command;
-use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
+use crate::config::{KuraConfig, PrCreationMode, ReviewMode, SandboxBackendKind};
 use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
@@ -105,12 +106,31 @@ struct ConfigWatcher {
 }
 
 fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
+    let sandbox = &config.sandbox;
+    if sandbox.backend != SandboxBackendKind::None
+        && matches!(
+            config.harness,
+            AgentBackend::Antigravity | AgentBackend::Codex
+        )
+    {
+        bail!(
+            "[sandbox] backend {:?} is not supported with harness {:?}; use ClaudeCode or GrokBuild, or set backend = \"none\"",
+            sandbox.backend,
+            config.harness
+        );
+    }
     Ok(match config.harness {
-        AgentBackend::ClaudeCode => Box::new(ClaudeCodeRunner::new(&config.claude.binary)),
+        AgentBackend::ClaudeCode => {
+            Box::new(ClaudeCodeRunner::new(&config.claude.binary).sandboxed(sandbox.clone()))
+        }
         AgentBackend::Antigravity => Box::new(AntigravityRunner::new(
             &config.antigravity.binary,
             config.antigravity.dangerously_skip_permissions,
         )),
+        AgentBackend::Codex => Box::new(CodexRunner::new(&config.codex.binary)),
+        AgentBackend::GrokBuild => {
+            Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary).sandboxed(sandbox.clone()))
+        }
         AgentBackend::Simulated => bail!("harness \"Simulated\" is only available in demo mode"),
     })
 }
@@ -767,6 +787,12 @@ impl KuraEngine {
             {
                 restart_notes.push("antigravity");
             }
+            if config.codex.binary != new_config.codex.binary {
+                restart_notes.push("codex.binary");
+            }
+            if config.grok.binary != new_config.grok.binary {
+                restart_notes.push("grok.binary");
+            }
 
             **config = new_config.clone();
 
@@ -1135,7 +1161,7 @@ impl KuraEngine {
             .unwrap_or_else(|| ".".into());
 
         let working_dir = if Path::new(&repo_path).exists() {
-            repo_path
+            repo_path.clone()
         } else {
             ".".into()
         };
@@ -1183,6 +1209,7 @@ impl KuraEngine {
             issue_id: parent_id.clone(),
             repo_id: parent.repo_id.clone(),
             role: SessionRole::ParentOrchestrator,
+            repo_dir: working_dir.clone(),
             working_dir,
             prompt,
             append_system_prompt: Some(
@@ -1451,6 +1478,7 @@ impl KuraEngine {
             repo_id: sub.repo_id.clone(),
             role: SessionRole::SubWorker,
             working_dir: wt_str,
+            repo_dir: repo.local_path.clone(),
             prompt,
             append_system_prompt: Some(worker_sys),
             model,
@@ -2892,6 +2920,7 @@ impl KuraEngine {
             repo_id: issue.repo_id.clone(),
             role: SessionRole::ParentOrchestrator,
             working_dir: wt_path.to_string_lossy().to_string(),
+            repo_dir: repo.local_path.clone(),
             prompt,
             append_system_prompt: Some(
                 "You are kura's Parent Agent drafting a GitHub Pull Request title and description. \
@@ -4787,13 +4816,7 @@ impl KuraEngine {
                 severity.label(),
                 issue_key.as_deref().unwrap_or("task")
             );
-            let body = title;
-            thread::spawn(move || {
-                let _ = std::process::Command::new("notify-send")
-                    .arg(&summary)
-                    .arg(&body)
-                    .status();
-            });
+            crate::desktop_notification::notify(summary, title);
         }
     }
 
@@ -5219,6 +5242,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn build_runner_rejects_sandbox_for_harnesses_that_ignore_it() {
+        use crate::config::SandboxBackendKind;
+        let mut config: KuraConfig = toml::from_str("").unwrap();
+        config.sandbox.backend = SandboxBackendKind::Nono;
+        for harness in [AgentBackend::ClaudeCode, AgentBackend::GrokBuild] {
+            config.harness = harness;
+            assert!(build_runner(&config).is_ok(), "{harness:?}");
+        }
+        for harness in [AgentBackend::Codex, AgentBackend::Antigravity] {
+            config.harness = harness;
+            assert!(build_runner(&config).is_err(), "{harness:?}");
+        }
+        config.sandbox.backend = SandboxBackendKind::None;
+        assert!(build_runner(&config).is_ok());
+    }
+
+    #[test]
     fn start_parent_wakes_dispatches_sub_and_sleeps() {
         let mut engine = KuraEngine::with_demo_data();
         let parent_id = IssueId("issue-cli-42".into());
@@ -5328,8 +5368,11 @@ mod tests {
             harness: Default::default(),
             claude: Default::default(),
             antigravity: Default::default(),
+            codex: Default::default(),
+            grok: Default::default(),
             storage: Default::default(),
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -5383,6 +5426,86 @@ mod tests {
         assert_eq!(ctx.total_tokens, 1_500);
         assert_eq!(ctx.summary, "Planned sub-issues and sleeping now");
         assert!(ctx.decisions.contains(&"Use SQLite WAL".to_string()));
+    }
+
+    #[test]
+    fn parent_wake_uses_selected_harness_settings() {
+        struct IdleRunner;
+        impl AgentRunner for IdleRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                Vec::new()
+            }
+        }
+
+        let mut cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "codex"
+
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[codex]
+parent_model = "gpt-5.5"
+
+[[repos]]
+id = "repo-1"
+name = "demo-repo"
+path = "."
+linear_team = "ENG"
+"#,
+        )
+        .unwrap();
+        cfg.storage = Default::default();
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-1".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![Issue {
+                    id: parent_id.clone(),
+                    key: "ENG-1".into(),
+                    title: "Parent task".into(),
+                    description: "Desc".into(),
+                    repo_id: RepoId("repo-1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/test/ENG-1".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(IdleRunner)).unwrap();
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+
+        let sess = engine
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.role == SessionRole::ParentOrchestrator)
+            .unwrap();
+        assert_eq!(sess.backend, AgentBackend::Codex);
+        assert_eq!(sess.model, "gpt-5.5");
     }
 
     #[test]
@@ -5455,11 +5578,14 @@ mod tests {
             harness: Default::default(),
             claude: Default::default(),
             antigravity: Default::default(),
+            codex: Default::default(),
+            grok: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
             },
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -5696,8 +5822,11 @@ mod tests {
             harness: Default::default(),
             claude: Default::default(),
             antigravity: Default::default(),
+            codex: Default::default(),
+            grok: Default::default(),
             storage: Default::default(),
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -5897,11 +6026,14 @@ mod tests {
             harness: Default::default(),
             claude: Default::default(),
             antigravity: Default::default(),
+            codex: Default::default(),
+            grok: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
             },
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -6191,6 +6323,8 @@ mod tests {
         }
 
         let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -6205,6 +6339,7 @@ mod tests {
                 ..Default::default()
             },
             review: crate::config::ReviewConfig::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -6477,6 +6612,8 @@ mod tests {
         }
 
         let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -6491,6 +6628,7 @@ mod tests {
                 ..Default::default()
             },
             review: crate::config::ReviewConfig::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -6718,6 +6856,8 @@ mod tests {
             }
 
             let cfg = KuraConfig {
+                codex: Default::default(),
+                grok: Default::default(),
                 linear: crate::config::LinearConfig {
                     api_key: None,
                     api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -6728,6 +6868,7 @@ mod tests {
                 claude: Default::default(),
                 antigravity: Default::default(),
                 review: Default::default(),
+                sandbox: Default::default(),
                 storage: crate::config::StorageConfig {
                     worktree_root: base.join("worktrees").to_string_lossy().to_string(),
                     ..Default::default()
@@ -6936,6 +7077,8 @@ mod tests {
         ensure_worktree_committed(&wt, "ENG-2", "トークン更新ヘルパーを追加").unwrap();
 
         let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -6950,6 +7093,7 @@ mod tests {
                 ..Default::default()
             },
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -7109,6 +7253,8 @@ mod tests {
         }
 
         let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7120,6 +7266,7 @@ mod tests {
             antigravity: Default::default(),
             storage: Default::default(),
             review: Default::default(),
+            sandbox: Default::default(),
             repos: vec![],
         };
         let runner = KillingRunner {
@@ -7512,6 +7659,8 @@ linear_team = "ENG"
         fs::create_dir_all(&repo_b).unwrap();
 
         let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7528,6 +7677,7 @@ linear_team = "ENG"
                 daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
             },
             review: crate::config::ReviewConfig::default(),
+            sandbox: Default::default(),
             repos: vec![
                 crate::config::RepoConfig {
                     id: "a".into(),
@@ -7666,6 +7816,8 @@ linear_team = "ENG"
         git(&["commit", "-m", "init"]);
 
         let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7682,6 +7834,7 @@ linear_team = "ENG"
                 daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
             },
             review: crate::config::ReviewConfig::default(),
+            sandbox: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "r1".into(),
                 name: "repo".into(),

@@ -1,9 +1,12 @@
 pub mod antigravity_runner;
 pub mod claude_runner;
+pub mod codex_runner;
 pub mod command;
 pub mod config;
 pub mod daemon;
+pub mod desktop_notification;
 pub mod engine;
+pub mod grok_runner;
 pub mod ipc;
 pub mod linear;
 pub mod linear_status;
@@ -11,6 +14,7 @@ pub mod mcp;
 pub mod model;
 pub mod review;
 pub mod runner;
+pub mod sandbox;
 pub mod seed;
 pub mod sqlite_store;
 pub mod store;
@@ -18,8 +22,12 @@ pub mod worktree;
 
 pub use antigravity_runner::AntigravityRunner;
 pub use claude_runner::ClaudeCodeRunner;
+pub use codex_runner::CodexRunner;
 pub use command::Command;
-pub use config::{KuraConfig, LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
+pub use config::{
+    KuraConfig, LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode, SandboxBackendKind,
+    SandboxConfig,
+};
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::KuraEngine;
 pub use ipc::{DaemonStatus, IPC_PROTOCOL_VERSION, IpcClient};
@@ -31,6 +39,7 @@ pub use review::{
     collect_issue_diff, detect_github_remote, detect_merge_conflicts, diagnose_repo_review,
 };
 pub use runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
+pub use sandbox::{SandboxBackend, build_sandbox};
 pub use sqlite_store::SqliteStore;
 pub use store::{InMemoryStore, StateStore};
 pub use worktree::{ensure_worktree, git_commit_exists};

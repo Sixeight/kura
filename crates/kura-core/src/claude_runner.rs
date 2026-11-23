@@ -1,10 +1,15 @@
-use crate::model::{LogLevel, SessionId};
+use crate::config::SandboxConfig;
+use crate::grok_runner::grok_build_command;
+use crate::model::{AgentBackend, LogLevel, SessionId};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
+use crate::sandbox::{CommandLine, SandboxBackend, build_sandbox, sandbox_context};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -78,10 +83,13 @@ pub struct PrDraftOutput {
     pub body: String,
 }
 
-/// Real Claude Code CLI runner (`claude -p ... --output-format stream-json --verbose`).
+/// Runs a CLI whose stdout is Claude Code `stream-json`: Claude Code itself, or Grok Build.
 /// Manages spawned child processes and streams structured events back via mpsc.
 pub struct ClaudeCodeRunner {
+    backend: AgentBackend,
     binary: String,
+    sandbox_config: SandboxConfig,
+    sandbox: Box<dyn SandboxBackend>,
     tx: mpsc::Sender<RunnerEvent>,
     rx: Mutex<mpsc::Receiver<RunnerEvent>>,
     children: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Child>>>>>,
@@ -89,9 +97,29 @@ pub struct ClaudeCodeRunner {
 
 impl ClaudeCodeRunner {
     pub fn new(binary: impl Into<String>) -> Self {
+        Self::with_backend(AgentBackend::ClaudeCode, binary)
+    }
+
+    /// Grok Build's `streaming-messages-json` output has the same shape as `stream-json`.
+    pub fn grok_build(binary: impl Into<String>) -> Self {
+        Self::with_backend(AgentBackend::GrokBuild, binary)
+    }
+
+    /// Wrap every launch with the sandbox tool selected in `sandbox_config`.
+    pub fn sandboxed(mut self, sandbox_config: SandboxConfig) -> Self {
+        self.sandbox = build_sandbox(&sandbox_config);
+        self.sandbox_config = sandbox_config;
+        self
+    }
+
+    fn with_backend(backend: AgentBackend, binary: impl Into<String>) -> Self {
+        let sandbox_config = SandboxConfig::default();
         let (tx, rx) = mpsc::channel();
         Self {
+            backend,
             binary: binary.into(),
+            sandbox: build_sandbox(&sandbox_config),
+            sandbox_config,
             tx,
             rx: Mutex::new(rx),
             children: Arc::new(Mutex::new(HashMap::new())),
@@ -99,63 +127,107 @@ impl ClaudeCodeRunner {
     }
 }
 
+/// Builds the CLI invocation for `backend`.
+pub fn build_command(backend: AgentBackend, binary: &str, spec: &AgentLaunchSpec) -> Command {
+    match backend {
+        AgentBackend::GrokBuild => grok_build_command(binary, spec),
+        // Antigravity and Codex have their own runners and never reach this runner.
+        AgentBackend::ClaudeCode
+        | AgentBackend::Antigravity
+        | AgentBackend::Codex
+        | AgentBackend::Simulated => claude_code_command(binary, spec),
+    }
+}
+
+fn claude_code_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(&spec.working_dir)
+        .arg("-p")
+        .arg(&spec.prompt)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--verbose")
+        .arg("--model")
+        .arg(&spec.model);
+
+    if spec.one_shot {
+        cmd.arg("--restricted");
+        if let Some(schema) = &spec.json_schema {
+            cmd.arg("--json-schema").arg(schema);
+        }
+    } else {
+        cmd.arg("--permission-mode").arg(&spec.permission_mode);
+    }
+
+    if let Some(tools) = &spec.builtin_tools {
+        cmd.arg("--tools").arg(tools);
+    }
+
+    if let Some(mcp_json) = &spec.mcp_config_json {
+        cmd.arg("--mcp-config")
+            .arg(mcp_json)
+            .arg("--strict-mcp-config");
+    }
+
+    if !spec.allowed_tools.is_empty() {
+        cmd.arg("--allowedTools").arg(spec.allowed_tools.join(","));
+    }
+
+    if let Some(prompts) = &spec.permission_prompts {
+        cmd.arg("--permission-prompts").arg(prompts);
+    }
+
+    for dir in &spec.add_dirs {
+        cmd.arg("--add-dir").arg(dir);
+    }
+
+    if let Some(sys) = &spec.append_system_prompt {
+        cmd.arg("--append-system-prompt").arg(sys);
+    }
+
+    if let Some(resume_id) = &spec.resume_session_id {
+        cmd.arg("--resume").arg(resume_id);
+    }
+
+    cmd
+}
+
 impl AgentRunner for ClaudeCodeRunner {
     fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&spec.working_dir)
-            .arg("-p")
-            .arg(&spec.prompt)
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--verbose")
-            .arg("--model")
-            .arg(&spec.model);
+        let cmd = build_command(self.backend, &self.binary, spec);
+        let inner = CommandLine {
+            program: cmd.get_program().to_string_lossy().into_owned(),
+            args: cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        };
+        let mut ctx = sandbox_context(
+            Path::new(&spec.working_dir),
+            Path::new(&spec.repo_dir),
+            &self.sandbox_config,
+        );
+        // `--add-dir` directories are for reading other repos and worktrees.
+        ctx.readable_dirs
+            .extend(spec.add_dirs.iter().map(std::path::PathBuf::from));
+        let wrapped = self.sandbox.wrap(inner, &ctx);
 
-        if spec.one_shot {
-            cmd.arg("--restricted");
-            if let Some(schema) = &spec.json_schema {
-                cmd.arg("--json-schema").arg(schema);
-            }
-        } else {
-            cmd.arg("--permission-mode").arg(&spec.permission_mode);
-        }
-
-        if let Some(tools) = &spec.builtin_tools {
-            cmd.arg("--tools").arg(tools);
-        }
-
-        if let Some(mcp_json) = &spec.mcp_config_json {
-            cmd.arg("--mcp-config")
-                .arg(mcp_json)
-                .arg("--strict-mcp-config");
-        }
-
-        if !spec.allowed_tools.is_empty() {
-            cmd.arg("--allowedTools").arg(spec.allowed_tools.join(","));
-        }
-
-        if let Some(prompts) = &spec.permission_prompts {
-            cmd.arg("--permission-prompts").arg(prompts);
-        }
-
-        for dir in &spec.add_dirs {
-            cmd.arg("--add-dir").arg(dir);
-        }
-
-        if let Some(sys) = &spec.append_system_prompt {
-            cmd.arg("--append-system-prompt").arg(sys);
-        }
-
-        if let Some(resume_id) = &spec.resume_session_id {
-            cmd.arg("--resume").arg(resume_id);
-        }
-
-        cmd.stdin(Stdio::null())
+        let mut cmd = Command::new(&wrapped.program);
+        // Own process group so stop() also reaches the agent when a sandbox tool supervises it.
+        cmd.args(&wrapped.args)
+            .process_group(0)
+            .current_dir(&spec.working_dir)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().with_context(|| {
-            format!("Failed to spawn `{}` in {}", self.binary, spec.working_dir)
+            format!(
+                "Failed to spawn `{}` (sandbox: {}) in {}",
+                wrapped.program,
+                self.sandbox.name(),
+                spec.working_dir
+            )
         })?;
 
         let pid = child.id();
@@ -169,6 +241,7 @@ impl AgentRunner for ClaudeCodeRunner {
         }
 
         let session_id = spec.session_id.clone();
+        let backend_label = self.backend.label();
         let tx = self.tx.clone();
         let children_map = Arc::clone(&self.children);
 
@@ -234,7 +307,7 @@ impl AgentRunner for ClaudeCodeRunner {
             } else {
                 let err_msg = stderr_lines.lock().unwrap().join(" | ");
                 Some(if err_msg.is_empty() {
-                    "Claude Code process exited with non-zero status".into()
+                    format!("{backend_label} process exited with non-zero status")
                 } else {
                     truncate_line(&err_msg, 240)
                 })
@@ -263,6 +336,10 @@ impl AgentRunner for ClaudeCodeRunner {
         };
         if let Some(child_arc) = child {
             let mut guard = child_arc.lock().unwrap();
+            if let Ok(pgid) = i32::try_from(guard.id()) {
+                // SAFETY: plain kill(2) on the process group created at spawn.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            }
             let _ = guard.kill();
         }
         Ok(())
@@ -303,7 +380,7 @@ pub fn handle_stream_json_line(
                 let _ = tx.send(RunnerEvent::Log {
                     session_id: session_id.clone(),
                     level: LogLevel::Info,
-                    message: format!("Claude Code session initialized ({model})"),
+                    message: format!("Agent session initialized ({model})"),
                 });
                 if let Some(servers) = json.get("mcp_servers").and_then(Value::as_array) {
                     for srv in servers {
@@ -418,7 +495,12 @@ fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
     if let Some(title) = obj.get("title").and_then(Value::as_str) {
         return format!("{display_name}: {}", truncate_line(title, 70));
     }
-    if let Some(path) = obj.get("file_path").and_then(Value::as_str) {
+    // Grok Build names the path argument `path`
+    if let Some(path) = obj
+        .get("file_path")
+        .or_else(|| obj.get("path"))
+        .and_then(Value::as_str)
+    {
         return format!("{display_name} {path}");
     }
     if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
@@ -485,5 +567,151 @@ mod tests {
         let att = extract_attention_payload(&final_text).unwrap();
         assert_eq!(att.severity, "decision");
         assert_eq!(att.options, vec!["REST", "gRPC"]);
+    }
+
+    /// A sandbox tool such as nono supervises the agent as a child process, so killing only the
+    /// spawned pid would leave the agent running.
+    #[test]
+    fn stop_kills_the_whole_process_tree() {
+        use crate::model::{IssueId, RepoId, SessionRole};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("kura-runner-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-claude");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nsleep 300 &\necho $! > grandchild.pid\nwait\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = ClaudeCodeRunner::new(fake.to_string_lossy());
+        let sid = SessionId("s-stop".into());
+        runner
+            .launch(&AgentLaunchSpec {
+                session_id: sid.clone(),
+                issue_id: IssueId("i".into()),
+                repo_id: RepoId("r".into()),
+                role: SessionRole::SubWorker,
+                working_dir: dir.to_string_lossy().into_owned(),
+                repo_dir: dir.to_string_lossy().into_owned(),
+                prompt: "p".into(),
+                append_system_prompt: None,
+                model: "m".into(),
+                permission_mode: "acceptEdits".into(),
+                one_shot: false,
+                json_schema: None,
+                resume_session_id: None,
+                mcp_config_json: None,
+                builtin_tools: None,
+                allowed_tools: vec![],
+                add_dirs: vec![],
+                permission_prompts: None,
+            })
+            .unwrap();
+
+        let pid_file = dir.join("grandchild.pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = raw.trim().parse()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "fake agent did not start");
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        runner.stop(&sid).unwrap();
+
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(grandchild) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let survived = alive(grandchild);
+        if survived {
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!survived, "grandchild {grandchild} survived stop()");
+    }
+
+    #[test]
+    fn builds_command_for_selected_backend() {
+        use crate::model::{AgentBackend, IssueId, RepoId, SessionRole};
+        let spec = AgentLaunchSpec {
+            session_id: SessionId("s-1".into()),
+            issue_id: IssueId("i-1".into()),
+            repo_id: RepoId("r-1".into()),
+            role: SessionRole::SubWorker,
+            working_dir: "/tmp".into(),
+            repo_dir: "/tmp".into(),
+            prompt: "hi".into(),
+            append_system_prompt: None,
+            model: "m".into(),
+            permission_mode: "acceptEdits".into(),
+            one_shot: false,
+            json_schema: None,
+            resume_session_id: None,
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
+        };
+        let output_format = |backend| {
+            let cmd = build_command(backend, "bin", &spec);
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let i = args.iter().position(|a| a == "--output-format").unwrap();
+            args[i + 1].clone()
+        };
+        assert_eq!(output_format(AgentBackend::ClaudeCode), "stream-json");
+        assert_eq!(
+            output_format(AgentBackend::GrokBuild),
+            "streaming-messages-json"
+        );
+    }
+
+    #[test]
+    fn parses_grok_build_streaming_messages_json() {
+        let (tx, rx) = mpsc::channel();
+        let sid = SessionId("s-1".into());
+        let mut final_text = String::new();
+        let mut structured = None;
+
+        for line in [
+            r#"{"type":"system","subtype":"init","session_id":"grok-abc","apiKeySource":"oauth","model":"grok-4.7","cwd":"/repo","permissionMode":"default","tools":["read_file"]}"#,
+            r#"{"type":"assistant","message":{"id":"msg_0","type":"message","role":"assistant","model":"grok-4.7","content":[{"type":"text","text":"Let me read the file."},{"type":"tool_use","id":"call_1","name":"read_file","input":{"path":"src/main.rs"}}],"stop_reason":"tool_use"},"parent_tool_use_id":null,"session_id":"grok-abc"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"Done","stop_reason":"end_turn","structured_output":{"all_done":true},"usage":{"input_tokens":812,"output_tokens":210,"cache_read_input_tokens":100,"cache_creation_input_tokens":0},"session_id":"grok-abc"}"#,
+        ] {
+            let json: Value = serde_json::from_str(line).unwrap();
+            handle_stream_json_line(&sid, &json, &tx, &mut final_text, &mut structured);
+        }
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::SessionBound { external_session_id, .. } if external_session_id == "grok-abc"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Log { level: LogLevel::Tool, message, .. } if message == "read_file src/main.rs"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Tokens {
+                tokens_used: 1122,
+                ..
+            }
+        )));
+        assert_eq!(final_text, "Done");
+        assert_eq!(structured, Some(serde_json::json!({"all_done": true})));
     }
 }

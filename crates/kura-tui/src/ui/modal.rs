@@ -816,7 +816,7 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("c", "Message parent orchestrator agent"),
         ("p", "Pause / resume selected worker"),
         ("t", "Attach to worker's Claude Code session"),
-        ("q / Ctrl+C", "Quit"),
+        ("Q / Ctrl+C", "Quit"),
     ];
 
     let mut lines = vec![

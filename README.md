@@ -28,7 +28,7 @@
 - SQLite 3 (`libsqlite3` headers/library)
 - `git`
 - [`git-waku`](https://github.com/Sixeight/waku) available in `PATH` (used to create worktrees, so `waku.*` link/copy/hook settings apply)
-- `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`)
+- `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`), or the `grok` CLI (Grok Build) when `harness = "grok-build"`
 - A Linear Personal API Key (for live mode)
 
 ---
@@ -79,7 +79,8 @@ Options:
 In live mode (`kura`), `kura` automatically starts a detached background daemon (`setsid`, Unix socket at `~/.local/share/kura/kura.sock`) if one is not already running, and attaches the TUI to it:
 
 - Pressing `q` in the TUI **only detaches the UI**—Linear sync, parent wakeups, and Claude Code workers continue running in the background.
-- When an agent needs human judgment while the TUI is closed, the daemon sends an OS desktop notification via `notify-send` (best-effort) and queues the request in SQLite.
+- When an agent needs human judgment while the TUI is closed, the daemon sends an OS desktop notification (best-effort; `notify-send` on Linux, `osascript` on macOS) and queues the request in SQLite.
+- While the TUI is open, it reports each task's state (running, waiting on you, done, failed) to the terminal with the [Program Status Protocol (OSC 7501)](https://www.superlogical.com/rex/docs/build/program-status), so Rex shows it on tabs and in its notifications. Terminals without support ignore it. Not shown in `--demo`.
 - Re-run `kura` anytime to reattach, `kura daemon status` to inspect running workers, `kura daemon restart` (with `--force` if agents are active, automatically resuming interrupted workers via `--resume`), or `kura daemon stop` to gracefully stop the daemon and its child workers.
 
 ---
@@ -89,7 +90,7 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 Default location: `~/.config/kura/config.toml`
 
 ```toml
-# Agent CLI for parent and worker sessions: "claude-code" (default) or "antigravity"
+# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
 harness = "claude-code"
 
 [linear]
@@ -120,6 +121,11 @@ cleanup_worktree_on_approve = true
 # Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
 # viewer_command = "rui --local"       # or "lazygit", etc.
 # pr_viewer_command = "rui {pr_url}"
+
+[sandbox]
+# "none" (default) | "nono" | "safehouse" (Agent Safehouse, macOS only)
+backend = "nono"
+profile = "claude"
 
 [[repos]]
 id = "api"
@@ -160,7 +166,7 @@ linear_label = "repo:web"
 
 ### `harness`
 
-Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"antigravity"` (uses `[antigravity]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code.
+Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`), `"antigravity"` (uses `[antigravity]`), `"codex"` (uses `[codex]`), or `"grok-build"` (uses `[grok]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code. `max_concurrent_workers` is read from `[claude]` for every harness.
 
 ### `[antigravity]`
 
@@ -172,7 +178,29 @@ Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`
 | `mode` | `""` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty uses the CLI default. Headless `accept-edits` auto-denies shell commands, so workers cannot run tests under it. |
 | `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Use it only when the CLI default mode still denies commands your workers need; allowing them in Antigravity's `settings.json` is narrower. |
 
-`max_concurrent_workers` is read from `[claude]` for every harness. Parent wakes run with `--settings` deny rules for file writes and shell commands (Antigravity has no `--restricted`).
+Parent wakes run with `--settings` deny rules for file writes and shell commands (Antigravity has no `--restricted`).
+
+### `[codex]`
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"codex"` | Path or command name for the Codex CLI. |
+| `parent_model` | `""` | Model passed to `-m` for parent wakes. Empty uses the model in `~/.codex/config.toml`. |
+| `worker_model` | `""` | Model passed to `-m` for Sub Workers. Empty uses the model in `~/.codex/config.toml`. |
+| `sandbox` | `"workspace-write"` | Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`). `workspace-write` has no network and keeps `.git` read-only, so workers cannot fetch dependencies or commit inside a kura worktree; use `danger-full-access` to allow both. |
+
+Parent wakes always run with `sandbox_mode = "read-only"`.
+
+### `[grok]`
+
+Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-messages-json ... -p -- "<prompt>"`, whose output has the same shape as Claude Code's `stream-json`.
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"grok"` | Path or command name for the Grok Build CLI. |
+| `parent_model` | `"grok-4.7-build-fast"` | Model for parent orchestrator wakes. Parents run with `--permission-mode plan` and `--json-schema`, without the `mcp__kura__*` tools or `--add-dir` that Claude Code parents get. |
+| `worker_model` | `"grok-4.7"` | Model for Sub Issue workers. |
+| `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers. Headless Grok refuses a tool call that needs approval under your Grok permission rules and still exits 0. If workers must run shell commands (tests, git) that your rules do not allow, use `bypassPermissions`. |
 
 ### `[storage]`
 
@@ -193,6 +221,22 @@ Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`
 | `cleanup_worktree_on_approve` | `true` | Remove the Sub Issue's worktree and branch after approving/merging. |
 | `viewer_command` | *(unset)* | Optional external command for local review (default: `git diff {base}...HEAD \| $PAGER`; e.g. `"rui --local"`, `"lazygit"`). Supports `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`. |
 | `pr_viewer_command` | *(unset)* | Optional external command for GitHub PR review (default: `gh pr view --web {pr_url}`; e.g. `"rui {pr_url}"`). |
+
+### `[sandbox]`
+
+Wraps every agent process (parent and workers) in a sandbox tool. Supported with the `ClaudeCode` and `GrokBuild` harnesses; kura refuses to start with `Codex` or `Antigravity` while a sandbox backend is set. The agent's working directory is always writable. For a worker's linked worktree, the repository's shared `.git` directory is readable, and only its `objects/`, `refs/`, `logs/` and `worktrees/<name>/` are writable, so the worker can commit but cannot change `.git/hooks` or `.git/config`.
+
+- With nono, git cannot create `.git/packed-refs.lock`. Commits, merges and rebases succeed but print `Unable to create '.../packed-refs.lock'`; deleting refs (`git branch -D`) fails, and `AUTO_MERGE` is left behind after a merge.
+- The parent orchestrator runs in the main checkout, so its whole `.git` is writable.
+- Agent Safehouse grants a linked worktree's whole shared `.git` read-write on its own, so the restriction above does not apply there.
+
+| Key | Default | Description |
+|---|---|---|
+| `backend` | `"none"` | `"none"`, `"nono"` ([nono](https://nono.sh), runs `nono run --allow <dir>... -- claude ...`), or `"safehouse"` ([Agent Safehouse](https://agent-safehouse.dev), macOS only, runs `safehouse --workdir=<dir> --add-dirs=<dirs> -- claude ...`). |
+| `binary` | `"nono"` / `"safehouse"` | Path or command name of the sandbox tool. |
+| `profile` | *(unset)* | nono only: profile passed to `--profile`. nono's default profile cannot read `~/.claude` or `~/.config/git`, so set a profile that allows Claude Code (e.g. `"claude"`). |
+| `allow_dirs` | `[]` | Extra read-write directories (`~/` expansion supported). |
+| `extra_args` | `[]` | Extra arguments for the sandbox tool, inserted before `--` (e.g. `["--silent"]` for nono, `["--env-pass=ANTHROPIC_API_KEY"]` for Safehouse). |
 
 ### `[[repos]]`
 
@@ -249,7 +293,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `p` | Pause / resume the selected worker session |
 | `t` | Attach to the selected worker's Claude Code session (`claude --resume` in its worktree). A running worker is paused first; press `p` after exiting to hand it back |
 | `?` | Toggle help overlay |
-| `q` / `Ctrl+c` | Quit |
+| `Q` (Shift+q) / `Ctrl+c` | Quit from any screen (`Q` is typed as text while an input field is active) |
 
 ---
 

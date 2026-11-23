@@ -10,14 +10,15 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
-    ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
-    diagnose_repo_review, run_daemon_from_config_path, run_mcp_server, spawn_detached_daemon,
+    AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine,
+    ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
+    StateSnapshot, diagnose_repo_review, run_daemon_from_config_path, run_mcp_server,
+    spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -25,10 +26,13 @@ use std::time::{Duration, Instant};
 
 mod app;
 mod backend;
+mod notification;
+mod rex_status;
 mod ui;
 
 use app::App;
 use backend::KuraBackend;
+use rex_status::RexStatus;
 
 #[derive(Debug, Parser)]
 #[command(name = "kura", about = "Linear-driven multi-agent control center")]
@@ -164,7 +168,13 @@ fn main() -> Result<()> {
             connect_or_spawn_daemon(&config_path, &cfg)?,
             review_cfg,
             repo_modes,
-            cfg.claude.binary.clone(),
+            match cfg.harness {
+                AgentBackend::GrokBuild => cfg.grok.binary.clone(),
+                AgentBackend::ClaudeCode
+                | AgentBackend::Antigravity
+                | AgentBackend::Codex
+                | AgentBackend::Simulated => cfg.claude.binary.clone(),
+            },
         )
     } else {
         eprintln!(
@@ -751,6 +761,8 @@ fn run_doctor(config_path: &Path) -> Result<()> {
 fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     let tick_rate = Duration::from_millis(250);
     let mut last_tick = Instant::now();
+    // Demo data must not reach the terminal's status records (and Rex notifications).
+    let mut rex_status = (!app.backend.is_demo()).then(RexStatus::default);
 
     loop {
         app.ensure_diff_loaded();
@@ -763,7 +775,12 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         draw_res?;
 
         if let Some(launch) = app.pending_viewer.take() {
+            let interactive = launch.interactive;
             run_external_viewer(terminal, app, launch)?;
+            // An interactive viewer (e.g. claude) had the terminal and may have replaced the root record.
+            if interactive && let Some(rex) = rex_status.as_mut() {
+                rex.invalidate();
+            }
             continue;
         }
 
@@ -778,6 +795,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
                     {
                         handle_key(app, key);
                         if app.should_quit {
+                            if let Some(rex) = rex_status.as_mut() {
+                                write_terminal_reports(terminal, &rex.shutdown());
+                            }
                             return Ok(());
                         }
                     }
@@ -794,9 +814,27 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
 
         if last_tick.elapsed() >= tick_rate {
             app.on_tick();
+            if let Some(rex) = rex_status.as_mut() {
+                write_terminal_reports(terminal, &rex.update(app.state()));
+            }
             last_tick = Instant::now();
         }
     }
+}
+
+/// Best-effort: terminals ignore sequences they do not know, and a failed write only loses status.
+fn write_terminal_reports(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    reports: &[String],
+) {
+    if reports.is_empty() {
+        return;
+    }
+    let out = terminal.backend_mut();
+    for report in reports {
+        let _ = out.write_all(report.as_bytes());
+    }
+    let _ = out.flush();
 }
 
 fn run_external_viewer(
@@ -859,6 +897,14 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    if key.code == KeyCode::Char('Q')
+        && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !app.is_text_input_active()
+    {
+        app.should_quit = true;
+        return;
+    }
+
     if app.show_help {
         match key.code {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => app.show_help = false,
@@ -906,7 +952,6 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     match key.code {
-        KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.show_help = true,
         KeyCode::Char('1') => app.set_view(app::ViewMode::Tree),
         KeyCode::Char('2') => app.set_view(app::ViewMode::Inbox),
@@ -963,6 +1008,127 @@ mod tests {
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    fn press_shift_q(app: &mut App) {
+        handle_key(app, press(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+    }
+
+    fn press_q(app: &mut App) {
+        handle_key(app, press(KeyCode::Char('q'), KeyModifiers::NONE));
+    }
+
+    /// One app per screen where letter keys act as shortcuts: each view, help, and the selection modals.
+    fn shortcut_screens() -> Vec<(&'static str, App)> {
+        let mut screens = Vec::new();
+        for (name, view) in [
+            ("tree", app::ViewMode::Tree),
+            ("inbox", app::ViewMode::Inbox),
+            ("board", app::ViewMode::Board),
+        ] {
+            let mut app = App::new(KuraEngine::with_demo_data());
+            app.set_view(view);
+            screens.push((name, app));
+        }
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.show_help = true;
+        screens.push(("help", app));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let issue_id = app.selected_issue_id().unwrap();
+        app.review_modal = Some(app::ReviewModal::CreatePr {
+            issue_id: issue_id.clone(),
+            selected_option: 0,
+        });
+        screens.push(("create pr modal", app));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.review_modal = Some(app::ReviewModal::Approve {
+            issue_id,
+            selected_option: 0,
+            warn_no_pr_on_github: true,
+        });
+        screens.push(("approve modal", app));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.modal = Some(app::ActiveModal::Attention(app::AttentionModal {
+            attention_id: kura_core::AttentionId("att".into()),
+            selected_option: 0,
+            custom_mode: false,
+            custom_input: app::TextInput::new(),
+        }));
+        screens.push(("decision modal", app));
+
+        screens
+    }
+
+    #[test]
+    fn shift_q_quits_from_every_screen() {
+        for (name, mut app) in shortcut_screens() {
+            press_shift_q(&mut app);
+            assert!(app.should_quit, "Q should quit from {name}");
+        }
+
+        // Some terminals report Shift+q as an uppercase char without the SHIFT modifier.
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('Q'), KeyModifiers::NONE));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn lowercase_q_does_not_quit() {
+        for (name, mut app) in shortcut_screens() {
+            press_q(&mut app);
+            assert!(!app.should_quit, "q should not quit from {name}");
+        }
+    }
+
+    #[test]
+    fn lowercase_q_closes_help() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.show_help = true;
+        press_q(&mut app);
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn shift_q_is_typed_into_text_inputs() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let issue_id = app.selected_issue_id().unwrap();
+        app.review_modal = Some(app::ReviewModal::RequestChanges {
+            issue_id,
+            feedback: String::new(),
+        });
+        press_shift_q(&mut app);
+        assert!(!app.should_quit);
+        assert!(matches!(
+            &app.review_modal,
+            Some(app::ReviewModal::RequestChanges { feedback, .. }) if feedback == "Q"
+        ));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.open_parent_message_modal();
+        press_shift_q(&mut app);
+        assert!(!app.should_quit);
+        assert!(matches!(
+            &app.modal,
+            Some(app::ActiveModal::ParentMessage(m)) if m.input.value == "Q"
+        ));
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.modal = Some(app::ActiveModal::Attention(app::AttentionModal {
+            attention_id: kura_core::AttentionId("att".into()),
+            selected_option: 0,
+            custom_mode: true,
+            custom_input: app::TextInput::new(),
+        }));
+        press_shift_q(&mut app);
+        assert!(!app.should_quit);
+        assert!(matches!(
+            &app.modal,
+            Some(app::ActiveModal::Attention(m)) if m.custom_input.value == "Q"
+        ));
     }
 
     #[test]

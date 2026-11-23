@@ -1,0 +1,756 @@
+use crate::claude_runner::truncate_line;
+use crate::model::{LogLevel, SessionId};
+use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+/// Codex CLI runner (`codex exec --json ...`).
+pub struct CodexRunner {
+    binary: String,
+    tx: mpsc::Sender<RunnerEvent>,
+    rx: Mutex<mpsc::Receiver<RunnerEvent>>,
+    children: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Child>>>>>,
+    /// Last cumulative thread usage per session, so a resume adds only its own tokens.
+    token_totals: Arc<Mutex<HashMap<SessionId, u64>>>,
+}
+
+impl CodexRunner {
+    pub fn new(binary: impl Into<String>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            binary: binary.into(),
+            tx,
+            rx: Mutex::new(rx),
+            children: Arc::new(Mutex::new(HashMap::new())),
+            token_totals: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+/// Builds `codex exec` arguments. Codex has no `--append-system-prompt`, so the system prompt is
+/// prepended. `codex exec resume` lacks `--sandbox`, so the sandbox is set with `-c sandbox_mode`.
+/// Parents always run read-only in place of Claude Code's `--restricted`.
+pub fn build_args(spec: &AgentLaunchSpec, schema_path: Option<&Path>) -> Vec<String> {
+    let mut args = vec!["exec".to_string()];
+    if spec.resume_session_id.is_some() {
+        args.push("resume".into());
+    }
+    args.extend(["--json".into(), "--skip-git-repo-check".into()]);
+    if !spec.model.is_empty() {
+        args.extend(["-m".into(), spec.model.clone()]);
+    }
+    let sandbox = if spec.one_shot {
+        "read-only"
+    } else {
+        spec.permission_mode.as_str()
+    };
+    if !sandbox.is_empty() {
+        args.extend(["-c".into(), format!("sandbox_mode=\"{sandbox}\"")]);
+    }
+    if let Some(path) = schema_path {
+        args.extend(["--output-schema".into(), path.to_string_lossy().to_string()]);
+    }
+    if let Some(mcp) = &spec.mcp_config_json {
+        for override_arg in mcp_config_overrides(mcp) {
+            args.extend(["-c".into(), override_arg]);
+        }
+    }
+    args.push("--".into());
+    if let Some(thread_id) = &spec.resume_session_id {
+        args.push(thread_id.clone());
+    }
+    args.push(match &spec.append_system_prompt {
+        Some(sys) => format!("{sys}\n\n{}", spec.prompt),
+        None => spec.prompt.clone(),
+    });
+    args
+}
+
+/// Turns a Claude Code `--mcp-config` JSON (`{"mcpServers":{name:{command,args}}}`) into
+/// Codex `mcp_servers.<name>.*` overrides. JSON strings and string arrays are valid TOML values.
+fn mcp_config_overrides(mcp_config_json: &str) -> Vec<String> {
+    let Ok(config) = serde_json::from_str::<Value>(mcp_config_json) else {
+        return Vec::new();
+    };
+    let Some(servers) = config.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut overrides = Vec::new();
+    for (name, server) in servers {
+        let key = if name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            name.clone()
+        } else {
+            Value::String(name.clone()).to_string()
+        };
+        for field in ["command", "args"] {
+            if let Some(value) = server.get(field) {
+                overrides.push(format!("mcp_servers.{key}.{field}={value}"));
+            }
+        }
+    }
+    overrides
+}
+
+/// Codex's structured output requires every object property to be listed in `required`;
+/// optional fields must instead be nullable.
+pub fn strict_output_schema(schema: &str) -> Result<String> {
+    fn require_all(v: &mut Value) {
+        match v {
+            Value::Object(obj) => {
+                if let Some(Value::Object(props)) = obj.get("properties") {
+                    let keys: Vec<Value> = props.keys().cloned().map(Value::String).collect();
+                    obj.insert("required".into(), Value::Array(keys));
+                }
+                obj.values_mut().for_each(require_all);
+            }
+            Value::Array(items) => items.iter_mut().for_each(require_all),
+            _ => {}
+        }
+    }
+    let mut value: Value = serde_json::from_str(schema).context("Invalid JSON schema")?;
+    require_all(&mut value);
+    Ok(value.to_string())
+}
+
+/// Accumulates one `codex exec --json` run into the values kura needs at exit.
+#[derive(Default)]
+pub struct StreamState {
+    /// All agent messages joined, so an attention marker in any message is found.
+    pub final_text: String,
+    last_message: String,
+    turn_error: Option<String>,
+    stream_error: Option<String>,
+    cumulative_tokens: u64,
+}
+
+impl StreamState {
+    /// `baseline` is the thread's cumulative usage already reported by earlier runs.
+    pub fn with_token_baseline(baseline: u64) -> Self {
+        Self {
+            cumulative_tokens: baseline,
+            ..Self::default()
+        }
+    }
+
+    pub fn cumulative_tokens(&self) -> u64 {
+        self.cumulative_tokens
+    }
+
+    pub fn handle_line(
+        &mut self,
+        session_id: &SessionId,
+        json: &Value,
+        tx: &mpsc::Sender<RunnerEvent>,
+    ) {
+        let log = |level: LogLevel, message: String| {
+            let _ = tx.send(RunnerEvent::Log {
+                session_id: session_id.clone(),
+                level,
+                message,
+            });
+        };
+
+        match json.get("type").and_then(Value::as_str).unwrap_or("") {
+            "thread.started" => {
+                if let Some(id) = json.get("thread_id").and_then(Value::as_str) {
+                    let _ = tx.send(RunnerEvent::SessionBound {
+                        session_id: session_id.clone(),
+                        external_session_id: id.to_string(),
+                    });
+                    log(LogLevel::Info, format!("Codex thread started ({id})"));
+                }
+            }
+            "item.started" => {
+                let Some(item) = json.get("item") else { return };
+                if item.get("type").and_then(Value::as_str) == Some("command_execution") {
+                    let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
+                    log(LogLevel::Tool, format!("Bash: {}", truncate_line(cmd, 90)));
+                }
+            }
+            "item.completed" => {
+                let Some(item) = json.get("item") else { return };
+                match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "agent_message" => {
+                        let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            return;
+                        }
+                        if !self.final_text.is_empty() {
+                            self.final_text.push('\n');
+                        }
+                        self.final_text.push_str(trimmed);
+                        self.last_message = trimmed.to_string();
+                        let first_line = trimmed.lines().next().unwrap_or(trimmed);
+                        log(LogLevel::Info, truncate_line(first_line, 140));
+                    }
+                    "file_change" => {
+                        let changes = item.get("changes").and_then(Value::as_array);
+                        for change in changes.into_iter().flatten() {
+                            if let Some(path) = change.get("path").and_then(Value::as_str) {
+                                log(LogLevel::Tool, format!("Edit {path}"));
+                            }
+                        }
+                    }
+                    "mcp_tool_call" => {
+                        let server = item.get("server").and_then(Value::as_str).unwrap_or("mcp");
+                        let tool = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                        log(LogLevel::Tool, format!("{server}.{tool}"));
+                    }
+                    // Codex also reports config and plugin warnings this way on successful runs.
+                    "error" => {
+                        let msg = item.get("message").and_then(Value::as_str).unwrap_or("");
+                        log(LogLevel::Warn, truncate_line(msg, 160));
+                    }
+                    _ => {}
+                }
+            }
+            "turn.completed" => {
+                if let Some(usage) = json.get("usage") {
+                    let get = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    // Usage is cumulative per thread, and `cached_input_tokens` is part of `input_tokens`.
+                    let total = get("input_tokens") + get("output_tokens");
+                    let added = total.saturating_sub(self.cumulative_tokens);
+                    self.cumulative_tokens = self.cumulative_tokens.max(total);
+                    if added > 0 {
+                        let _ = tx.send(RunnerEvent::Tokens {
+                            session_id: session_id.clone(),
+                            tokens_used: added,
+                        });
+                    }
+                }
+            }
+            "turn.failed" => {
+                let msg = json
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex turn failed");
+                self.turn_error = Some(truncate_line(msg, 240));
+            }
+            // Also sent for retried stream disconnects, so it explains a failure but never causes one.
+            "error" => {
+                if let Some(msg) = json.get("message").and_then(Value::as_str) {
+                    log(LogLevel::Warn, truncate_line(msg, 160));
+                    self.stream_error = Some(truncate_line(msg, 240));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `(success, structured_output, error reported in the stream)`. One-shot runs read
+    /// the last agent message as the `--output-schema` JSON.
+    pub fn finish(&self, one_shot: bool, exit_ok: bool) -> (bool, Option<Value>, Option<String>) {
+        let success = exit_ok && self.turn_error.is_none();
+        let structured = if one_shot && success {
+            serde_json::from_str(&self.last_message).ok()
+        } else {
+            None
+        };
+        let error = if success {
+            None
+        } else {
+            self.turn_error
+                .clone()
+                .or_else(|| self.stream_error.clone())
+        };
+        (success, structured, error)
+    }
+}
+
+fn write_schema_file(spec: &AgentLaunchSpec) -> Result<Option<PathBuf>> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(schema) = spec.json_schema.as_deref().filter(|_| spec.one_shot) else {
+        return Ok(None);
+    };
+    let path = std::env::temp_dir().join(format!(
+        "kura-codex-schema-{}-{}.json",
+        std::process::id(),
+        spec.session_id.0
+    ));
+    let mut options = fs::OpenOptions::new();
+    // `create_new` refuses an existing file or symlink planted at the path.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("Failed to create {}", path.display()))?;
+    file.write_all(strict_output_schema(schema)?.as_bytes())
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(Some(path))
+}
+
+impl AgentRunner for CodexRunner {
+    fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
+        let schema_path = write_schema_file(spec)?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&spec.working_dir)
+            .args(build_args(spec, schema_path.as_deref()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(path) = &schema_path {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(e).with_context(|| {
+                    format!("Failed to spawn `{}` in {}", self.binary, spec.working_dir)
+                });
+            }
+        };
+
+        let pid = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let child_arc = Arc::new(Mutex::new(child));
+        self.children
+            .lock()
+            .unwrap()
+            .insert(spec.session_id.clone(), Arc::clone(&child_arc));
+
+        let session_id = spec.session_id.clone();
+        let one_shot = spec.one_shot;
+        let tx = self.tx.clone();
+        let children_map = Arc::clone(&self.children);
+        let token_totals = Arc::clone(&self.token_totals);
+        let token_baseline = token_totals
+            .lock()
+            .unwrap()
+            .get(&spec.session_id)
+            .copied()
+            .unwrap_or(0);
+
+        // Drain stderr in background so pipes never block
+        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_thread = stderr.map(|err_stream| {
+            let err_buf = Arc::clone(&stderr_lines);
+            thread::spawn(move || {
+                let reader = BufReader::new(err_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    if !line.trim().is_empty() {
+                        let mut guard = err_buf.lock().unwrap();
+                        if guard.len() < 20 {
+                            guard.push(line);
+                        }
+                    }
+                }
+            })
+        });
+
+        thread::spawn(move || {
+            let mut state = StreamState::with_token_baseline(token_baseline);
+            if let Some(out_stream) = stdout {
+                let reader = BufReader::new(out_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+                        state.handle_line(&session_id, &json, &tx);
+                    } else {
+                        let _ = tx.send(RunnerEvent::Log {
+                            session_id: session_id.clone(),
+                            level: LogLevel::Info,
+                            message: truncate_line(trimmed, 160),
+                        });
+                    }
+                }
+            }
+
+            let exit_ok = child_arc.lock().unwrap().wait().is_ok_and(|s| s.success());
+            children_map.lock().unwrap().remove(&session_id);
+            token_totals
+                .lock()
+                .unwrap()
+                .insert(session_id.clone(), state.cumulative_tokens());
+            if let Some(handle) = stderr_thread {
+                let _ = handle.join();
+            }
+            if let Some(path) = schema_path {
+                let _ = fs::remove_file(path);
+            }
+
+            let (success, structured_output, error) = state.finish(one_shot, exit_ok);
+            let error = (!success).then(|| {
+                error.unwrap_or_else(|| {
+                    let stderr_msg = stderr_lines.lock().unwrap().join(" | ");
+                    if stderr_msg.is_empty() {
+                        "Codex process exited with non-zero status".into()
+                    } else {
+                        truncate_line(&stderr_msg, 240)
+                    }
+                })
+            });
+
+            let _ = tx.send(RunnerEvent::Finished {
+                session_id,
+                success,
+                final_text: state.final_text,
+                structured_output,
+                error,
+            });
+        });
+
+        Ok(RunnerHandle {
+            session_id: spec.session_id.clone(),
+            external_session_id: spec.resume_session_id.clone(),
+            pid: Some(pid),
+        })
+    }
+
+    fn stop(&self, session_id: &SessionId) -> Result<()> {
+        let child = self.children.lock().unwrap().remove(session_id);
+        if let Some(child_arc) = child {
+            let _ = child_arc.lock().unwrap().kill();
+        }
+        Ok(())
+    }
+
+    fn drain_events(&self) -> Vec<RunnerEvent> {
+        let rx = self.rx.lock().unwrap();
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claude_runner::{PARENT_DECISION_SCHEMA, extract_attention_payload};
+    use crate::model::{IssueId, LogLevel, RepoId, SessionRole};
+
+    fn spec(one_shot: bool, resume: Option<&str>) -> AgentLaunchSpec {
+        AgentLaunchSpec {
+            session_id: SessionId("s-1".into()),
+            issue_id: IssueId("i-1".into()),
+            repo_id: RepoId("r-1".into()),
+            role: if one_shot {
+                SessionRole::ParentOrchestrator
+            } else {
+                SessionRole::SubWorker
+            },
+            working_dir: "/tmp/wt".into(),
+            repo_dir: "/tmp/wt".into(),
+            prompt: "Implement SIX-1".into(),
+            append_system_prompt: Some("You are a worker.".into()),
+            model: String::new(),
+            permission_mode: "workspace-write".into(),
+            one_shot,
+            json_schema: one_shot.then(|| PARENT_DECISION_SCHEMA.to_string()),
+            resume_session_id: resume.map(str::to_string),
+            mcp_config_json: None,
+            builtin_tools: None,
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            permission_prompts: None,
+        }
+    }
+
+    fn run(lines: &[&str]) -> (StreamState, Vec<RunnerEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let sid = SessionId("s-1".into());
+        let mut state = StreamState::default();
+        for line in lines {
+            let json: Value = serde_json::from_str(line).unwrap();
+            state.handle_line(&sid, &json, &tx);
+        }
+        (state, rx.try_iter().collect())
+    }
+
+    #[test]
+    fn worker_args_use_sandbox_and_prepend_system_prompt() {
+        let args = build_args(&spec(false, None), None);
+        assert_eq!(
+            args,
+            vec![
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "-c",
+                "sandbox_mode=\"workspace-write\"",
+                "--",
+                "You are a worker.\n\nImplement SIX-1",
+            ]
+        );
+    }
+
+    #[test]
+    fn parent_args_are_read_only_with_output_schema_and_model() {
+        let mut s = spec(true, None);
+        s.model = "gpt-5.5".into();
+        s.permission_mode = "danger-full-access".into();
+        let args = build_args(&s, Some(Path::new("/tmp/schema.json")));
+        assert_eq!(&args[..3], ["exec", "--json", "--skip-git-repo-check"]);
+        assert!(args.windows(2).any(|w| w == ["-m", "gpt-5.5"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"read-only\""])
+        );
+        assert!(!args.iter().any(|a| a.contains("danger-full-access")));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--output-schema", "/tmp/schema.json"])
+        );
+    }
+
+    #[test]
+    fn parent_mcp_servers_become_codex_config_overrides() {
+        let mut s = spec(true, None);
+        s.mcp_config_json = Some(
+            r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp","--parent-issue","lin-1"]}}}"#
+                .into(),
+        );
+        let args = build_args(&s, None);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", r#"mcp_servers.kura.command="/usr/bin/kura""#])
+        );
+        assert!(args.windows(2).any(|w| w
+            == [
+                "-c",
+                r#"mcp_servers.kura.args=["mcp","--parent-issue","lin-1"]"#
+            ]));
+    }
+
+    #[test]
+    fn resume_args_put_thread_id_before_prompt() {
+        let args = build_args(&spec(false, Some("thread-1")), None);
+        assert_eq!(&args[..2], ["exec", "resume"]);
+        let n = args.len();
+        assert_eq!(&args[n - 3..n - 1], ["--", "thread-1"]);
+    }
+
+    #[test]
+    fn strict_schema_requires_every_property() {
+        // Codex rejects schemas whose `required` omits a property (observed with `attention_request`).
+        let strict: Value =
+            serde_json::from_str(&strict_output_schema(PARENT_DECISION_SCHEMA).unwrap()).unwrap();
+        let required: Vec<&str> = strict["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(required.contains(&"attention_request"));
+        assert_eq!(
+            required.len(),
+            strict["properties"].as_object().unwrap().len()
+        );
+    }
+
+    #[test]
+    fn parses_worker_run_with_attention_marker() {
+        let (state, events) = run(&[
+            r#"{"type":"thread.started","thread_id":"01a20732-ddc4"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"`[features].multi_agent` is deprecated."}}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"Need choice\n<<<KURA_ATTENTION_JSON>>>{\"severity\":\"decision\",\"title\":\"API\",\"question\":\"REST or gRPC?\",\"context\":\"Both work\",\"options\":[\"REST\",\"gRPC\"]}<<<END_KURA_ATTENTION_JSON>>>"}}"#,
+            r#"{"type":"item.started","item":{"id":"item_6","type":"command_execution","command":"/usr/bin/zsh -lc 'echo hi'","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_6","type":"command_execution","command":"/usr/bin/zsh -lc 'echo hi'","aggregated_output":"hi\n","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_7","type":"file_change","changes":[{"path":"src/main.rs","kind":"update"}],"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_8","type":"agent_message","text":"done"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":47195,"cached_input_tokens":23424,"cache_write_input_tokens":0,"output_tokens":74,"reasoning_output_tokens":13}}"#,
+        ]);
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::SessionBound { external_session_id, .. } if external_session_id == "01a20732-ddc4"
+        )));
+        // `cached_input_tokens` is a subset of `input_tokens`.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Tokens {
+                tokens_used: 47_269,
+                ..
+            }
+        )));
+        let tool_logs: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::Log {
+                    level: LogLevel::Tool,
+                    message,
+                    ..
+                } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_logs,
+            vec!["Bash: /usr/bin/zsh -lc 'echo hi'", "Edit src/main.rs"]
+        );
+        // The marker sits in an earlier agent message than the last one.
+        let att = extract_attention_payload(&state.final_text).unwrap();
+        assert_eq!(att.options, vec!["REST", "gRPC"]);
+
+        let (success, structured, error) = state.finish(false, true);
+        assert!(success);
+        assert!(structured.is_none());
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn parent_run_yields_structured_output_from_last_message() {
+        let (state, _) = run(&[
+            r#"{"type":"thread.started","thread_id":"01a20735-4267"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"{\"summary\":\"Dispatch SIX-1\",\"plan\":[],\"decisions_to_record\":[],\"dispatch_sub_keys\":[\"SIX-1\"],\"all_done\":false,\"attention_request\":null}"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":23934,"cached_input_tokens":0,"output_tokens":428}}"#,
+        ]);
+        let (success, structured, error) = state.finish(true, true);
+        assert!(success);
+        assert!(error.is_none());
+        assert_eq!(structured.unwrap()["dispatch_sub_keys"][0], "SIX-1");
+    }
+
+    #[test]
+    fn resumed_thread_reports_only_new_tokens() {
+        // Codex reports usage cumulatively per thread (observed output_tokens 5 → 10 → 15 over resumes).
+        let (tx, rx) = mpsc::channel();
+        let sid = SessionId("s-1".into());
+        let mut state = StreamState::with_token_baseline(23_785);
+        let json: Value = serde_json::from_str(
+            r#"{"type":"turn.completed","usage":{"input_tokens":53835,"cached_input_tokens":36352,"output_tokens":10}}"#,
+        )
+        .unwrap();
+        state.handle_line(&sid, &json, &tx);
+        assert!(rx.try_iter().any(|e| matches!(
+            e,
+            RunnerEvent::Tokens {
+                tokens_used: 30_060,
+                ..
+            }
+        )));
+        assert_eq!(state.cumulative_tokens(), 53_845);
+    }
+
+    #[test]
+    fn top_level_error_alone_does_not_fail_the_run() {
+        let (state, _) = run(&[
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"done"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":1}}"#,
+        ]);
+        let (success, _, error) = state.finish(false, true);
+        assert!(success);
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn turn_failed_reports_its_message() {
+        let (state, _) = run(&[
+            r#"{"type":"thread.started","thread_id":"01a20735-0cb3"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_5","type":"error","message":"Model metadata for `no-such-model-xyz` not found."}}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"error","message":"The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account."}"#,
+            r#"{"type":"turn.failed","error":{"message":"The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account."}}"#,
+        ]);
+        let (success, _, error) = state.finish(false, false);
+        assert!(!success);
+        assert_eq!(
+            error.unwrap(),
+            "The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account."
+        );
+    }
+
+    /// Runs the installed `codex` CLI: `cargo test -p kura-core -- --ignored codex_cli`.
+    #[test]
+    #[ignore = "calls the real Codex CLI and model"]
+    fn codex_cli_parent_then_resumed_worker() {
+        fn wait_finished(runner: &CodexRunner) -> (Vec<RunnerEvent>, RunnerEvent) {
+            let mut seen = Vec::new();
+            loop {
+                for ev in runner.drain_events() {
+                    if matches!(ev, RunnerEvent::Finished { .. }) {
+                        return (seen, ev);
+                    }
+                    seen.push(ev);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("kura-codex-it-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let runner = CodexRunner::new("codex");
+
+        let mut parent = spec(true, None);
+        parent.working_dir = dir.to_string_lossy().to_string();
+        parent.prompt = "Sub-issues: SIX-1 (Ready). Dispatch the ready ones.".into();
+        runner.launch(&parent).unwrap();
+        let (_, finished) = wait_finished(&runner);
+        let RunnerEvent::Finished {
+            success,
+            structured_output,
+            error,
+            ..
+        } = finished
+        else {
+            unreachable!()
+        };
+        assert!(success, "{error:?}");
+        let decision: crate::claude_runner::ParentDecisionOutput =
+            serde_json::from_value(structured_output.unwrap()).unwrap();
+        assert_eq!(decision.dispatch_sub_keys, vec!["SIX-1"]);
+
+        let mut worker = spec(false, None);
+        worker.working_dir = dir.to_string_lossy().to_string();
+        worker.prompt = "Create hello.txt containing hi, then reply done.".into();
+        runner.launch(&worker).unwrap();
+        let (events, finished) = wait_finished(&runner);
+        assert!(matches!(
+            finished,
+            RunnerEvent::Finished { success: true, .. }
+        ));
+        let thread_id = events
+            .iter()
+            .find_map(|e| match e {
+                RunnerEvent::SessionBound {
+                    external_session_id,
+                    ..
+                } => Some(external_session_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(dir.join("hello.txt").exists());
+
+        let mut resumed = spec(false, Some(&thread_id));
+        resumed.working_dir = dir.to_string_lossy().to_string();
+        resumed.append_system_prompt = None;
+        resumed.prompt = "Reply with only the name of the file you created.".into();
+        runner.launch(&resumed).unwrap();
+        let (_, finished) = wait_finished(&runner);
+        let RunnerEvent::Finished {
+            success,
+            final_text,
+            ..
+        } = finished
+        else {
+            unreachable!()
+        };
+        assert!(success);
+        assert!(final_text.contains("hello.txt"), "{final_text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
