@@ -944,6 +944,26 @@ mod tests {
     }
 
     #[test]
+    fn header_shows_hidden_backlog_and_footer_offers_todo_on_backlog_issue() {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.tree_idx = app
+            .tree_rows()
+            .iter()
+            .position(|r| app.state().issue_by_id(r.issue_id()).unwrap().key == "CORE-123")
+            .unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let rows = buffer_rows(&terminal);
+        assert!(rows[38].contains("T todo"), "{}", rows[38]);
+        assert!(!screen_text(&terminal).contains("backlog hidden"));
+
+        app.toggle_backlog_visible();
+        app.toast = None;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        assert!(screen_text(&terminal).contains("backlog hidden"));
+    }
+
+    #[test]
     fn footer_shows_search_input_while_typing_and_query_after_enter() {
         let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
         let mut app = App::new(KuraEngine::with_demo_data());

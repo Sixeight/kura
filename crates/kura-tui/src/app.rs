@@ -396,7 +396,8 @@ pub struct App {
     pub search: TextInput,
     /// True while `/` search input has keyboard focus.
     pub search_editing: bool,
-    /// False hides Backlog issues (and Sub Issues of a Backlog parent) from Tree and Board.
+    /// False hides Backlog issues from Tree and Board. A Backlog parent stays while it has a
+    /// non-Backlog Sub Issue.
     pub backlog_visible: bool,
     pub show_help: bool,
     pub modal: Option<ActiveModal>,
@@ -1068,14 +1069,8 @@ impl App {
         }
     }
 
-    /// True when the Backlog toggle hides this issue: it or its parent is in Backlog.
-    fn is_hidden_backlog(&self, issue: &kura_core::Issue) -> bool {
-        !self.backlog_visible
-            && (issue.status == IssueStatus::Backlog
-                || issue
-                    .parent_id()
-                    .and_then(|pid| self.state().issue_by_id(pid))
-                    .is_some_and(|parent| parent.status == IssueStatus::Backlog))
+    pub fn is_hidden_backlog(&self, issue: &kura_core::Issue) -> bool {
+        !self.backlog_visible && issue.status == IssueStatus::Backlog
     }
 
     pub fn sync_linear(&mut self) {
@@ -1154,9 +1149,6 @@ impl App {
         let searching = self.is_searching();
         let mut rows = Vec::new();
         for parent in state.visible_parent_issues(rf) {
-            if self.is_hidden_backlog(parent) {
-                continue;
-            }
             let parent_hit = !searching || self.issue_matches_search(parent);
             let subs: Vec<_> = state
                 .visible_sub_issues(&parent.id, rf)
@@ -1164,7 +1156,7 @@ impl App {
                 .filter(|sub| !self.is_hidden_backlog(sub))
                 .filter(|sub| parent_hit || self.issue_matches_search(sub))
                 .collect();
-            if !parent_hit && subs.is_empty() {
+            if (!parent_hit || self.is_hidden_backlog(parent)) && subs.is_empty() {
                 continue;
             }
             rows.push(TreeRow::Parent(parent.id.clone()));
