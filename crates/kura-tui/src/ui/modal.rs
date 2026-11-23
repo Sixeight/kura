@@ -1,4 +1,5 @@
 use crate::app::{App, AttentionModal, ParentMessageModal, ReviewModal, TextInput};
+use crate::ui::markdown::render_markdown_indented;
 use crate::ui::{parent_state_color, spinner_char};
 use kura_core::{ParentMessageSender, ParentState};
 use ratatui::Frame;
@@ -266,9 +267,7 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
                 ));
             }
             history_lines.push(Line::from(meta_spans));
-            for line in msg.content.lines() {
-                history_lines.push(Line::from(format!("  {line}")));
-            }
+            history_lines.extend(render_markdown_indented(&msg.content, "  "));
         }
         if is_awake {
             if !messages.is_empty() {
