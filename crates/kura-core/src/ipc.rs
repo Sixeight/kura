@@ -9,11 +9,14 @@ use std::time::Duration;
 
 /// Bumped whenever `Command` / `IpcRequest` / `IpcResponse` gains breaking or new variants
 /// so a newly built CLI/TUI can detect an older resident daemon.
-pub const IPC_PROTOCOL_VERSION: u32 = 12;
+pub const IPC_PROTOCOL_VERSION: u32 = 13;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     GetStatus,
+    GetStatusIfChanged {
+        since_version: u64,
+    },
     GetIssueDiff {
         issue_id: IssueId,
     },
@@ -42,6 +45,19 @@ pub enum IpcResponse {
         protocol_version: u32,
         #[serde(default)]
         config_path: Option<String>,
+        #[serde(default)]
+        state_version: u64,
+    },
+    StatusUnchanged {
+        tick_count: u64,
+        is_syncing: bool,
+        pid: u32,
+        #[serde(default)]
+        protocol_version: u32,
+        #[serde(default)]
+        config_path: Option<String>,
+        #[serde(default)]
+        state_version: u64,
     },
     IssueDiff(Box<IssueDiff>),
     McpResult(serde_json::Value),
@@ -56,6 +72,20 @@ pub struct DaemonStatus {
     pub pid: u32,
     pub protocol_version: u32,
     pub config_path: Option<String>,
+    pub state_version: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum DaemonStatusPoll {
+    Changed(Box<DaemonStatus>),
+    Unchanged {
+        tick_count: u64,
+        is_syncing: bool,
+        pid: u32,
+        protocol_version: u32,
+        config_path: Option<String>,
+        state_version: u64,
+    },
 }
 
 /// Thin IPC client connecting UI layers (TUI, CLI, future Web UI) to the resident `kura` daemon.
@@ -87,13 +117,60 @@ impl IpcClient {
                 pid,
                 protocol_version,
                 config_path,
+                state_version,
             } => Ok(DaemonStatus {
                 state: *state,
                 is_syncing,
                 pid,
                 protocol_version,
                 config_path,
+                state_version,
             }),
+            IpcResponse::Error(msg) => bail!("Daemon error: {msg}"),
+            other => bail!("Unexpected daemon response: {other:?}"),
+        }
+    }
+
+    /// Poll daemon status, skipping full `StateSnapshot` transfer when `state_version` matches
+    /// `since_version`. Falls back to `fetch_status()` when talking to an older daemon.
+    pub fn fetch_status_if_changed(&self, since_version: u64) -> Result<DaemonStatusPoll> {
+        if since_version == 0 {
+            return Ok(DaemonStatusPoll::Changed(Box::new(self.fetch_status()?)));
+        }
+        match self.send(&IpcRequest::GetStatusIfChanged { since_version })? {
+            IpcResponse::Status {
+                state,
+                is_syncing,
+                pid,
+                protocol_version,
+                config_path,
+                state_version,
+            } => Ok(DaemonStatusPoll::Changed(Box::new(DaemonStatus {
+                state: *state,
+                is_syncing,
+                pid,
+                protocol_version,
+                config_path,
+                state_version,
+            }))),
+            IpcResponse::StatusUnchanged {
+                tick_count,
+                is_syncing,
+                pid,
+                protocol_version,
+                config_path,
+                state_version,
+            } => Ok(DaemonStatusPoll::Unchanged {
+                tick_count,
+                is_syncing,
+                pid,
+                protocol_version,
+                config_path,
+                state_version,
+            }),
+            IpcResponse::Error(msg) if msg.contains("Malformed IPC request") => {
+                Ok(DaemonStatusPoll::Changed(Box::new(self.fetch_status()?)))
+            }
             IpcResponse::Error(msg) => bail!("Daemon error: {msg}"),
             other => bail!("Unexpected daemon response: {other:?}"),
         }

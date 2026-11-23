@@ -6,11 +6,18 @@ impl App {
         self.diff_error = None;
         self.diff_daemon_fallback = false;
         self.conflict_cache = None;
+        self.github_remote_cache.borrow_mut().clear();
+        if let Some(worker) = self.conflict_worker.as_mut() {
+            worker.invalidate();
+        }
+        if let Some(worker) = self.diff_worker.as_mut() {
+            worker.invalidate();
+        }
     }
 
     /// Refresh live merge-conflict detection for the currently selected reviewable issue
-    /// at most once every ~3 seconds (12 ticks) or whenever selection changes, so Overview
-    /// and Board reflect conflicts against the latest base branch without stalling rendering.
+    /// at most once every ~3 seconds (12 ticks) or whenever selection changes, running
+    /// git on a background thread so rendering and keypresses never stall.
     pub fn ensure_selected_conflicts_checked(&mut self) {
         if self.backend.is_demo() {
             return;
@@ -49,8 +56,55 @@ impl App {
         if cache_fresh {
             return;
         }
-        let (_, conflicts) = self.detect_issue_conflicts(&issue_id);
-        self.conflict_cache = Some((issue_id, conflicts, current_tick));
+        if self
+            .conflict_worker
+            .as_ref()
+            .is_some_and(|w| w.in_flight.as_ref().is_some_and(|(id, _)| id == &issue_id))
+        {
+            return;
+        }
+
+        let repo = state.repo_by_id(&issue.repo_id);
+        let base_branch = repo
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+        let worktree_path = state
+            .latest_worker_session_for_issue(&issue_id)
+            .and_then(|s| s.worktree_path.as_deref())
+            .map(PathBuf::from);
+        let repo_path = repo.map(|r| PathBuf::from(&r.local_path));
+        let branch_name = issue.branch_name.clone();
+        let fallback_conflicts = self
+            .cached_diff
+            .as_ref()
+            .filter(|d| d.issue_id == issue_id && !d.conflict_files.is_empty())
+            .map(|d| d.conflict_files.clone())
+            .or_else(|| {
+                issue
+                    .review_summary
+                    .as_ref()
+                    .filter(|s| !s.conflict_files.is_empty())
+                    .map(|s| s.conflict_files.clone())
+            })
+            .unwrap_or_default();
+
+        if let Some(worker) = self.conflict_worker.as_mut() {
+            worker.next_generation = worker.next_generation.wrapping_add(1);
+            let generation = worker.next_generation;
+            let job = ConflictCheckJob {
+                issue_id: issue_id.clone(),
+                worktree_path,
+                repo_path,
+                branch_name,
+                base_branch,
+                fallback_conflicts,
+                tick: current_tick,
+                generation,
+            };
+            if worker.req_tx.send(job).is_ok() {
+                worker.in_flight = Some((issue_id, generation));
+            }
+        }
     }
 
     /// Return currently known merge-conflict files for `issue_id` without spawning git.
@@ -87,9 +141,17 @@ impl App {
                 if self.backend.is_demo() {
                     true
                 } else {
-                    self.state()
-                        .repo_by_id(&issue.repo_id)
-                        .is_some_and(|r| detect_github_remote(Path::new(&r.local_path)).is_some())
+                    let Some(repo) = self.state().repo_by_id(&issue.repo_id) else {
+                        return false;
+                    };
+                    if let Some(&cached) = self.github_remote_cache.borrow().get(&repo.local_path) {
+                        return cached;
+                    }
+                    let available = detect_github_remote(Path::new(&repo.local_path)).is_some();
+                    self.github_remote_cache
+                        .borrow_mut()
+                        .insert(repo.local_path.clone(), available);
+                    available
                 }
             }
         }
@@ -115,6 +177,29 @@ impl App {
                 .is_some_and(|(id, _)| id == &issue_id))
             && current_tick.saturating_sub(self.diff_cache_tick) < 8;
         if cache_fresh {
+            return;
+        }
+        if let Some(worker) = self.diff_worker.as_mut() {
+            if worker
+                .in_flight
+                .as_ref()
+                .is_some_and(|(id, _)| id == &issue_id)
+            {
+                return;
+            }
+            worker.next_generation = worker.next_generation.wrapping_add(1);
+            let generation = worker.next_generation;
+            if worker
+                .req_tx
+                .send(DiffFetchJob {
+                    issue_id: issue_id.clone(),
+                    tick: current_tick,
+                    generation,
+                })
+                .is_ok()
+            {
+                worker.in_flight = Some((issue_id, generation));
+            }
             return;
         }
         match self.backend.fetch_issue_diff(&issue_id) {

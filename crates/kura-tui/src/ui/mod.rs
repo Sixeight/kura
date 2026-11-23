@@ -27,6 +27,8 @@ use header::{render_header, render_notifications};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Margin};
 
+pub use markdown::{has_pending_markdown, take_markdown_dirty};
+
 pub fn render(frame: &mut Frame, app: &App) {
     app.hit_map.clear();
     app.link_map.clear();

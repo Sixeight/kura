@@ -61,11 +61,12 @@ impl KuraEngine {
         }
     }
 
-    pub(super) fn drain_linear_status_results(&mut self) {
+    pub(super) fn drain_linear_status_results(&mut self) -> bool {
         let results: Vec<StatusPushResult> = match &self.linear_status.pusher {
             Some(pusher) => pusher.results.try_iter().collect(),
-            None => return,
+            None => return false,
         };
+        let mut changed = false;
         for r in results {
             let message = match r.outcome {
                 Ok(StateChange::Update { state_name, .. }) => {
@@ -96,7 +97,9 @@ impl KuraEngine {
                 ),
             };
             self.push_event(None, Some(r.issue_key), message);
+            changed = true;
         }
+        changed
     }
 
     pub(super) fn reload_config_if_changed(&mut self) -> bool {

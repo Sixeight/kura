@@ -120,26 +120,27 @@ impl KuraEngine {
             && self.state.pending_reviews(None).is_empty()
     }
 
-    pub(super) fn maybe_tick_live_heartbeat(&mut self) {
+    pub(super) fn maybe_tick_live_heartbeat(&mut self) -> bool {
         let (enabled, interval_secs, skip_when_idle) = match &self.mode {
             EngineMode::Live { config, .. } => (
                 self.state.heartbeat.enabled && config.heartbeat.enabled,
                 config.heartbeat.interval_secs,
                 config.heartbeat.skip_when_idle,
             ),
-            EngineMode::Demo => return,
+            EngineMode::Demo => return false,
         };
 
         if !enabled || interval_secs == 0 {
-            return;
+            return false;
         }
         if self.state.heartbeat.state == HeartbeatState::Running {
-            return;
+            return false;
         }
 
         let now = Utc::now();
         let interval = chrono::Duration::seconds(interval_secs as i64);
 
+        let mut changed = false;
         let due_at = match self.state.heartbeat.next_beat_at {
             Some(next) => next,
             None => {
@@ -148,17 +149,18 @@ impl KuraEngine {
                     None => now + interval,
                 };
                 self.state.heartbeat.next_beat_at = Some(next);
+                changed = true;
                 next
             }
         };
 
         if now < due_at {
-            return;
+            return changed;
         }
 
         if skip_when_idle && self.is_system_idle_for_heartbeat() {
             self.state.heartbeat.next_beat_at = Some(now + interval);
-            return;
+            return true;
         }
 
         if let Err(e) = self.launch_live_heartbeat_session("Periodic heartbeat") {
@@ -169,6 +171,7 @@ impl KuraEngine {
                 format!("Failed to launch Supervisor heartbeat: {e:#}"),
             );
         }
+        true
     }
 
     pub(super) fn launch_live_heartbeat_session(&mut self, trigger_reason: &str) -> Result<()> {
@@ -731,14 +734,16 @@ impl KuraEngine {
         }
     }
 
-    pub(super) fn maybe_tick_demo_heartbeat(&mut self) {
+    pub(super) fn maybe_tick_demo_heartbeat(&mut self) -> bool {
         if !self.state.heartbeat.enabled || self.state.heartbeat.state == HeartbeatState::Running {
-            return;
+            return false;
         }
         // In demo mode, run a lightweight simulated heartbeat every 40 ticks (~10s).
         if self.state.tick_count > 0 && self.state.tick_count.is_multiple_of(40) {
             self.run_demo_heartbeat("Periodic demo heartbeat");
+            return true;
         }
+        false
     }
 
     pub(super) fn run_demo_heartbeat(&mut self, trigger_reason: &str) {

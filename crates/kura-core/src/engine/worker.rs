@@ -570,11 +570,13 @@ impl KuraEngine {
     }
 
     /// Starts queued workers in FIFO order while worker slots are free.
-    pub(super) fn start_queued_workers(&mut self) {
+    pub(super) fn start_queued_workers(&mut self) -> bool {
+        let mut changed = false;
         while self.running_worker_count() < self.max_concurrent_workers() {
             let Some(queued) = self.queued_worker_sessions().next().cloned() else {
                 break;
             };
+            changed = true;
             let note = self.queued_worker_notes.remove(&queued.id);
             let issue = self.state.issue_by_id(&queued.issue_id).cloned();
             let startable = issue.as_ref().is_some_and(|i| {
@@ -621,6 +623,7 @@ impl KuraEngine {
                 format!("Started queued worker for {}", issue.key),
             );
         }
+        changed
     }
 
     /// Records a failed worker launch as a Failed session and asks the operator how to proceed.

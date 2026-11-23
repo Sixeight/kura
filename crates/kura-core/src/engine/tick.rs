@@ -1,17 +1,21 @@
 use super::*;
 
 impl KuraEngine {
-    pub(super) fn tick(&mut self) {
+    pub(super) fn tick(&mut self) -> bool {
         self.state.tick_count += 1;
-        if self.is_demo() {
-            self.tick_demo();
+        let mut changed = if self.is_demo() {
+            self.tick_demo()
         } else {
-            self.tick_live();
+            self.tick_live()
+        };
+        if self.start_queued_workers() {
+            changed = true;
         }
-        self.start_queued_workers();
+        changed
     }
 
-    pub(super) fn tick_live(&mut self) {
+    pub(super) fn tick_live(&mut self) -> bool {
+        let mut changed = false;
         // 1) Drain Linear sync results
         let sync_result = if let EngineMode::Live {
             sync_rx,
@@ -31,6 +35,7 @@ impl KuraEngine {
         };
 
         if let Some(outcome) = sync_result {
+            changed = true;
             if !outcome.synced_repo_ids.is_empty() {
                 let fetched: Vec<(IssueId, IssueStatus)> = outcome
                     .issues
@@ -44,7 +49,9 @@ impl KuraEngine {
                 self.push_event(None, None, format!("Linear sync failed: {err}"));
             }
         }
-        self.drain_linear_status_results();
+        if self.drain_linear_status_results() {
+            changed = true;
+        }
 
         // If config changed while a sync was in flight, kick off a fresh sync immediately
         let run_pending_sync = match &mut self.mode {
@@ -61,11 +68,12 @@ impl KuraEngine {
         };
         if run_pending_sync {
             let _ = self.trigger_linear_sync();
+            changed = true;
         }
 
         // 2) Hot-reload config.toml on changes (~1s interval) so updated repos/labels take effect immediately
-        if self.state.tick_count.is_multiple_of(4) {
-            self.reload_config_if_changed();
+        if self.state.tick_count.is_multiple_of(4) && self.reload_config_if_changed() {
+            changed = true;
         }
 
         // 3) Periodic auto-sync based on config.linear.sync_interval_secs (4 ticks ≈ 1s)
@@ -91,8 +99,11 @@ impl KuraEngine {
             EngineMode::Demo => Vec::new(),
         };
 
-        for ev in events {
-            self.apply_runner_event(ev);
+        if !events.is_empty() {
+            changed = true;
+            for ev in events {
+                self.apply_runner_event(ev);
+            }
         }
 
         // 4) Drain background review/PR jobs
@@ -106,24 +117,29 @@ impl KuraEngine {
             }
             EngineMode::Demo => Vec::new(),
         };
-        for job in review_jobs {
-            self.apply_review_job_result(job);
+        if !review_jobs.is_empty() {
+            changed = true;
+            for job in review_jobs {
+                self.apply_review_job_result(job);
+            }
         }
-
         // 5) Sample activity sparkline buckets (~2s) and probe live worktree diff stats (~5s)
         if self.state.tick_count.is_multiple_of(8) {
             for sess in &mut self.state.sessions {
                 if sess.status == SessionStatus::Running {
                     sess.progress.push_activity_sample();
+                    changed = true;
                 }
             }
         }
         if self.state.tick_count.is_multiple_of(20) {
             self.spawn_live_worktree_summary_probes();
         }
-
         // 6) Periodic Supervisor heartbeat check
-        self.maybe_tick_live_heartbeat();
+        if self.maybe_tick_live_heartbeat() {
+            changed = true;
+        }
+        changed
     }
 
     fn spawn_live_worktree_summary_probes(&self) {
@@ -363,13 +379,15 @@ impl KuraEngine {
         }
     }
 
-    pub(super) fn tick_demo(&mut self) {
+    pub(super) fn tick_demo(&mut self) -> bool {
         let now = Utc::now();
         let tick = self.state.tick_count;
+        let mut changed = false;
 
         let mut parent_sleep_actions: Vec<IssueId> = Vec::new();
         for ctx in &mut self.state.parent_contexts {
             if ctx.state == ParentState::Awake {
+                changed = true;
                 if ctx.awake_ticks_remaining > 1 {
                     ctx.awake_ticks_remaining -= 1;
                     ctx.total_tokens += 420;
@@ -384,10 +402,12 @@ impl KuraEngine {
             self.finish_demo_parent_wakeup(&parent_id);
         }
 
-        self.maybe_tick_demo_heartbeat();
+        if self.maybe_tick_demo_heartbeat() {
+            changed = true;
+        }
 
         if !tick.is_multiple_of(8) {
-            return;
+            return changed;
         }
 
         let worker_log_samples = [
@@ -404,6 +424,7 @@ impl KuraEngine {
             if sess.role != SessionRole::SubWorker || sess.status != SessionStatus::Running {
                 continue;
             }
+            changed = true;
             let step = if (tick as usize + idx).is_multiple_of(2) {
                 7
             } else {
@@ -514,6 +535,7 @@ impl KuraEngine {
             if sess.role != SessionRole::Reviewer || sess.status != SessionStatus::Running {
                 continue;
             }
+            changed = true;
             sess.progress_pct = (sess.progress_pct + 25).min(100);
             sess.tokens_used += 900;
             sess.token_usage.add_assign(&TokenUsage {
@@ -564,6 +586,7 @@ impl KuraEngine {
                 format!("Review agent approved {key} (round 1) — ready for human approval"),
             );
         }
+        changed
     }
 
     pub(super) fn finish_demo_parent_wakeup(&mut self, parent_id: &IssueId) {

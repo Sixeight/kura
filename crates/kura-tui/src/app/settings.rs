@@ -16,6 +16,7 @@ impl App {
         self.backlog_visible = cfg.ui.show_backlog;
         self.language = cfg.ui.resolved_language();
         self.agent_binaries = AgentBinaries::from_config(cfg);
+        self.github_remote_cache.borrow_mut().clear();
     }
 
     pub fn save_settings(&mut self) {

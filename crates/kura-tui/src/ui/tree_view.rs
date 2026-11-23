@@ -2,7 +2,10 @@ use crate::app::{App, DetailTab, TreeRow};
 use crate::hyperlink::format_pr_label;
 use crate::i18n::Text;
 use crate::mouse::MouseTarget;
-use crate::ui::markdown::{render_inline, render_markdown, render_markdown_indented};
+use crate::ui::markdown::{
+    render_inline, render_markdown_indented_nonblocking as render_markdown_indented,
+    render_markdown_nonblocking as render_markdown,
+};
 use crate::ui::{
     format_activity_age, format_elapsed, format_tokens, format_usd, human_summary_text,
     latest_activity_text, parent_state_color, phase_color, phase_stepper_spans, progress_bar,

@@ -41,7 +41,7 @@ impl KuraEngine {
 
         if mutated {
             self.push_status_changes_to_linear();
-            self.store.save(&self.state)?;
+            self.persist_state()?;
         }
         Ok(result)
     }
