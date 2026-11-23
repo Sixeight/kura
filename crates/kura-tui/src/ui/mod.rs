@@ -1440,14 +1440,79 @@ mod tests {
         );
         assert!(inbox_text.contains("Attention Inbox (1)"));
         assert!(
-            !inbox_text.contains("CORE-122    api-server"),
+            !inbox_text.contains("CORE-122  api-server"),
             "archived parent's worker session must not appear in Inbox Sessions table"
         );
         assert!(
-            !inbox_text.contains("CORE-101    api-server"),
+            !inbox_text.contains("CORE-101  api-server"),
             "archived sub-issue's worker session must not appear in Inbox Sessions table"
         );
-        assert!(inbox_text.contains("CORE-102    api-server"));
+        assert!(inbox_text.contains("CORE-102  api-server"));
+    }
+
+    #[test]
+    fn inbox_sessions_table_shows_harness_model_and_effort() {
+        let mut snapshot = kura_core::seed::demo_snapshot();
+        snapshot.sessions[0].backend = kura_core::AgentBackend::ClaudeCode;
+        snapshot.sessions[0].model = "sonnet".into();
+        snapshot.sessions[0].effort = Some("low".into());
+        snapshot.sessions[1].backend = kura_core::AgentBackend::Codex;
+        snapshot.sessions[1].model = String::new();
+        snapshot.sessions[1].effort = None;
+
+        let repos = snapshot
+            .repos
+            .iter()
+            .map(|r| kura_core::config::RepoConfig {
+                id: r.id.0.clone(),
+                name: r.name.clone(),
+                path: r.local_path.clone(),
+                default_branch: r.default_branch.clone(),
+                linear_team: r.linear_team.clone(),
+                linear_label: None,
+                review_mode: None,
+            })
+            .collect();
+        let cfg = kura_core::KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
+            linear: kura_core::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            harness: Default::default(),
+            claude: Default::default(),
+            antigravity: Default::default(),
+            review: Default::default(),
+            sandbox: Default::default(),
+            storage: Default::default(),
+            repos,
+        };
+        let store = kura_core::InMemoryStore::new(snapshot);
+        let runner = kura_core::ClaudeCodeRunner::new("claude");
+        let engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        let mut app = App::new(engine);
+        app.set_view(ViewMode::Inbox);
+        let backend = TestBackend::new(160, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let text = screen_text(&terminal);
+        assert!(text.contains("Harness"), "missing Harness header:\n{text}");
+        assert!(text.contains("Model"), "missing Model header:\n{text}");
+        assert!(text.contains("Effort"), "missing Effort header:\n{text}");
+        assert!(
+            text.contains("claude-code") && text.contains("sonnet") && text.contains("low"),
+            "expected claude-code / sonnet / low in Sessions table:\n{text}"
+        );
+        assert!(
+            text.contains("codex") && text.contains("default"),
+            "expected codex / default in Sessions table:\n{text}"
+        );
     }
 
     #[test]
@@ -1658,14 +1723,14 @@ mod tests {
     }
 
     #[test]
-    fn tree_omits_blank_lines_between_standalone_or_collapsed_parents() {
+    fn tree_renders_rows_without_blank_lines_between_parents() {
         let backend = TestBackend::new(140, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new(KuraEngine::with_demo_data());
         app.set_view(ViewMode::Tree);
 
         // Collapse CLI-42 so it sits directly above standalone parent CLI-50,
-        // while keeping CORE-100 and CORE-120 expanded.
+        // while keeping CORE-100, CORE-120, and CLI-60 expanded.
         app.collapsed_parents
             .insert(kura_core::IssueId("issue-cli-42".into()));
 
@@ -1682,42 +1747,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} should be visible in tree pane:\n{screen}"))
         };
 
-        // Expanded parent cluster CORE-100..CORE-104 is followed by a blank line before CORE-120.
         assert_eq!(
             line_of(&screen, "CORE-120"),
-            line_of(&screen, "CORE-104") + 2,
-            "blank line expected after expanded CORE-100 cluster:\n{screen}"
+            line_of(&screen, "CORE-104") + 1,
+            "no blank line expected after expanded CORE-100 cluster:\n{screen}"
         );
-        // Expanded parent cluster CORE-120..CORE-123 is followed by a blank line before CLI-42.
         assert_eq!(
             line_of(&screen, "CLI-42"),
-            line_of(&screen, "CORE-123") + 2,
-            "blank line expected after expanded CORE-120 cluster:\n{screen}"
+            line_of(&screen, "CORE-123") + 1,
+            "no blank line expected after expanded CORE-120 cluster:\n{screen}"
         );
-        // Collapsed CLI-42 and standalone CLI-50 have no blank line between them.
         assert_eq!(
             line_of(&screen, "CLI-50"),
             line_of(&screen, "CLI-42") + 1,
             "no blank line expected between collapsed/standalone parents:\n{screen}"
         );
-        // Standalone CLI-50 followed by expanded CLI-60 keeps a blank line before the cluster.
         assert_eq!(
             line_of(&screen, "CLI-60"),
-            line_of(&screen, "CLI-50") + 2,
-            "blank line expected before expanded CLI-60 cluster:\n{screen}"
-        );
-
-        // Now also collapse CORE-100 so it sits above expanded CORE-120:
-        // blank line is still kept before an expanded cluster.
-        app.collapsed_parents
-            .insert(kura_core::IssueId("issue-core-100".into()));
-        terminal.clear().unwrap();
-        terminal.draw(|f| render(f, &app)).unwrap();
-        let screen2 = screen_text(&terminal);
-        assert_eq!(
-            line_of(&screen2, "CORE-120"),
-            line_of(&screen2, "CORE-100") + 2,
-            "blank line expected before expanded CORE-120 cluster:\n{screen2}"
+            line_of(&screen, "CLI-50") + 1,
+            "no blank line expected before expanded CLI-60 cluster:\n{screen}"
         );
     }
 }

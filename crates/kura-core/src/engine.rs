@@ -6,7 +6,7 @@ use crate::claude_runner::{
 };
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
-use crate::config::{KuraConfig, PrCreationMode, ReviewMode, SandboxBackendKind};
+use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
 use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
@@ -106,30 +106,21 @@ struct ConfigWatcher {
 }
 
 fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
-    let sandbox = &config.sandbox;
-    if sandbox.backend != SandboxBackendKind::None
-        && matches!(
-            config.harness,
-            AgentBackend::Antigravity | AgentBackend::Codex
-        )
-    {
-        bail!(
-            "[sandbox] backend {:?} is not supported with harness {:?}; use ClaudeCode or GrokBuild, or set backend = \"none\"",
-            sandbox.backend,
-            config.harness
-        );
-    }
+    let sandbox = config.harness_sandbox();
     Ok(match config.harness {
         AgentBackend::ClaudeCode => {
-            Box::new(ClaudeCodeRunner::new(&config.claude.binary).sandboxed(sandbox.clone()))
+            Box::new(ClaudeCodeRunner::new(&config.claude.binary).sandboxed(sandbox))
         }
-        AgentBackend::Antigravity => Box::new(AntigravityRunner::new(
-            &config.antigravity.binary,
-            config.antigravity.dangerously_skip_permissions,
-        )),
-        AgentBackend::Codex => Box::new(CodexRunner::new(&config.codex.binary)),
+        AgentBackend::Antigravity => Box::new(
+            AntigravityRunner::new(
+                &config.antigravity.binary,
+                config.antigravity.dangerously_skip_permissions,
+            )
+            .sandboxed(sandbox),
+        ),
+        AgentBackend::Codex => Box::new(CodexRunner::new(&config.codex.binary).sandboxed(sandbox)),
         AgentBackend::GrokBuild => {
-            Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary).sandboxed(sandbox.clone()))
+            Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary).sandboxed(sandbox))
         }
         AgentBackend::Simulated => bail!("harness \"Simulated\" is only available in demo mode"),
     })
@@ -168,12 +159,12 @@ pub struct KuraEngine {
     mode: EngineMode,
     next_seq: u64,
     linear_status: Box<LinearStatusSync>,
-    /// Instructions for queued worker dispatches, keyed by the `Queued` session.
-    /// Kept in memory only: after a restart the queued worker starts without them.
-    queued_worker_notes: HashMap<SessionId, String>,
     /// Parents that were awake when one of their sub-issues moved to In Progress in Linear;
     /// they are woken again once the current one-shot run finishes.
     parents_to_rewake: Vec<IssueId>,
+    /// Instructions for queued worker dispatches, keyed by the `Queued` session.
+    /// Kept in memory only: after a restart the queued worker starts without them.
+    queued_worker_notes: HashMap<SessionId, String>,
 }
 
 impl KuraEngine {
@@ -189,8 +180,8 @@ impl KuraEngine {
                 baseline: HashMap::new(),
                 pusher: None,
             }),
-            queued_worker_notes: HashMap::new(),
             parents_to_rewake: Vec::new(),
+            queued_worker_notes: HashMap::new(),
         }
     }
 
@@ -286,8 +277,8 @@ impl KuraEngine {
                 baseline: linear_status_baseline,
                 pusher: Some(StatusPusher::spawn()),
             }),
-            queued_worker_notes: HashMap::new(),
             parents_to_rewake: Vec::new(),
+            queued_worker_notes: HashMap::new(),
         };
 
         // Trigger initial Linear sync automatically if API key is present
@@ -1294,15 +1285,12 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (settings, socket_path, parent_effort) = match &self.mode {
-            EngineMode::Live { config, .. } => (
-                config.agent_settings(),
-                config.socket_path(),
-                config.claude.parent_effort.clone(),
-            ),
+        let (settings, socket_path) = match &self.mode {
+            EngineMode::Live { config, .. } => (config.agent_settings(), config.socket_path()),
             EngineMode::Demo => return Ok(()),
         };
         let model = settings.parent_model;
+        let parent_effort = settings.parent_effort;
         let permission_mode = settings.permission_mode;
 
         let mut add_dirs: Vec<String> = Vec::new();
@@ -1371,7 +1359,7 @@ impl KuraEngine {
             ],
             add_dirs,
             permission_prompts: Some("none".into()),
-            effort: parent_effort,
+            effort: parent_effort.clone(),
             max_budget_usd: None,
         };
 
@@ -1400,6 +1388,7 @@ impl KuraEngine {
             status: SessionStatus::Running,
             backend: settings.backend,
             model,
+            effort: parent_effort,
             external_session_id: None,
             worktree_path: None,
             progress_pct: 10,
@@ -1423,7 +1412,7 @@ impl KuraEngine {
         sub_id: &IssueId,
         resume: Option<WorkerResumePrompt>,
     ) -> Result<()> {
-        self.launch_live_worker_session_with_note(sub_id, resume, None)
+        self.launch_live_worker_session_with_options(sub_id, resume, None, None)
     }
 
     fn launch_live_worker_session_with_note(
@@ -1431,6 +1420,16 @@ impl KuraEngine {
         sub_id: &IssueId,
         resume: Option<WorkerResumePrompt>,
         extra_prompt_note: Option<String>,
+    ) -> Result<()> {
+        self.launch_live_worker_session_with_options(sub_id, resume, extra_prompt_note, None)
+    }
+
+    fn launch_live_worker_session_with_options(
+        &mut self,
+        sub_id: &IssueId,
+        resume: Option<WorkerResumePrompt>,
+        extra_prompt_note: Option<String>,
+        effort_override: Option<String>,
     ) -> Result<()> {
         let sub = self
             .state
@@ -1443,19 +1442,18 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, settings, worker_effort, worker_max_budget_usd, max_decisions) =
-            match &self.mode {
-                EngineMode::Live { config, .. } => (
-                    config.worktree_root(),
-                    config.agent_settings(),
-                    config.claude.worker_effort.clone(),
-                    config.claude.worker_max_budget_usd,
-                    config.claude.parent_max_decisions,
-                ),
-                EngineMode::Demo => return Ok(()),
-            };
+        let (worktree_root, settings, worker_max_budget_usd, max_decisions) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.worktree_root(),
+                config.agent_settings(),
+                config.claude.worker_max_budget_usd,
+                config.claude.parent_max_decisions,
+            ),
+            EngineMode::Demo => return Ok(()),
+        };
         let backend = settings.backend;
         let model = settings.worker_model;
+        let worker_effort = settings.worker_effort;
         let permission_mode = settings.permission_mode;
 
         let (wt_path, branch_name) = ensure_worktree(
@@ -1512,6 +1510,8 @@ impl KuraEngine {
             )
         };
 
+        let is_conflict_resolution =
+            matches!(resume, Some(WorkerResumePrompt::ResolveConflicts { .. }));
         let (session_id, prompt, resume_id, new_session) = match resume {
             Some(WorkerResumePrompt::AttentionAnswer {
                 session_id,
@@ -1594,6 +1594,7 @@ impl KuraEngine {
                     status: SessionStatus::Running,
                     backend,
                     model: model.clone(),
+                    effort: worker_effort.clone(),
                     external_session_id: None,
                     worktree_path: Some(wt_str.clone()),
                     progress_pct: 5,
@@ -1612,8 +1613,18 @@ impl KuraEngine {
             }
         };
 
+        let effort = if is_conflict_resolution {
+            Some("low".to_string())
+        } else {
+            effort_override.or(worker_effort)
+        };
+        let new_session = new_session.map(|mut sess| {
+            sess.effort = effort.clone();
+            sess
+        });
+
         let spec = AgentLaunchSpec {
-            session_id,
+            session_id: session_id.clone(),
             issue_id: sub_id.clone(),
             repo_id: sub.repo_id.clone(),
             role: SessionRole::SubWorker,
@@ -1631,7 +1642,7 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: None,
-            effort: worker_effort,
+            effort: effort.clone(),
             max_budget_usd: worker_max_budget_usd,
         };
 
@@ -1645,6 +1656,8 @@ impl KuraEngine {
         }
         if let Some(sess) = new_session {
             self.state.sessions.push(sess);
+        } else if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            sess.effort = effort;
         }
 
         self.push_event(
@@ -1727,12 +1740,12 @@ impl KuraEngine {
             Some(sid) => sid,
             None => {
                 let now = Utc::now();
-                let (backend, model) = match &self.mode {
+                let (backend, model, worker_effort) = match &self.mode {
                     EngineMode::Live { config, .. } => {
                         let settings = config.agent_settings();
-                        (settings.backend, settings.worker_model)
+                        (settings.backend, settings.worker_model, settings.worker_effort)
                     }
-                    EngineMode::Demo => (AgentBackend::Simulated, "claude-opus-4-6".into()),
+                    EngineMode::Demo => (AgentBackend::Simulated, "claude-opus-4-6".into(), None),
                 };
                 let max_workers = self.max_concurrent_workers();
                 let sid = SessionId(self.next_id("worker"));
@@ -1744,6 +1757,7 @@ impl KuraEngine {
                     status: SessionStatus::Queued,
                     backend,
                     model,
+                    effort: worker_effort,
                     external_session_id: None,
                     worktree_path: None,
                     progress_pct: 0,
@@ -1850,12 +1864,12 @@ impl KuraEngine {
     ) {
         let now = Utc::now();
         let failed_sid = SessionId(self.next_id("worker"));
-        let (backend, worker_model) = match &self.mode {
+        let (backend, worker_model, worker_effort) = match &self.mode {
             EngineMode::Live { config, .. } => {
                 let settings = config.agent_settings();
-                (settings.backend, settings.worker_model)
+                (settings.backend, settings.worker_model, settings.worker_effort)
             }
-            EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into()),
+            EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into(), None),
         };
         self.state.sessions.push(AgentSession {
             id: failed_sid.clone(),
@@ -1865,6 +1879,7 @@ impl KuraEngine {
             status: SessionStatus::Failed,
             backend,
             model: worker_model,
+            effort: worker_effort,
             external_session_id: None,
             worktree_path: None,
             progress_pct: 0,
@@ -2075,6 +2090,7 @@ impl KuraEngine {
                     status: SessionStatus::Running,
                     backend: AgentBackend::Simulated,
                     model: "claude-opus-4-6".into(),
+                    effort: Some("high".into()),
                     external_session_id: None,
                     worktree_path: None,
                     progress_pct: 10,
@@ -2542,6 +2558,7 @@ impl KuraEngine {
                 status: SessionStatus::Running,
                 backend: AgentBackend::Simulated,
                 model: "claude-opus-4-6".into(),
+                effort: Some("high".into()),
                 external_session_id: None,
                 worktree_path: None,
                 progress_pct: 5,
@@ -3304,14 +3321,13 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent-pr"));
         let now = Utc::now();
 
-        let (settings, parent_effort) = match &self.mode {
-            EngineMode::Live { config, .. } => {
-                (config.agent_settings(), config.claude.parent_effort.clone())
-            }
+        let settings = match &self.mode {
+            EngineMode::Live { config, .. } => config.agent_settings(),
             EngineMode::Demo => return Ok(()),
         };
         let backend = settings.backend;
         let model = settings.parent_model;
+        let parent_effort = settings.parent_effort;
         let permission_mode = settings.permission_mode;
 
         let spec = AgentLaunchSpec {
@@ -3341,7 +3357,7 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: Some("none".into()),
-            effort: parent_effort,
+            effort: parent_effort.clone(),
             max_budget_usd: None,
         };
 
@@ -3377,6 +3393,7 @@ impl KuraEngine {
             status: SessionStatus::Running,
             backend,
             model,
+            effort: parent_effort,
             external_session_id: None,
             worktree_path: Some(wt_path.to_string_lossy().to_string()),
             progress_pct: 15,
@@ -3924,7 +3941,12 @@ impl KuraEngine {
                     &conflict_files,
                     has_pr,
                 );
-                self.launch_live_worker_session_with_note(issue_id, None, Some(prompt_note))?;
+                self.launch_live_worker_session_with_options(
+                    issue_id,
+                    None,
+                    Some(prompt_note),
+                    Some("low".to_string()),
+                )?;
             }
         }
 
@@ -5411,6 +5433,7 @@ impl KuraEngine {
                 status: SessionStatus::Running,
                 backend: AgentBackend::Simulated,
                 model: "claude-opus-4-6".into(),
+                effort: Some("high".into()),
                 external_session_id: None,
                 worktree_path: Some(worktree.clone()),
                 progress_pct: 8,
@@ -5661,20 +5684,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_runner_rejects_sandbox_for_harnesses_that_ignore_it() {
+    fn build_runner_accepts_sandbox_for_every_harness() {
         use crate::config::SandboxBackendKind;
         let mut config: KuraConfig = toml::from_str("").unwrap();
         config.sandbox.backend = SandboxBackendKind::Nono;
-        for harness in [AgentBackend::ClaudeCode, AgentBackend::GrokBuild] {
+        for harness in [
+            AgentBackend::ClaudeCode,
+            AgentBackend::GrokBuild,
+            AgentBackend::Codex,
+            AgentBackend::Antigravity,
+        ] {
             config.harness = harness;
             assert!(build_runner(&config).is_ok(), "{harness:?}");
         }
-        for harness in [AgentBackend::Codex, AgentBackend::Antigravity] {
-            config.harness = harness;
-            assert!(build_runner(&config).is_err(), "{harness:?}");
-        }
-        config.sandbox.backend = SandboxBackendKind::None;
-        assert!(build_runner(&config).is_ok());
     }
 
     #[test]
@@ -5949,6 +5971,7 @@ linear_team = "ENG"
             .unwrap();
         assert_eq!(sess.backend, AgentBackend::Codex);
         assert_eq!(sess.model, "gpt-5.5");
+        assert_eq!(sess.effort, None);
     }
 
     #[test]
@@ -6559,6 +6582,7 @@ linear_team = "ENG"
                         status: SessionStatus::Running,
                         backend: AgentBackend::ClaudeCode,
                         model: "opus".into(),
+                        effort: None,
                         external_session_id: Some("claude-ext-123".into()),
                         worktree_path: None,
                         progress_pct: 40,
@@ -6577,6 +6601,7 @@ linear_team = "ENG"
                         status: SessionStatus::Running,
                         backend: AgentBackend::ClaudeCode,
                         model: "opus".into(),
+                        effort: None,
                         external_session_id: None,
                         worktree_path: None,
                         progress_pct: 5,
@@ -6950,7 +6975,7 @@ linear_team = "ENG"
         use std::process::Command as ProcessCommand;
         use std::sync::{Arc, Mutex};
 
-        type RecordedLaunch = (SessionRole, Option<String>, String);
+        type RecordedLaunch = (SessionRole, Option<String>, Option<String>, String);
 
         struct ConflictResolvingRunner {
             prompts: Arc<Mutex<Vec<RecordedLaunch>>>,
@@ -6963,6 +6988,7 @@ linear_team = "ENG"
                 self.prompts.lock().unwrap().push((
                     spec.role,
                     spec.resume_session_id.clone(),
+                    spec.effort.clone(),
                     spec.prompt.clone(),
                 ));
                 let mut evs = self.events.lock().unwrap();
@@ -7095,7 +7121,10 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
-            claude: Default::default(),
+            claude: crate::config::ClaudeConfig {
+                worker_effort: Some("high".into()),
+                ..Default::default()
+            },
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
@@ -7223,12 +7252,15 @@ linear_team = "ENG"
         engine.dispatch(Command::Tick).unwrap();
 
         let recorded = prompts.lock().unwrap();
-        let (_, resume_id, conflict_prompt) = recorded
+        let worker_launches: Vec<_> = recorded
             .iter()
-            .rev()
-            .find(|(role, _, _)| *role == SessionRole::SubWorker)
-            .expect("worker launch recorded");
+            .filter(|(role, _, _, _)| *role == SessionRole::SubWorker)
+            .collect();
+        assert_eq!(worker_launches.len(), 2);
+        assert_eq!(worker_launches[0].2.as_deref(), Some("high"));
+        let (_, resume_id, conflict_effort, conflict_prompt) = worker_launches[1];
         assert_eq!(resume_id.as_deref(), Some("ext-worker-cf"));
+        assert_eq!(conflict_effort.as_deref(), Some("low"));
         assert!(conflict_prompt.contains("shared.txt"));
         assert!(conflict_prompt.contains("git merge main"));
         drop(recorded);
@@ -7250,6 +7282,157 @@ linear_team = "ENG"
             fs::read_to_string(repo.join("shared.txt")).unwrap(),
             "main line\nworker line\n"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_conflicts_without_prior_session_forces_low_effort() {
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingRunner {
+            efforts: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        impl AgentRunner for RecordingRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.efforts.lock().unwrap().push(spec.effort.clone());
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                Vec::new()
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-engine-conflict-fresh-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        fs::write(repo.join("shared.txt"), "initial\n").unwrap();
+        for args in [&["add", "shared.txt"][..], &["commit", "-m", "Init"][..]] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            harness: Default::default(),
+            claude: crate::config::ClaudeConfig {
+                worker_effort: Some("high".into()),
+                ..Default::default()
+            },
+            antigravity: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            review: crate::config::ReviewConfig::default(),
+            sandbox: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-cf-fresh".into());
+        let sub_id = IssueId("lin-sub-cf-fresh".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-10".into(),
+                        title: "Parent".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-10".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        linear_fields: None,
+                    },
+                    Issue {
+                        id: sub_id.clone(),
+                        key: "ENG-11".into(),
+                        title: "Edit shared.txt".into(),
+                        description: "Update shared.txt".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InReview,
+                        linear_url: "https://linear.app/test/ENG-11".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                        linear_fields: None,
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let runner = RecordingRunner {
+            efforts: efforts.clone(),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        engine
+            .dispatch(Command::ResolveConflicts {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap();
+
+        let recorded = efforts.lock().unwrap();
+        assert_eq!(recorded.as_slice(), &[Some("low".to_string())]);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -7803,6 +7986,7 @@ linear_team = "ENG"
             status: SessionStatus::Running,
             backend: AgentBackend::ClaudeCode,
             model: "opus".into(),
+            effort: None,
             external_session_id: Some("claude-ext-123".into()),
             worktree_path: None,
             progress_pct: 40,
@@ -8481,6 +8665,7 @@ linear_team = "ENG"
                 status: SessionStatus::WaitingHuman,
                 backend: AgentBackend::ClaudeCode,
                 model: "opus".into(),
+                effort: None,
                 external_session_id: Some("ext-worker-1".into()),
                 worktree_path: None,
                 progress_pct: 50,
@@ -8847,332 +9032,6 @@ linear_team = "ENG"
                 .pending_attention_for_issue(&other_sub_id)
                 .is_none()
         );
-    }
-
-    struct QueueTestRunner {
-        launched: std::sync::Arc<std::sync::Mutex<Vec<AgentLaunchSpec>>>,
-    }
-    impl AgentRunner for QueueTestRunner {
-        fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
-            self.launched.lock().unwrap().push(spec.clone());
-            Ok(crate::runner::RunnerHandle {
-                session_id: spec.session_id.clone(),
-                external_session_id: None,
-                pid: None,
-            })
-        }
-        fn stop(&self, _session_id: &SessionId) -> Result<()> {
-            Ok(())
-        }
-        fn drain_events(&self) -> Vec<RunnerEvent> {
-            vec![]
-        }
-    }
-
-    struct QueueFixture {
-        base: PathBuf,
-        cfg: KuraConfig,
-        initial: StateSnapshot,
-    }
-
-    impl Drop for QueueFixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.base);
-        }
-    }
-
-    /// A live config with one repo, `max_concurrent_workers = 1`, and a parent ENG-10
-    /// with Ready sub-issues ENG-11, ENG-12, ENG-13.
-    fn worker_queue_fixture(name: &str) -> QueueFixture {
-        use std::process::Command as ProcessCommand;
-
-        let base = std::env::temp_dir().join(format!(
-            "kura-{name}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let repo_dir = base.join("repo");
-        fs::create_dir_all(&repo_dir).unwrap();
-        let git = |args: &[&str]| {
-            assert!(
-                ProcessCommand::new("git")
-                    .args(args)
-                    .current_dir(&repo_dir)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
-        };
-        git(&["init", "-b", "main"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "Test"]);
-        fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-m", "init"]);
-
-        let cfg = KuraConfig {
-            codex: Default::default(),
-            grok: Default::default(),
-            linear: crate::config::LinearConfig {
-                api_key: None,
-                api_key_env: "KURA_TEST_UNSET_KEY".into(),
-                label: None,
-                sync_interval_secs: 0,
-            },
-            harness: Default::default(),
-            claude: crate::config::ClaudeConfig {
-                max_concurrent_workers: 1,
-                ..Default::default()
-            },
-            antigravity: Default::default(),
-            storage: crate::config::StorageConfig {
-                db_path: base.join("kura.db").to_string_lossy().to_string(),
-                worktree_root: base.join("wt").to_string_lossy().to_string(),
-                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
-                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
-            },
-            review: crate::config::ReviewConfig::default(),
-            sandbox: Default::default(),
-            repos: vec![crate::config::RepoConfig {
-                id: "r1".into(),
-                name: "repo".into(),
-                path: repo_dir.to_string_lossy().to_string(),
-                default_branch: "main".into(),
-                linear_team: "ENG".into(),
-                linear_label: None,
-                review_mode: None,
-            }],
-        };
-
-        let issue = |id: &str, key: &str, kind: IssueKind, status: IssueStatus| Issue {
-            id: IssueId(id.into()),
-            key: key.into(),
-            title: format!("{key} title"),
-            description: format!("{key} description"),
-            repo_id: RepoId("r1".into()),
-            kind,
-            status,
-            linear_url: format!("https://linear.app/x/{key}"),
-            branch_name: None,
-            pr_url: None,
-            review_summary: None,
-            linear_fields: None,
-        };
-        let sub = || IssueKind::Sub {
-            parent_id: IssueId("p-1".into()),
-        };
-        let initial = StateSnapshot {
-            repos: cfg.repositories(),
-            issues: vec![
-                issue("p-1", "ENG-10", IssueKind::Parent, IssueStatus::InProgress),
-                issue("s-1", "ENG-11", sub(), IssueStatus::Ready),
-                issue("s-2", "ENG-12", sub(), IssueStatus::Ready),
-                issue("s-3", "ENG-13", sub(), IssueStatus::Ready),
-            ],
-            ..Default::default()
-        };
-        QueueFixture { base, cfg, initial }
-    }
-
-    fn queue_test_engine(
-        fx: &QueueFixture,
-        store: Box<dyn StateStore>,
-    ) -> (
-        KuraEngine,
-        std::sync::Arc<std::sync::Mutex<Vec<AgentLaunchSpec>>>,
-    ) {
-        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let engine = KuraEngine::live_with_backends(
-            fx.cfg.clone(),
-            store,
-            Box::new(QueueTestRunner {
-                launched: std::sync::Arc::clone(&launched),
-            }),
-        )
-        .unwrap();
-        (engine, launched)
-    }
-
-    fn worker_status(engine: &KuraEngine, issue_id: &str) -> Option<SessionStatus> {
-        engine
-            .state()
-            .latest_worker_session_for_issue(&IssueId(issue_id.into()))
-            .map(|s| s.status)
-    }
-
-    fn launched_keys(launched: &std::sync::Mutex<Vec<AgentLaunchSpec>>) -> Vec<String> {
-        launched
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|spec| spec.issue_id.0.clone())
-            .collect()
-    }
-
-    #[test]
-    fn mcp_dispatch_over_worker_limit_queues_and_starts_fifo_when_a_slot_frees() {
-        let fx = worker_queue_fixture("worker-queue-mcp");
-        let mut store = SqliteStore::open_in_memory().unwrap();
-        store.save(&fx.initial).unwrap();
-        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
-        let parent = IssueId("p-1".into());
-
-        let first = engine
-            .handle_mcp_call(
-                &parent,
-                "kura_dispatch_worker",
-                serde_json::json!({ "issue_key": "ENG-11" }),
-            )
-            .unwrap();
-        assert_eq!(first["ok"], true);
-        assert_eq!(first["queued"], false);
-
-        let second = engine
-            .handle_mcp_call(
-                &parent,
-                "kura_dispatch_worker",
-                serde_json::json!({ "issue_key": "ENG-12", "instructions": "Use the v3 API" }),
-            )
-            .unwrap();
-        assert_eq!(second["ok"], true);
-        assert_eq!(second["queued"], true);
-        assert_eq!(second["queue_position"], 1);
-
-        engine
-            .handle_mcp_call(
-                &parent,
-                "kura_dispatch_worker",
-                serde_json::json!({ "issue_key": "ENG-13" }),
-            )
-            .unwrap();
-        // A repeated dispatch of a queued issue keeps a single queue entry.
-        let repeat = engine
-            .handle_mcp_call(
-                &parent,
-                "kura_dispatch_worker",
-                serde_json::json!({ "issue_key": "ENG-12" }),
-            )
-            .unwrap();
-        assert_eq!(repeat["queued"], true);
-        assert_eq!(repeat["queue_position"], 1);
-        // A message to a queued worker is held and delivered in its first prompt.
-        let msg = engine
-            .handle_mcp_call(
-                &parent,
-                "kura_message_worker",
-                serde_json::json!({ "issue_key": "ENG-12", "message": "Also log metrics" }),
-            )
-            .unwrap();
-        assert_eq!(msg["status"], "Queued");
-
-        let queued_count = engine
-            .state()
-            .sessions
-            .iter()
-            .filter(|s| s.status == SessionStatus::Queued)
-            .count();
-        assert_eq!(queued_count, 2);
-        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
-        assert_eq!(launched_keys(&launched), vec!["s-1"]);
-
-        // No slot yet: ticking leaves the queue untouched.
-        engine.dispatch(Command::Tick).unwrap();
-        assert_eq!(launched_keys(&launched), vec!["s-1"]);
-
-        // Pausing the running worker frees the slot; the oldest queued dispatch starts.
-        engine
-            .handle_mcp_call(
-                &parent,
-                "kura_pause_worker",
-                serde_json::json!({ "issue_key": "ENG-11" }),
-            )
-            .unwrap();
-        engine.dispatch(Command::Tick).unwrap();
-        assert_eq!(launched_keys(&launched), vec!["s-1", "s-2"]);
-        assert!(
-            launched.lock().unwrap()[1]
-                .prompt
-                .contains("Use the v3 API")
-        );
-        assert!(
-            launched.lock().unwrap()[1]
-                .prompt
-                .contains("Also log metrics")
-        );
-        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Running));
-        assert_eq!(worker_status(&engine, "s-3"), Some(SessionStatus::Queued));
-        assert_eq!(
-            engine
-                .state()
-                .issue_by_id(&IssueId("s-2".into()))
-                .unwrap()
-                .status,
-            IssueStatus::InProgress
-        );
-    }
-
-    #[test]
-    fn parent_decision_over_worker_limit_queues_remaining_dispatches() {
-        let mut fx = worker_queue_fixture("worker-queue-parent");
-        for issue in &mut fx.initial.issues {
-            issue.status = IssueStatus::InProgress;
-        }
-        let mut store = SqliteStore::open_in_memory().unwrap();
-        store.save(&fx.initial).unwrap();
-        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
-
-        engine.handle_live_parent_finished(
-            &SessionId("parent-run".into()),
-            &IssueId("p-1".into()),
-            &RepoId("r1".into()),
-            true,
-            "",
-            Some(serde_json::json!({
-                "summary": "Dispatching",
-                "plan": [],
-                "decisions_to_record": [],
-                "dispatch_sub_keys": ["ENG-11", "ENG-12", "ENG-13"],
-                "all_done": false,
-                "attention_request": null
-            })),
-            None,
-        );
-
-        assert_eq!(launched_keys(&launched), vec!["s-1"]);
-        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
-        assert_eq!(worker_status(&engine, "s-3"), Some(SessionStatus::Queued));
-    }
-
-    #[test]
-    fn queued_dispatch_survives_restart_and_starts_when_a_slot_is_free() {
-        let fx = worker_queue_fixture("worker-queue-restart");
-        let db_path = PathBuf::from(&fx.cfg.storage.db_path);
-        {
-            let mut store = SqliteStore::open(&db_path).unwrap();
-            store.save(&fx.initial).unwrap();
-            let (mut engine, _launched) = queue_test_engine(&fx, Box::new(store));
-            for key in ["ENG-11", "ENG-12"] {
-                engine
-                    .handle_mcp_call(
-                        &IssueId("p-1".into()),
-                        "kura_dispatch_worker",
-                        serde_json::json!({ "issue_key": key }),
-                    )
-                    .unwrap();
-            }
-            assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
-            engine.shutdown_all_running();
-        }
-
-        let store = SqliteStore::open(&db_path).unwrap();
-        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
-        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
-        engine.dispatch(Command::Tick).unwrap();
-        assert_eq!(launched_keys(&launched), vec!["s-2"]);
-        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Running));
     }
 
     mod linear_status_auto_start {
@@ -9575,5 +9434,328 @@ linear_team = "ENG"
 
             assert_eq!(parent_launches(&runner), 1);
         }
+    }
+
+    struct QueueTestRunner {
+        launched: std::sync::Arc<std::sync::Mutex<Vec<AgentLaunchSpec>>>,
+    }
+    impl AgentRunner for QueueTestRunner {
+        fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+            self.launched.lock().unwrap().push(spec.clone());
+            Ok(crate::runner::RunnerHandle {
+                session_id: spec.session_id.clone(),
+                external_session_id: None,
+                pid: None,
+            })
+        }
+        fn stop(&self, _session_id: &SessionId) -> Result<()> {
+            Ok(())
+        }
+        fn drain_events(&self) -> Vec<RunnerEvent> {
+            vec![]
+        }
+    }
+
+    struct QueueFixture {
+        base: PathBuf,
+        cfg: KuraConfig,
+        initial: StateSnapshot,
+    }
+
+    impl Drop for QueueFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// A live config with one repo, `max_concurrent_workers = 1`, and a parent ENG-10
+    /// with In Progress sub-issues ENG-11, ENG-12, ENG-13.
+    fn worker_queue_fixture(name: &str) -> QueueFixture {
+        use std::process::Command as ProcessCommand;
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_dir = base.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                ProcessCommand::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            harness: Default::default(),
+            claude: crate::config::ClaudeConfig {
+                max_concurrent_workers: 1,
+                ..Default::default()
+            },
+            antigravity: Default::default(),
+            storage: crate::config::StorageConfig {
+                db_path: base.join("kura.db").to_string_lossy().to_string(),
+                worktree_root: base.join("wt").to_string_lossy().to_string(),
+                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
+                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
+            },
+            review: crate::config::ReviewConfig::default(),
+            sandbox: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "r1".into(),
+                name: "repo".into(),
+                path: repo_dir.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let issue = |id: &str, key: &str, kind: IssueKind, status: IssueStatus| Issue {
+            id: IssueId(id.into()),
+            key: key.into(),
+            title: format!("{key} title"),
+            description: format!("{key} description"),
+            repo_id: RepoId("r1".into()),
+            kind,
+            status,
+            linear_url: format!("https://linear.app/x/{key}"),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+            linear_fields: None,
+        };
+        let sub = || IssueKind::Sub {
+            parent_id: IssueId("p-1".into()),
+        };
+        let initial = StateSnapshot {
+            repos: cfg.repositories(),
+            issues: vec![
+                issue("p-1", "ENG-10", IssueKind::Parent, IssueStatus::InProgress),
+                issue("s-1", "ENG-11", sub(), IssueStatus::InProgress),
+                issue("s-2", "ENG-12", sub(), IssueStatus::InProgress),
+                issue("s-3", "ENG-13", sub(), IssueStatus::InProgress),
+            ],
+            ..Default::default()
+        };
+        QueueFixture { base, cfg, initial }
+    }
+
+    fn queue_test_engine(
+        fx: &QueueFixture,
+        store: Box<dyn StateStore>,
+    ) -> (
+        KuraEngine,
+        std::sync::Arc<std::sync::Mutex<Vec<AgentLaunchSpec>>>,
+    ) {
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = KuraEngine::live_with_backends(
+            fx.cfg.clone(),
+            store,
+            Box::new(QueueTestRunner {
+                launched: std::sync::Arc::clone(&launched),
+            }),
+        )
+        .unwrap();
+        (engine, launched)
+    }
+
+    fn worker_status(engine: &KuraEngine, issue_id: &str) -> Option<SessionStatus> {
+        engine
+            .state()
+            .latest_worker_session_for_issue(&IssueId(issue_id.into()))
+            .map(|s| s.status)
+    }
+
+    fn launched_keys(launched: &std::sync::Mutex<Vec<AgentLaunchSpec>>) -> Vec<String> {
+        launched
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|spec| spec.issue_id.0.clone())
+            .collect()
+    }
+
+    #[test]
+    fn mcp_dispatch_over_worker_limit_queues_and_starts_fifo_when_a_slot_frees() {
+        let fx = worker_queue_fixture("worker-queue-mcp");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&fx.initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+        let parent = IssueId("p-1".into());
+
+        let first = engine
+            .handle_mcp_call(
+                &parent,
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-11" }),
+            )
+            .unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["queued"], false);
+
+        let second = engine
+            .handle_mcp_call(
+                &parent,
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-12", "instructions": "Use the v3 API" }),
+            )
+            .unwrap();
+        assert_eq!(second["ok"], true);
+        assert_eq!(second["queued"], true);
+        assert_eq!(second["queue_position"], 1);
+
+        engine
+            .handle_mcp_call(
+                &parent,
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-13" }),
+            )
+            .unwrap();
+        // A repeated dispatch of a queued issue keeps a single queue entry.
+        let repeat = engine
+            .handle_mcp_call(
+                &parent,
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-12" }),
+            )
+            .unwrap();
+        assert_eq!(repeat["queued"], true);
+        assert_eq!(repeat["queue_position"], 1);
+        // A message to a queued worker is held and delivered in its first prompt.
+        let msg = engine
+            .handle_mcp_call(
+                &parent,
+                "kura_message_worker",
+                serde_json::json!({ "issue_key": "ENG-12", "message": "Also log metrics" }),
+            )
+            .unwrap();
+        assert_eq!(msg["status"], "Queued");
+
+        let queued_count = engine
+            .state()
+            .sessions
+            .iter()
+            .filter(|s| s.status == SessionStatus::Queued)
+            .count();
+        assert_eq!(queued_count, 2);
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
+        assert_eq!(launched_keys(&launched), vec!["s-1"]);
+
+        // No slot yet: ticking leaves the queue untouched.
+        engine.dispatch(Command::Tick).unwrap();
+        assert_eq!(launched_keys(&launched), vec!["s-1"]);
+
+        // Pausing the running worker frees the slot; the oldest queued dispatch starts.
+        engine
+            .handle_mcp_call(
+                &parent,
+                "kura_pause_worker",
+                serde_json::json!({ "issue_key": "ENG-11" }),
+            )
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        assert_eq!(launched_keys(&launched), vec!["s-1", "s-2"]);
+        assert!(
+            launched.lock().unwrap()[1]
+                .prompt
+                .contains("Use the v3 API")
+        );
+        assert!(
+            launched.lock().unwrap()[1]
+                .prompt
+                .contains("Also log metrics")
+        );
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Running));
+        assert_eq!(worker_status(&engine, "s-3"), Some(SessionStatus::Queued));
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&IssueId("s-2".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+    }
+
+    #[test]
+    fn parent_decision_over_worker_limit_queues_remaining_dispatches() {
+        let fx = worker_queue_fixture("worker-queue-parent");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&fx.initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        engine.handle_live_parent_finished(
+            &SessionId("parent-run".into()),
+            &IssueId("p-1".into()),
+            &RepoId("r1".into()),
+            true,
+            "",
+            Some(serde_json::json!({
+                "summary": "Dispatching",
+                "plan": [],
+                "decisions_to_record": [],
+                "dispatch_sub_keys": ["ENG-11", "ENG-12", "ENG-13"],
+                "all_done": false,
+                "attention_request": null
+            })),
+            None,
+        );
+
+        assert_eq!(launched_keys(&launched), vec!["s-1"]);
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
+        assert_eq!(worker_status(&engine, "s-3"), Some(SessionStatus::Queued));
+    }
+
+    #[test]
+    fn queued_dispatch_survives_restart_and_starts_when_a_slot_is_free() {
+        let fx = worker_queue_fixture("worker-queue-restart");
+        let db_path = PathBuf::from(&fx.cfg.storage.db_path);
+        {
+            let mut store = SqliteStore::open(&db_path).unwrap();
+            store.save(&fx.initial).unwrap();
+            let (mut engine, _launched) = queue_test_engine(&fx, Box::new(store));
+            for key in ["ENG-11", "ENG-12"] {
+                engine
+                    .handle_mcp_call(
+                        &IssueId("p-1".into()),
+                        "kura_dispatch_worker",
+                        serde_json::json!({ "issue_key": key }),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
+            engine.shutdown_all_running();
+        }
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
+        engine.dispatch(Command::Tick).unwrap();
+        assert_eq!(launched_keys(&launched), vec!["s-2"]);
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Running));
     }
 }

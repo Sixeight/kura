@@ -2,15 +2,13 @@ use crate::config::SandboxConfig;
 use crate::grok_runner::grok_build_command;
 use crate::model::{AgentBackend, LogLevel, SessionId, TokenUsage};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
-use crate::sandbox::{CommandLine, SandboxBackend, build_sandbox, sandbox_context};
+use crate::sandbox::{AgentSandbox, kill_process_group};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -88,8 +86,7 @@ pub struct PrDraftOutput {
 pub struct ClaudeCodeRunner {
     backend: AgentBackend,
     binary: String,
-    sandbox_config: SandboxConfig,
-    sandbox: Box<dyn SandboxBackend>,
+    sandbox: AgentSandbox,
     tx: mpsc::Sender<RunnerEvent>,
     rx: Mutex<mpsc::Receiver<RunnerEvent>>,
     children: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Child>>>>>,
@@ -107,19 +104,16 @@ impl ClaudeCodeRunner {
 
     /// Wrap every launch with the sandbox tool selected in `sandbox_config`.
     pub fn sandboxed(mut self, sandbox_config: SandboxConfig) -> Self {
-        self.sandbox = build_sandbox(&sandbox_config);
-        self.sandbox_config = sandbox_config;
+        self.sandbox = AgentSandbox::new(sandbox_config);
         self
     }
 
     fn with_backend(backend: AgentBackend, binary: impl Into<String>) -> Self {
-        let sandbox_config = SandboxConfig::default();
         let (tx, rx) = mpsc::channel();
         Self {
             backend,
             binary: binary.into(),
-            sandbox: build_sandbox(&sandbox_config),
-            sandbox_config,
+            sandbox: AgentSandbox::default(),
             tx,
             rx: Mutex::new(rx),
             children: Arc::new(Mutex::new(HashMap::new())),
@@ -208,37 +202,18 @@ fn claude_code_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
 
 impl AgentRunner for ClaudeCodeRunner {
     fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
-        let cmd = build_command(self.backend, &self.binary, spec);
-        let inner = CommandLine {
-            program: cmd.get_program().to_string_lossy().into_owned(),
-            args: cmd
-                .get_args()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect(),
-        };
-        let mut ctx = sandbox_context(
-            Path::new(&spec.working_dir),
-            Path::new(&spec.repo_dir),
-            &self.sandbox_config,
-        );
-        // `--add-dir` directories are for reading other repos and worktrees.
-        ctx.readable_dirs
-            .extend(spec.add_dirs.iter().map(std::path::PathBuf::from));
-        let wrapped = self.sandbox.wrap(inner, &ctx);
-
-        let mut cmd = Command::new(&wrapped.program);
-        // Own process group so stop() also reaches the agent when a sandbox tool supervises it.
-        cmd.args(&wrapped.args)
-            .process_group(0)
-            .current_dir(&spec.working_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let inner = build_command(self.backend, &self.binary, spec);
+        let program = inner.get_program().to_string_lossy().into_owned();
+        let args = inner
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let mut cmd = self.sandbox.command(&program, args, spec);
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
                 "Failed to spawn `{}` (sandbox: {}) in {}",
-                wrapped.program,
+                program,
                 self.sandbox.name(),
                 spec.working_dir
             )
@@ -349,12 +324,7 @@ impl AgentRunner for ClaudeCodeRunner {
             map.remove(session_id)
         };
         if let Some(child_arc) = child {
-            let mut guard = child_arc.lock().unwrap();
-            if let Ok(pgid) = i32::try_from(guard.id()) {
-                // SAFETY: plain kill(2) on the process group created at spawn.
-                unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            }
-            let _ = guard.kill();
+            kill_process_group(&mut child_arc.lock().unwrap());
         }
         Ok(())
     }

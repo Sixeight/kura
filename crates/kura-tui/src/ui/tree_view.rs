@@ -40,17 +40,6 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
         match row {
             TreeRow::Parent(id) => {
-                // Breathing room around expanded parent clusters, while keeping
-                // consecutive standalone/collapsed parent rows compact.
-                if logical_idx > 0 {
-                    let prev_was_sub = matches!(rows[logical_idx - 1], TreeRow::Sub(_));
-                    let has_visible_subs =
-                        matches!(rows.get(logical_idx + 1), Some(TreeRow::Sub(_)));
-                    if prev_was_sub || has_visible_subs {
-                        items.push(ListItem::new(Line::from("")));
-                        item_rows.push(None);
-                    }
-                }
                 item_rows.push(Some(logical_idx));
                 if is_selected {
                     visual_selected = Some(items.len());
@@ -813,9 +802,18 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                     ),
                 ]));
             }
+            let model_summary = match sess.display_effort() {
+                "-" => format!("{} ({})", sess.display_model(), sess.backend.label()),
+                effort => format!(
+                    "{} [{}] ({})",
+                    sess.display_model(),
+                    effort,
+                    sess.backend.label()
+                ),
+            };
             lines.push(Line::from(vec![
                 Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{} ({})", sess.model, sess.backend.label())),
+                Span::raw(model_summary),
             ]));
             if let Some(wt) = &sess.worktree_path {
                 lines.push(Line::from(vec![
@@ -905,7 +903,19 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  ·  {}", sess.model),
+                match sess.display_effort() {
+                    "-" => format!(
+                        "  ·  {} ({})",
+                        sess.display_model(),
+                        sess.backend.short_label()
+                    ),
+                    effort => format!(
+                        "  ·  {} [{}] ({})",
+                        sess.display_model(),
+                        effort,
+                        sess.backend.short_label()
+                    ),
+                },
                 Style::default().fg(Color::DarkGray),
             ),
         ]));

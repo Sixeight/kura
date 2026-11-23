@@ -464,9 +464,14 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
                 SessionRole::SubWorker => Color::Cyan,
                 SessionRole::ParentOrchestrator => Color::Magenta,
             };
+            let model_cell = match s.display_effort() {
+                "-" => s.display_model().to_string(),
+                effort => format!("{}/{}", s.display_model(), effort),
+            };
             Row::new(vec![
                 Cell::from(s.role.label()).style(Style::default().fg(role_color)),
-                Cell::from(s.model.clone()).style(Style::default().fg(Color::DarkGray)),
+                Cell::from(s.backend.short_label()).style(Style::default().fg(Color::Magenta)),
+                Cell::from(model_cell).style(Style::default().fg(Color::DarkGray)),
                 Cell::from(s.status.label())
                     .style(Style::default().fg(session_status_color(s.status))),
                 Cell::from(format_tokens(s.effective_total_tokens()))
@@ -482,19 +487,22 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
     let table = Table::new(
         table_rows,
         [
-            Constraint::Length(7),
-            Constraint::Length(8),
+            Constraint::Length(6),
+            Constraint::Length(11),
+            Constraint::Fill(1),
             Constraint::Length(10),
-            Constraint::Length(8),
+            Constraint::Length(7),
             Constraint::Length(7),
             Constraint::Length(11),
         ],
     )
     .column_spacing(1)
     .header(
-        Row::new(vec!["Role", "Model", "Status", "Tokens", "Cost", "Started"])
-            .style(Style::default().fg(Color::DarkGray))
-            .bottom_margin(1),
+        Row::new(vec![
+            "Role", "Harness", "Model", "Status", "Tokens", "Cost", "Started",
+        ])
+        .style(Style::default().fg(Color::DarkGray))
+        .bottom_margin(1),
     );
     frame.render_widget(table, chunks[2]);
 }

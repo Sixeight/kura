@@ -1,6 +1,8 @@
 use crate::config::{SandboxBackendKind, SandboxConfig, expand_tilde};
+use crate::runner::AgentLaunchSpec;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
 /// A program and its arguments, before or after sandbox wrapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,67 @@ pub fn build_sandbox(cfg: &SandboxConfig) -> Box<dyn SandboxBackend> {
     }
 }
 
+/// The sandbox every agent runner launches its CLI through.
+pub struct AgentSandbox {
+    config: SandboxConfig,
+    backend: Box<dyn SandboxBackend>,
+}
+
+impl Default for AgentSandbox {
+    fn default() -> Self {
+        Self::new(SandboxConfig::default())
+    }
+}
+
+impl AgentSandbox {
+    pub fn new(config: SandboxConfig) -> Self {
+        Self {
+            backend: build_sandbox(&config),
+            config,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    /// `program args` wrapped by the sandbox, run in `spec.working_dir` with piped output.
+    /// `spec.add_dirs` (other repos and worktrees to read) are granted read-only. The process
+    /// gets its own process group so `kill_process_group` also reaches an agent that a sandbox
+    /// tool supervises as its child.
+    pub fn command(&self, program: &str, args: Vec<String>, spec: &AgentLaunchSpec) -> Command {
+        let mut ctx = sandbox_context(
+            Path::new(&spec.working_dir),
+            Path::new(&spec.repo_dir),
+            &self.config,
+        );
+        ctx.readable_dirs
+            .extend(spec.add_dirs.iter().map(PathBuf::from));
+        let inner = CommandLine {
+            program: program.to_string(),
+            args,
+        };
+        let wrapped = self.backend.wrap(inner, &ctx);
+        let mut cmd = Command::new(&wrapped.program);
+        cmd.args(&wrapped.args)
+            .process_group(0)
+            .current_dir(&spec.working_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+}
+
+/// Kills `child` and every process in the process group `AgentSandbox::command` created.
+pub fn kill_process_group(child: &mut Child) {
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        // SAFETY: plain kill(2) on the process group created at spawn.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+}
+
 /// Build the sandbox context for an agent working in `working_dir` of the repository at
 /// `repo_dir`. Adds the configured `allow_dirs` and, for a linked git worktree, the shared git
 /// dir: read-only as a whole, read-write only for the parts a commit writes. `hooks/` and
@@ -195,6 +258,58 @@ fn git_rev_parse_path(working_dir: &Path, flag: &str) -> Option<PathBuf> {
     }
     let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!raw.is_empty()).then(|| PathBuf::from(raw))
+}
+
+/// Test helpers for runners that launch agents through a sandbox.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// A fake sandbox tool in `dir` that records its arguments to `args`, then supervises a
+    /// long-running grandchild whose pid it writes to `grandchild.pid`.
+    pub fn fake_sandbox(dir: &Path) -> PathBuf {
+        let path = dir.join("fake-nono");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\nsleep 300 &\necho $! > grandchild.pid\nwait\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Waits for the fake sandbox to start its grandchild and returns `(args, grandchild pid)`.
+    pub fn wait_for_launch(dir: &Path) -> (Vec<String>, i32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(dir.join("grandchild.pid"))
+                && let Ok(pid) = raw.trim().parse()
+            {
+                let args = std::fs::read_to_string(dir.join("args")).unwrap();
+                return (args.lines().map(str::to_string).collect(), pid);
+            }
+            assert!(Instant::now() < deadline, "fake sandbox did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits up to 5s for `pid` to exit; kills it and returns false if it is still alive.
+    pub fn exits(pid: i32) -> bool {
+        // SAFETY: kill(2) with signal 0 only checks whether the process exists.
+        let alive = || unsafe { libc::kill(pid, 0) } == 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive() {
+            // SAFETY: cleanup of the test's own grandchild.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            return false;
+        }
+        true
+    }
 }
 
 #[cfg(test)]

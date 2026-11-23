@@ -1,19 +1,22 @@
 use crate::claude_runner::truncate_line;
+use crate::config::SandboxConfig;
 use crate::model::{LogLevel, SessionId, TokenUsage};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
+use crate::sandbox::{AgentSandbox, kill_process_group};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 /// Codex CLI runner (`codex exec --json ...`).
 pub struct CodexRunner {
     binary: String,
+    sandbox: AgentSandbox,
     tx: mpsc::Sender<RunnerEvent>,
     rx: Mutex<mpsc::Receiver<RunnerEvent>>,
     children: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Child>>>>>,
@@ -26,11 +29,18 @@ impl CodexRunner {
         let (tx, rx) = mpsc::channel();
         Self {
             binary: binary.into(),
+            sandbox: AgentSandbox::default(),
             tx,
             rx: Mutex::new(rx),
             children: Arc::new(Mutex::new(HashMap::new())),
             token_totals: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Wrap every launch with the sandbox tool selected in `sandbox_config`.
+    pub fn sandboxed(mut self, sandbox_config: SandboxConfig) -> Self {
+        self.sandbox = AgentSandbox::new(sandbox_config);
+        self
     }
 }
 
@@ -362,12 +372,9 @@ fn write_schema_file(spec: &AgentLaunchSpec) -> Result<Option<PathBuf>> {
 impl AgentRunner for CodexRunner {
     fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
         let schema_path = write_schema_file(spec)?;
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&spec.working_dir)
-            .args(build_args(spec, schema_path.as_deref()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut cmd =
+            self.sandbox
+                .command(&self.binary, build_args(spec, schema_path.as_deref()), spec);
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -376,7 +383,12 @@ impl AgentRunner for CodexRunner {
                     let _ = fs::remove_file(path);
                 }
                 return Err(e).with_context(|| {
-                    format!("Failed to spawn `{}` in {}", self.binary, spec.working_dir)
+                    format!(
+                        "Failed to spawn `{}` (sandbox: {}) in {}",
+                        self.binary,
+                        self.sandbox.name(),
+                        spec.working_dir
+                    )
                 });
             }
         };
@@ -485,7 +497,7 @@ impl AgentRunner for CodexRunner {
     fn stop(&self, session_id: &SessionId) -> Result<()> {
         let child = self.children.lock().unwrap().remove(session_id);
         if let Some(child_arc) = child {
-            let _ = child_arc.lock().unwrap().kill();
+            kill_process_group(&mut child_arc.lock().unwrap());
         }
         Ok(())
     }
@@ -819,5 +831,43 @@ mod tests {
         assert!(success);
         assert!(final_text.contains("hello.txt"), "{final_text}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// nono supervises the agent as a child, so stop() must kill the whole process group.
+    #[test]
+    fn launch_runs_inside_sandbox_and_stop_kills_its_tree() {
+        use crate::config::{SandboxBackendKind, SandboxConfig};
+        use crate::sandbox::test_support::{exits, fake_sandbox, wait_for_launch};
+
+        let dir = std::env::temp_dir().join(format!("kura-codex-sandbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let runner = CodexRunner::new("codex").sandboxed(SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            binary: Some(fake_sandbox(&dir).to_string_lossy().into_owned()),
+            profile: Some("codex".into()),
+            ..SandboxConfig::default()
+        });
+        let mut s = spec(false, None);
+        s.working_dir = dir.to_string_lossy().into_owned();
+        s.repo_dir = s.working_dir.clone();
+        runner.launch(&s).unwrap();
+
+        let (args, grandchild) = wait_for_launch(&dir);
+        runner.stop(&s.session_id).unwrap();
+        let stopped = exits(grandchild);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let sep = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("no `--` in sandbox args");
+        assert_eq!(args[0], "run");
+        assert!(
+            args[..sep].windows(2).any(|w| w == ["--profile", "codex"]),
+            "{args:?}"
+        );
+        assert_eq!(args[sep + 1], "codex");
+        assert!(stopped, "grandchild {grandchild} survived stop()");
     }
 }

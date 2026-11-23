@@ -224,6 +224,7 @@ mod tests {
             status,
             backend: AgentBackend::ClaudeCode,
             model: "opus".into(),
+            effort: None,
             external_session_id: None,
             worktree_path: None,
             progress_pct: 0,

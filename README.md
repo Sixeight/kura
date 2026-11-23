@@ -167,6 +167,7 @@ linear_label = "repo:web"
 | `worker_effort` | *(unset)* | Optional effort level passed to `--effort` for Sub Workers. |
 | `worker_max_budget_usd` | *(unset)* | Optional per-run USD budget cap passed to `--max-budget-usd` for Sub Workers. |
 | `parent_max_decisions` | `20` | Maximum number of recent `Recorded Decisions` injected into parent/worker prompts (`0` = unlimited). |
+| `sandbox_profile` | *(unset)* | nono profile used when `harness = "claude-code"`. Overrides `[sandbox] profile`. |
 
 ### `harness`
 
@@ -177,10 +178,11 @@ Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"antigravity"` | Path or command name for the Antigravity CLI. |
-| `parent_model` | `""` | Model passed to `--model` for parent wakes. Empty uses the CLI default (see `antigravity models`). |
-| `worker_model` | `""` | Model passed to `--model` for Sub Workers. Empty uses the CLI default. |
+| `parent_model` | `"gemini-4-neon-medium"` | Model passed to `--model` for parent wakes. Set to `""` to use the CLI default (see `antigravity models`). |
+| `worker_model` | `"gemini-4-neon-high"` | Model passed to `--model` for Sub Workers. Set to `""` to use the CLI default. |
 | `mode` | `""` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty uses the CLI default. Headless `accept-edits` auto-denies shell commands, so workers cannot run tests under it. |
 | `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Use it only when the CLI default mode still denies commands your workers need; allowing them in Antigravity's `settings.json` is narrower. |
+| `sandbox_profile` | *(unset)* | nono profile used when `harness = "antigravity"`. Overrides `[sandbox] profile`. |
 
 Parent wakes run with `--settings` deny rules for file writes and shell commands (Antigravity has no `--restricted`).
 
@@ -189,9 +191,10 @@ Parent wakes run with `--settings` deny rules for file writes and shell commands
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"codex"` | Path or command name for the Codex CLI. |
-| `parent_model` | `""` | Model passed to `-m` for parent wakes. Empty uses the model in `~/.codex/config.toml`. |
-| `worker_model` | `""` | Model passed to `-m` for Sub Workers. Empty uses the model in `~/.codex/config.toml`. |
+| `parent_model` | `"gpt-6.2-sol"` | Model passed to `-m` for parent wakes. Set to `""` to use the model in `~/.codex/config.toml`. |
+| `worker_model` | `"gpt-6.2-astra"` | Model passed to `-m` for Sub Workers. Set to `""` to use the model in `~/.codex/config.toml`. |
 | `sandbox` | `"workspace-write"` | Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`). `workspace-write` has no network and keeps `.git` read-only, so workers cannot fetch dependencies or commit inside a kura worktree; use `danger-full-access` to allow both. |
+| `sandbox_profile` | *(unset)* | nono profile used when `harness = "codex"`. Overrides `[sandbox] profile`. The parent's `--output-schema` file is written to the system temp directory, so the profile must allow reading it. |
 
 Parent wakes always run with `sandbox_mode = "read-only"`.
 
@@ -205,6 +208,7 @@ Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-me
 | `parent_model` | `"grok-4.7-build-fast"` | Model for parent orchestrator wakes. Parents run with `--permission-mode plan` and `--json-schema`, without the `mcp__kura__*` tools or `--add-dir` that Claude Code parents get. |
 | `worker_model` | `"grok-4.7"` | Model for Sub Issue workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers. Headless Grok refuses a tool call that needs approval under your Grok permission rules and still exits 0. If workers must run shell commands (tests, git) that your rules do not allow, use `bypassPermissions`. |
+| `sandbox_profile` | *(unset)* | nono profile used when `harness = "grok-build"`. Overrides `[sandbox] profile`. |
 
 ### `[storage]`
 
@@ -228,7 +232,7 @@ Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-me
 
 ### `[sandbox]`
 
-Wraps every agent process (parent and workers) in a sandbox tool. Supported with the `ClaudeCode` and `GrokBuild` harnesses; kura refuses to start with `Codex` or `Antigravity` while a sandbox backend is set. The agent's working directory is always writable. For a worker's linked worktree, the repository's shared `.git` directory is readable, and only its `objects/`, `refs/`, `logs/` and `worktrees/<name>/` are writable, so the worker can commit but cannot change `.git/hooks` or `.git/config`.
+Wraps every agent process (parent and workers) of every harness in a sandbox tool. Each agent CLI keeps its state in different directories, so set a nono profile per harness with `sandbox_profile` in `[claude]`, `[antigravity]`, `[codex]` or `[grok]`; `profile` here applies to harnesses without one. The agent's working directory is always writable. For a worker's linked worktree, the repository's shared `.git` directory is readable, and only its `objects/`, `refs/`, `logs/` and `worktrees/<name>/` are writable, so the worker can commit but cannot change `.git/hooks` or `.git/config`.
 
 - With nono, git cannot create `.git/packed-refs.lock`. Commits, merges and rebases succeed but print `Unable to create '.../packed-refs.lock'`; deleting refs (`git branch -D`) fails, and `AUTO_MERGE` is left behind after a merge.
 - The parent orchestrator runs in the main checkout, so its whole `.git` is writable.
@@ -238,7 +242,7 @@ Wraps every agent process (parent and workers) in a sandbox tool. Supported with
 |---|---|---|
 | `backend` | `"none"` | `"none"`, `"nono"` ([nono](https://nono.sh), runs `nono run --allow <dir>... -- claude ...`), or `"safehouse"` ([Agent Safehouse](https://agent-safehouse.dev), macOS only, runs `safehouse --workdir=<dir> --add-dirs=<dirs> -- claude ...`). |
 | `binary` | `"nono"` / `"safehouse"` | Path or command name of the sandbox tool. |
-| `profile` | *(unset)* | nono only: profile passed to `--profile`. nono's default profile cannot read `~/.claude` or `~/.config/git`, so set a profile that allows Claude Code (e.g. `"claude"`). |
+| `profile` | *(unset)* | nono only: profile passed to `--profile` when the harness section has no `sandbox_profile`. nono's default profile cannot read `~/.claude` or `~/.config/git`, so set a profile that allows the agent CLI (e.g. `"claude"`). |
 | `allow_dirs` | `[]` | Extra read-write directories (`~/` expansion supported). |
 | `extra_args` | `[]` | Extra arguments for the sandbox tool, inserted before `--` (e.g. `["--silent"]` for nono, `["--env-pass=ANTHROPIC_API_KEY"]` for Safehouse). |
 

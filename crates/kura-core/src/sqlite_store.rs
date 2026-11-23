@@ -85,6 +85,7 @@ impl SqliteStore {
                 status_json TEXT NOT NULL,
                 backend_json TEXT NOT NULL,
                 model TEXT NOT NULL,
+                effort TEXT,
                 external_session_id TEXT,
                 worktree_path TEXT,
                 progress_pct INTEGER NOT NULL,
@@ -155,6 +156,9 @@ impl SqliteStore {
         }
         if !session_cols.iter().any(|c| c == "final_report") {
             conn.execute("ALTER TABLE sessions ADD COLUMN final_report TEXT", [])?;
+        }
+        if !session_cols.iter().any(|c| c == "effort") {
+            conn.execute("ALTER TABLE sessions ADD COLUMN effort TEXT", [])?;
         }
 
         Ok(Self {
@@ -345,7 +349,7 @@ impl StateStore for SqliteStore {
         {
             let mut stmt = conn.prepare(
                 "SELECT id, issue_id, repo_id, role_json, status_json, backend_json,
-                        model, external_session_id, worktree_path, progress_pct,
+                        model, effort, external_session_id, worktree_path, progress_pct,
                         tokens_used, token_usage_json, started_at, updated_at, logs_json, final_report
                  FROM sessions ORDER BY sort_order ASC",
             )?;
@@ -360,13 +364,14 @@ impl StateStore for SqliteStore {
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
-                    row.get::<_, u8>(9)?,
-                    row.get::<_, u64>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                    row.get::<_, String>(12)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, u8>(10)?,
+                    row.get::<_, u64>(11)?,
+                    row.get::<_, Option<String>>(12)?,
                     row.get::<_, String>(13)?,
                     row.get::<_, String>(14)?,
-                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, String>(15)?,
+                    row.get::<_, Option<String>>(16)?,
                 ))
             })?;
             for r in rows {
@@ -378,6 +383,7 @@ impl StateStore for SqliteStore {
                     status_json,
                     backend_json,
                     model,
+                    effort,
                     external_session_id,
                     worktree_path,
                     progress_pct,
@@ -400,6 +406,7 @@ impl StateStore for SqliteStore {
                     status: serde_json::from_str(&status_json)?,
                     backend: serde_json::from_str(&backend_json)?,
                     model,
+                    effort,
                     external_session_id,
                     worktree_path,
                     progress_pct,
@@ -595,9 +602,9 @@ impl StateStore for SqliteStore {
             let mut stmt = tx.prepare(
                 "INSERT INTO sessions (
                     id, issue_id, repo_id, role_json, status_json, backend_json,
-                    model, external_session_id, worktree_path, progress_pct,
+                    model, effort, external_session_id, worktree_path, progress_pct,
                     tokens_used, token_usage_json, started_at, updated_at, logs_json, sort_order, final_report
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             )?;
             for (idx, sess) in state.sessions.iter().enumerate() {
                 let token_usage_json = if sess.token_usage.is_zero() {
@@ -613,6 +620,7 @@ impl StateStore for SqliteStore {
                     serde_json::to_string(&sess.status)?,
                     serde_json::to_string(&sess.backend)?,
                     sess.model,
+                    sess.effort,
                     sess.external_session_id,
                     sess.worktree_path,
                     sess.progress_pct,
@@ -779,5 +787,54 @@ mod tests {
             loaded.sessions[1].final_report,
             snapshot.sessions[1].final_report
         );
+    }
+
+    #[test]
+    fn sqlite_store_round_trips_session_effort_and_migrates_legacy_db() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut snapshot = demo_snapshot();
+        snapshot.sessions[0].effort = Some("high".into());
+        snapshot.sessions[1].effort = None;
+
+        store.save(&snapshot).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert_eq!(loaded.sessions[0].effort.as_deref(), Some("high"));
+        assert_eq!(loaded.sessions[1].effort, None);
+
+        // Legacy sessions table without `effort` column
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL,
+                repo_id TEXT NOT NULL,
+                role_json TEXT NOT NULL,
+                status_json TEXT NOT NULL,
+                backend_json TEXT NOT NULL,
+                model TEXT NOT NULL,
+                external_session_id TEXT,
+                worktree_path TEXT,
+                progress_pct INTEGER NOT NULL,
+                tokens_used INTEGER NOT NULL,
+                token_usage_json TEXT,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                logs_json TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                final_report TEXT
+            );
+            INSERT INTO sessions VALUES (
+                's-1', 'i-1', 'r-1', '\"SubWorker\"', '\"Running\"', '\"ClaudeCode\"',
+                'opus', NULL, NULL, 50, 1000, NULL,
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '[]', 0, NULL
+            );",
+        )
+        .unwrap();
+
+        let store = SqliteStore::init(conn).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].effort, None);
     }
 }
