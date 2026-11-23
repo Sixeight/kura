@@ -19,6 +19,7 @@ kura/
 │  │     ├─ worktree.rs     # Isolated git worktree manager
 │  │     ├─ runner.rs       # AgentRunner trait & RunnerEvent stream
 │  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume)
+│  │     ├─ codex_runner.rs # Codex CLI runner (exec --json, --output-schema, exec resume)
 │  │     └─ seed.rs         # Demo dataset for `kura --demo`
 │  └─ kura-tui/             # Thin ratatui UI layer
 │     └─ src/
@@ -111,6 +112,24 @@ When the operator resolves an `AttentionRequest`:
 1. The answer is recorded in `ParentContext.decisions` (visible in the `Parent Memo` tab and injected into future workers).
 2. If the request came from a `SubWorker` with a bound `external_session_id`, `kura-core` resumes that exact Claude Code session via `--resume <external_session_id>` with the operator's answer.
 3. If the request came from a `ParentOrchestrator`, `kura-core` triggers a fresh one-shot parent wake with the operator's decision.
+
+### 4. Codex Harness
+
+With `harness = "codex"`, `CodexRunner` replaces `ClaudeCodeRunner` for both parents and workers:
+
+```bash
+codex exec [resume] --json --skip-git-repo-check \
+  [-m <codex.*_model>] \
+  -c sandbox_mode="<read-only | codex.sandbox>" \
+  [--output-schema <tmp file>]                 # parent only
+  -- [<external_session_id>] "<kura instructions>\n\n<prompt>"
+```
+
+- Codex has no `--append-system-prompt`, so kura's instructions are prepended to the prompt.
+- Parents run with `sandbox_mode = "read-only"` in place of `--restricted`; this blocks file writes and network for shell commands. Whether it also blocks MCP tools from the user's Codex config is unverified. `codex exec resume` has no `--sandbox`, so the sandbox is always set with `-c`.
+- Codex requires every schema property to be in `required`, so `PARENT_DECISION_SCHEMA` is rewritten that way (optional fields stay nullable) and written to a temp file for `--output-schema`. The last `agent_message` is parsed as the structured output.
+- `thread.started.thread_id` becomes `external_session_id`; `command_execution`, `file_change`, and `mcp_tool_call` items become tool `LogEntry` items; all `agent_message` texts are joined into `final_text` so an attention marker in any message is found; `turn.completed.usage` is cumulative per thread, so `CodexRunner` remembers each session's last `input_tokens + output_tokens` and reports only the increase (`cached_input_tokens` is part of `input_tokens`). The totals live in memory, so the first resume after a daemon restart counts the earlier turns again.
+- Codex reports config and plugin warnings as `error` items on successful runs; kura logs them as warnings. A non-zero exit or `turn.failed` marks the run failed. Top-level `error` events (also sent for retried stream disconnects) only supply the failure message.
 
 ---
 

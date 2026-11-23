@@ -87,6 +87,9 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 Default location: `~/.config/kura/config.toml`
 
 ```toml
+# Agent CLI for parent and worker sessions: "claude-code" (default) or "codex"
+harness = "claude-code"
+
 [linear]
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
@@ -139,6 +142,21 @@ linear_label = "repo:web"
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
 | `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. |
+
+### `harness`
+
+Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"codex"` (uses `[codex]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code.
+
+### `[codex]`
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"codex"` | Path or command name for the Codex CLI. |
+| `parent_model` | `""` | Model passed to `-m` for parent wakes. Empty uses the model in `~/.codex/config.toml`. |
+| `worker_model` | `""` | Model passed to `-m` for Sub Workers. Empty uses the model in `~/.codex/config.toml`. |
+| `sandbox` | `"workspace-write"` | Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`). `workspace-write` has no network and keeps `.git` read-only, so workers cannot fetch dependencies or commit inside a kura worktree; use `danger-full-access` to allow both. |
+
+`max_concurrent_workers` is read from `[claude]` for every harness. Parent wakes always run with `sandbox_mode = "read-only"`.
 
 ### `[storage]`
 

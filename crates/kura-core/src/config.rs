@@ -1,4 +1,4 @@
-use crate::model::{RepoId, Repository};
+use crate::model::{AgentBackend, RepoId, Repository};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -6,10 +6,15 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KuraConfig {
+    /// Agent CLI that runs parent and worker sessions (`"claude-code"` or `"codex"`).
+    #[serde(default)]
+    pub harness: AgentBackend,
     #[serde(default)]
     pub linear: LinearConfig,
     #[serde(default)]
     pub claude: ClaudeConfig,
+    #[serde(default)]
+    pub codex: CodexConfig,
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
@@ -82,6 +87,42 @@ impl Default for ClaudeConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexConfig {
+    #[serde(default = "default_codex_bin")]
+    pub binary: String,
+    /// Empty means the model from `~/.codex/config.toml`.
+    #[serde(default)]
+    pub parent_model: String,
+    /// Empty means the model from `~/.codex/config.toml`.
+    #[serde(default)]
+    pub worker_model: String,
+    /// Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`).
+    /// Parents always run `read-only`.
+    #[serde(default = "default_codex_sandbox")]
+    pub sandbox: String,
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_codex_bin(),
+            parent_model: String::new(),
+            worker_model: String::new(),
+            sandbox: default_codex_sandbox(),
+        }
+    }
+}
+
+/// Launch settings of the harness selected by `KuraConfig::harness`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSettings {
+    pub backend: AgentBackend,
+    pub parent_model: String,
+    pub worker_model: String,
+    pub permission_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageConfig {
     #[serde(default = "default_db_path")]
     pub db_path: String,
@@ -144,6 +185,23 @@ impl KuraConfig {
         Ok(cfg)
     }
 
+    pub fn agent_settings(&self) -> AgentSettings {
+        match self.harness {
+            AgentBackend::Codex => AgentSettings {
+                backend: AgentBackend::Codex,
+                parent_model: self.codex.parent_model.clone(),
+                worker_model: self.codex.worker_model.clone(),
+                permission_mode: self.codex.sandbox.clone(),
+            },
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => AgentSettings {
+                backend: AgentBackend::ClaudeCode,
+                parent_model: self.claude.parent_model.clone(),
+                worker_model: self.claude.worker_model.clone(),
+                permission_mode: self.claude.permission_mode.clone(),
+            },
+        }
+    }
+
     pub fn db_path(&self) -> PathBuf {
         expand_tilde(&self.storage.db_path)
     }
@@ -183,6 +241,9 @@ impl KuraConfig {
         let template = format!(
             r#"# kura control center configuration
 
+# Agent CLI for parent and worker sessions: "claude-code" (default) or "codex"
+# harness = "codex"
+
 [linear]
 # Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
 api_key_env = "LINEAR_API_KEY"
@@ -197,6 +258,13 @@ parent_model = "sonnet"
 worker_model = "opus"
 permission_mode = "acceptEdits"
 max_concurrent_workers = 3
+
+# Used when harness = "codex". Empty models use ~/.codex/config.toml.
+# `workspace-write` cannot commit inside a git worktree; use "danger-full-access" to allow it.
+# [codex]
+# binary = "codex"
+# worker_model = "gpt-5.5-codex"
+# sandbox = "workspace-write"
 
 [storage]
 db_path = "~/.local/share/kura/kura.db"
@@ -257,6 +325,14 @@ fn default_max_workers() -> usize {
     3
 }
 
+fn default_codex_bin() -> String {
+    "codex".into()
+}
+
+fn default_codex_sandbox() -> String {
+    "workspace-write".into()
+}
+
 fn default_db_path() -> String {
     "~/.local/share/kura/kura.db".into()
 }
@@ -275,4 +351,54 @@ fn default_daemon_log_path() -> String {
 
 fn default_branch() -> String {
     "main".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AgentBackend;
+
+    #[test]
+    fn harness_defaults_to_claude_code() {
+        let cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.harness, AgentBackend::ClaudeCode);
+        let s = cfg.agent_settings();
+        assert_eq!(s.backend, AgentBackend::ClaudeCode);
+        assert_eq!(s.parent_model, "sonnet");
+        assert_eq!(s.worker_model, "opus");
+        assert_eq!(s.permission_mode, "acceptEdits");
+    }
+
+    #[test]
+    fn codex_harness_uses_codex_settings() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "codex"
+
+[codex]
+worker_model = "gpt-5.5-codex"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.harness, AgentBackend::Codex);
+        assert_eq!(cfg.codex.binary, "codex");
+        let s = cfg.agent_settings();
+        assert_eq!(s.backend, AgentBackend::Codex);
+        assert_eq!(s.parent_model, "");
+        assert_eq!(s.worker_model, "gpt-5.5-codex");
+        assert_eq!(s.permission_mode, "workspace-write");
+    }
+
+    #[test]
+    fn persisted_backend_names_are_unchanged() {
+        // Sessions store `backend` as JSON in SQLite; the config aliases must not change it.
+        assert_eq!(
+            serde_json::to_string(&AgentBackend::ClaudeCode).unwrap(),
+            "\"ClaudeCode\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentBackend>("\"Codex\"").unwrap(),
+            AgentBackend::Codex
+        );
+    }
 }
