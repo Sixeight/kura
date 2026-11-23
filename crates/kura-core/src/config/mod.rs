@@ -195,7 +195,7 @@ impl KuraConfig {
     }
 
     pub fn agent_settings_for(&self, harness: AgentBackend) -> AgentSettings {
-        fn resolve_review_model(override_model: &Option<String>, fallback: &str) -> String {
+        fn resolve_model(override_model: &Option<String>, fallback: &str) -> String {
             override_model
                 .as_deref()
                 .map(str::trim)
@@ -203,99 +203,117 @@ impl KuraConfig {
                 .map(str::to_string)
                 .unwrap_or_else(|| fallback.to_string())
         }
+
+        #[allow(clippy::too_many_arguments)]
+        fn build_settings(
+            backend: AgentBackend,
+            parent_model: &str,
+            planner_model: &Option<String>,
+            worker_model: &str,
+            review_model: &Option<String>,
+            conflict_model: &Option<String>,
+            pr_draft_model: &Option<String>,
+            parent_effort: &Option<String>,
+            planner_effort: &Option<String>,
+            worker_effort: &Option<String>,
+            review_effort: &Option<String>,
+            conflict_effort: &Option<String>,
+            pr_draft_effort: &Option<String>,
+            permission_mode: &str,
+        ) -> AgentSettings {
+            let resolved_parent_effort = normalize_effort(parent_effort);
+            let resolved_worker_effort = normalize_effort(worker_effort);
+            let resolved_planner_effort =
+                normalize_effort(planner_effort).or_else(|| resolved_worker_effort.clone());
+            let resolved_review_effort =
+                normalize_effort(review_effort).or_else(|| resolved_worker_effort.clone());
+            let resolved_conflict_effort =
+                normalize_effort(conflict_effort).or_else(|| Some("low".to_string()));
+            let resolved_pr_draft_effort =
+                normalize_effort(pr_draft_effort).or_else(|| resolved_parent_effort.clone());
+            AgentSettings {
+                backend,
+                parent_model: parent_model.to_string(),
+                planner_model: resolve_model(planner_model, worker_model),
+                worker_model: worker_model.to_string(),
+                review_model: resolve_model(review_model, worker_model),
+                conflict_model: resolve_model(conflict_model, worker_model),
+                pr_draft_model: resolve_model(pr_draft_model, parent_model),
+                parent_effort: resolved_parent_effort,
+                planner_effort: resolved_planner_effort,
+                worker_effort: resolved_worker_effort,
+                review_effort: resolved_review_effort,
+                conflict_effort: resolved_conflict_effort,
+                pr_draft_effort: resolved_pr_draft_effort,
+                permission_mode: permission_mode.to_string(),
+            }
+        }
+
         match harness {
-            AgentBackend::Antigravity => {
-                let worker_effort = normalize_effort(&self.antigravity.worker_effort);
-                AgentSettings {
-                    backend: AgentBackend::Antigravity,
-                    parent_model: self.antigravity.parent_model.clone(),
-                    planner_model: self
-                        .antigravity
-                        .planner_model
-                        .clone()
-                        .unwrap_or_else(|| self.antigravity.worker_model.clone()),
-                    worker_model: self.antigravity.worker_model.clone(),
-                    review_model: resolve_review_model(
-                        &self.antigravity.review_model,
-                        &self.antigravity.worker_model,
-                    ),
-                    parent_effort: None,
-                    planner_effort: None,
-                    worker_effort,
-                    review_effort: None,
-                    permission_mode: self.antigravity.mode.clone(),
-                }
-            }
-            AgentBackend::Codex => {
-                let worker_effort = normalize_effort(&self.codex.worker_effort);
-                AgentSettings {
-                    backend: AgentBackend::Codex,
-                    parent_model: self.codex.parent_model.clone(),
-                    planner_model: self
-                        .codex
-                        .planner_model
-                        .clone()
-                        .unwrap_or_else(|| self.codex.worker_model.clone()),
-                    worker_model: self.codex.worker_model.clone(),
-                    review_model: resolve_review_model(
-                        &self.codex.review_model,
-                        &self.codex.worker_model,
-                    ),
-                    parent_effort: None,
-                    planner_effort: None,
-                    worker_effort,
-                    review_effort: None,
-                    permission_mode: self.codex.sandbox.clone(),
-                }
-            }
-            AgentBackend::GrokBuild => {
-                let worker_effort = normalize_effort(&self.grok.worker_effort);
-                AgentSettings {
-                    backend: AgentBackend::GrokBuild,
-                    parent_model: self.grok.parent_model.clone(),
-                    planner_model: self
-                        .grok
-                        .planner_model
-                        .clone()
-                        .unwrap_or_else(|| self.grok.worker_model.clone()),
-                    worker_model: self.grok.worker_model.clone(),
-                    review_model: resolve_review_model(
-                        &self.grok.review_model,
-                        &self.grok.worker_model,
-                    ),
-                    parent_effort: None,
-                    planner_effort: None,
-                    worker_effort,
-                    review_effort: None,
-                    permission_mode: self.grok.permission_mode.clone(),
-                }
-            }
-            AgentBackend::ClaudeCode | AgentBackend::Simulated => {
-                let worker_effort = normalize_effort(&self.claude.worker_effort);
-                let planner_effort =
-                    normalize_effort(&self.claude.planner_effort).or_else(|| worker_effort.clone());
-                let review_effort =
-                    normalize_effort(&self.claude.review_effort).or_else(|| worker_effort.clone());
-                AgentSettings {
-                    backend: AgentBackend::ClaudeCode,
-                    parent_model: self.claude.parent_model.clone(),
-                    planner_model: self
-                        .claude
-                        .planner_model
-                        .clone()
-                        .unwrap_or_else(|| self.claude.worker_model.clone()),
-                    worker_model: self.claude.worker_model.clone(),
-                    review_model: resolve_review_model(
-                        &self.claude.review_model,
-                        &self.claude.worker_model,
-                    ),
-                    parent_effort: normalize_effort(&self.claude.parent_effort),
-                    planner_effort,
-                    worker_effort,
-                    review_effort,
-                    permission_mode: self.claude.permission_mode.clone(),
-                }
-            }
+            AgentBackend::Antigravity => build_settings(
+                AgentBackend::Antigravity,
+                &self.antigravity.parent_model,
+                &self.antigravity.planner_model,
+                &self.antigravity.worker_model,
+                &self.antigravity.review_model,
+                &self.antigravity.conflict_model,
+                &self.antigravity.pr_draft_model,
+                &self.antigravity.parent_effort,
+                &self.antigravity.planner_effort,
+                &self.antigravity.worker_effort,
+                &self.antigravity.review_effort,
+                &self.antigravity.conflict_effort,
+                &self.antigravity.pr_draft_effort,
+                &self.antigravity.mode,
+            ),
+            AgentBackend::Codex => build_settings(
+                AgentBackend::Codex,
+                &self.codex.parent_model,
+                &self.codex.planner_model,
+                &self.codex.worker_model,
+                &self.codex.review_model,
+                &self.codex.conflict_model,
+                &self.codex.pr_draft_model,
+                &self.codex.parent_effort,
+                &self.codex.planner_effort,
+                &self.codex.worker_effort,
+                &self.codex.review_effort,
+                &self.codex.conflict_effort,
+                &self.codex.pr_draft_effort,
+                &self.codex.sandbox,
+            ),
+            AgentBackend::GrokBuild => build_settings(
+                AgentBackend::GrokBuild,
+                &self.grok.parent_model,
+                &self.grok.planner_model,
+                &self.grok.worker_model,
+                &self.grok.review_model,
+                &self.grok.conflict_model,
+                &self.grok.pr_draft_model,
+                &self.grok.parent_effort,
+                &self.grok.planner_effort,
+                &self.grok.worker_effort,
+                &self.grok.review_effort,
+                &self.grok.conflict_effort,
+                &self.grok.pr_draft_effort,
+                &self.grok.permission_mode,
+            ),
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => build_settings(
+                AgentBackend::ClaudeCode,
+                &self.claude.parent_model,
+                &self.claude.planner_model,
+                &self.claude.worker_model,
+                &self.claude.review_model,
+                &self.claude.conflict_model,
+                &self.claude.pr_draft_model,
+                &self.claude.parent_effort,
+                &self.claude.planner_effort,
+                &self.claude.worker_effort,
+                &self.claude.review_effort,
+                &self.claude.conflict_effort,
+                &self.claude.pr_draft_effort,
+                &self.claude.permission_mode,
+            ),
         }
     }
 
@@ -549,7 +567,11 @@ impl KuraConfig {
             let t = ensure_table(doc, "claude");
             t["binary"] = value(self.claude.binary.as_str());
             t["parent_model"] = value(self.claude.parent_model.as_str());
+            set_opt_string(t, "planner_model", &self.claude.planner_model);
             t["worker_model"] = value(self.claude.worker_model.as_str());
+            set_opt_string(t, "review_model", &self.claude.review_model);
+            set_opt_string(t, "conflict_model", &self.claude.conflict_model);
+            set_opt_string(t, "pr_draft_model", &self.claude.pr_draft_model);
             t["permission_mode"] = value(self.claude.permission_mode.as_str());
             if self.max_concurrent_workers.is_some() {
                 t.remove("max_concurrent_workers");
@@ -557,7 +579,11 @@ impl KuraConfig {
                 t["max_concurrent_workers"] = value(n as i64);
             }
             set_opt_string(t, "parent_effort", &self.claude.parent_effort);
+            set_opt_string(t, "planner_effort", &self.claude.planner_effort);
             set_opt_string(t, "worker_effort", &self.claude.worker_effort);
+            set_opt_string(t, "review_effort", &self.claude.review_effort);
+            set_opt_string(t, "conflict_effort", &self.claude.conflict_effort);
+            set_opt_string(t, "pr_draft_effort", &self.claude.pr_draft_effort);
             match self.claude.worker_max_budget_usd {
                 Some(b) => {
                     t["worker_max_budget_usd"] = value(b);
@@ -575,7 +601,17 @@ impl KuraConfig {
             let t = ensure_table(doc, "antigravity");
             t["binary"] = value(self.antigravity.binary.as_str());
             t["parent_model"] = value(self.antigravity.parent_model.as_str());
+            set_opt_string(t, "planner_model", &self.antigravity.planner_model);
             t["worker_model"] = value(self.antigravity.worker_model.as_str());
+            set_opt_string(t, "review_model", &self.antigravity.review_model);
+            set_opt_string(t, "conflict_model", &self.antigravity.conflict_model);
+            set_opt_string(t, "pr_draft_model", &self.antigravity.pr_draft_model);
+            set_opt_string(t, "parent_effort", &self.antigravity.parent_effort);
+            set_opt_string(t, "planner_effort", &self.antigravity.planner_effort);
+            set_opt_string(t, "worker_effort", &self.antigravity.worker_effort);
+            set_opt_string(t, "review_effort", &self.antigravity.review_effort);
+            set_opt_string(t, "conflict_effort", &self.antigravity.conflict_effort);
+            set_opt_string(t, "pr_draft_effort", &self.antigravity.pr_draft_effort);
             t["mode"] = value(self.antigravity.mode.as_str());
             t["dangerously_skip_permissions"] =
                 value(self.antigravity.dangerously_skip_permissions);
@@ -587,7 +623,17 @@ impl KuraConfig {
             let t = ensure_table(doc, "codex");
             t["binary"] = value(self.codex.binary.as_str());
             t["parent_model"] = value(self.codex.parent_model.as_str());
+            set_opt_string(t, "planner_model", &self.codex.planner_model);
             t["worker_model"] = value(self.codex.worker_model.as_str());
+            set_opt_string(t, "review_model", &self.codex.review_model);
+            set_opt_string(t, "conflict_model", &self.codex.conflict_model);
+            set_opt_string(t, "pr_draft_model", &self.codex.pr_draft_model);
+            set_opt_string(t, "parent_effort", &self.codex.parent_effort);
+            set_opt_string(t, "planner_effort", &self.codex.planner_effort);
+            set_opt_string(t, "worker_effort", &self.codex.worker_effort);
+            set_opt_string(t, "review_effort", &self.codex.review_effort);
+            set_opt_string(t, "conflict_effort", &self.codex.conflict_effort);
+            set_opt_string(t, "pr_draft_effort", &self.codex.pr_draft_effort);
             t["sandbox"] = value(self.codex.sandbox.as_str());
             set_opt_string(t, "sandbox_profile", &self.codex.sandbox_profile);
         }
@@ -597,7 +643,17 @@ impl KuraConfig {
             let t = ensure_table(doc, "grok");
             t["binary"] = value(self.grok.binary.as_str());
             t["parent_model"] = value(self.grok.parent_model.as_str());
+            set_opt_string(t, "planner_model", &self.grok.planner_model);
             t["worker_model"] = value(self.grok.worker_model.as_str());
+            set_opt_string(t, "review_model", &self.grok.review_model);
+            set_opt_string(t, "conflict_model", &self.grok.conflict_model);
+            set_opt_string(t, "pr_draft_model", &self.grok.pr_draft_model);
+            set_opt_string(t, "parent_effort", &self.grok.parent_effort);
+            set_opt_string(t, "planner_effort", &self.grok.planner_effort);
+            set_opt_string(t, "worker_effort", &self.grok.worker_effort);
+            set_opt_string(t, "review_effort", &self.grok.review_effort);
+            set_opt_string(t, "conflict_effort", &self.grok.conflict_effort);
+            set_opt_string(t, "pr_draft_effort", &self.grok.pr_draft_effort);
             t["permission_mode"] = value(self.grok.permission_mode.as_str());
             set_opt_string(t, "sandbox_profile", &self.grok.sandbox_profile);
         }
@@ -824,11 +880,15 @@ parent_model = "sonnet"
 # planner_model = "opus"
 worker_model = "opus"
 # review_model = "opus"       # optional model override for Review Agent (defaults to worker_model)
+# conflict_model = "opus"     # optional model override for conflict resolution (defaults to worker_model)
+# pr_draft_model = "sonnet"   # optional model override for PR drafting (defaults to parent_model)
 permission_mode = "acceptEdits"
 parent_effort = "low"
-# planner_effort = "high"
+# planner_effort = "high"     # defaults to worker_effort
 # worker_effort = "high"
-# review_effort = "medium"
+# review_effort = "medium"    # defaults to worker_effort
+# conflict_effort = "low"     # defaults to "low"
+# pr_draft_effort = "low"     # defaults to parent_effort
 # worker_max_budget_usd = 5.0
 parent_max_decisions = 20
 
@@ -838,6 +898,15 @@ parent_max_decisions = 20
 # parent_model = "gemini-4-neon-medium"
 # planner_model = "gemini-4-neon-high"
 # worker_model = "gemini-4-neon-high"
+# review_model = "gemini-4-neon-high"
+# conflict_model = "gemini-4-neon-high"
+# pr_draft_model = "gemini-4-neon-medium"
+# parent_effort = "low"
+# planner_effort = "high"
+# worker_effort = "high"
+# review_effort = "medium"
+# conflict_effort = "low"
+# pr_draft_effort = "low"
 # mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
 # dangerously_skip_permissions = false
 
@@ -848,6 +917,15 @@ parent_max_decisions = 20
 # parent_model = "gpt-6.2-sol"
 # planner_model = "gpt-6.2-astra"
 # worker_model = "gpt-6.2-astra"
+# review_model = "gpt-6.2-astra"
+# conflict_model = "gpt-6.2-astra"
+# pr_draft_model = "gpt-6.2-sol"
+# parent_effort = "low"
+# planner_effort = "high"
+# worker_effort = "high"
+# review_effort = "medium"
+# conflict_effort = "low"
+# pr_draft_effort = "low"
 # sandbox = "workspace-write"
 
 # Used when harness = "grok-build". Headless Grok refuses tool calls that need approval,
@@ -857,6 +935,15 @@ parent_max_decisions = 20
 # parent_model = "grok-4.7-build-fast"
 # planner_model = "grok-4.7"
 # worker_model = "grok-4.7"
+# review_model = "grok-4.7"
+# conflict_model = "grok-4.7"
+# pr_draft_model = "grok-4.7-build-fast"
+# parent_effort = "low"
+# planner_effort = "high"
+# worker_effort = "high"
+# review_effort = "medium"
+# conflict_effort = "low"
+# pr_draft_effort = "low"
 # permission_mode = "acceptEdits"
 
 [storage]

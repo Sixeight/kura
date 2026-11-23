@@ -219,10 +219,14 @@ permission_mode = "bypassPermissions"
             planner_model: "grok-4.6".into(),
             worker_model: "grok-4.6".into(),
             review_model: "grok-4.6".into(),
+            conflict_model: "grok-4.6".into(),
+            pr_draft_model: "grok-4.7-build-fast".into(),
             parent_effort: None,
             planner_effort: None,
             worker_effort: None,
             review_effort: None,
+            conflict_effort: Some("low".into()),
+            pr_draft_effort: None,
             permission_mode: "bypassPermissions".into(),
         }
     );
@@ -298,4 +302,237 @@ fn persisted_backend_names_are_unchanged() {
         serde_json::from_str::<AgentBackend>("\"Codex\"").unwrap(),
         AgentBackend::Codex
     );
+}
+
+#[test]
+fn all_four_harnesses_parse_all_six_purpose_models_and_efforts_from_toml() {
+    let cfg: KuraConfig = toml::from_str(
+        r#"
+[claude]
+parent_model = "c-parent"
+planner_model = "c-planner"
+worker_model = "c-worker"
+review_model = "c-review"
+conflict_model = "c-conflict"
+pr_draft_model = "c-pr-draft"
+parent_effort = "low"
+planner_effort = "max"
+worker_effort = "high"
+review_effort = "medium"
+conflict_effort = "medium"
+pr_draft_effort = "high"
+
+[antigravity]
+parent_model = "a-parent"
+planner_model = "a-planner"
+worker_model = "a-worker"
+review_model = "a-review"
+conflict_model = "a-conflict"
+pr_draft_model = "a-pr-draft"
+parent_effort = "low"
+planner_effort = "xhigh"
+worker_effort = "high"
+review_effort = "medium"
+conflict_effort = "medium"
+pr_draft_effort = "high"
+
+[codex]
+parent_model = "x-parent"
+planner_model = "x-planner"
+worker_model = "x-worker"
+review_model = "x-review"
+conflict_model = "x-conflict"
+pr_draft_model = "x-pr-draft"
+parent_effort = "low"
+planner_effort = "high"
+worker_effort = "medium"
+review_effort = "high"
+conflict_effort = "high"
+pr_draft_effort = "medium"
+
+[grok]
+parent_model = "g-parent"
+planner_model = "g-planner"
+worker_model = "g-worker"
+review_model = "g-review"
+conflict_model = "g-conflict"
+pr_draft_model = "g-pr-draft"
+parent_effort = "low"
+planner_effort = "high"
+worker_effort = "medium"
+review_effort = "high"
+conflict_effort = "medium"
+pr_draft_effort = "low"
+"#,
+    )
+    .unwrap();
+
+    for (backend, prefix, planner_eff, worker_eff, review_eff, conflict_eff, pr_draft_eff) in [
+        (
+            AgentBackend::ClaudeCode,
+            "c",
+            "max",
+            "high",
+            "medium",
+            "medium",
+            "high",
+        ),
+        (
+            AgentBackend::Antigravity,
+            "a",
+            "xhigh",
+            "high",
+            "medium",
+            "medium",
+            "high",
+        ),
+        (
+            AgentBackend::Codex,
+            "x",
+            "high",
+            "medium",
+            "high",
+            "high",
+            "medium",
+        ),
+        (
+            AgentBackend::GrokBuild,
+            "g",
+            "high",
+            "medium",
+            "high",
+            "medium",
+            "low",
+        ),
+    ] {
+        let s = cfg.agent_settings_for(backend);
+        assert_eq!(s.parent_model, format!("{prefix}-parent"), "{backend:?}");
+        assert_eq!(s.planner_model, format!("{prefix}-planner"), "{backend:?}");
+        assert_eq!(s.worker_model, format!("{prefix}-worker"), "{backend:?}");
+        assert_eq!(s.review_model, format!("{prefix}-review"), "{backend:?}");
+        assert_eq!(
+            s.conflict_model,
+            format!("{prefix}-conflict"),
+            "{backend:?}"
+        );
+        assert_eq!(
+            s.pr_draft_model,
+            format!("{prefix}-pr-draft"),
+            "{backend:?}"
+        );
+        assert_eq!(s.parent_effort.as_deref(), Some("low"), "{backend:?}");
+        assert_eq!(
+            s.planner_effort.as_deref(),
+            Some(planner_eff),
+            "{backend:?}"
+        );
+        assert_eq!(s.worker_effort.as_deref(), Some(worker_eff), "{backend:?}");
+        assert_eq!(s.review_effort.as_deref(), Some(review_eff), "{backend:?}");
+        assert_eq!(
+            s.conflict_effort.as_deref(),
+            Some(conflict_eff),
+            "{backend:?}"
+        );
+        assert_eq!(
+            s.pr_draft_effort.as_deref(),
+            Some(pr_draft_eff),
+            "{backend:?}"
+        );
+    }
+}
+
+#[test]
+fn all_four_harnesses_resolve_fallbacks_consistently_including_blank_strings() {
+    let cfg: KuraConfig = toml::from_str(
+        r#"
+[claude]
+parent_model = "c-parent"
+worker_model = "c-worker"
+planner_model = "   "
+review_model = ""
+conflict_model = "  "
+pr_draft_model = ""
+parent_effort = "medium"
+worker_effort = "high"
+planner_effort = " "
+review_effort = ""
+conflict_effort = "  "
+pr_draft_effort = ""
+
+[antigravity]
+parent_model = "a-parent"
+worker_model = "a-worker"
+planner_model = ""
+review_model = "  "
+conflict_model = ""
+pr_draft_model = " "
+parent_effort = "low"
+worker_effort = "xhigh"
+planner_effort = ""
+review_effort = "  "
+conflict_effort = ""
+pr_draft_effort = " "
+
+[codex]
+parent_model = "x-parent"
+worker_model = "x-worker"
+parent_effort = "low"
+worker_effort = "high"
+
+[grok]
+parent_model = "g-parent"
+worker_model = "g-worker"
+parent_effort = "low"
+worker_effort = "medium"
+"#,
+    )
+    .unwrap();
+
+    for (backend, prefix, parent_eff, worker_eff) in [
+        (AgentBackend::ClaudeCode, "c", "medium", "high"),
+        (AgentBackend::Antigravity, "a", "low", "xhigh"),
+        (AgentBackend::Codex, "x", "low", "high"),
+        (AgentBackend::GrokBuild, "g", "low", "medium"),
+    ] {
+        let s = cfg.agent_settings_for(backend);
+        assert_eq!(s.planner_model, format!("{prefix}-worker"), "{backend:?}");
+        assert_eq!(s.review_model, format!("{prefix}-worker"), "{backend:?}");
+        assert_eq!(s.conflict_model, format!("{prefix}-worker"), "{backend:?}");
+        assert_eq!(s.pr_draft_model, format!("{prefix}-parent"), "{backend:?}");
+        assert_eq!(s.parent_effort.as_deref(), Some(parent_eff), "{backend:?}");
+        assert_eq!(s.worker_effort.as_deref(), Some(worker_eff), "{backend:?}");
+        assert_eq!(s.planner_effort.as_deref(), Some(worker_eff), "{backend:?}");
+        assert_eq!(s.review_effort.as_deref(), Some(worker_eff), "{backend:?}");
+        assert_eq!(s.conflict_effort.as_deref(), Some("low"), "{backend:?}");
+        assert_eq!(
+            s.pr_draft_effort.as_deref(),
+            Some(parent_eff),
+            "{backend:?}"
+        );
+    }
+
+    // Default config: Claude keeps parent_effort = Some("low") (and pr_draft_effort inherits it),
+    // while other harnesses have None for parent/worker/planner/review/pr_draft effort,
+    // and all 4 harnesses default conflict_effort to Some("low").
+    let defaults = KuraConfig::default();
+    let claude_default = defaults.agent_settings_for(AgentBackend::ClaudeCode);
+    assert_eq!(claude_default.parent_effort.as_deref(), Some("low"));
+    assert_eq!(claude_default.pr_draft_effort.as_deref(), Some("low"));
+    assert_eq!(claude_default.conflict_effort.as_deref(), Some("low"));
+    assert_eq!(claude_default.planner_effort, None);
+    assert_eq!(claude_default.review_effort, None);
+
+    for backend in [
+        AgentBackend::Antigravity,
+        AgentBackend::Codex,
+        AgentBackend::GrokBuild,
+    ] {
+        let ds = defaults.agent_settings_for(backend);
+        assert_eq!(ds.parent_effort, None, "{backend:?}");
+        assert_eq!(ds.planner_effort, None, "{backend:?}");
+        assert_eq!(ds.worker_effort, None, "{backend:?}");
+        assert_eq!(ds.review_effort, None, "{backend:?}");
+        assert_eq!(ds.conflict_effort.as_deref(), Some("low"), "{backend:?}");
+        assert_eq!(ds.pr_draft_effort, None, "{backend:?}");
+    }
 }

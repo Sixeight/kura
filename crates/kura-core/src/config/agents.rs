@@ -65,12 +65,18 @@ pub struct ClaudeConfig {
     /// Optional model override for Review Agent runs (defaults to `worker_model`).
     #[serde(default)]
     pub review_model: Option<String>,
+    /// Optional model override for merge conflict resolution runs (defaults to `worker_model`).
+    #[serde(default)]
+    pub conflict_model: Option<String>,
+    /// Optional model override for PR draft runs (defaults to `parent_model`).
+    #[serde(default)]
+    pub pr_draft_model: Option<String>,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     /// Legacy location for top-level `max_concurrent_workers`; used as fallback when top-level is unset.
     #[serde(default)]
     pub max_concurrent_workers: Option<usize>,
-    /// Effort level passed to `--effort` for Parent Orchestrator & PR draft one-shot runs (default: "low").
+    /// Effort level passed to `--effort` for Parent Orchestrator runs (default: "low").
     /// Set to "" to use Claude CLI's default.
     #[serde(default = "default_parent_effort")]
     pub parent_effort: Option<String>,
@@ -84,6 +90,12 @@ pub struct ClaudeConfig {
     /// Optional effort level passed to `--effort` for Review Agent runs (defaults to `worker_effort`).
     #[serde(default)]
     pub review_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for merge conflict resolution runs (defaults to "low").
+    #[serde(default)]
+    pub conflict_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for PR draft runs (defaults to `parent_effort`).
+    #[serde(default)]
+    pub pr_draft_effort: Option<String>,
     /// Optional per-run USD budget cap passed to `--max-budget-usd` for Sub Workers.
     #[serde(default)]
     pub worker_max_budget_usd: Option<f64>,
@@ -103,12 +115,16 @@ impl Default for ClaudeConfig {
             planner_model: None,
             worker_model: default_worker_model(),
             review_model: None,
+            conflict_model: None,
+            pr_draft_model: None,
             permission_mode: default_permission_mode(),
             max_concurrent_workers: None,
             parent_effort: default_parent_effort(),
             planner_effort: None,
             worker_effort: None,
             review_effort: None,
+            conflict_effort: None,
+            pr_draft_effort: None,
             worker_max_budget_usd: None,
             parent_max_decisions: default_parent_max_decisions(),
             sandbox_profile: None,
@@ -133,9 +149,30 @@ pub struct AntigravityConfig {
     /// Optional model override for Review Agent runs (defaults to `worker_model`).
     #[serde(default)]
     pub review_model: Option<String>,
+    /// Optional model override for merge conflict resolution runs (defaults to `worker_model`).
+    #[serde(default)]
+    pub conflict_model: Option<String>,
+    /// Optional model override for PR draft runs (defaults to `parent_model`).
+    #[serde(default)]
+    pub pr_draft_model: Option<String>,
+    /// Optional effort level passed to `--effort` for Parent Orchestrator runs.
+    #[serde(default)]
+    pub parent_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for planning wakes (defaults to `worker_effort`).
+    #[serde(default)]
+    pub planner_effort: Option<String>,
     /// Optional effort level passed to `--effort` for Sub Workers (e.g. "low", "medium", "high", "xhigh", "max").
     #[serde(default)]
     pub worker_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for Review Agent runs (defaults to `worker_effort`).
+    #[serde(default)]
+    pub review_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for merge conflict resolution runs (defaults to "low").
+    #[serde(default)]
+    pub conflict_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for PR draft runs (defaults to `parent_effort`).
+    #[serde(default)]
+    pub pr_draft_effort: Option<String>,
     /// Passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`); empty uses the CLI default.
     #[serde(default)]
     pub mode: String,
@@ -155,7 +192,14 @@ impl Default for AntigravityConfig {
             planner_model: None,
             worker_model: default_antigravity_worker_model(),
             review_model: None,
+            conflict_model: None,
+            pr_draft_model: None,
+            parent_effort: None,
+            planner_effort: None,
             worker_effort: None,
+            review_effort: None,
+            conflict_effort: None,
+            pr_draft_effort: None,
             mode: String::new(),
             dangerously_skip_permissions: false,
             sandbox_profile: None,
@@ -180,9 +224,30 @@ pub struct CodexConfig {
     /// Optional model override for Review Agent runs (defaults to `worker_model`).
     #[serde(default)]
     pub review_model: Option<String>,
+    /// Optional model override for merge conflict resolution runs (defaults to `worker_model`).
+    #[serde(default)]
+    pub conflict_model: Option<String>,
+    /// Optional model override for PR draft runs (defaults to `parent_model`).
+    #[serde(default)]
+    pub pr_draft_model: Option<String>,
+    /// Optional reasoning effort passed as `-c model_reasoning_effort="..."` for Parent Orchestrator runs.
+    #[serde(default)]
+    pub parent_effort: Option<String>,
+    /// Optional reasoning effort for planning wakes (defaults to `worker_effort`).
+    #[serde(default)]
+    pub planner_effort: Option<String>,
     /// Optional reasoning effort passed as `-c model_reasoning_effort="..."` for Sub Workers.
     #[serde(default)]
     pub worker_effort: Option<String>,
+    /// Optional reasoning effort for Review Agent runs (defaults to `worker_effort`).
+    #[serde(default)]
+    pub review_effort: Option<String>,
+    /// Optional reasoning effort for merge conflict resolution runs (defaults to "low").
+    #[serde(default)]
+    pub conflict_effort: Option<String>,
+    /// Optional reasoning effort for PR draft runs (defaults to `parent_effort`).
+    #[serde(default)]
+    pub pr_draft_effort: Option<String>,
     /// Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`).
     /// Parents always run `read-only`.
     #[serde(default = "default_codex_sandbox")]
@@ -200,7 +265,14 @@ impl Default for CodexConfig {
             planner_model: None,
             worker_model: default_codex_worker_model(),
             review_model: None,
+            conflict_model: None,
+            pr_draft_model: None,
+            parent_effort: None,
+            planner_effort: None,
             worker_effort: None,
+            review_effort: None,
+            conflict_effort: None,
+            pr_draft_effort: None,
             sandbox: default_codex_sandbox(),
             sandbox_profile: None,
         }
@@ -222,9 +294,30 @@ pub struct GrokConfig {
     /// Optional model override for Review Agent runs (defaults to `worker_model`).
     #[serde(default)]
     pub review_model: Option<String>,
+    /// Optional model override for merge conflict resolution runs (defaults to `worker_model`).
+    #[serde(default)]
+    pub conflict_model: Option<String>,
+    /// Optional model override for PR draft runs (defaults to `parent_model`).
+    #[serde(default)]
+    pub pr_draft_model: Option<String>,
+    /// Optional reasoning effort passed to `--effort` for Parent Orchestrator runs.
+    #[serde(default)]
+    pub parent_effort: Option<String>,
+    /// Optional reasoning effort for planning wakes (defaults to `worker_effort`).
+    #[serde(default)]
+    pub planner_effort: Option<String>,
     /// Optional reasoning effort passed to `--effort` for Sub Workers.
     #[serde(default)]
     pub worker_effort: Option<String>,
+    /// Optional reasoning effort for Review Agent runs (defaults to `worker_effort`).
+    #[serde(default)]
+    pub review_effort: Option<String>,
+    /// Optional reasoning effort for merge conflict resolution runs (defaults to "low").
+    #[serde(default)]
+    pub conflict_effort: Option<String>,
+    /// Optional reasoning effort for PR draft runs (defaults to `parent_effort`).
+    #[serde(default)]
+    pub pr_draft_effort: Option<String>,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     /// nono profile for this harness; overrides `[sandbox] profile`.
@@ -240,7 +333,14 @@ impl Default for GrokConfig {
             planner_model: None,
             worker_model: default_grok_worker_model(),
             review_model: None,
+            conflict_model: None,
+            pr_draft_model: None,
+            parent_effort: None,
+            planner_effort: None,
             worker_effort: None,
+            review_effort: None,
+            conflict_effort: None,
+            pr_draft_effort: None,
             permission_mode: default_permission_mode(),
             sandbox_profile: None,
         }
@@ -255,10 +355,14 @@ pub struct AgentSettings {
     pub planner_model: String,
     pub worker_model: String,
     pub review_model: String,
+    pub conflict_model: String,
+    pub pr_draft_model: String,
     pub parent_effort: Option<String>,
     pub planner_effort: Option<String>,
     pub worker_effort: Option<String>,
     pub review_effort: Option<String>,
+    pub conflict_effort: Option<String>,
+    pub pr_draft_effort: Option<String>,
     pub permission_mode: String,
 }
 

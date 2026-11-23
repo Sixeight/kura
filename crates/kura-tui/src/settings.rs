@@ -141,30 +141,68 @@ pub enum SettingsFieldId {
 
     ClaudeBinary,
     ClaudeParentModel,
+    ClaudePlannerModel,
     ClaudeWorkerModel,
+    ClaudeReviewModel,
+    ClaudeConflictModel,
+    ClaudePrDraftModel,
     ClaudePermissionMode,
     ClaudeParentEffort,
+    ClaudePlannerEffort,
     ClaudeWorkerEffort,
+    ClaudeReviewEffort,
+    ClaudeConflictEffort,
+    ClaudePrDraftEffort,
     ClaudeWorkerMaxBudgetUsd,
     ClaudeParentMaxDecisions,
     ClaudeSandboxProfile,
 
     AntigravityBinary,
     AntigravityParentModel,
+    AntigravityPlannerModel,
     AntigravityWorkerModel,
+    AntigravityReviewModel,
+    AntigravityConflictModel,
+    AntigravityPrDraftModel,
+    AntigravityParentEffort,
+    AntigravityPlannerEffort,
+    AntigravityWorkerEffort,
+    AntigravityReviewEffort,
+    AntigravityConflictEffort,
+    AntigravityPrDraftEffort,
     AntigravityMode,
     AntigravityDangerouslySkipPermissions,
     AntigravitySandboxProfile,
 
     CodexBinary,
     CodexParentModel,
+    CodexPlannerModel,
     CodexWorkerModel,
+    CodexReviewModel,
+    CodexConflictModel,
+    CodexPrDraftModel,
+    CodexParentEffort,
+    CodexPlannerEffort,
+    CodexWorkerEffort,
+    CodexReviewEffort,
+    CodexConflictEffort,
+    CodexPrDraftEffort,
     CodexSandbox,
     CodexSandboxProfile,
 
     GrokBinary,
     GrokParentModel,
+    GrokPlannerModel,
     GrokWorkerModel,
+    GrokReviewModel,
+    GrokConflictModel,
+    GrokPrDraftModel,
+    GrokParentEffort,
+    GrokPlannerEffort,
+    GrokWorkerEffort,
+    GrokReviewEffort,
+    GrokConflictEffort,
+    GrokPrDraftEffort,
     GrokPermissionMode,
     GrokSandboxProfile,
 
@@ -868,302 +906,860 @@ impl SettingsState {
                     restart_required: false,
                 },
             ],
-            SettingsSection::Claude => vec![
-                SettingsField {
-                    id: SettingsFieldId::ClaudeBinary,
-                    key: "binary".into(),
-                    group: None,
-                    description: "Path or binary name for Claude Code CLI.",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.claude.binary),
-                    edit_seed: d.claude.binary.clone(),
-                    modified: d.claude.binary != s.claude.binary,
-                    restart_required: true,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ClaudeParentModel,
-                    key: "parent_model".into(),
-                    group: None,
-                    description: "Model used for Parent Orchestrator one-shot wakes.",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.claude.parent_model),
-                    edit_seed: d.claude.parent_model.clone(),
-                    modified: d.claude.parent_model != s.claude.parent_model,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ClaudeWorkerModel,
-                    key: "worker_model".into(),
-                    group: None,
-                    description: "Model used for Sub Worker sessions.",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.claude.worker_model),
-                    edit_seed: d.claude.worker_model.clone(),
-                    modified: d.claude.worker_model != s.claude.worker_model,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ClaudePermissionMode,
-                    key: "permission_mode".into(),
-                    group: None,
-                    description: "Claude CLI --permission-mode for Sub Workers (e.g. acceptEdits, bypassPermissions).",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.claude.permission_mode),
-                    edit_seed: d.claude.permission_mode.clone(),
-                    modified: d.claude.permission_mode != s.claude.permission_mode,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ClaudeParentEffort,
-                    key: "parent_effort".into(),
-                    group: None,
-                    description: "Effort level passed to --effort for Parent Orchestrator (e.g. low, medium, high).",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.claude.parent_effort),
-                    edit_seed: d.claude.parent_effort.clone().unwrap_or_default(),
-                    modified: d.claude.parent_effort != s.claude.parent_effort,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ClaudeWorkerEffort,
-                    key: "worker_effort".into(),
-                    group: None,
-                    description: "Optional effort level passed to --effort for Sub Workers.",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.claude.worker_effort),
-                    edit_seed: d.claude.worker_effort.clone().unwrap_or_default(),
-                    modified: d.claude.worker_effort != s.claude.worker_effort,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ClaudeWorkerMaxBudgetUsd,
-                    key: "worker_max_budget_usd".into(),
-                    group: None,
-                    description: "Optional per-run USD cap passed to --max-budget-usd for Sub Workers.",
-                    kind: SettingsFieldKind::OptionalF64,
-                    value_display: d
-                        .claude
-                        .worker_max_budget_usd
-                        .map(|v| format!("${v:.2}"))
-                        .unwrap_or_else(|| "(unlimited)".into()),
-                    edit_seed: d
-                        .claude
-                        .worker_max_budget_usd
-                        .map(|v| format!("{v}"))
-                        .unwrap_or_default(),
-                    modified: d.claude.worker_max_budget_usd != s.claude.worker_max_budget_usd,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ClaudeParentMaxDecisions,
-                    key: "parent_max_decisions".into(),
-                    group: None,
-                    description: "Max recent Recorded Decisions injected into prompts (0 = unlimited).",
-                    kind: SettingsFieldKind::Usize,
-                    value_display: if d.claude.parent_max_decisions == 0 {
-                        "0 (unlimited)".into()
-                    } else {
-                        d.claude.parent_max_decisions.to_string()
+            SettingsSection::Claude => {
+                let resolved = d.agent_settings_for(AgentBackend::ClaudeCode);
+                vec![
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeBinary,
+                        key: "binary".into(),
+                        group: None,
+                        description: "Path or binary name for Claude Code CLI.",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.claude.binary),
+                        edit_seed: d.claude.binary.clone(),
+                        modified: d.claude.binary != s.claude.binary,
+                        restart_required: true,
                     },
-                    edit_seed: d.claude.parent_max_decisions.to_string(),
-                    modified: d.claude.parent_max_decisions != s.claude.parent_max_decisions,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ClaudeSandboxProfile,
-                    key: "sandbox_profile".into(),
-                    group: None,
-                    description: "Optional nono profile override for Claude harness.",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.claude.sandbox_profile),
-                    edit_seed: d.claude.sandbox_profile.clone().unwrap_or_default(),
-                    modified: d.claude.sandbox_profile != s.claude.sandbox_profile,
-                    restart_required: false,
-                },
-            ],
-            SettingsSection::Antigravity => vec![
-                SettingsField {
-                    id: SettingsFieldId::AntigravityBinary,
-                    key: "binary".into(),
-                    group: None,
-                    description: "Path or binary name for Antigravity CLI.",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.antigravity.binary),
-                    edit_seed: d.antigravity.binary.clone(),
-                    modified: d.antigravity.binary != s.antigravity.binary,
-                    restart_required: true,
-                },
-                SettingsField {
-                    id: SettingsFieldId::AntigravityParentModel,
-                    key: "parent_model".into(),
-                    group: None,
-                    description: "Parent model for Antigravity (empty uses CLI default).",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text_or_default(&d.antigravity.parent_model),
-                    edit_seed: d.antigravity.parent_model.clone(),
-                    modified: d.antigravity.parent_model != s.antigravity.parent_model,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::AntigravityWorkerModel,
-                    key: "worker_model".into(),
-                    group: None,
-                    description: "Worker model for Antigravity (empty uses CLI default).",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text_or_default(&d.antigravity.worker_model),
-                    edit_seed: d.antigravity.worker_model.clone(),
-                    modified: d.antigravity.worker_model != s.antigravity.worker_model,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::AntigravityMode,
-                    key: "mode".into(),
-                    group: None,
-                    description: "Passed to --mode for Sub Workers (accept-edits, auto, plan; empty = CLI default).",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text_or_default(&d.antigravity.mode),
-                    edit_seed: d.antigravity.mode.clone(),
-                    modified: d.antigravity.mode != s.antigravity.mode,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::AntigravityDangerouslySkipPermissions,
-                    key: "dangerously_skip_permissions".into(),
-                    group: None,
-                    description: "Pass --dangerously-skip-permissions to Sub Workers so headless runs can execute commands.",
-                    kind: SettingsFieldKind::Bool,
-                    value_display: display_bool(d.antigravity.dangerously_skip_permissions),
-                    edit_seed: String::new(),
-                    modified: d.antigravity.dangerously_skip_permissions
-                        != s.antigravity.dangerously_skip_permissions,
-                    restart_required: true,
-                },
-                SettingsField {
-                    id: SettingsFieldId::AntigravitySandboxProfile,
-                    key: "sandbox_profile".into(),
-                    group: None,
-                    description: "Optional nono profile override for Antigravity harness.",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.antigravity.sandbox_profile),
-                    edit_seed: d.antigravity.sandbox_profile.clone().unwrap_or_default(),
-                    modified: d.antigravity.sandbox_profile != s.antigravity.sandbox_profile,
-                    restart_required: false,
-                },
-            ],
-            SettingsSection::Codex => vec![
-                SettingsField {
-                    id: SettingsFieldId::CodexBinary,
-                    key: "binary".into(),
-                    group: None,
-                    description: "Path or binary name for Codex CLI.",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.codex.binary),
-                    edit_seed: d.codex.binary.clone(),
-                    modified: d.codex.binary != s.codex.binary,
-                    restart_required: true,
-                },
-                SettingsField {
-                    id: SettingsFieldId::CodexParentModel,
-                    key: "parent_model".into(),
-                    group: None,
-                    description: "Parent model for Codex (empty uses ~/.codex/config.toml).",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text_or_default(&d.codex.parent_model),
-                    edit_seed: d.codex.parent_model.clone(),
-                    modified: d.codex.parent_model != s.codex.parent_model,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::CodexWorkerModel,
-                    key: "worker_model".into(),
-                    group: None,
-                    description: "Worker model for Codex (empty uses ~/.codex/config.toml).",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text_or_default(&d.codex.worker_model),
-                    edit_seed: d.codex.worker_model.clone(),
-                    modified: d.codex.worker_model != s.codex.worker_model,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::CodexSandbox,
-                    key: "sandbox".into(),
-                    group: None,
-                    description: "Codex sandbox_mode for Sub Workers (read-only, workspace-write, danger-full-access).",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.codex.sandbox),
-                    edit_seed: d.codex.sandbox.clone(),
-                    modified: d.codex.sandbox != s.codex.sandbox,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::CodexSandboxProfile,
-                    key: "sandbox_profile".into(),
-                    group: None,
-                    description: "Optional nono profile override for Codex harness.",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.codex.sandbox_profile),
-                    edit_seed: d.codex.sandbox_profile.clone().unwrap_or_default(),
-                    modified: d.codex.sandbox_profile != s.codex.sandbox_profile,
-                    restart_required: false,
-                },
-            ],
-            SettingsSection::Grok => vec![
-                SettingsField {
-                    id: SettingsFieldId::GrokBinary,
-                    key: "binary".into(),
-                    group: None,
-                    description: "Path or binary name for Grok Build CLI.",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.grok.binary),
-                    edit_seed: d.grok.binary.clone(),
-                    modified: d.grok.binary != s.grok.binary,
-                    restart_required: true,
-                },
-                SettingsField {
-                    id: SettingsFieldId::GrokParentModel,
-                    key: "parent_model".into(),
-                    group: None,
-                    description: "Parent model for Grok Build.",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.grok.parent_model),
-                    edit_seed: d.grok.parent_model.clone(),
-                    modified: d.grok.parent_model != s.grok.parent_model,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::GrokWorkerModel,
-                    key: "worker_model".into(),
-                    group: None,
-                    description: "Worker model for Grok Build.",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.grok.worker_model),
-                    edit_seed: d.grok.worker_model.clone(),
-                    modified: d.grok.worker_model != s.grok.worker_model,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::GrokPermissionMode,
-                    key: "permission_mode".into(),
-                    group: None,
-                    description: "Permission mode for Grok Build Sub Workers (e.g. acceptEdits, bypassPermissions).",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.grok.permission_mode),
-                    edit_seed: d.grok.permission_mode.clone(),
-                    modified: d.grok.permission_mode != s.grok.permission_mode,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::GrokSandboxProfile,
-                    key: "sandbox_profile".into(),
-                    group: None,
-                    description: "Optional nono profile override for Grok harness.",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.grok.sandbox_profile),
-                    edit_seed: d.grok.sandbox_profile.clone().unwrap_or_default(),
-                    modified: d.grok.sandbox_profile != s.grok.sandbox_profile,
-                    restart_required: false,
-                },
-            ],
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeParentModel,
+                        key: "parent_model".into(),
+                        group: None,
+                        description: "Model used for Parent Orchestrator one-shot wakes.",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.claude.parent_model),
+                        edit_seed: d.claude.parent_model.clone(),
+                        modified: d.claude.parent_model != s.claude.parent_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudePlannerModel,
+                        key: "planner_model".into(),
+                        group: None,
+                        description: "Optional model for planning & task decomposition wakes (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.claude.planner_model,
+                            "worker_model",
+                            &resolved.planner_model,
+                        ),
+                        edit_seed: d.claude.planner_model.clone().unwrap_or_default(),
+                        modified: d.claude.planner_model != s.claude.planner_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeWorkerModel,
+                        key: "worker_model".into(),
+                        group: None,
+                        description: "Model used for Sub Worker sessions.",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.claude.worker_model),
+                        edit_seed: d.claude.worker_model.clone(),
+                        modified: d.claude.worker_model != s.claude.worker_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeReviewModel,
+                        key: "review_model".into(),
+                        group: None,
+                        description: "Optional model for Review Agent runs (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.claude.review_model,
+                            "worker_model",
+                            &resolved.review_model,
+                        ),
+                        edit_seed: d.claude.review_model.clone().unwrap_or_default(),
+                        modified: d.claude.review_model != s.claude.review_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeConflictModel,
+                        key: "conflict_model".into(),
+                        group: None,
+                        description: "Optional model for merge conflict resolution runs (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.claude.conflict_model,
+                            "worker_model",
+                            &resolved.conflict_model,
+                        ),
+                        edit_seed: d.claude.conflict_model.clone().unwrap_or_default(),
+                        modified: d.claude.conflict_model != s.claude.conflict_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudePrDraftModel,
+                        key: "pr_draft_model".into(),
+                        group: None,
+                        description: "Optional model for PR title & body drafting (defaults to parent_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.claude.pr_draft_model,
+                            "parent_model",
+                            &resolved.pr_draft_model,
+                        ),
+                        edit_seed: d.claude.pr_draft_model.clone().unwrap_or_default(),
+                        modified: d.claude.pr_draft_model != s.claude.pr_draft_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeParentEffort,
+                        key: "parent_effort".into(),
+                        group: None,
+                        description: "Effort level passed to --effort for Parent Orchestrator (e.g. low, medium, high).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.claude.parent_effort),
+                        edit_seed: d.claude.parent_effort.clone().unwrap_or_default(),
+                        modified: d.claude.parent_effort != s.claude.parent_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudePlannerEffort,
+                        key: "planner_effort".into(),
+                        group: None,
+                        description: "Optional effort level for planning wakes (defaults to worker_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.claude.planner_effort,
+                            "worker_effort",
+                            &resolved.planner_effort,
+                        ),
+                        edit_seed: d.claude.planner_effort.clone().unwrap_or_default(),
+                        modified: d.claude.planner_effort != s.claude.planner_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeWorkerEffort,
+                        key: "worker_effort".into(),
+                        group: None,
+                        description: "Optional effort level passed to --effort for Sub Workers.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.claude.worker_effort),
+                        edit_seed: d.claude.worker_effort.clone().unwrap_or_default(),
+                        modified: d.claude.worker_effort != s.claude.worker_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeReviewEffort,
+                        key: "review_effort".into(),
+                        group: None,
+                        description: "Optional effort level for Review Agent runs (defaults to worker_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.claude.review_effort,
+                            "worker_effort",
+                            &resolved.review_effort,
+                        ),
+                        edit_seed: d.claude.review_effort.clone().unwrap_or_default(),
+                        modified: d.claude.review_effort != s.claude.review_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeConflictEffort,
+                        key: "conflict_effort".into(),
+                        group: None,
+                        description: "Optional effort level for merge conflict resolution runs (defaults to \"low\").",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.claude.conflict_effort,
+                            "low",
+                            &resolved.conflict_effort,
+                        ),
+                        edit_seed: d.claude.conflict_effort.clone().unwrap_or_default(),
+                        modified: d.claude.conflict_effort != s.claude.conflict_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudePrDraftEffort,
+                        key: "pr_draft_effort".into(),
+                        group: None,
+                        description: "Optional effort level for PR title & body drafting (defaults to parent_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.claude.pr_draft_effort,
+                            "parent_effort",
+                            &resolved.pr_draft_effort,
+                        ),
+                        edit_seed: d.claude.pr_draft_effort.clone().unwrap_or_default(),
+                        modified: d.claude.pr_draft_effort != s.claude.pr_draft_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudePermissionMode,
+                        key: "permission_mode".into(),
+                        group: None,
+                        description: "Claude CLI --permission-mode for Sub Workers (e.g. acceptEdits, bypassPermissions).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.claude.permission_mode),
+                        edit_seed: d.claude.permission_mode.clone(),
+                        modified: d.claude.permission_mode != s.claude.permission_mode,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeWorkerMaxBudgetUsd,
+                        key: "worker_max_budget_usd".into(),
+                        group: None,
+                        description: "Optional per-run USD cap passed to --max-budget-usd for Sub Workers.",
+                        kind: SettingsFieldKind::OptionalF64,
+                        value_display: d
+                            .claude
+                            .worker_max_budget_usd
+                            .map(|v| format!("${v:.2}"))
+                            .unwrap_or_else(|| "(unlimited)".into()),
+                        edit_seed: d
+                            .claude
+                            .worker_max_budget_usd
+                            .map(|v| format!("{v}"))
+                            .unwrap_or_default(),
+                        modified: d.claude.worker_max_budget_usd != s.claude.worker_max_budget_usd,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeParentMaxDecisions,
+                        key: "parent_max_decisions".into(),
+                        group: None,
+                        description: "Max recent Recorded Decisions injected into prompts (0 = unlimited).",
+                        kind: SettingsFieldKind::Usize,
+                        value_display: if d.claude.parent_max_decisions == 0 {
+                            "0 (unlimited)".into()
+                        } else {
+                            d.claude.parent_max_decisions.to_string()
+                        },
+                        edit_seed: d.claude.parent_max_decisions.to_string(),
+                        modified: d.claude.parent_max_decisions != s.claude.parent_max_decisions,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ClaudeSandboxProfile,
+                        key: "sandbox_profile".into(),
+                        group: None,
+                        description: "Optional nono profile override for Claude harness.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.claude.sandbox_profile),
+                        edit_seed: d.claude.sandbox_profile.clone().unwrap_or_default(),
+                        modified: d.claude.sandbox_profile != s.claude.sandbox_profile,
+                        restart_required: false,
+                    },
+                ]
+            }
+            SettingsSection::Antigravity => {
+                let resolved = d.agent_settings_for(AgentBackend::Antigravity);
+                vec![
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityBinary,
+                        key: "binary".into(),
+                        group: None,
+                        description: "Path or binary name for Antigravity CLI.",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.antigravity.binary),
+                        edit_seed: d.antigravity.binary.clone(),
+                        modified: d.antigravity.binary != s.antigravity.binary,
+                        restart_required: true,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityParentModel,
+                        key: "parent_model".into(),
+                        group: None,
+                        description: "Parent model for Antigravity (empty uses CLI default).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text_or_default(&d.antigravity.parent_model),
+                        edit_seed: d.antigravity.parent_model.clone(),
+                        modified: d.antigravity.parent_model != s.antigravity.parent_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityPlannerModel,
+                        key: "planner_model".into(),
+                        group: None,
+                        description: "Optional model for planning wakes (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.antigravity.planner_model,
+                            "worker_model",
+                            &resolved.planner_model,
+                        ),
+                        edit_seed: d.antigravity.planner_model.clone().unwrap_or_default(),
+                        modified: d.antigravity.planner_model != s.antigravity.planner_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityWorkerModel,
+                        key: "worker_model".into(),
+                        group: None,
+                        description: "Worker model for Antigravity (empty uses CLI default).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text_or_default(&d.antigravity.worker_model),
+                        edit_seed: d.antigravity.worker_model.clone(),
+                        modified: d.antigravity.worker_model != s.antigravity.worker_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityReviewModel,
+                        key: "review_model".into(),
+                        group: None,
+                        description: "Optional model for Review Agent runs (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.antigravity.review_model,
+                            "worker_model",
+                            &resolved.review_model,
+                        ),
+                        edit_seed: d.antigravity.review_model.clone().unwrap_or_default(),
+                        modified: d.antigravity.review_model != s.antigravity.review_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityConflictModel,
+                        key: "conflict_model".into(),
+                        group: None,
+                        description: "Optional model for merge conflict resolution runs (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.antigravity.conflict_model,
+                            "worker_model",
+                            &resolved.conflict_model,
+                        ),
+                        edit_seed: d.antigravity.conflict_model.clone().unwrap_or_default(),
+                        modified: d.antigravity.conflict_model != s.antigravity.conflict_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityPrDraftModel,
+                        key: "pr_draft_model".into(),
+                        group: None,
+                        description: "Optional model for PR title & body drafting (defaults to parent_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.antigravity.pr_draft_model,
+                            "parent_model",
+                            &resolved.pr_draft_model,
+                        ),
+                        edit_seed: d.antigravity.pr_draft_model.clone().unwrap_or_default(),
+                        modified: d.antigravity.pr_draft_model != s.antigravity.pr_draft_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityParentEffort,
+                        key: "parent_effort".into(),
+                        group: None,
+                        description: "Optional effort level passed to --effort for Parent Orchestrator.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.antigravity.parent_effort),
+                        edit_seed: d.antigravity.parent_effort.clone().unwrap_or_default(),
+                        modified: d.antigravity.parent_effort != s.antigravity.parent_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityPlannerEffort,
+                        key: "planner_effort".into(),
+                        group: None,
+                        description: "Optional effort level for planning wakes (defaults to worker_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.antigravity.planner_effort,
+                            "worker_effort",
+                            &resolved.planner_effort,
+                        ),
+                        edit_seed: d.antigravity.planner_effort.clone().unwrap_or_default(),
+                        modified: d.antigravity.planner_effort != s.antigravity.planner_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityWorkerEffort,
+                        key: "worker_effort".into(),
+                        group: None,
+                        description: "Optional effort level passed to --effort for Sub Workers.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.antigravity.worker_effort),
+                        edit_seed: d.antigravity.worker_effort.clone().unwrap_or_default(),
+                        modified: d.antigravity.worker_effort != s.antigravity.worker_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityReviewEffort,
+                        key: "review_effort".into(),
+                        group: None,
+                        description: "Optional effort level for Review Agent runs (defaults to worker_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.antigravity.review_effort,
+                            "worker_effort",
+                            &resolved.review_effort,
+                        ),
+                        edit_seed: d.antigravity.review_effort.clone().unwrap_or_default(),
+                        modified: d.antigravity.review_effort != s.antigravity.review_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityConflictEffort,
+                        key: "conflict_effort".into(),
+                        group: None,
+                        description: "Optional effort level for merge conflict resolution runs (defaults to \"low\").",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.antigravity.conflict_effort,
+                            "low",
+                            &resolved.conflict_effort,
+                        ),
+                        edit_seed: d.antigravity.conflict_effort.clone().unwrap_or_default(),
+                        modified: d.antigravity.conflict_effort != s.antigravity.conflict_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityPrDraftEffort,
+                        key: "pr_draft_effort".into(),
+                        group: None,
+                        description: "Optional effort level for PR title & body drafting (defaults to parent_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.antigravity.pr_draft_effort,
+                            "parent_effort",
+                            &resolved.pr_draft_effort,
+                        ),
+                        edit_seed: d.antigravity.pr_draft_effort.clone().unwrap_or_default(),
+                        modified: d.antigravity.pr_draft_effort != s.antigravity.pr_draft_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityMode,
+                        key: "mode".into(),
+                        group: None,
+                        description: "Passed to --mode for Sub Workers (accept-edits, auto, plan; empty = CLI default).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text_or_default(&d.antigravity.mode),
+                        edit_seed: d.antigravity.mode.clone(),
+                        modified: d.antigravity.mode != s.antigravity.mode,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravityDangerouslySkipPermissions,
+                        key: "dangerously_skip_permissions".into(),
+                        group: None,
+                        description: "Pass --dangerously-skip-permissions to Sub Workers so headless runs can execute commands.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.antigravity.dangerously_skip_permissions),
+                        edit_seed: String::new(),
+                        modified: d.antigravity.dangerously_skip_permissions
+                            != s.antigravity.dangerously_skip_permissions,
+                        restart_required: true,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AntigravitySandboxProfile,
+                        key: "sandbox_profile".into(),
+                        group: None,
+                        description: "Optional nono profile override for Antigravity harness.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.antigravity.sandbox_profile),
+                        edit_seed: d.antigravity.sandbox_profile.clone().unwrap_or_default(),
+                        modified: d.antigravity.sandbox_profile != s.antigravity.sandbox_profile,
+                        restart_required: false,
+                    },
+                ]
+            }
+            SettingsSection::Codex => {
+                let resolved = d.agent_settings_for(AgentBackend::Codex);
+                vec![
+                    SettingsField {
+                        id: SettingsFieldId::CodexBinary,
+                        key: "binary".into(),
+                        group: None,
+                        description: "Path or binary name for Codex CLI.",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.codex.binary),
+                        edit_seed: d.codex.binary.clone(),
+                        modified: d.codex.binary != s.codex.binary,
+                        restart_required: true,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexParentModel,
+                        key: "parent_model".into(),
+                        group: None,
+                        description: "Parent model for Codex (empty uses ~/.codex/config.toml).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text_or_default(&d.codex.parent_model),
+                        edit_seed: d.codex.parent_model.clone(),
+                        modified: d.codex.parent_model != s.codex.parent_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexPlannerModel,
+                        key: "planner_model".into(),
+                        group: None,
+                        description: "Optional model for planning wakes (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.codex.planner_model,
+                            "worker_model",
+                            &resolved.planner_model,
+                        ),
+                        edit_seed: d.codex.planner_model.clone().unwrap_or_default(),
+                        modified: d.codex.planner_model != s.codex.planner_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexWorkerModel,
+                        key: "worker_model".into(),
+                        group: None,
+                        description: "Worker model for Codex (empty uses ~/.codex/config.toml).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text_or_default(&d.codex.worker_model),
+                        edit_seed: d.codex.worker_model.clone(),
+                        modified: d.codex.worker_model != s.codex.worker_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexReviewModel,
+                        key: "review_model".into(),
+                        group: None,
+                        description: "Optional model for Review Agent runs (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.codex.review_model,
+                            "worker_model",
+                            &resolved.review_model,
+                        ),
+                        edit_seed: d.codex.review_model.clone().unwrap_or_default(),
+                        modified: d.codex.review_model != s.codex.review_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexConflictModel,
+                        key: "conflict_model".into(),
+                        group: None,
+                        description: "Optional model for merge conflict resolution runs (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.codex.conflict_model,
+                            "worker_model",
+                            &resolved.conflict_model,
+                        ),
+                        edit_seed: d.codex.conflict_model.clone().unwrap_or_default(),
+                        modified: d.codex.conflict_model != s.codex.conflict_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexPrDraftModel,
+                        key: "pr_draft_model".into(),
+                        group: None,
+                        description: "Optional model for PR title & body drafting (defaults to parent_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.codex.pr_draft_model,
+                            "parent_model",
+                            &resolved.pr_draft_model,
+                        ),
+                        edit_seed: d.codex.pr_draft_model.clone().unwrap_or_default(),
+                        modified: d.codex.pr_draft_model != s.codex.pr_draft_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexParentEffort,
+                        key: "parent_effort".into(),
+                        group: None,
+                        description: "Optional reasoning effort for Parent Orchestrator.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.codex.parent_effort),
+                        edit_seed: d.codex.parent_effort.clone().unwrap_or_default(),
+                        modified: d.codex.parent_effort != s.codex.parent_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexPlannerEffort,
+                        key: "planner_effort".into(),
+                        group: None,
+                        description: "Optional reasoning effort for planning wakes (defaults to worker_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.codex.planner_effort,
+                            "worker_effort",
+                            &resolved.planner_effort,
+                        ),
+                        edit_seed: d.codex.planner_effort.clone().unwrap_or_default(),
+                        modified: d.codex.planner_effort != s.codex.planner_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexWorkerEffort,
+                        key: "worker_effort".into(),
+                        group: None,
+                        description: "Optional reasoning effort for Sub Workers.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.codex.worker_effort),
+                        edit_seed: d.codex.worker_effort.clone().unwrap_or_default(),
+                        modified: d.codex.worker_effort != s.codex.worker_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexReviewEffort,
+                        key: "review_effort".into(),
+                        group: None,
+                        description: "Optional reasoning effort for Review Agent runs (defaults to worker_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.codex.review_effort,
+                            "worker_effort",
+                            &resolved.review_effort,
+                        ),
+                        edit_seed: d.codex.review_effort.clone().unwrap_or_default(),
+                        modified: d.codex.review_effort != s.codex.review_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexConflictEffort,
+                        key: "conflict_effort".into(),
+                        group: None,
+                        description: "Optional reasoning effort for merge conflict resolution runs (defaults to \"low\").",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.codex.conflict_effort,
+                            "low",
+                            &resolved.conflict_effort,
+                        ),
+                        edit_seed: d.codex.conflict_effort.clone().unwrap_or_default(),
+                        modified: d.codex.conflict_effort != s.codex.conflict_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexPrDraftEffort,
+                        key: "pr_draft_effort".into(),
+                        group: None,
+                        description: "Optional reasoning effort for PR title & body drafting (defaults to parent_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.codex.pr_draft_effort,
+                            "parent_effort",
+                            &resolved.pr_draft_effort,
+                        ),
+                        edit_seed: d.codex.pr_draft_effort.clone().unwrap_or_default(),
+                        modified: d.codex.pr_draft_effort != s.codex.pr_draft_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexSandbox,
+                        key: "sandbox".into(),
+                        group: None,
+                        description: "Codex sandbox_mode for Sub Workers (read-only, workspace-write, danger-full-access).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.codex.sandbox),
+                        edit_seed: d.codex.sandbox.clone(),
+                        modified: d.codex.sandbox != s.codex.sandbox,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::CodexSandboxProfile,
+                        key: "sandbox_profile".into(),
+                        group: None,
+                        description: "Optional nono profile override for Codex harness.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.codex.sandbox_profile),
+                        edit_seed: d.codex.sandbox_profile.clone().unwrap_or_default(),
+                        modified: d.codex.sandbox_profile != s.codex.sandbox_profile,
+                        restart_required: false,
+                    },
+                ]
+            }
+            SettingsSection::Grok => {
+                let resolved = d.agent_settings_for(AgentBackend::GrokBuild);
+                vec![
+                    SettingsField {
+                        id: SettingsFieldId::GrokBinary,
+                        key: "binary".into(),
+                        group: None,
+                        description: "Path or binary name for Grok Build CLI.",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.grok.binary),
+                        edit_seed: d.grok.binary.clone(),
+                        modified: d.grok.binary != s.grok.binary,
+                        restart_required: true,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokParentModel,
+                        key: "parent_model".into(),
+                        group: None,
+                        description: "Parent model for Grok Build.",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.grok.parent_model),
+                        edit_seed: d.grok.parent_model.clone(),
+                        modified: d.grok.parent_model != s.grok.parent_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokPlannerModel,
+                        key: "planner_model".into(),
+                        group: None,
+                        description: "Optional model for planning wakes (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.grok.planner_model,
+                            "worker_model",
+                            &resolved.planner_model,
+                        ),
+                        edit_seed: d.grok.planner_model.clone().unwrap_or_default(),
+                        modified: d.grok.planner_model != s.grok.planner_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokWorkerModel,
+                        key: "worker_model".into(),
+                        group: None,
+                        description: "Worker model for Grok Build.",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.grok.worker_model),
+                        edit_seed: d.grok.worker_model.clone(),
+                        modified: d.grok.worker_model != s.grok.worker_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokReviewModel,
+                        key: "review_model".into(),
+                        group: None,
+                        description: "Optional model for Review Agent runs (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.grok.review_model,
+                            "worker_model",
+                            &resolved.review_model,
+                        ),
+                        edit_seed: d.grok.review_model.clone().unwrap_or_default(),
+                        modified: d.grok.review_model != s.grok.review_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokConflictModel,
+                        key: "conflict_model".into(),
+                        group: None,
+                        description: "Optional model for merge conflict resolution runs (defaults to worker_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.grok.conflict_model,
+                            "worker_model",
+                            &resolved.conflict_model,
+                        ),
+                        edit_seed: d.grok.conflict_model.clone().unwrap_or_default(),
+                        modified: d.grok.conflict_model != s.grok.conflict_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokPrDraftModel,
+                        key: "pr_draft_model".into(),
+                        group: None,
+                        description: "Optional model for PR title & body drafting (defaults to parent_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.grok.pr_draft_model,
+                            "parent_model",
+                            &resolved.pr_draft_model,
+                        ),
+                        edit_seed: d.grok.pr_draft_model.clone().unwrap_or_default(),
+                        modified: d.grok.pr_draft_model != s.grok.pr_draft_model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokParentEffort,
+                        key: "parent_effort".into(),
+                        group: None,
+                        description: "Optional effort level passed to --effort for Parent Orchestrator.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.grok.parent_effort),
+                        edit_seed: d.grok.parent_effort.clone().unwrap_or_default(),
+                        modified: d.grok.parent_effort != s.grok.parent_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokPlannerEffort,
+                        key: "planner_effort".into(),
+                        group: None,
+                        description: "Optional effort level for planning wakes (defaults to worker_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.grok.planner_effort,
+                            "worker_effort",
+                            &resolved.planner_effort,
+                        ),
+                        edit_seed: d.grok.planner_effort.clone().unwrap_or_default(),
+                        modified: d.grok.planner_effort != s.grok.planner_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokWorkerEffort,
+                        key: "worker_effort".into(),
+                        group: None,
+                        description: "Optional effort level passed to --effort for Sub Workers.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.grok.worker_effort),
+                        edit_seed: d.grok.worker_effort.clone().unwrap_or_default(),
+                        modified: d.grok.worker_effort != s.grok.worker_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokReviewEffort,
+                        key: "review_effort".into(),
+                        group: None,
+                        description: "Optional effort level for Review Agent runs (defaults to worker_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.grok.review_effort,
+                            "worker_effort",
+                            &resolved.review_effort,
+                        ),
+                        edit_seed: d.grok.review_effort.clone().unwrap_or_default(),
+                        modified: d.grok.review_effort != s.grok.review_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokConflictEffort,
+                        key: "conflict_effort".into(),
+                        group: None,
+                        description: "Optional effort level for merge conflict resolution runs (defaults to \"low\").",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.grok.conflict_effort,
+                            "low",
+                            &resolved.conflict_effort,
+                        ),
+                        edit_seed: d.grok.conflict_effort.clone().unwrap_or_default(),
+                        modified: d.grok.conflict_effort != s.grok.conflict_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokPrDraftEffort,
+                        key: "pr_draft_effort".into(),
+                        group: None,
+                        description: "Optional effort level for PR title & body drafting (defaults to parent_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.grok.pr_draft_effort,
+                            "parent_effort",
+                            &resolved.pr_draft_effort,
+                        ),
+                        edit_seed: d.grok.pr_draft_effort.clone().unwrap_or_default(),
+                        modified: d.grok.pr_draft_effort != s.grok.pr_draft_effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokPermissionMode,
+                        key: "permission_mode".into(),
+                        group: None,
+                        description: "Permission mode for Grok Build Sub Workers (e.g. acceptEdits, bypassPermissions).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.grok.permission_mode),
+                        edit_seed: d.grok.permission_mode.clone(),
+                        modified: d.grok.permission_mode != s.grok.permission_mode,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::GrokSandboxProfile,
+                        key: "sandbox_profile".into(),
+                        group: None,
+                        description: "Optional nono profile override for Grok harness.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.grok.sandbox_profile),
+                        edit_seed: d.grok.sandbox_profile.clone().unwrap_or_default(),
+                        modified: d.grok.sandbox_profile != s.grok.sandbox_profile,
+                        restart_required: false,
+                    },
+                ]
+            }
             SettingsSection::Review => vec![
                 SettingsField {
                     id: SettingsFieldId::ReviewMode,
@@ -1617,8 +2213,30 @@ fn display_text_or_default(val: &str) -> String {
 
 fn display_opt(val: &Option<String>) -> String {
     match val.as_deref() {
-        Some(s) if !s.is_empty() => s.to_string(),
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
         _ => "(unset)".into(),
+    }
+}
+
+fn display_opt_model_fallback(val: &Option<String>, fallback_key: &str, resolved: &str) -> String {
+    match val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None if !resolved.trim().is_empty() => format!("default ({resolved})"),
+        None => format!("inherit ({fallback_key})"),
+    }
+}
+
+fn display_opt_effort_fallback(
+    val: &Option<String>,
+    fallback_key: &str,
+    resolved: &Option<String>,
+) -> String {
+    match val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => match resolved.as_deref() {
+            Some(r) => format!("default ({r})"),
+            None => format!("inherit ({fallback_key})"),
+        },
     }
 }
 
@@ -1699,8 +2317,20 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         SettingsFieldId::ClaudeParentModel => {
             cfg.claude.parent_model = trimmed.to_string();
         }
+        SettingsFieldId::ClaudePlannerModel => {
+            cfg.claude.planner_model = parse_optional_string(raw);
+        }
         SettingsFieldId::ClaudeWorkerModel => {
             cfg.claude.worker_model = trimmed.to_string();
+        }
+        SettingsFieldId::ClaudeReviewModel => {
+            cfg.claude.review_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::ClaudeConflictModel => {
+            cfg.claude.conflict_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::ClaudePrDraftModel => {
+            cfg.claude.pr_draft_model = parse_optional_string(raw);
         }
         SettingsFieldId::ClaudePermissionMode => {
             cfg.claude.permission_mode = trimmed.to_string();
@@ -1708,8 +2338,20 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         SettingsFieldId::ClaudeParentEffort => {
             cfg.claude.parent_effort = parse_optional_string(raw);
         }
+        SettingsFieldId::ClaudePlannerEffort => {
+            cfg.claude.planner_effort = parse_optional_string(raw);
+        }
         SettingsFieldId::ClaudeWorkerEffort => {
             cfg.claude.worker_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::ClaudeReviewEffort => {
+            cfg.claude.review_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::ClaudeConflictEffort => {
+            cfg.claude.conflict_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::ClaudePrDraftEffort => {
+            cfg.claude.pr_draft_effort = parse_optional_string(raw);
         }
         SettingsFieldId::ClaudeWorkerMaxBudgetUsd => {
             if trimmed.is_empty() {
@@ -1742,8 +2384,38 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         SettingsFieldId::AntigravityParentModel => {
             cfg.antigravity.parent_model = trimmed.to_string();
         }
+        SettingsFieldId::AntigravityPlannerModel => {
+            cfg.antigravity.planner_model = parse_optional_string(raw);
+        }
         SettingsFieldId::AntigravityWorkerModel => {
             cfg.antigravity.worker_model = trimmed.to_string();
+        }
+        SettingsFieldId::AntigravityReviewModel => {
+            cfg.antigravity.review_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::AntigravityConflictModel => {
+            cfg.antigravity.conflict_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::AntigravityPrDraftModel => {
+            cfg.antigravity.pr_draft_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::AntigravityParentEffort => {
+            cfg.antigravity.parent_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::AntigravityPlannerEffort => {
+            cfg.antigravity.planner_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::AntigravityWorkerEffort => {
+            cfg.antigravity.worker_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::AntigravityReviewEffort => {
+            cfg.antigravity.review_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::AntigravityConflictEffort => {
+            cfg.antigravity.conflict_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::AntigravityPrDraftEffort => {
+            cfg.antigravity.pr_draft_effort = parse_optional_string(raw);
         }
         SettingsFieldId::AntigravityMode => {
             cfg.antigravity.mode = trimmed.to_string();
@@ -1760,8 +2432,38 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         SettingsFieldId::CodexParentModel => {
             cfg.codex.parent_model = trimmed.to_string();
         }
+        SettingsFieldId::CodexPlannerModel => {
+            cfg.codex.planner_model = parse_optional_string(raw);
+        }
         SettingsFieldId::CodexWorkerModel => {
             cfg.codex.worker_model = trimmed.to_string();
+        }
+        SettingsFieldId::CodexReviewModel => {
+            cfg.codex.review_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::CodexConflictModel => {
+            cfg.codex.conflict_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::CodexPrDraftModel => {
+            cfg.codex.pr_draft_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::CodexParentEffort => {
+            cfg.codex.parent_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::CodexPlannerEffort => {
+            cfg.codex.planner_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::CodexWorkerEffort => {
+            cfg.codex.worker_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::CodexReviewEffort => {
+            cfg.codex.review_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::CodexConflictEffort => {
+            cfg.codex.conflict_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::CodexPrDraftEffort => {
+            cfg.codex.pr_draft_effort = parse_optional_string(raw);
         }
         SettingsFieldId::CodexSandbox => {
             cfg.codex.sandbox = trimmed.to_string();
@@ -1778,8 +2480,38 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         SettingsFieldId::GrokParentModel => {
             cfg.grok.parent_model = trimmed.to_string();
         }
+        SettingsFieldId::GrokPlannerModel => {
+            cfg.grok.planner_model = parse_optional_string(raw);
+        }
         SettingsFieldId::GrokWorkerModel => {
             cfg.grok.worker_model = trimmed.to_string();
+        }
+        SettingsFieldId::GrokReviewModel => {
+            cfg.grok.review_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::GrokConflictModel => {
+            cfg.grok.conflict_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::GrokPrDraftModel => {
+            cfg.grok.pr_draft_model = parse_optional_string(raw);
+        }
+        SettingsFieldId::GrokParentEffort => {
+            cfg.grok.parent_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::GrokPlannerEffort => {
+            cfg.grok.planner_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::GrokWorkerEffort => {
+            cfg.grok.worker_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::GrokReviewEffort => {
+            cfg.grok.review_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::GrokConflictEffort => {
+            cfg.grok.conflict_effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::GrokPrDraftEffort => {
+            cfg.grok.pr_draft_effort = parse_optional_string(raw);
         }
         SettingsFieldId::GrokPermissionMode => {
             cfg.grok.permission_mode = trimmed.to_string();
@@ -2135,6 +2867,121 @@ mod tests {
             reloaded.sandbox.hyperlight.net_allow,
             ["api.anthropic.com", "github.com"]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_four_harness_sections_expose_edit_and_save_all_six_models_and_efforts() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-settings-harness-models-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        let expected_keys = [
+            "parent_model",
+            "planner_model",
+            "worker_model",
+            "review_model",
+            "conflict_model",
+            "pr_draft_model",
+            "parent_effort",
+            "planner_effort",
+            "worker_effort",
+            "review_effort",
+            "conflict_effort",
+            "pr_draft_effort",
+        ];
+
+        for (section, prefix) in [
+            (SettingsSection::Claude, "c"),
+            (SettingsSection::Antigravity, "a"),
+            (SettingsSection::Codex, "x"),
+            (SettingsSection::Grok, "g"),
+        ] {
+            let section_idx = SettingsSection::ALL
+                .iter()
+                .position(|s| *s == section)
+                .unwrap();
+            state.select_section(section_idx);
+            let fields = state.current_fields();
+
+            // Verify unset fallback hints are displayed for optional fields.
+            let conflict_effort_field = fields
+                .iter()
+                .find(|f| f.key == "conflict_effort")
+                .expect("conflict_effort field");
+            assert_eq!(conflict_effort_field.value_display, "default (low)");
+
+            for key in expected_keys {
+                let idx = fields
+                    .iter()
+                    .position(|f| f.key == key)
+                    .unwrap_or_else(|| panic!("{section:?} missing field {key}"));
+                state.field_idx = idx;
+                state.activate_selected();
+                assert!(state.is_editing(), "{section:?}.{key} should be editable");
+                let val = format!("{prefix}-{key}");
+                state.editing.as_mut().unwrap().input.clear();
+                state.editing.as_mut().unwrap().input.insert_str(&val);
+                assert!(state.commit_edit(), "{section:?}.{key} commit failed");
+            }
+            assert!(state.section_is_dirty(section));
+        }
+
+        let outcome = state.save_to_disk().unwrap();
+        assert!(outcome.persisted_to_disk);
+        assert!(outcome.restart_notes.is_empty());
+        assert!(!state.is_dirty());
+
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        for (backend, prefix) in [
+            (AgentBackend::ClaudeCode, "c"),
+            (AgentBackend::Antigravity, "a"),
+            (AgentBackend::Codex, "x"),
+            (AgentBackend::GrokBuild, "g"),
+        ] {
+            let s = reloaded.agent_settings_for(backend);
+            assert_eq!(s.parent_model, format!("{prefix}-parent_model"));
+            assert_eq!(s.planner_model, format!("{prefix}-planner_model"));
+            assert_eq!(s.worker_model, format!("{prefix}-worker_model"));
+            assert_eq!(s.review_model, format!("{prefix}-review_model"));
+            assert_eq!(s.conflict_model, format!("{prefix}-conflict_model"));
+            assert_eq!(s.pr_draft_model, format!("{prefix}-pr_draft_model"));
+            assert_eq!(
+                s.parent_effort.as_deref(),
+                Some(format!("{prefix}-parent_effort").as_str())
+            );
+            assert_eq!(
+                s.planner_effort.as_deref(),
+                Some(format!("{prefix}-planner_effort").as_str())
+            );
+            assert_eq!(
+                s.worker_effort.as_deref(),
+                Some(format!("{prefix}-worker_effort").as_str())
+            );
+            assert_eq!(
+                s.review_effort.as_deref(),
+                Some(format!("{prefix}-review_effort").as_str())
+            );
+            assert_eq!(
+                s.conflict_effort.as_deref(),
+                Some(format!("{prefix}-conflict_effort").as_str())
+            );
+            assert_eq!(
+                s.pr_draft_effort.as_deref(),
+                Some(format!("{prefix}-pr_draft_effort").as_str())
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
