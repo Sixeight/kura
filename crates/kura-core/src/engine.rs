@@ -1,14 +1,16 @@
 use crate::claude_runner::{
     ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
-    PARENT_DECISION_SCHEMA, ParentDecisionOutput, extract_attention_payload,
+    PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
+    extract_attention_payload,
 };
 use crate::command::Command;
 use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
 use crate::linear::LinearClient;
 use crate::model::*;
 use crate::review::{
-    self, DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, collect_issue_diff, collect_review_summary,
-    create_github_pr, detect_github_remote, ensure_worktree_committed, merge_github_pr,
+    self, DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
+    collect_pr_draft_context, collect_review_summary, create_github_pr_with_content,
+    detect_github_remote, ensure_linear_url_in_body, ensure_worktree_committed, merge_github_pr,
     merge_local_branch, push_branch, remove_worktree_and_branch, resolve_effective_review_mode,
 };
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent};
@@ -17,6 +19,7 @@ use crate::store::{InMemoryStore, StateStore};
 use crate::worktree::ensure_worktree;
 use anyhow::{Result, bail};
 use chrono::Utc;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -65,6 +68,17 @@ enum ReviewJobResult {
     },
 }
 
+struct PendingPrDraft {
+    issue_id: IssueId,
+    repo_id: RepoId,
+    issue_key: String,
+    worktree_path: PathBuf,
+    default_branch: String,
+    branch_name: String,
+    draft: bool,
+    linear_url: String,
+}
+
 enum EngineMode {
     Demo,
     Live {
@@ -76,6 +90,7 @@ enum EngineMode {
         sync_in_flight: bool,
         review_rx: mpsc::Receiver<ReviewJobResult>,
         review_tx: mpsc::Sender<ReviewJobResult>,
+        pending_pr_drafts: HashMap<SessionId, PendingPrDraft>,
     },
 }
 
@@ -148,6 +163,7 @@ impl KuraEngine {
                 sync_in_flight: false,
                 review_rx,
                 review_tx,
+                pending_pr_drafts: HashMap::new(),
             },
             next_seq: Utc::now().timestamp_millis() as u64,
         };
@@ -1379,35 +1395,395 @@ impl KuraEngine {
             bail!("No branch recorded for {}", issue.key);
         };
 
-        let tx = match &self.mode {
-            EngineMode::Live { review_tx, .. } => review_tx.clone(),
+        // If a PR already exists for this issue, just push the latest commits instead of re-drafting
+        if issue.pr_url.is_some() {
+            ensure_worktree_committed(&wt_path, &issue.key, &issue.title)?;
+            let tx = match &self.mode {
+                EngineMode::Live { review_tx, .. } => review_tx.clone(),
+                EngineMode::Demo => return Ok(()),
+            };
+            let iid = issue.id.clone();
+            let rid = issue.repo_id.clone();
+            let key = issue.key.clone();
+            thread::spawn(move || {
+                let res = push_branch(&wt_path, &branch_name).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(ReviewJobResult::BranchPushed {
+                    issue_id: iid,
+                    repo_id: rid,
+                    issue_key: key,
+                    result: res,
+                });
+            });
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Pushing latest commits to existing PR for {}...", issue.key),
+            );
+            return Ok(());
+        }
+
+        self.launch_parent_pr_draft(&issue, &repo, &wt_path, &branch_name, draft)
+    }
+
+    fn launch_parent_pr_draft(
+        &mut self,
+        issue: &Issue,
+        repo: &Repository,
+        wt_path: &Path,
+        branch_name: &str,
+        draft: bool,
+    ) -> Result<()> {
+        if let EngineMode::Live {
+            pending_pr_drafts, ..
+        } = &self.mode
+            && pending_pr_drafts.values().any(|p| p.issue_id == issue.id)
+        {
+            bail!("Parent agent is already drafting a PR for {}", issue.key);
+        }
+
+        ensure_worktree_committed(wt_path, &issue.key, &issue.title)?;
+        let pr_ctx = collect_pr_draft_context(wt_path, &repo.default_branch)?;
+        if pr_ctx.commits_ahead == 0 {
+            bail!(
+                "No commits ahead of '{}' on branch '{}'; nothing to open a PR for",
+                pr_ctx.base_branch,
+                branch_name
+            );
+        }
+
+        let parent_id = issue.parent_id().cloned().unwrap_or_else(|| issue.id.clone());
+        let prompt = self.build_parent_pr_prompt(issue, &parent_id, &pr_ctx, draft);
+
+        let session_id = SessionId(self.next_id("parent-pr"));
+        let now = Utc::now();
+
+        let (model, permission_mode) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.claude.parent_model.clone(),
+                config.claude.permission_mode.clone(),
+            ),
             EngineMode::Demo => return Ok(()),
         };
 
-        let issue_id_bg = issue.id.clone();
-        let repo_id_bg = issue.repo_id.clone();
-        let issue_key_bg = issue.key.clone();
-        let default_branch = repo.default_branch.clone();
-        let issue_clone = issue.clone();
+        let spec = AgentLaunchSpec {
+            session_id: session_id.clone(),
+            issue_id: parent_id.clone(),
+            repo_id: issue.repo_id.clone(),
+            role: SessionRole::ParentOrchestrator,
+            working_dir: wt_path.to_string_lossy().to_string(),
+            prompt,
+            append_system_prompt: Some(
+                "You are kura's Parent Agent drafting a GitHub Pull Request title and description. \
+                 Follow the target repository's conventions (PR template, commit/title style, \
+                 CLAUDE.md / AGENTS.md / CONTRIBUTING.md guidelines). \
+                 Write in clear, concise English by default unless the repository's PR template \
+                 or explicit guidelines mandate another language. \
+                 Base the summary strictly on the actual commits and git diff — never invent \
+                 changes or test runs. Return valid JSON matching the required schema."
+                    .into(),
+            ),
+            model: model.clone(),
+            permission_mode,
+            one_shot: true,
+            json_schema: Some(PR_DRAFT_SCHEMA.to_string()),
+            resume_session_id: None,
+        };
+
+        if let EngineMode::Live { runner, .. } = &self.mode {
+            runner.launch(&spec)?;
+        }
+
+        if let EngineMode::Live {
+            pending_pr_drafts, ..
+        } = &mut self.mode
+        {
+            pending_pr_drafts.insert(
+                session_id.clone(),
+                PendingPrDraft {
+                    issue_id: issue.id.clone(),
+                    repo_id: issue.repo_id.clone(),
+                    issue_key: issue.key.clone(),
+                    worktree_path: wt_path.to_path_buf(),
+                    default_branch: repo.default_branch.clone(),
+                    branch_name: branch_name.to_string(),
+                    draft,
+                    linear_url: issue.linear_url.clone(),
+                },
+            );
+        }
+
+        let kind = if draft { "Draft PR" } else { "PR" };
+        self.state.sessions.push(AgentSession {
+            id: session_id,
+            issue_id: parent_id,
+            repo_id: issue.repo_id.clone(),
+            role: SessionRole::ParentOrchestrator,
+            status: SessionStatus::Running,
+            backend: AgentBackend::ClaudeCode,
+            model,
+            external_session_id: None,
+            worktree_path: Some(wt_path.to_string_lossy().to_string()),
+            progress_pct: 15,
+            tokens_used: 0,
+            started_at: now,
+            updated_at: now,
+            logs: vec![LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: format!("Parent agent drafting {kind} for {}", issue.key),
+            }],
+        });
+
+        if let Some(sess) = self
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| s.issue_id == issue.id && s.role == SessionRole::SubWorker)
+        {
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: format!("Parent agent drafting {kind} title & body..."),
+            });
+        }
+
+        self.push_event(
+            Some(issue.repo_id.clone()),
+            Some(issue.key.clone()),
+            format!("Parent agent drafting GitHub {kind} for {}...", issue.key),
+        );
+        Ok(())
+    }
+
+    fn build_parent_pr_prompt(
+        &self,
+        issue: &Issue,
+        parent_id: &IssueId,
+        pr_ctx: &PrDraftContext,
+        draft: bool,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Draft a GitHub {} for issue {} ({}).\nLinear URL: {}\n",
+            if draft { "Draft Pull Request" } else { "Pull Request" },
+            issue.key,
+            issue.title,
+            issue.linear_url,
+        ));
+        if !issue.description.trim().is_empty() {
+            out.push_str(&format!("\nIssue Description:\n{}\n", issue.description.trim()));
+        }
+
+        if let Some(ctx) = self.state.parent_context(parent_id) {
+            out.push_str("\nParent Orchestrator Context:\n");
+            if !ctx.summary.trim().is_empty() {
+                out.push_str(&format!("Summary: {}\n", ctx.summary.trim()));
+            }
+            if !ctx.decisions.is_empty() {
+                out.push_str("Recorded Decisions:\n");
+                for d in &ctx.decisions {
+                    out.push_str(&format!("- {d}\n"));
+                }
+            }
+        }
+
+        if let Some((path, template)) = &pr_ctx.pr_template {
+            out.push_str(&format!(
+                "\nRepository PR Template ({path}) — follow this template structure:\n```markdown\n{template}\n```\n"
+            ));
+        }
+
+        if !pr_ctx.repo_guidelines.is_empty() {
+            out.push_str("\nRepository Guidelines (follow any PR / commit / style conventions mentioned):\n");
+            for (path, content) in &pr_ctx.repo_guidelines {
+                out.push_str(&format!("\n--- {path} ---\n{content}\n"));
+            }
+        }
+
+        if !pr_ctx.recent_base_commits.is_empty() {
+            out.push_str(&format!(
+                "\nRecent commits on `{}` (match this repository's title/prefix style, e.g., Conventional Commits if used):\n",
+                pr_ctx.base_branch
+            ));
+            for subj in &pr_ctx.recent_base_commits {
+                out.push_str(&format!("- {subj}\n"));
+            }
+        }
+
+        if !pr_ctx.branch_commits.is_empty() {
+            out.push_str(&format!(
+                "\nCommits on this PR branch ({} commit(s) ahead of `{}`):\n{}\n",
+                pr_ctx.commits_ahead, pr_ctx.base_branch, pr_ctx.branch_commits
+            ));
+        }
+
+        if !pr_ctx.diff_stat.is_empty() {
+            out.push_str(&format!("\nDiff Stat:\n```\n{}\n```\n", pr_ctx.diff_stat));
+        }
+
+        if !pr_ctx.unified_diff.is_empty() {
+            out.push_str(&format!(
+                "\nGit Diff (`{}...HEAD`{}):\n```diff\n{}\n```\n",
+                pr_ctx.base_branch,
+                if pr_ctx.diff_truncated { ", truncated" } else { "" },
+                pr_ctx.unified_diff
+            ));
+        }
+
+        out.push_str(
+            "\nInstructions:\n\
+             - Write both `title` and `body` in English by default, unless the repository's PR template or guidelines explicitly require another language.\n\
+             - Follow the repository's PR title & body conventions (use the PR template if provided above; match Conventional Commits / scope style if recent commits use it).\n\
+             - Summarize the actual code changes and intent clearly (e.g., `## Summary` with concise bullet points and `## Verification` / testing notes based only on what is evident in the commits/diff).\n\
+             - Include the Linear issue link in the body.\n\
+             - Return JSON matching the schema with `title` and `body`.",
+        );
+        out
+    }
+
+    fn handle_live_pr_draft_finished(
+        &mut self,
+        session_id: &SessionId,
+        pending: PendingPrDraft,
+        success: bool,
+        final_text: &str,
+        structured_output: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        let now = Utc::now();
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.status = if success {
+                SessionStatus::Completed
+            } else {
+                SessionStatus::Failed
+            };
+            sess.progress_pct = if success { 100 } else { sess.progress_pct };
+            sess.updated_at = now;
+        }
+
+        if !success {
+            let msg = error.unwrap_or_else(|| "Parent agent exited with error while drafting PR".into());
+            self.record_pr_draft_failure(session_id, &pending, &msg, now);
+            return;
+        }
+
+        let parsed: Option<PrDraftOutput> = structured_output
+            .and_then(|v| serde_json::from_value(v).ok())
+            .or_else(|| serde_json::from_str(final_text.trim()).ok());
+
+        let Some(draft_out) = parsed.filter(|d| !d.title.trim().is_empty() && !d.body.trim().is_empty()) else {
+            self.record_pr_draft_failure(
+                session_id,
+                &pending,
+                "Parent agent returned empty or invalid PR draft JSON",
+                now,
+            );
+            return;
+        };
+
+        let title = draft_out.title.trim().to_string();
+        let body = ensure_linear_url_in_body(&draft_out.body, &pending.linear_url);
+
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Success,
+                message: format!("Drafted PR: {title}"),
+            });
+        }
+        if let Some(sess) = self
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| s.issue_id == pending.issue_id && s.role == SessionRole::SubWorker)
+        {
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Info,
+                message: format!("Parent drafted PR \"{title}\" -> pushing & creating on GitHub..."),
+            });
+        }
+
+        let tx = match &self.mode {
+            EngineMode::Live { review_tx, .. } => review_tx.clone(),
+            EngineMode::Demo => return,
+        };
+
+        let kind = if pending.draft { "Draft PR" } else { "PR" };
+        self.push_event(
+            Some(pending.repo_id.clone()),
+            Some(pending.issue_key.clone()),
+            format!(
+                "Parent drafted {kind} for {} (\"{}\") -> opening on GitHub...",
+                pending.issue_key,
+                truncate_preview(&title, 60)
+            ),
+        );
+
+        let wt_path = pending.worktree_path;
+        let default_branch = pending.default_branch;
+        let branch_name = pending.branch_name;
+        let issue_id = pending.issue_id;
+        let repo_id = pending.repo_id;
+        let issue_key = pending.issue_key;
+        let is_draft = pending.draft;
 
         thread::spawn(move || {
-            let res = create_github_pr(&wt_path, &default_branch, &branch_name, &issue_clone, draft)
-                .map_err(|e| format!("{e:#}"));
+            let res = create_github_pr_with_content(
+                &wt_path,
+                &default_branch,
+                &branch_name,
+                &title,
+                &body,
+                is_draft,
+            )
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(ReviewJobResult::PrCreated {
-                issue_id: issue_id_bg,
-                repo_id: repo_id_bg,
-                issue_key: issue_key_bg,
+                issue_id,
+                repo_id,
+                issue_key,
                 result: res,
             });
         });
+    }
 
-        let kind = if draft { "Draft PR" } else { "PR" };
+    fn record_pr_draft_failure(
+        &mut self,
+        session_id: &SessionId,
+        pending: &PendingPrDraft,
+        msg: &str,
+        now: chrono::DateTime<Utc>,
+    ) {
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Warn,
+                message: format!("PR draft failed: {msg}"),
+            });
+        }
+        if let Some(sess) = self
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| s.issue_id == pending.issue_id && s.role == SessionRole::SubWorker)
+        {
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Warn,
+                message: format!("Parent agent failed to draft PR: {msg}"),
+            });
+        }
         self.push_event(
-            Some(issue.repo_id),
-            Some(issue.key.clone()),
-            format!("Creating GitHub {kind} for {}...", issue.key),
+            Some(pending.repo_id.clone()),
+            Some(pending.issue_key.clone()),
+            format!("Parent agent failed to draft PR for {}: {msg}", pending.issue_key),
         );
-        Ok(())
     }
 
     fn request_changes(&mut self, issue_id: &IssueId, feedback: String) -> Result<()> {
@@ -2025,6 +2401,22 @@ impl KuraEngine {
                     return;
                 };
 
+                if let EngineMode::Live {
+                    pending_pr_drafts, ..
+                } = &mut self.mode
+                    && let Some(pending) = pending_pr_drafts.remove(&session_id)
+                {
+                    self.handle_live_pr_draft_finished(
+                        &session_id,
+                        pending,
+                        success,
+                        &final_text,
+                        structured_output,
+                        error,
+                    );
+                    return;
+                }
+
                 match role {
                     SessionRole::ParentOrchestrator => {
                         self.handle_live_parent_finished(
@@ -2526,26 +2918,15 @@ impl KuraEngine {
                         ) == EffectiveReviewMode::GithubPr
                     {
                         let draft = pr_creation == PrCreationMode::AutoDraft;
-                        let iid = issue.id.clone();
-                        let rid = issue.repo_id.clone();
-                        let key = issue.key.clone();
-                        let default_branch = repo.default_branch.clone();
-                        thread::spawn(move || {
-                            let res = create_github_pr(
-                                &wt_path,
-                                &default_branch,
-                                &branch_name,
-                                &issue,
-                                draft,
-                            )
-                            .map_err(|e| format!("{e:#}"));
-                            let _ = tx.send(ReviewJobResult::PrCreated {
-                                issue_id: iid,
-                                repo_id: rid,
-                                issue_key: key,
-                                result: res,
-                            });
-                        });
+                        if let Err(e) =
+                            self.launch_parent_pr_draft(&issue, &repo, &wt_path, &branch_name, draft)
+                        {
+                            self.push_event(
+                                Some(issue.repo_id.clone()),
+                                Some(issue.key.clone()),
+                                format!("Failed to start parent PR draft for {}: {e:#}", issue.key),
+                            );
+                        }
                     }
                 }
             }
@@ -4295,5 +4676,222 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn parent_agent_drafts_pr_with_repo_conventions_in_english() {
+        use std::fs;
+        use std::process::Command as ProcessCommand;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct CaptureRunner {
+            launched: Arc<Mutex<Vec<AgentLaunchSpec>>>,
+            events: Arc<Mutex<Vec<RunnerEvent>>>,
+        }
+        impl AgentRunner for CaptureRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                self.events.lock().unwrap().push(RunnerEvent::Finished {
+                    session_id: spec.session_id.clone(),
+                    success: true,
+                    final_text: String::new(),
+                    structured_output: Some(serde_json::json!({
+                        "title": "feat(auth): add token refresh helper",
+                        "body": "## Summary\n- Add `refresh_token()` helper\n\n## Test Plan\n- `cargo test`"
+                    })),
+                    error: None,
+                });
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: None,
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-parent-pr-draft-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(repo.join(".github")).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        fs::write(
+            repo.join(".github/pull_request_template.md"),
+            "## Summary\n\n## Test Plan\n",
+        )
+        .unwrap();
+        fs::write(repo.join("CLAUDE.md"), "Follow Conventional Commits.\n").unwrap();
+        for args in [
+            &["add", "-A"][..],
+            &["commit", "-m", "chore: initial repo setup"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let (wt, branch) = ensure_worktree(&repo, "main", &wt_root, "demo-repo", "ENG-2").unwrap();
+        fs::write(wt.join("auth.rs"), "pub fn refresh_token() -> bool { true }\n").unwrap();
+        ensure_worktree_committed(&wt, "ENG-2", "トークン更新ヘルパーを追加").unwrap();
+
+        let cfg = KuraConfig {
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            review: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let parent_id = IssueId("lin-parent-1".into());
+        let sub_id = IssueId("lin-sub-2".into());
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "認証改善".into(),
+                        description: "親タスク".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::InProgress,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                    Issue {
+                        id: sub_id.clone(),
+                        key: "ENG-2".into(),
+                        title: "トークン更新ヘルパーを追加".into(),
+                        description: "auth.rs に refresh_token を追加する".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::InReview,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: Some(branch.clone()),
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                ],
+                parent_contexts: vec![ParentContext {
+                    issue_id: parent_id.clone(),
+                    state: ParentState::Sleeping,
+                    summary: "Auth overhaul in progress".into(),
+                    plan: vec![],
+                    decisions: vec!["Use stateless JWT refresh".into()],
+                    messages: vec![],
+                    wake_count: 1,
+                    total_tokens: 0,
+                    last_woke_reason: None,
+                    last_woke_at: None,
+                    awake_ticks_remaining: 0,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let runner = CaptureRunner {
+            launched: Arc::clone(&launched),
+            events: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        let issue_snap = engine.state().issue_by_id(&sub_id).unwrap().clone();
+        let repo_snap = engine.state().repo_by_id(&RepoId("repo-1".into())).unwrap().clone();
+
+        engine
+            .launch_parent_pr_draft(&issue_snap, &repo_snap, &wt, &branch, true)
+            .unwrap();
+
+        // Rejects duplicate concurrent PR draft for the same issue
+        assert!(
+            engine
+                .launch_parent_pr_draft(&issue_snap, &repo_snap, &wt, &branch, true)
+                .is_err()
+        );
+
+        let specs = launched.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].role, SessionRole::ParentOrchestrator);
+        assert!(specs[0].one_shot);
+        assert_eq!(specs[0].json_schema.as_deref(), Some(PR_DRAFT_SCHEMA));
+        assert!(specs[0].prompt.contains("## Test Plan"));
+        assert!(specs[0].prompt.contains("Follow Conventional Commits."));
+        assert!(specs[0].prompt.contains("Use stateless JWT refresh"));
+        assert!(specs[0].prompt.contains("pub fn refresh_token()"));
+        assert!(specs[0].prompt.contains("English by default"));
+        drop(specs);
+
+        // Drain parent-pr Finished event -> parses PR draft and logs drafted title
+        engine.dispatch(Command::Tick).unwrap();
+        let pr_sess = engine
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.id.0.starts_with("parent-pr-"))
+            .expect("parent-pr session recorded");
+        assert_eq!(pr_sess.status, SessionStatus::Completed);
+        assert!(
+            pr_sess
+                .logs
+                .iter()
+                .any(|l| l.message.contains("feat(auth): add token refresh helper"))
+        );
+        // Does not disturb parent orchestration state
+        assert_eq!(
+            engine.state().parent_context(&parent_id).unwrap().state,
+            ParentState::Sleeping
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

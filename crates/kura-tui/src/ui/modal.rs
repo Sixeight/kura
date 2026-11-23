@@ -364,7 +364,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             }
 
             lines.push(Line::from(
-                "Push branch to origin and open a GitHub Pull Request for this Sub Issue?",
+                "Ask the Parent Agent to draft the PR title & body (in English, following repo conventions), push the branch, and open a GitHub PR?",
             ));
             lines.push(Line::from(""));
 

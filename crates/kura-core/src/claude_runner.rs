@@ -61,6 +61,23 @@ pub struct AttentionPayload {
     pub options: Vec<String>,
 }
 
+/// JSON Schema enforced on one-shot Parent Agent PR drafting runs (`--json-schema`).
+pub const PR_DRAFT_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "body"],
+  "properties": {
+    "title": { "type": "string" },
+    "body": { "type": "string" }
+  }
+}"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrDraftOutput {
+    pub title: String,
+    pub body: String,
+}
+
 /// Real Claude Code CLI runner (`claude -p ... --output-format stream-json --verbose`).
 /// Manages spawned child processes and streams structured events back via mpsc.
 pub struct ClaudeCodeRunner {
