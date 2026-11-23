@@ -31,6 +31,9 @@ impl AntigravityRunner {
     }
 }
 
+/// Parent runs get these deny rules in place of Claude Code's `--restricted`.
+const PARENT_SETTINGS: &str = r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#;
+
 /// Builds CLI arguments. Antigravity has no `--append-system-prompt`, so the system prompt is prepended.
 /// `--mode` and `--dangerously-skip-permissions` apply only to Sub Workers, never to one-shot parents.
 pub fn build_args(spec: &AgentLaunchSpec, skip_permissions: bool) -> Vec<String> {
@@ -48,6 +51,7 @@ pub fn build_args(spec: &AgentLaunchSpec, skip_permissions: bool) -> Vec<String>
         args.extend(["--model".into(), spec.model.clone()]);
     }
     if spec.one_shot {
+        args.extend(["--settings".into(), PARENT_SETTINGS.into()]);
         if let Some(schema) = &spec.json_schema {
             args.extend(["--json-schema".into(), schema.clone()]);
         }
@@ -444,6 +448,17 @@ mod tests {
         // Parent runs never auto-approve tools or change mode.
         assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
         assert!(!args.iter().any(|a| a == "--mode"));
+        // Parent runs deny file writes and shell commands, like Claude Code's `--restricted`.
+        assert!(args.windows(2).any(|w| w
+            == [
+                "--settings",
+                r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#
+            ]));
+    }
+
+    #[test]
+    fn worker_args_do_not_restrict_permissions() {
+        assert!(!build_args(&spec(), false).iter().any(|a| a == "--settings"));
     }
 
     #[test]
