@@ -378,6 +378,18 @@ impl KuraEngine {
         changes
     }
 
+    /// Linear 由来の状態を基準に取り込み、Linear へ書き戻さないようにする。
+    /// 取り込み中に kura 側が変えた状態（同期値と異なるもの）は基準に入れず、反映の対象に残す。
+    fn absorb_linear_synced_statuses(&mut self, fetched: &[(IssueId, IssueStatus)]) {
+        for (id, linear_status) in fetched {
+            let current = self.state.issue_by_id(id).map(|i| i.status);
+            let baseline = &mut self.linear_status.baseline;
+            if !baseline.contains_key(id) || current == Some(*linear_status) {
+                baseline.insert(id.clone(), *linear_status);
+            }
+        }
+    }
+
     fn push_status_changes_to_linear(&mut self) {
         let changes = self.take_linear_status_changes();
         let (
@@ -2809,9 +2821,10 @@ impl KuraEngine {
         if let Some(res) = sync_result {
             match res {
                 Ok(issues) => {
+                    let fetched: Vec<(IssueId, IssueStatus)> =
+                        issues.iter().map(|i| (i.id.clone(), i.status)).collect();
                     self.merge_synced_issues(issues);
-                    // Linear 由来の変化は Linear に書き戻さない
-                    self.linear_status.baseline = status_baseline(&self.state);
+                    self.absorb_linear_synced_statuses(&fetched);
                 }
                 Err(err) => self.push_event(None, None, format!("Linear sync failed: {err}")),
             }
@@ -6254,5 +6267,31 @@ linear_team = "ENG"
             rx.try_recv().is_err(),
             "sync-originated changes must not push"
         );
+    }
+
+    #[test]
+    fn kura_changes_made_during_sync_merge_are_still_pushed() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Ready));
+        engine.dispatch(Command::Tick).unwrap();
+
+        // 同期の取り込み中に kura 側が開始した（自動開始など）場合を模す
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-2", IssueStatus::InProgress));
+        engine.state.issues[0].status = IssueStatus::InProgress;
+        engine.absorb_linear_synced_statuses(&[
+            (IssueId("eng-1".into()), IssueStatus::Ready),
+            (IssueId("eng-2".into()), IssueStatus::Ready),
+        ]);
+        engine.dispatch(Command::Tick).unwrap();
+
+        let mut pushed: Vec<String> = rx.try_iter().map(|j| j.issue_id).collect();
+        pushed.sort();
+        assert_eq!(pushed, vec!["eng-1".to_string(), "eng-2".to_string()]);
     }
 }

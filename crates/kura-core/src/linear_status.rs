@@ -327,17 +327,26 @@ mod tests {
     }
 
     #[test]
-    fn decodes_issue_workflow_response() {
+    fn decodes_issue_workflow_response_and_finds_review_state() {
         let raw = serde_json::json!({
             "issue": {
-                "state": { "id": "s-todo", "name": "Todo", "type": "unstarted", "position": 1.0 },
+                "state": { "id": "s-todo", "name": "Todo", "type": "unstarted", "position": 1 },
                 "team": { "states": { "nodes": [
-                    { "id": "s-progress", "name": "In Progress", "type": "started", "position": 2.0 }
+                    { "id": "s-progress", "name": "In Progress", "type": "started", "position": 2 },
+                    { "id": "s-done", "name": "Done", "type": "completed", "position": 3 },
+                    { "id": "s-dup", "name": "Duplicate", "type": "duplicate", "position": 5 },
+                    { "id": "s-review", "name": "In Review", "type": "started", "position": 1002 }
                 ] } }
             }
         });
         let data: IssueWorkflowData = serde_json::from_value(raw).unwrap();
-        assert_eq!(data.issue.state.id, "s-todo");
-        assert_eq!(data.issue.team.states.nodes.len(), 1);
+        let states = &data.issue.team.states.nodes;
+        assert_eq!(
+            plan_state_change(&data.issue.state, states, IssueStatus::InReview),
+            StateChange::Update {
+                state_id: "s-review".into(),
+                state_name: "In Review".into(),
+            }
+        );
     }
 }
