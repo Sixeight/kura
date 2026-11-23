@@ -746,6 +746,116 @@ fn restore_terminal() -> Result<()> {
     Ok(())
 }
 
+fn diagnose_linear_workspace(
+    ws: &kura_core::config::ResolvedLinearWorkspace,
+    ws_repos: &[kura_core::config::RepoConfig],
+    show_header: bool,
+) -> Result<Vec<kura_core::Issue>> {
+    let ws_teams: Vec<&str> = ws_repos.iter().map(|r| r.linear_team.as_str()).collect();
+    if show_header {
+        println!("\nLinear Workspace: {}", ws.display_name());
+        println!("  Configured teams: {:?}", ws_teams);
+        println!(
+            "  Parent label filter: {}",
+            ws.normalized_label()
+                .unwrap_or("(none — all parent issues)")
+        );
+        println!(
+            "  Parent assignee filter: {}",
+            ws.assignee_filter_display()
+                .as_deref()
+                .unwrap_or("(none — all assignees)")
+        );
+    }
+
+    if ws.undefined {
+        println!("  [ERR] {}", ws.api_key_hint());
+        return Ok(Vec::new());
+    }
+
+    let Some(api_key) = ws.api_key.clone() else {
+        println!("  [ERR] Linear API key missing ({})", ws.api_key_hint());
+        return Ok(Vec::new());
+    };
+    println!("  Linear API key: OK (loaded)");
+
+    let client = kura_core::LinearClient::new(api_key)?;
+    let diag = match client.diagnose() {
+        Ok(d) => d,
+        Err(err) => {
+            println!("  [ERR] Linear diagnose failed: {err:#}");
+            return Ok(Vec::new());
+        }
+    };
+    println!("\nLinear Viewer: {}", diag.viewer);
+    println!("Available Teams:");
+    for (key, name) in &diag.teams {
+        let marker = if ws_teams.iter().any(|t| t.eq_ignore_ascii_case(key)) {
+            "<- configured"
+        } else {
+            ""
+        };
+        println!("  - {:<8} {} {}", key, name, marker);
+    }
+
+    println!("\nRecent 10 Issues in Workspace:");
+    for i in &diag.recent_issues {
+        let kind = match &i.parent_key {
+            Some(p) => format!("sub of {p}"),
+            None => "parent".into(),
+        };
+        let labels = if i.labels.is_empty() {
+            "(no labels)".into()
+        } else {
+            i.labels.join(", ")
+        };
+        let assignee = i.assignee.as_deref().unwrap_or("(unassigned)");
+        println!(
+            "  - {:<10} [team:{} | {} | {} | assignee:{}] labels=[{}] {}",
+            i.identifier, i.team_key, kind, i.state_name, assignee, labels, i.title
+        );
+    }
+
+    if ws_repos.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let assignees = ws.normalized_assignees();
+    let matched =
+        match client.fetch_issues_for_workspace(ws_repos, ws.normalized_label(), &assignees) {
+            Ok(m) => m,
+            Err(err) => {
+                println!("  [ERR] Failed to fetch matching issues: {err:#}");
+                return Ok(Vec::new());
+            }
+        };
+    println!(
+        "\nCurrent config matches {} issue(s) (parents + subs):",
+        matched.len()
+    );
+    for issue in &matched {
+        let repo_name = ws_repos
+            .iter()
+            .find(|r| r.id == issue.repo_id.0)
+            .map(|r| r.name.as_str())
+            .unwrap_or(issue.repo_id.0.as_str());
+        let prefix = if issue.is_parent() {
+            "  -"
+        } else {
+            "    └─"
+        };
+        println!(
+            "{prefix} {:<10} [{} | {}] {}",
+            issue.key,
+            issue.status.label(),
+            repo_name,
+            issue.title
+        );
+    }
+
+    Ok(matched)
+}
+
 fn run_doctor(config_path: &Path) -> Result<()> {
     println!("Config: {}", config_path.display());
     if !config_path.exists() {
@@ -788,10 +898,14 @@ fn run_doctor(config_path: &Path) -> Result<()> {
     for (repo, repo_cfg) in cfg.repositories().iter().zip(cfg.repos.iter()) {
         let path = Path::new(&repo.local_path);
         let configured_mode = repo_cfg.effective_review_mode(cfg.review.mode);
+        let ws_tag = match repo_cfg.normalized_linear_workspace() {
+            Some(ws) => format!(" | linear_workspace={ws}"),
+            None => String::new(),
+        };
         if !path.exists() {
             println!(
-                "  [ERR] {} -> path does not exist: {}",
-                repo.name, repo.local_path
+                "  [ERR] {} -> path does not exist: {}{}",
+                repo.name, repo.local_path, ws_tag
             );
         } else {
             let diag = diagnose_repo_review(path, configured_mode);
@@ -808,87 +922,37 @@ fn run_doctor(config_path: &Path) -> Result<()> {
             };
             if kura_core::git_commit_exists(path, &repo.default_branch) {
                 println!(
-                    "  [OK]  {} -> {} (branch: {}) | {}",
-                    repo.name, repo.local_path, repo.default_branch, review_info
+                    "  [OK]  {} -> {} (branch: {}) | {}{}",
+                    repo.name, repo.local_path, repo.default_branch, review_info, ws_tag
                 );
             } else if kura_core::git_commit_exists(path, "HEAD") {
                 println!(
-                    "  [OK]  {} -> {} (default_branch '{}' not found, will fall back to HEAD) | {}",
-                    repo.name, repo.local_path, repo.default_branch, review_info
+                    "  [OK]  {} -> {} (default_branch '{}' not found, will fall back to HEAD) | {}{}",
+                    repo.name, repo.local_path, repo.default_branch, review_info, ws_tag
                 );
             } else {
                 println!(
-                    "  [ERR] {} -> {} has no git commits yet (HEAD is unborn; run `git add -A && git commit -m \"Initial commit\"` so kura can create worktrees)",
-                    repo.name, repo.local_path
+                    "  [ERR] {} -> {} has no git commits yet (HEAD is unborn; run `git add -A && git commit -m \"Initial commit\"` so kura can create worktrees){}",
+                    repo.name, repo.local_path, ws_tag
                 );
             }
         }
     }
 
-    let Some(api_key) = cfg.linear.resolve_api_key() else {
-        println!(
-            "  [ERR] Linear API key missing (checked config linear.api_key and env {})",
-            cfg.linear.api_key_env
-        );
-        return Ok(());
-    };
-    println!("  Linear API key: OK (loaded)");
+    let workspace_groups = cfg.linear_workspace_groups();
+    let multi_workspace = workspace_groups.len() > 1
+        || workspace_groups
+            .first()
+            .is_some_and(|(ws, _)| ws.name.is_some());
 
-    let client = kura_core::LinearClient::new(api_key)?;
-    let diag = client.diagnose()?;
-    println!("\nLinear Viewer: {}", diag.viewer);
-    println!("Available Teams:");
-    for (key, name) in &diag.teams {
-        let marker = if teams.iter().any(|t| t.eq_ignore_ascii_case(key)) {
-            "<- configured"
-        } else {
-            ""
-        };
-        println!("  - {:<8} {} {}", key, name, marker);
-    }
-
-    println!("\nRecent 10 Issues in Workspace:");
-    for i in &diag.recent_issues {
-        let kind = match &i.parent_key {
-            Some(p) => format!("sub of {p}"),
-            None => "parent".into(),
-        };
-        let labels = if i.labels.is_empty() {
-            "(no labels)".into()
-        } else {
-            i.labels.join(", ")
-        };
-        let assignee = i.assignee.as_deref().unwrap_or("(unassigned)");
-        println!(
-            "  - {:<10} [team:{} | {} | {} | assignee:{}] labels=[{}] {}",
-            i.identifier, i.team_key, kind, i.state_name, assignee, labels, i.title
-        );
-    }
-
-    let matched = client.fetch_issues(&cfg)?;
-    println!(
-        "\nCurrent config matches {} issue(s) (parents + subs):",
-        matched.len()
-    );
-    for issue in &matched {
-        let repo_name = cfg
-            .repos
-            .iter()
-            .find(|r| r.id == issue.repo_id.0)
-            .map(|r| r.name.as_str())
-            .unwrap_or(issue.repo_id.0.as_str());
-        let prefix = if issue.is_parent() {
-            "  -"
-        } else {
-            "    └─"
-        };
-        println!(
-            "{prefix} {:<10} [{} | {}] {}",
-            issue.key,
-            issue.status.label(),
-            repo_name,
-            issue.title
-        );
+    let mut matched = Vec::new();
+    if workspace_groups.is_empty() {
+        let ws = cfg.linear.resolve_workspace(None);
+        matched.extend(diagnose_linear_workspace(&ws, &[], false)?);
+    } else {
+        for (ws, ws_repos) in &workspace_groups {
+            matched.extend(diagnose_linear_workspace(ws, ws_repos, multi_workspace)?);
+        }
     }
 
     let socket_path = cfg.socket_path();

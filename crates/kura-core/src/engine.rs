@@ -6,7 +6,9 @@ use crate::claude_runner::{
 };
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
-use crate::config::{KuraConfig, PrCreationMode, ReviewMode, format_language_for_prompt};
+use crate::config::{
+    KuraConfig, PrCreationMode, RepoConfig, ReviewMode, format_language_for_prompt,
+};
 use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
@@ -26,7 +28,7 @@ use crate::store::{InMemoryStore, StateStore};
 use crate::worktree::ensure_worktree;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -290,15 +292,64 @@ impl EngineRunners {
     }
 }
 
+#[derive(Clone, Default)]
+struct LinearClients {
+    by_workspace: BTreeMap<Option<String>, LinearClient>,
+}
+
+impl LinearClients {
+    fn from_config(config: &KuraConfig) -> Self {
+        let mut by_workspace = BTreeMap::new();
+        for ws in config.resolve_linear_workspaces() {
+            if ws.undefined {
+                continue;
+            }
+            if let Some(key) = ws.api_key
+                && let Ok(client) = LinearClient::new(key)
+            {
+                by_workspace.insert(ws.name, client);
+            }
+        }
+        Self { by_workspace }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_workspace.is_empty()
+    }
+
+    fn get(&self, workspace: Option<&str>) -> Option<&LinearClient> {
+        let key = workspace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.by_workspace.get(&key)
+    }
+
+    fn for_repo(&self, config: &KuraConfig, repo_id: &RepoId) -> Option<&LinearClient> {
+        let ws = config
+            .repos
+            .iter()
+            .find(|r| r.id == repo_id.0)
+            .and_then(RepoConfig::normalized_linear_workspace);
+        self.get(ws)
+    }
+}
+
+struct LinearSyncOutcome {
+    issues: Vec<Issue>,
+    synced_repo_ids: HashSet<RepoId>,
+    errors: Vec<String>,
+}
+
 enum EngineMode {
     Demo,
     Live {
         config: Box<KuraConfig>,
         config_watcher: Option<Box<ConfigWatcher>>,
         runners: Box<EngineRunners>,
-        linear: Option<LinearClient>,
-        sync_rx: mpsc::Receiver<Result<Vec<Issue>, String>>,
-        sync_tx: mpsc::Sender<Result<Vec<Issue>, String>>,
+        linear: LinearClients,
+        sync_rx: mpsc::Receiver<LinearSyncOutcome>,
+        sync_tx: mpsc::Sender<LinearSyncOutcome>,
         sync_in_flight: bool,
         sync_pending_after_inflight: bool,
         review_rx: mpsc::Receiver<ReviewJobResult>,
@@ -413,10 +464,7 @@ impl KuraEngine {
             }
         }
 
-        let linear = config
-            .linear
-            .resolve_api_key()
-            .and_then(|key| LinearClient::new(key).ok());
+        let linear = LinearClients::from_config(&config);
 
         let config_watcher = config_source.map(|(path, last_raw)| {
             Box::new(ConfigWatcher {
@@ -481,13 +529,10 @@ impl KuraEngine {
     }
 
     pub fn has_linear_client(&self) -> bool {
-        matches!(
-            &self.mode,
-            EngineMode::Live {
-                linear: Some(_),
-                ..
-            }
-        )
+        match &self.mode {
+            EngineMode::Live { linear, .. } => !linear.is_empty(),
+            EngineMode::Demo => false,
+        }
     }
 
     pub fn is_syncing(&self) -> bool {
@@ -728,7 +773,7 @@ impl KuraEngine {
     }
 
     /// 前回の判定以降に kura 側で変わった状態のうち、Linear に反映するものを返す。
-    fn take_linear_status_changes(&mut self) -> Vec<(IssueId, String, IssueStatus)> {
+    fn take_linear_status_changes(&mut self) -> Vec<(IssueId, RepoId, String, IssueStatus)> {
         let changes =
             self.state
                 .issues
@@ -738,7 +783,7 @@ impl KuraEngine {
                         *prev != i.status && is_pushed_to_linear(*prev, i.status)
                     })
                 })
-                .map(|i| (i.id.clone(), i.key.clone(), i.status))
+                .map(|i| (i.id.clone(), i.repo_id.clone(), i.key.clone(), i.status))
                 .collect();
         self.linear_status.baseline = status_baseline(&self.state);
         changes
@@ -758,17 +803,18 @@ impl KuraEngine {
 
     fn push_status_changes_to_linear(&mut self) {
         let changes = self.take_linear_status_changes();
-        let (
-            EngineMode::Live {
-                linear: Some(client),
-                ..
-            },
-            Some(pusher),
-        ) = (&self.mode, &self.linear_status.pusher)
+        let (EngineMode::Live { config, linear, .. }, Some(pusher)) =
+            (&self.mode, &self.linear_status.pusher)
         else {
             return;
         };
-        for (issue_id, issue_key, desired) in changes {
+        if linear.is_empty() {
+            return;
+        }
+        for (issue_id, repo_id, issue_key, desired) in changes {
+            let Some(client) = linear.for_repo(config, &repo_id) else {
+                continue;
+            };
             let _ = pusher.jobs.send(StatusPushJob {
                 client: client.clone(),
                 issue_id: issue_id.0,
@@ -790,7 +836,10 @@ impl KuraEngine {
                         .state
                         .issues
                         .iter_mut()
-                        .find(|i| i.key == r.issue_key)
+                        .find(|i| {
+                            (!r.issue_id.is_empty() && i.id.0 == r.issue_id)
+                                || (r.issue_id.is_empty() && i.key == r.issue_key)
+                        })
                         .and_then(|i| i.linear_fields.as_mut())
                     {
                         fields.state_name = state_name.clone();
@@ -1089,19 +1138,26 @@ impl KuraEngine {
                 return false;
             }
 
-            let old_api_key = config.linear.resolve_api_key();
-            let new_api_key = new_config.linear.resolve_api_key();
-            let api_key_changed = old_api_key != new_api_key;
-            if api_key_changed || (linear.is_none() && new_api_key.is_some()) {
-                *linear = new_api_key
-                    .as_ref()
-                    .and_then(|key| LinearClient::new(key.clone()).ok());
+            let old_workspaces = config.resolve_linear_workspaces();
+            let new_workspaces = new_config.resolve_linear_workspaces();
+            let api_keys_changed = old_workspaces
+                .iter()
+                .map(|w| (&w.name, &w.api_key, w.undefined))
+                .ne(new_workspaces
+                    .iter()
+                    .map(|w| (&w.name, &w.api_key, w.undefined)));
+            let new_has_any_key = new_workspaces
+                .iter()
+                .any(|w| !w.undefined && w.api_key.is_some());
+            if api_keys_changed || (linear.is_empty() && new_has_any_key) {
+                *linear = LinearClients::from_config(&new_config);
             }
 
             let needs_sync = config.repos != new_config.repos
                 || config.linear.label != new_config.linear.label
                 || config.linear.assignee != new_config.linear.assignee
-                || api_key_changed;
+                || config.linear.workspaces != new_config.linear.workspaces
+                || api_keys_changed;
 
             let mut restart_notes = Vec::new();
             if config.storage.db_path != new_config.storage.db_path {
@@ -1128,7 +1184,7 @@ impl KuraEngine {
 
             **config = new_config.clone();
 
-            let should_sync_now = if needs_sync && linear.is_some() {
+            let should_sync_now = if needs_sync && !linear.is_empty() {
                 if *sync_in_flight {
                     *sync_pending_after_inflight = true;
                     false
@@ -1179,25 +1235,97 @@ impl KuraEngine {
         if *sync_in_flight {
             return Ok(());
         }
-        let Some(client) = linear.clone() else {
-            bail!(
-                "Linear API key not found. Export {} or set linear.api_key in config.toml",
-                config.linear.api_key_env
-            );
-        };
+        if linear.is_empty() {
+            let workspaces = config.resolve_linear_workspaces();
+            if workspaces.len() == 1 && workspaces[0].name.is_none() {
+                bail!(
+                    "Linear API key not found. Export {} or set linear.api_key in config.toml",
+                    config.linear.api_key_env
+                );
+            }
+            let hints: Vec<String> = workspaces
+                .iter()
+                .map(|ws| {
+                    if ws.undefined {
+                        ws.api_key_hint()
+                    } else {
+                        format!("workspace '{}': {}", ws.display_name(), ws.api_key_hint())
+                    }
+                })
+                .collect();
+            bail!("Linear API key not found. {}", hints.join("; "));
+        }
 
         *sync_in_flight = true;
         let cfg = (**config).clone();
+        let clients = linear.clone();
         let tx = sync_tx.clone();
         thread::spawn(move || {
-            let res = client.fetch_issues(&cfg).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(res);
+            let groups = cfg.linear_workspace_groups();
+            let multi_workspace =
+                groups.len() > 1 || groups.first().is_some_and(|(ws, _)| ws.name.is_some());
+            let mut outcome = LinearSyncOutcome {
+                issues: Vec::new(),
+                synced_repo_ids: HashSet::new(),
+                errors: Vec::new(),
+            };
+            if groups.is_empty() {
+                outcome
+                    .errors
+                    .push("No repositories configured in config.toml".into());
+            }
+            for (ws, ws_repos) in groups {
+                if ws.undefined {
+                    outcome.errors.push(ws.api_key_hint());
+                    continue;
+                }
+                let Some(client) = clients.get(ws.name.as_deref()) else {
+                    let msg = if multi_workspace {
+                        format!("workspace '{}': {}", ws.display_name(), ws.api_key_hint())
+                    } else {
+                        ws.api_key_hint()
+                    };
+                    outcome.errors.push(msg);
+                    continue;
+                };
+                let assignees = ws.normalized_assignees();
+                match client.fetch_issues_for_workspace(
+                    &ws_repos,
+                    ws.normalized_label(),
+                    &assignees,
+                ) {
+                    Ok(ws_issues) => {
+                        outcome.issues.extend(ws_issues);
+                        for repo in &ws_repos {
+                            outcome.synced_repo_ids.insert(RepoId(repo.id.clone()));
+                        }
+                    }
+                    Err(err) => {
+                        let msg = if multi_workspace {
+                            format!("workspace '{}': {err:#}", ws.display_name())
+                        } else {
+                            format!("{err:#}")
+                        };
+                        outcome.errors.push(msg);
+                    }
+                }
+            }
+            let _ = tx.send(outcome);
         });
         self.push_event(None, None, "Syncing issues from Linear...".into());
         Ok(())
     }
 
+    #[cfg(test)]
     fn merge_synced_issues(&mut self, fetched: Vec<Issue>) {
+        self.merge_synced_issues_for_repos(fetched, None);
+    }
+
+    fn merge_synced_issues_for_repos(
+        &mut self,
+        fetched: Vec<Issue>,
+        synced_repo_ids: Option<&HashSet<RepoId>>,
+    ) {
         let count = fetched.len();
         let fetched_ids: std::collections::HashSet<IssueId> =
             fetched.iter().map(|i| i.id.clone()).collect();
@@ -1299,7 +1427,9 @@ impl KuraEngine {
         let mut archived_parent_ids = Vec::new();
         let mut archived_issue_ids = Vec::new();
         for existing in &mut self.state.issues {
-            if !fetched_ids.contains(&existing.id) && !existing.is_archived() {
+            let repo_was_synced =
+                synced_repo_ids.is_none_or(|synced| synced.contains(&existing.repo_id));
+            if repo_was_synced && !fetched_ids.contains(&existing.id) && !existing.is_archived() {
                 existing.status = IssueStatus::Archived;
                 archived_issue_ids.push(existing.id.clone());
                 if existing.is_parent() {
@@ -1323,17 +1453,37 @@ impl KuraEngine {
         self.start_issues_moved_to_in_progress(moved_to_in_progress);
         let filter_hint = match &self.mode {
             EngineMode::Live { config, .. } if count == 0 => {
-                let teams: Vec<_> = config
-                    .repos
-                    .iter()
-                    .map(|r| r.linear_team.as_str())
-                    .collect();
-                let label = config.linear.label.as_deref().unwrap_or("(none)");
-                let assignee = config
-                    .linear
-                    .assignee_filter_display()
-                    .unwrap_or_else(|| "(none)".into());
-                format!(" [filter: teams={teams:?}, label={label}, assignee={assignee}]")
+                let groups = config.linear_workspace_groups();
+                if groups.len() <= 1 && groups.first().is_none_or(|(ws, _)| ws.name.is_none()) {
+                    let teams: Vec<_> = config
+                        .repos
+                        .iter()
+                        .map(|r| r.linear_team.as_str())
+                        .collect();
+                    let label = config.linear.label.as_deref().unwrap_or("(none)");
+                    let assignee = config
+                        .linear
+                        .assignee_filter_display()
+                        .unwrap_or_else(|| "(none)".into());
+                    format!(" [filter: teams={teams:?}, label={label}, assignee={assignee}]")
+                } else {
+                    let parts: Vec<String> = groups
+                        .iter()
+                        .map(|(ws, repos)| {
+                            let teams: Vec<_> =
+                                repos.iter().map(|r| r.linear_team.as_str()).collect();
+                            let label = ws.normalized_label().unwrap_or("(none)");
+                            let assignee = ws
+                                .assignee_filter_display()
+                                .unwrap_or_else(|| "(none)".into());
+                            format!(
+                                "{}(teams={teams:?}, label={label}, assignee={assignee})",
+                                ws.display_name()
+                            )
+                        })
+                        .collect();
+                    format!(" [filter: {}]", parts.join("; "))
+                }
             }
             _ => String::new(),
         };
@@ -2853,6 +3003,7 @@ impl KuraEngine {
                         "name": r.name,
                         "local_path": r.to_repository().local_path,
                         "default_branch": r.default_branch,
+                        "linear_workspace": r.linear_workspace,
                         "linear_team": r.linear_team,
                         "linear_label": r.linear_label,
                     })
@@ -3255,15 +3406,28 @@ impl KuraEngine {
         }))
     }
 
-    fn linear_client_and_repos(&self) -> Result<(LinearClient, Vec<crate::config::RepoConfig>)> {
+    fn linear_client_and_workspace_repos(
+        &self,
+        repo_id: &RepoId,
+    ) -> Result<(LinearClient, Vec<crate::config::RepoConfig>)> {
         match &self.mode {
-            EngineMode::Live {
-                linear: Some(client),
-                config,
-                ..
-            } => Ok((client.clone(), config.repos.clone())),
-            EngineMode::Live { linear: None, .. } => {
-                bail!("Linear API key is not configured in kura")
+            EngineMode::Live { config, linear, .. } => {
+                let ws = config.linear_workspace_for_repo(repo_id);
+                if ws.undefined {
+                    bail!("{}", ws.api_key_hint());
+                }
+                let Some(client) = linear.get(ws.name.as_deref()) else {
+                    if ws.name.is_none() {
+                        bail!("Linear API key is not configured in kura");
+                    }
+                    bail!(
+                        "Linear API key is not configured for workspace '{}' ({})",
+                        ws.display_name(),
+                        ws.api_key_hint()
+                    );
+                };
+                let repos = config.repos_in_linear_workspace(ws.name.as_deref());
+                Ok((client.clone(), repos))
             }
             EngineMode::Demo => bail!("Linear API calls are unavailable in demo mode"),
         }
@@ -3276,7 +3440,7 @@ impl KuraEngine {
     ) -> Result<serde_json::Value> {
         let key = args.get("issue_key").and_then(serde_json::Value::as_str);
         let target = self.resolve_scoped_issue(parent, key, true)?;
-        let (client, _) = self.linear_client_and_repos()?;
+        let (client, _) = self.linear_client_and_workspace_repos(&target.repo_id)?;
         let detail = client.fetch_issue_detail(&target.id.0)?;
         Ok(serde_json::to_value(detail)?)
     }
@@ -3313,7 +3477,7 @@ impl KuraEngine {
             })
             .unwrap_or_default();
 
-        let (client, repos) = self.linear_client_and_repos()?;
+        let (client, repos) = self.linear_client_and_workspace_repos(&parent.repo_id)?;
         if let Some(repo_id) = args
             .get("repo_id")
             .and_then(serde_json::Value::as_str)
@@ -3402,7 +3566,7 @@ impl KuraEngine {
                 .unwrap_or_default(),
         };
 
-        let (client, repos) = self.linear_client_and_repos()?;
+        let (client, repos) = self.linear_client_and_workspace_repos(&target.repo_id)?;
         let updated = client.update_issue(&target.id.0, &input, &repos)?;
 
         if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == target.id) {
@@ -3441,7 +3605,7 @@ impl KuraEngine {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("Comment `body` cannot be empty"))?;
 
-        let (client, _) = self.linear_client_and_repos()?;
+        let (client, _) = self.linear_client_and_workspace_repos(&target.repo_id)?;
         client.post_comment(&target.id.0, body)?;
         self.push_event(
             Some(target.repo_id.clone()),
@@ -4876,15 +5040,13 @@ impl KuraEngine {
                             });
                         }
                         self.push_event(
-                            Some(repo_id),
+                            Some(repo_id.clone()),
                             Some(issue_key.clone()),
                             format!("PR created for {issue_key}: {url}"),
                         );
                         // Best-effort comment on Linear issue
-                        if let EngineMode::Live {
-                            linear: Some(client),
-                            ..
-                        } = &self.mode
+                        if let EngineMode::Live { config, linear, .. } = &self.mode
+                            && let Some(client) = linear.for_repo(config, &repo_id)
                         {
                             let client = client.clone();
                             let lin_id = issue_id.0.clone();
@@ -5048,15 +5210,18 @@ impl KuraEngine {
             None
         };
 
-        if let Some(res) = sync_result {
-            match res {
-                Ok(issues) => {
-                    let fetched: Vec<(IssueId, IssueStatus)> =
-                        issues.iter().map(|i| (i.id.clone(), i.status)).collect();
-                    self.merge_synced_issues(issues);
-                    self.absorb_linear_synced_statuses(&fetched);
-                }
-                Err(err) => self.push_event(None, None, format!("Linear sync failed: {err}")),
+        if let Some(outcome) = sync_result {
+            if !outcome.synced_repo_ids.is_empty() {
+                let fetched: Vec<(IssueId, IssueStatus)> = outcome
+                    .issues
+                    .iter()
+                    .map(|i| (i.id.clone(), i.status))
+                    .collect();
+                self.merge_synced_issues_for_repos(outcome.issues, Some(&outcome.synced_repo_ids));
+                self.absorb_linear_synced_statuses(&fetched);
+            }
+            for err in outcome.errors {
+                self.push_event(None, None, format!("Linear sync failed: {err}"));
             }
         }
         self.drain_linear_status_results();
@@ -5066,9 +5231,9 @@ impl KuraEngine {
             EngineMode::Live {
                 sync_in_flight: false,
                 sync_pending_after_inflight,
-                linear: Some(_),
+                linear,
                 ..
-            } if *sync_pending_after_inflight => {
+            } if *sync_pending_after_inflight && !linear.is_empty() => {
                 *sync_pending_after_inflight = false;
                 true
             }
@@ -5087,10 +5252,10 @@ impl KuraEngine {
         let should_auto_sync = match &self.mode {
             EngineMode::Live {
                 config,
-                linear: Some(_),
+                linear,
                 sync_in_flight: false,
                 ..
-            } => {
+            } if !linear.is_empty() => {
                 let secs = config.linear.sync_interval_secs;
                 secs > 0 && self.state.tick_count.is_multiple_of(secs * 4)
             }
@@ -6419,6 +6584,7 @@ mod tests {
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -6436,6 +6602,7 @@ mod tests {
                 name: "demo-repo".into(),
                 path: ".".into(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -6651,6 +6818,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -6671,6 +6839,7 @@ linear_team = "ENG"
                 name: "demo-repo".into(),
                 path: repo.to_string_lossy().to_string(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -6901,6 +7070,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -6918,6 +7088,7 @@ linear_team = "ENG"
                 name: "demo-repo".into(),
                 path: ".".into(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -7110,6 +7281,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -7130,6 +7302,7 @@ linear_team = "ENG"
                 name: "demo-repo".into(),
                 path: repo.to_string_lossy().to_string(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -7431,6 +7604,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -7449,6 +7623,7 @@ linear_team = "ENG"
                 name: "demo-repo".into(),
                 path: repo.to_string_lossy().to_string(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -7746,6 +7921,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -7767,6 +7943,7 @@ linear_team = "ENG"
                 name: "demo-repo".into(),
                 path: repo.to_string_lossy().to_string(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -7983,6 +8160,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -8004,6 +8182,7 @@ linear_team = "ENG"
                 name: "demo-repo".into(),
                 path: repo.to_string_lossy().to_string(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -8157,6 +8336,7 @@ linear_team = "ENG"
                     label: None,
                     assignee: vec![],
                     sync_interval_secs: 0,
+                    workspaces: Default::default(),
                 },
                 harness: Default::default(),
                 max_concurrent_workers: None,
@@ -8175,6 +8355,7 @@ linear_team = "ENG"
                     name: "demo-repo".into(),
                     path: repo.to_string_lossy().to_string(),
                     default_branch: "HEAD".into(),
+                    linear_workspace: None,
                     linear_team: "ENG".into(),
                     linear_label: None,
                     review_mode: None,
@@ -8383,6 +8564,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -8401,6 +8583,7 @@ linear_team = "ENG"
                 name: "demo-repo".into(),
                 path: repo.to_string_lossy().to_string(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -8583,6 +8766,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -8831,7 +9015,9 @@ linear_team = "ENG"
             KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(NoopRunner)).unwrap();
         let (tx, rx) = mpsc::channel();
         if let EngineMode::Live { linear, .. } = &mut engine.mode {
-            *linear = Some(LinearClient::new("test-key".into()).unwrap());
+            linear
+                .by_workspace
+                .insert(None, LinearClient::new("test-key".into()).unwrap());
         }
         engine.linear_status.pusher.as_mut().unwrap().jobs = tx;
         (engine, rx)
@@ -8965,10 +9151,14 @@ linear_team = "ENG"
             _ => unreachable!(),
         };
         sync_tx
-            .send(Ok(vec![
-                linear_test_issue("eng-1", IssueStatus::Done),
-                linear_test_issue("eng-2", IssueStatus::InProgress),
-            ]))
+            .send(LinearSyncOutcome {
+                issues: vec![
+                    linear_test_issue("eng-1", IssueStatus::Done),
+                    linear_test_issue("eng-2", IssueStatus::InProgress),
+                ],
+                synced_repo_ids: HashSet::from([RepoId("r1".into())]),
+                errors: Vec::new(),
+            })
             .unwrap();
         engine.dispatch(Command::Tick).unwrap();
 
@@ -9057,6 +9247,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -9078,6 +9269,7 @@ linear_team = "ENG"
                     name: "repo-a".into(),
                     path: repo_a.to_string_lossy().to_string(),
                     default_branch: "main".into(),
+                    linear_workspace: None,
                     linear_team: "ENG".into(),
                     linear_label: Some("repo:a".into()),
                     review_mode: None,
@@ -9087,6 +9279,7 @@ linear_team = "ENG"
                     name: "repo-b".into(),
                     path: repo_b.to_string_lossy().to_string(),
                     default_branch: "main".into(),
+                    linear_workspace: None,
                     linear_team: "ENG".into(),
                     linear_label: Some("repo:b".into()),
                     review_mode: None,
@@ -9219,6 +9412,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
@@ -9239,6 +9433,7 @@ linear_team = "ENG"
                 name: "repo".into(),
                 path: repo_dir.to_string_lossy().to_string(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -9477,6 +9672,7 @@ linear_team = "ENG"
         });
         result_tx
             .send(StatusPushResult {
+                issue_id: "issue-core-101".into(),
                 issue_key: "CORE-101".into(),
                 desired: IssueStatus::Done,
                 outcome: Ok(StateChange::Update {
@@ -10163,6 +10359,7 @@ linear_team = "ENG"
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: Some(1),
@@ -10183,6 +10380,7 @@ linear_team = "ENG"
                 name: "repo".into(),
                 path: repo_dir.to_string_lossy().to_string(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
@@ -11082,5 +11280,350 @@ linear_team = "SIX"
             .find(|s| s.id == sid)
             .unwrap();
         assert_eq!(resumed_sess.backend, AgentBackend::ClaudeCode);
+    }
+
+    struct WorkspaceTestRunner;
+    impl AgentRunner for WorkspaceTestRunner {
+        fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+            Ok(crate::runner::RunnerHandle {
+                session_id: spec.session_id.clone(),
+                external_session_id: None,
+                pid: None,
+            })
+        }
+        fn stop(&self, _session_id: &SessionId) -> Result<()> {
+            Ok(())
+        }
+        fn drain_events(&self) -> Vec<RunnerEvent> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn status_pushes_route_to_each_repos_linear_workspace_client() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[linear.workspaces.work]
+api_key_env = "KURA_TEST_UNSET_WORK_KEY"
+
+[[repos]]
+id = "personal"
+name = "personal"
+path = "/tmp/personal"
+linear_team = "SIX"
+
+[[repos]]
+id = "company"
+name = "company"
+path = "/tmp/company"
+linear_workspace = "work"
+linear_team = "ENG"
+"#,
+        )
+        .unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(WorkspaceTestRunner))
+                .unwrap();
+        let (tx, rx) = mpsc::channel();
+        if let EngineMode::Live { linear, .. } = &mut engine.mode {
+            linear
+                .by_workspace
+                .insert(None, LinearClient::new("key-default".into()).unwrap());
+            linear.by_workspace.insert(
+                Some("work".into()),
+                LinearClient::new("key-work".into()).unwrap(),
+            );
+        }
+        engine.linear_status.pusher.as_mut().unwrap().jobs = tx;
+
+        let mut personal_issue = linear_test_issue("six-1", IssueStatus::Ready);
+        personal_issue.repo_id = RepoId("personal".into());
+        let mut work_issue = linear_test_issue("eng-1", IssueStatus::Ready);
+        work_issue.repo_id = RepoId("company".into());
+        engine.state.issues.push(personal_issue);
+        engine.state.issues.push(work_issue);
+        engine.dispatch(Command::Tick).unwrap();
+
+        for issue in &mut engine.state.issues {
+            issue.status = IssueStatus::InProgress;
+        }
+        engine.dispatch(Command::Tick).unwrap();
+
+        let jobs: Vec<StatusPushJob> = rx.try_iter().collect();
+        assert_eq!(jobs.len(), 2);
+        let personal_job = jobs.iter().find(|j| j.issue_id == "six-1").unwrap();
+        let work_job = jobs.iter().find(|j| j.issue_id == "eng-1").unwrap();
+        assert_eq!(personal_job.client.api_key(), "key-default");
+        assert_eq!(work_job.client.api_key(), "key-work");
+    }
+
+    #[test]
+    fn partial_workspace_sync_preserves_unfetched_workspace_issues() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[linear.workspaces.work]
+api_key_env = "KURA_TEST_UNSET_WORK_KEY"
+
+[[repos]]
+id = "personal"
+name = "personal"
+path = "/tmp/personal"
+linear_team = "SIX"
+
+[[repos]]
+id = "company"
+name = "company"
+path = "/tmp/company"
+linear_workspace = "work"
+linear_team = "ENG"
+"#,
+        )
+        .unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(WorkspaceTestRunner))
+                .unwrap();
+
+        let mut old_personal = linear_test_issue("six-old", IssueStatus::Ready);
+        old_personal.repo_id = RepoId("personal".into());
+        let mut existing_work = linear_test_issue("eng-1", IssueStatus::Ready);
+        existing_work.repo_id = RepoId("company".into());
+        engine.state.issues.push(old_personal);
+        engine.state.issues.push(existing_work);
+
+        let sync_tx = match &engine.mode {
+            EngineMode::Live { sync_tx, .. } => sync_tx.clone(),
+            _ => unreachable!(),
+        };
+        let mut new_personal = linear_test_issue("six-new", IssueStatus::Ready);
+        new_personal.repo_id = RepoId("personal".into());
+        sync_tx
+            .send(LinearSyncOutcome {
+                issues: vec![new_personal],
+                synced_repo_ids: HashSet::from([RepoId("personal".into())]),
+                errors: vec!["workspace 'work': HTTP 401".into()],
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        // Synced workspace archived its removed issue and added its new issue.
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&IssueId("six-old".into()))
+                .unwrap()
+                .status,
+            IssueStatus::Archived
+        );
+        assert!(
+            engine
+                .state()
+                .issue_by_id(&IssueId("six-new".into()))
+                .is_some()
+        );
+        // Failed workspace kept its existing issue intact (not archived).
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&IssueId("eng-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::Ready
+        );
+        assert!(
+            engine
+                .state()
+                .events
+                .iter()
+                .any(|e| e.message.contains("workspace 'work': HTTP 401"))
+        );
+    }
+
+    #[test]
+    fn named_workspace_only_config_has_linear_client_without_default_key() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_DEFAULT_KEY"
+sync_interval_secs = 0
+
+[linear.workspaces.work]
+api_key = "lin_work_only"
+
+[[repos]]
+id = "company"
+name = "company"
+path = "/tmp/company"
+linear_workspace = "work"
+linear_team = "ENG"
+"#,
+        )
+        .unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(WorkspaceTestRunner))
+                .unwrap();
+        assert!(engine.has_linear_client());
+
+        let (client, ws_repos) = engine
+            .linear_client_and_workspace_repos(&RepoId("company".into()))
+            .unwrap();
+        assert_eq!(client.api_key(), "lin_work_only");
+        assert_eq!(ws_repos.len(), 1);
+        assert_eq!(ws_repos[0].id, "company");
+    }
+
+    #[test]
+    fn mcp_linear_client_selects_workspace_for_repo_and_scopes_repos() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[linear.workspaces.work]
+api_key_env = "KURA_TEST_UNSET_WORK_KEY"
+
+[[repos]]
+id = "personal"
+name = "personal"
+path = "/tmp/personal"
+linear_team = "ENG"
+
+[[repos]]
+id = "work-api"
+name = "work-api"
+path = "/tmp/work-api"
+linear_workspace = "work"
+linear_team = "ENG"
+
+[[repos]]
+id = "work-web"
+name = "work-web"
+path = "/tmp/work-web"
+linear_workspace = "work"
+linear_team = "ENG"
+
+[[repos]]
+id = "broken"
+name = "broken"
+path = "/tmp/broken"
+linear_workspace = "unknown-ws"
+linear_team = "ERR"
+"#,
+        )
+        .unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(WorkspaceTestRunner))
+                .unwrap();
+        if let EngineMode::Live { linear, .. } = &mut engine.mode {
+            linear
+                .by_workspace
+                .insert(None, LinearClient::new("key-default".into()).unwrap());
+            linear.by_workspace.insert(
+                Some("work".into()),
+                LinearClient::new("key-work".into()).unwrap(),
+            );
+        }
+
+        let (default_client, default_repos) = engine
+            .linear_client_and_workspace_repos(&RepoId("personal".into()))
+            .unwrap();
+        assert_eq!(default_client.api_key(), "key-default");
+        let default_ids: Vec<&str> = default_repos.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(default_ids, vec!["personal"]);
+
+        let (work_client, work_repos) = engine
+            .linear_client_and_workspace_repos(&RepoId("work-api".into()))
+            .unwrap();
+        assert_eq!(work_client.api_key(), "key-work");
+        let work_ids: Vec<&str> = work_repos.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(work_ids, vec!["work-api", "work-web"]);
+
+        let err = engine
+            .linear_client_and_workspace_repos(&RepoId("broken".into()))
+            .err()
+            .expect("undefined workspace must fail")
+            .to_string();
+        assert!(err.contains("unknown-ws"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn reloading_config_with_changed_workspace_triggers_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-reload-workspace-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let initial_raw = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[linear.workspaces.work]
+api_key_env = "KURA_TEST_UNSET_WORK_KEY"
+
+[[repos]]
+id = "company"
+name = "company"
+path = "/tmp/company"
+linear_workspace = "work"
+linear_team = "ENG"
+"#;
+        fs::write(&cfg_path, initial_raw).unwrap();
+        let cfg: KuraConfig = toml::from_str(initial_raw).unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut engine = KuraEngine::live_with_backends_and_config_path(
+            cfg,
+            Some((cfg_path.clone(), initial_raw.into())),
+            Box::new(store),
+            Box::new(WorkspaceTestRunner),
+        )
+        .unwrap();
+        assert!(!engine.has_linear_client());
+
+        let updated_raw = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[linear.workspaces.work]
+api_key = "lin_work_new"
+
+[[repos]]
+id = "company"
+name = "company"
+path = "/tmp/company"
+linear_workspace = "work"
+linear_team = "ENG"
+"#;
+        fs::write(&cfg_path, updated_raw).unwrap();
+
+        assert!(engine.reload_config_if_changed());
+        assert!(engine.has_linear_client());
+        let reload_event = engine
+            .state()
+            .events
+            .iter()
+            .find(|e| e.message.contains("Reloaded "))
+            .expect("expected reload event");
+        assert!(
+            reload_event.message.contains("-> syncing Linear"),
+            "unexpected reload event: {}",
+            reload_event.message
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

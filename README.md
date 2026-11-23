@@ -167,6 +167,43 @@ linear_label = "repo:web"
 | `assignee` | *(unset)* | If set, only syncs Linear parent issues assigned to the specified user(s). Accepts a single string or a list of strings: `"me"` (API key owner), email address, display name, or full name. |
 | `sync_interval_secs` | `60` | Background polling interval in seconds. Set to `0` to disable automatic polling (manual `R` still works). |
 
+#### Multiple Linear Workspaces (`[linear.workspaces.<name>]`)
+
+To connect repositories to different Linear workspaces (separate API keys), define named workspaces under `[linear.workspaces.<name>]` and set `linear_workspace = "<name>"` on each `[[repos]]` entry:
+
+```toml
+[linear]
+api_key_env = "LINEAR_API_KEY"
+sync_interval_secs = 60
+
+[linear.workspaces.work]
+api_key_env = "LINEAR_WORK_API_KEY"
+# Optional per-workspace filter overrides (inherit from `[linear]` when unset;
+# set `label = ""` or `assignee = []` to disable an inherited filter):
+# label = "kura"
+# assignee = "me"
+
+[[repos]]
+id = "personal"
+name = "kura"
+path = "~/src/kura"
+linear_team = "SIX"
+
+[[repos]]
+id = "company-api"
+name = "company-api"
+path = "~/src/company/api"
+linear_workspace = "work"
+linear_team = "ENG"
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `api_key_env` | *(unset)* | Environment variable name holding this workspace's Linear Personal API Key. |
+| `api_key` | *(unset)* | Direct API key string for this workspace (takes precedence over `api_key_env` if set). |
+| `label` | *(`[linear] label`)* | Optional parent issue label filter override for this workspace. Set `""` to disable an inherited label filter. |
+| `assignee` | *(`[linear] assignee`)* | Optional parent issue assignee filter override (string or list). Set `[]` or `""` to disable an inherited assignee filter. |
+
 ### `[claude]`
 
 | Key | Default | Description |
@@ -281,6 +318,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `name` | Yes | — | Display name in TUI and subdirectory name under `worktree_root`. |
 | `path` | Yes | — | Path to the local git repository (`~/` expansion supported). |
 | `default_branch` | No | `"main"` | Base branch used when creating worktrees (falls back to `HEAD` if missing locally). |
+| `linear_workspace` | No | *(default `[linear]`)* | Optional Linear workspace name defined under `[linear.workspaces.<name>]`. |
 | `linear_team` | Yes | — | Linear team key (e.g. `"CORE"`, `"ENG"`). All configured teams are synced. |
 | `linear_label` | No | *(unset)* | Optional label (e.g. `"repo:api"`) used to route issues when multiple repos share one Linear team. |
 
