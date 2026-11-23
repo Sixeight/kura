@@ -3,6 +3,7 @@ pub mod command;
 pub mod config;
 pub mod daemon;
 pub mod engine;
+pub mod grok_runner;
 pub mod ipc;
 pub mod linear;
 pub mod model;
@@ -12,7 +13,7 @@ pub mod sqlite_store;
 pub mod store;
 pub mod worktree;
 
-pub use claude_runner::ClaudeCodeRunner;
+pub use claude_runner::CliAgentRunner;
 pub use command::Command;
 pub use config::KuraConfig;
 pub use daemon::{run_daemon, spawn_detached_daemon};

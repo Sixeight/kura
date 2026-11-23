@@ -1,5 +1,5 @@
 use crate::claude_runner::{
-    ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
+    ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, CliAgentRunner,
     PARENT_DECISION_SCHEMA, ParentDecisionOutput, extract_attention_payload,
 };
 use crate::command::Command;
@@ -52,7 +52,7 @@ impl KuraEngine {
     pub fn live(config: KuraConfig) -> Result<Self> {
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
-        let runner = ClaudeCodeRunner::new(&config.claude.binary);
+        let runner = CliAgentRunner::new(config.backend, config.agent_binary());
         Self::live_with_backends(config, Box::new(store), Box::new(runner))
     }
 
@@ -408,10 +408,11 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (model, permission_mode) = match &self.mode {
+        let (backend, model, permission_mode) = match &self.mode {
             EngineMode::Live { config, .. } => (
-                config.claude.parent_model.clone(),
-                config.claude.permission_mode.clone(),
+                config.backend,
+                config.parent_model().to_string(),
+                config.permission_mode().to_string(),
             ),
             EngineMode::Demo => return Ok(()),
         };
@@ -446,7 +447,7 @@ impl KuraEngine {
             repo_id: parent.repo_id,
             role: SessionRole::ParentOrchestrator,
             status: SessionStatus::Running,
-            backend: AgentBackend::ClaudeCode,
+            backend,
             model,
             external_session_id: None,
             worktree_path: None,
@@ -480,11 +481,12 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, model, permission_mode) = match &self.mode {
+        let (worktree_root, backend, model, permission_mode) = match &self.mode {
             EngineMode::Live { config, .. } => (
                 config.worktree_root(),
-                config.claude.worker_model.clone(),
-                config.claude.permission_mode.clone(),
+                config.backend,
+                config.worker_model().to_string(),
+                config.permission_mode().to_string(),
             ),
             EngineMode::Demo => return Ok(()),
         };
@@ -545,7 +547,7 @@ impl KuraEngine {
                     repo_id: sub.repo_id.clone(),
                     role: SessionRole::SubWorker,
                     status: SessionStatus::Running,
-                    backend: AgentBackend::ClaudeCode,
+                    backend,
                     model: model.clone(),
                     external_session_id: None,
                     worktree_path: Some(wt_str.clone()),
@@ -556,7 +558,7 @@ impl KuraEngine {
                     logs: vec![LogEntry {
                         timestamp: now,
                         level: LogLevel::Info,
-                        message: format!("Spawned Claude Code worker in worktree {wt_str}"),
+                        message: format!("Spawned {} worker in worktree {wt_str}", backend.label()),
                     }],
                 };
                 (sid, p, None, Some(sess))
@@ -592,7 +594,12 @@ impl KuraEngine {
         self.push_event(
             Some(sub.repo_id),
             Some(sub.key.clone()),
-            format!("Claude Code worker running for {} ({})", sub.key, repo.name),
+            format!(
+                "{} worker running for {} ({})",
+                backend.label(),
+                sub.key,
+                repo.name
+            ),
         );
         Ok(())
     }
@@ -1193,9 +1200,11 @@ impl KuraEngine {
             if let Err(e) = self.launch_live_worker_session(&sid, None) {
                 let err_msg = format!("{e:#}");
                 let failed_sid = SessionId(self.next_id("worker"));
-                let worker_model = match &self.mode {
-                    EngineMode::Live { config, .. } => config.claude.worker_model.clone(),
-                    EngineMode::Demo => "claude-opus-4-6".into(),
+                let (backend, worker_model) = match &self.mode {
+                    EngineMode::Live { config, .. } => {
+                        (config.backend, config.worker_model().to_string())
+                    }
+                    EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into()),
                 };
                 self.state.sessions.push(AgentSession {
                     id: failed_sid.clone(),
@@ -1203,7 +1212,7 @@ impl KuraEngine {
                     repo_id: sub_repo_id.clone(),
                     role: SessionRole::SubWorker,
                     status: SessionStatus::Failed,
-                    backend: AgentBackend::ClaudeCode,
+                    backend,
                     model: worker_model,
                     external_session_id: None,
                     worktree_path: None,
@@ -1318,7 +1327,7 @@ impl KuraEngine {
                 );
             }
         } else {
-            let err_msg = error.unwrap_or_else(|| "Claude Code worker exited with error".into());
+            let err_msg = error.unwrap_or_else(|| "Agent worker exited with error".into());
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::Failed;
                 sess.updated_at = now;
@@ -1339,7 +1348,7 @@ impl KuraEngine {
                 AttentionPayload {
                     severity: "blocker".into(),
                     title: format!("Worker failed on {issue_key}"),
-                    question: "The Claude Code worker exited with an error. How should we proceed?"
+                    question: "The agent worker exited with an error. How should we proceed?"
                         .into(),
                     context: err_msg,
                     options: vec![
@@ -1787,6 +1796,8 @@ mod tests {
         }
 
         let cfg = KuraConfig {
+            backend: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -1909,6 +1920,8 @@ mod tests {
         assert!(git_init.status.success());
 
         let cfg = KuraConfig {
+            backend: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),

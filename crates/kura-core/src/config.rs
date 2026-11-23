@@ -1,4 +1,4 @@
-use crate::model::{RepoId, Repository};
+use crate::model::{AgentBackend, RepoId, Repository};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -6,10 +6,15 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KuraConfig {
+    /// CLI that runs parent and worker agents: `claude-code` (default) or `grok-build`
+    #[serde(default)]
+    pub backend: AgentBackend,
     #[serde(default)]
     pub linear: LinearConfig,
     #[serde(default)]
     pub claude: ClaudeConfig,
+    #[serde(default)]
+    pub grok: GrokConfig,
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
@@ -82,6 +87,29 @@ impl Default for ClaudeConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrokConfig {
+    #[serde(default = "default_grok_bin")]
+    pub binary: String,
+    #[serde(default = "default_grok_parent_model")]
+    pub parent_model: String,
+    #[serde(default = "default_grok_worker_model")]
+    pub worker_model: String,
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String,
+}
+
+impl Default for GrokConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_grok_bin(),
+            parent_model: default_grok_parent_model(),
+            worker_model: default_grok_worker_model(),
+            permission_mode: default_permission_mode(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageConfig {
     #[serde(default = "default_db_path")]
     pub db_path: String,
@@ -141,7 +169,41 @@ impl KuraConfig {
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
         let cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("Failed to parse TOML config: {}", path.display()))?;
+        if cfg.backend == AgentBackend::Simulated {
+            anyhow::bail!(
+                "Unsupported backend in {}: use \"claude-code\" or \"grok-build\"",
+                path.display()
+            );
+        }
         Ok(cfg)
+    }
+
+    pub fn agent_binary(&self) -> &str {
+        match self.backend {
+            AgentBackend::GrokBuild => &self.grok.binary,
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.binary,
+        }
+    }
+
+    pub fn parent_model(&self) -> &str {
+        match self.backend {
+            AgentBackend::GrokBuild => &self.grok.parent_model,
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.parent_model,
+        }
+    }
+
+    pub fn worker_model(&self) -> &str {
+        match self.backend {
+            AgentBackend::GrokBuild => &self.grok.worker_model,
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.worker_model,
+        }
+    }
+
+    pub fn permission_mode(&self) -> &str {
+        match self.backend {
+            AgentBackend::GrokBuild => &self.grok.permission_mode,
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.permission_mode,
+        }
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -183,6 +245,9 @@ impl KuraConfig {
         let template = format!(
             r#"# kura control center configuration
 
+# Agent CLI for parent and worker sessions: "claude-code" or "grok-build"
+backend = "claude-code"
+
 [linear]
 # Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
 api_key_env = "LINEAR_API_KEY"
@@ -197,6 +262,14 @@ parent_model = "sonnet"
 worker_model = "opus"
 permission_mode = "acceptEdits"
 max_concurrent_workers = 3
+
+# Used when backend = "grok-build". Headless Grok refuses tool calls that need approval,
+# so workers that run shell commands need permission_mode = "bypassPermissions".
+[grok]
+binary = "grok"
+parent_model = "grok-4.7-build-fast"
+worker_model = "grok-4.7"
+permission_mode = "acceptEdits"
 
 [storage]
 db_path = "~/.local/share/kura/kura.db"
@@ -241,6 +314,18 @@ fn default_claude_bin() -> String {
     "claude".into()
 }
 
+fn default_grok_bin() -> String {
+    "grok".into()
+}
+
+fn default_grok_parent_model() -> String {
+    "grok-4.7-build-fast".into()
+}
+
+fn default_grok_worker_model() -> String {
+    "grok-4.7".into()
+}
+
 fn default_parent_model() -> String {
     "sonnet".into()
 }
@@ -275,4 +360,64 @@ fn default_daemon_log_path() -> String {
 
 fn default_branch() -> String {
     "main".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AgentBackend;
+
+    #[test]
+    fn defaults_to_claude_code_settings() {
+        let cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.backend, AgentBackend::ClaudeCode);
+        assert_eq!(cfg.agent_binary(), "claude");
+        assert_eq!(cfg.parent_model(), "sonnet");
+        assert_eq!(cfg.worker_model(), "opus");
+        assert_eq!(cfg.permission_mode(), "acceptEdits");
+    }
+
+    #[test]
+    fn grok_build_backend_reads_grok_section() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+backend = "grok-build"
+
+[claude]
+worker_model = "opus"
+
+[grok]
+binary = "/opt/grok"
+worker_model = "grok-4.6"
+permission_mode = "bypassPermissions"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.backend, AgentBackend::GrokBuild);
+        assert_eq!(cfg.agent_binary(), "/opt/grok");
+        assert_eq!(cfg.parent_model(), "grok-4.7-build-fast");
+        assert_eq!(cfg.worker_model(), "grok-4.6");
+        assert_eq!(cfg.permission_mode(), "bypassPermissions");
+    }
+
+    #[test]
+    fn rejects_simulated_backend() {
+        let dir = std::env::temp_dir().join(format!("kura-cfg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "backend = \"Simulated\"\n").unwrap();
+        assert!(KuraConfig::load(&path).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn starter_config_parses() {
+        let dir = std::env::temp_dir().join(format!("kura-starter-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&path, &dir).unwrap();
+        let cfg = KuraConfig::load(&path).unwrap();
+        assert_eq!(cfg.backend, AgentBackend::ClaudeCode);
+        assert_eq!(cfg.grok.binary, "grok");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

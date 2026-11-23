@@ -26,7 +26,7 @@
 - Rust toolchain (Edition 2024)
 - SQLite 3 (`libsqlite3` headers/library)
 - `git`
-- `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`)
+- `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`), or the `grok` CLI (Grok Build) when `backend = "grok-build"`
 - A Linear Personal API Key (for live mode)
 
 ---
@@ -86,6 +86,9 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 Default location: `~/.config/kura/config.toml`
 
 ```toml
+# Agent CLI for parent and worker sessions: "claude-code" (default) or "grok-build"
+backend = "claude-code"
+
 [linear]
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
@@ -98,6 +101,12 @@ parent_model = "sonnet"
 worker_model = "opus"
 permission_mode = "acceptEdits"
 max_concurrent_workers = 3
+
+[grok]
+binary = "grok"
+parent_model = "grok-4.7-build-fast"
+worker_model = "grok-4.7"
+permission_mode = "acceptEdits"
 
 [storage]
 db_path = "~/.local/share/kura/kura.db"
@@ -137,7 +146,22 @@ linear_label = "repo:web"
 | `parent_model` | `"sonnet"` | Model passed to `--model` for short-lived parent orchestrator wakes. |
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
-| `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. |
+| `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. Also applies when `backend = "grok-build"`. |
+
+### `backend`
+
+Top-level key that selects the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"grok-build"` (uses `[grok]`). Sessions started before switching keep the old CLI's session IDs, so resuming them after a switch fails.
+
+### `[grok]`
+
+Used when `backend = "grok-build"`. kura runs `grok --output-format streaming-messages-json ... -p -- "<prompt>"`, whose output has the same shape as Claude Code's `stream-json`.
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"grok"` | Path or command name for the Grok Build CLI. |
+| `parent_model` | `"grok-4.7-build-fast"` | Model for parent orchestrator wakes. Parents run with `--permission-mode plan` and `--json-schema`. |
+| `worker_model` | `"grok-4.7"` | Model for Sub Issue workers. |
+| `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers. Headless Grok refuses any tool call that needs approval and still exits 0, so workers that must run shell commands (tests, git) need `bypassPermissions`. |
 
 ### `[storage]`
 

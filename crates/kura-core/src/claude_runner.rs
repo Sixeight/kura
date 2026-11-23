@@ -1,4 +1,5 @@
-use crate::model::{LogLevel, SessionId};
+use crate::grok_runner::grok_build_command;
+use crate::model::{AgentBackend, LogLevel, SessionId};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -58,19 +59,21 @@ pub struct AttentionPayload {
     pub options: Vec<String>,
 }
 
-/// Real Claude Code CLI runner (`claude -p ... --output-format stream-json --verbose`).
+/// Runs an agent CLI (Claude Code or Grok Build) whose stdout is Claude Code `stream-json`.
 /// Manages spawned child processes and streams structured events back via mpsc.
-pub struct ClaudeCodeRunner {
+pub struct CliAgentRunner {
+    backend: AgentBackend,
     binary: String,
     tx: mpsc::Sender<RunnerEvent>,
     rx: Mutex<mpsc::Receiver<RunnerEvent>>,
     children: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Child>>>>>,
 }
 
-impl ClaudeCodeRunner {
-    pub fn new(binary: impl Into<String>) -> Self {
+impl CliAgentRunner {
+    pub fn new(backend: AgentBackend, binary: impl Into<String>) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            backend,
             binary: binary.into(),
             tx,
             rx: Mutex::new(rx),
@@ -79,44 +82,54 @@ impl ClaudeCodeRunner {
     }
 }
 
-impl AgentRunner for ClaudeCodeRunner {
+/// Builds the CLI invocation for `backend`.
+pub fn build_command(backend: AgentBackend, binary: &str, spec: &AgentLaunchSpec) -> Command {
+    match backend {
+        AgentBackend::GrokBuild => grok_build_command(binary, spec),
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => claude_code_command(binary, spec),
+    }
+}
+
+fn claude_code_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(&spec.working_dir)
+        .arg("-p")
+        .arg(&spec.prompt)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--verbose")
+        .arg("--model")
+        .arg(&spec.model);
+
+    if spec.one_shot {
+        cmd.arg("--restricted");
+        if let Some(schema) = &spec.json_schema {
+            cmd.arg("--json-schema").arg(schema);
+        }
+    } else {
+        cmd.arg("--permission-mode").arg(&spec.permission_mode);
+    }
+
+    if let Some(sys) = &spec.append_system_prompt {
+        cmd.arg("--append-system-prompt").arg(sys);
+    }
+
+    if let Some(resume_id) = &spec.resume_session_id {
+        cmd.arg("--resume").arg(resume_id);
+    }
+
+    cmd
+}
+
+impl AgentRunner for CliAgentRunner {
     fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&spec.working_dir)
-            .arg("-p")
-            .arg(&spec.prompt)
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--verbose")
-            .arg("--model")
-            .arg(&spec.model);
-
-        if spec.one_shot {
-            cmd.arg("--restricted");
-            if let Some(schema) = &spec.json_schema {
-                cmd.arg("--json-schema").arg(schema);
-            }
-        } else {
-            cmd.arg("--permission-mode").arg(&spec.permission_mode);
-        }
-
-        if let Some(sys) = &spec.append_system_prompt {
-            cmd.arg("--append-system-prompt").arg(sys);
-        }
-
-        if let Some(resume_id) = &spec.resume_session_id {
-            cmd.arg("--resume").arg(resume_id);
-        }
-
+        let mut cmd = build_command(self.backend, &self.binary, spec);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to spawn `{}` in {}",
-                self.binary, spec.working_dir
-            )
+            format!("Failed to spawn `{}` in {}", self.binary, spec.working_dir)
         })?;
 
         let pid = child.id();
@@ -130,6 +143,7 @@ impl AgentRunner for ClaudeCodeRunner {
         }
 
         let session_id = spec.session_id.clone();
+        let backend_label = self.backend.label();
         let tx = self.tx.clone();
         let children_map = Arc::clone(&self.children);
 
@@ -195,7 +209,7 @@ impl AgentRunner for ClaudeCodeRunner {
             } else {
                 let err_msg = stderr_lines.lock().unwrap().join(" | ");
                 Some(if err_msg.is_empty() {
-                    "Claude Code process exited with non-zero status".into()
+                    format!("{backend_label} process exited with non-zero status")
                 } else {
                     truncate_line(&err_msg, 240)
                 })
@@ -354,7 +368,12 @@ fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
     let Some(obj) = input.and_then(Value::as_object) else {
         return name.to_string();
     };
-    if let Some(path) = obj.get("file_path").and_then(Value::as_str) {
+    // Grok Build names the path argument `path`
+    if let Some(path) = obj
+        .get("file_path")
+        .or_else(|| obj.get("path"))
+        .and_then(Value::as_str)
+    {
         return format!("{name} {path}");
     }
     if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
@@ -412,11 +431,83 @@ mod tests {
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            RunnerEvent::Tokens { tokens_used: 1500, .. }
+            RunnerEvent::Tokens {
+                tokens_used: 1500,
+                ..
+            }
         )));
 
         let att = extract_attention_payload(&final_text).unwrap();
         assert_eq!(att.severity, "decision");
         assert_eq!(att.options, vec!["REST", "gRPC"]);
+    }
+
+    #[test]
+    fn builds_command_for_selected_backend() {
+        use crate::model::{AgentBackend, IssueId, RepoId, SessionRole};
+        let spec = AgentLaunchSpec {
+            session_id: SessionId("s-1".into()),
+            issue_id: IssueId("i-1".into()),
+            repo_id: RepoId("r-1".into()),
+            role: SessionRole::SubWorker,
+            working_dir: "/tmp".into(),
+            prompt: "hi".into(),
+            append_system_prompt: None,
+            model: "m".into(),
+            permission_mode: "acceptEdits".into(),
+            one_shot: false,
+            json_schema: None,
+            resume_session_id: None,
+        };
+        let output_format = |backend| {
+            let cmd = build_command(backend, "bin", &spec);
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let i = args.iter().position(|a| a == "--output-format").unwrap();
+            args[i + 1].clone()
+        };
+        assert_eq!(output_format(AgentBackend::ClaudeCode), "stream-json");
+        assert_eq!(
+            output_format(AgentBackend::GrokBuild),
+            "streaming-messages-json"
+        );
+    }
+
+    #[test]
+    fn parses_grok_build_streaming_messages_json() {
+        let (tx, rx) = mpsc::channel();
+        let sid = SessionId("s-1".into());
+        let mut final_text = String::new();
+        let mut structured = None;
+
+        for line in [
+            r#"{"type":"system","subtype":"init","session_id":"grok-abc","apiKeySource":"oauth","model":"grok-4.7","cwd":"/repo","permissionMode":"default","tools":["read_file"]}"#,
+            r#"{"type":"assistant","message":{"id":"msg_0","type":"message","role":"assistant","model":"grok-4.7","content":[{"type":"text","text":"Let me read the file."},{"type":"tool_use","id":"call_1","name":"read_file","input":{"path":"src/main.rs"}}],"stop_reason":"tool_use"},"parent_tool_use_id":null,"session_id":"grok-abc"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"Done","stop_reason":"end_turn","structured_output":{"all_done":true},"usage":{"input_tokens":812,"output_tokens":210,"cache_read_input_tokens":100,"cache_creation_input_tokens":0},"session_id":"grok-abc"}"#,
+        ] {
+            let json: Value = serde_json::from_str(line).unwrap();
+            handle_stream_json_line(&sid, &json, &tx, &mut final_text, &mut structured);
+        }
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::SessionBound { external_session_id, .. } if external_session_id == "grok-abc"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Log { level: LogLevel::Tool, message, .. } if message == "read_file src/main.rs"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::Tokens {
+                tokens_used: 1122,
+                ..
+            }
+        )));
+        assert_eq!(final_text, "Done");
+        assert_eq!(structured, Some(serde_json::json!({"all_done": true})));
     }
 }

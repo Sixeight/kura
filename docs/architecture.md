@@ -18,7 +18,8 @@ kura/
 │  │     ├─ linear.rs       # Linear GraphQL client & multi-repo routing
 │  │     ├─ worktree.rs     # Isolated git worktree manager
 │  │     ├─ runner.rs       # AgentRunner trait & RunnerEvent stream
-│  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume)
+│  │     ├─ claude_runner.rs# CLI agent runner (stream-json, --json-schema, --resume) for Claude Code / Grok Build
+│  │     ├─ grok_runner.rs  # Grok Build CLI arguments (streaming-messages-json)
 │  │     └─ seed.rs         # Demo dataset for `kura --demo`
 │  └─ kura-tui/             # Thin ratatui UI layer
 │     └─ src/
@@ -61,7 +62,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent
    - Operator manually wakes the parent (`w`)
-3. On wake, `ClaudeCodeRunner` executes:
+3. On wake, `CliAgentRunner` executes (with `backend = "claude-code"`):
    ```bash
    claude -p "<compact handoff prompt>" \
      --output-format stream-json \
@@ -84,7 +85,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
 1. Before launching a Sub Worker, `worktree::ensure_worktree` creates (or reuses) a dedicated git worktree:
    - Path: `<worktree_root>/<repo-slug>/<issue-key-slug>`
    - Branch: `kura/<issue-key-slug>` (branched from `repo.default_branch` or `HEAD`)
-2. `ClaudeCodeRunner` spawns:
+2. `CliAgentRunner` spawns (with `backend = "claude-code"`):
    ```bash
    claude -p "<issue prompt + recorded parent decisions>" \
      --output-format stream-json \
@@ -108,6 +109,23 @@ When the operator resolves an `AttentionRequest`:
 1. The answer is recorded in `ParentContext.decisions` (visible in the `Parent Memo` tab and injected into future workers).
 2. If the request came from a `SubWorker` with a bound `external_session_id`, `kura-core` resumes that exact Claude Code session via `--resume <external_session_id>` with the operator's answer.
 3. If the request came from a `ParentOrchestrator`, `kura-core` triggers a fresh one-shot parent wake with the operator's decision.
+
+---
+
+## Grok Build Backend
+
+With `backend = "grok-build"`, `CliAgentRunner` runs the `grok` CLI instead of `claude`:
+
+```bash
+grok --output-format streaming-messages-json --model <model> \
+  --permission-mode <permission_mode | plan for parents> [--json-schema '<schema>'] \
+  --rules "<system prompt addition>" [--resume <external_session_id>] \
+  -p -- "<prompt>"
+```
+
+- `streaming-messages-json` has the same shape as Claude Code's `stream-json`, so the same stream reader handles both.
+- `-p` joins every word after it into the prompt, so the prompt goes last.
+- Grok has no `--restricted`; parents run with `--permission-mode plan`, which refuses state-changing tool calls.
 
 ---
 

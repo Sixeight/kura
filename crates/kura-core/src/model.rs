@@ -174,9 +174,13 @@ impl SessionStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentBackend {
+    #[default]
+    #[serde(alias = "claude-code")]
     ClaudeCode,
+    #[serde(alias = "grok-build")]
+    GrokBuild,
     Simulated,
 }
 
@@ -184,6 +188,7 @@ impl AgentBackend {
     pub fn label(&self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
+            Self::GrokBuild => "grok-build",
             Self::Simulated => "claude-code (sim)",
         }
     }
