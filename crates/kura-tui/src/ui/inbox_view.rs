@@ -562,6 +562,7 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
     let t = app.t();
     let rf = app.repo_filter.as_ref();
+    let now = chrono::Utc::now();
 
     let rows: Vec<Row> = state
         .sessions
@@ -582,6 +583,19 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default().fg(Color::Yellow)
             };
+            let elapsed = if s.status == kura_core::SessionStatus::Running {
+                crate::ui::format_elapsed(s.started_at, now)
+            } else {
+                crate::ui::format_elapsed(s.started_at, s.updated_at)
+            };
+            let activity = crate::ui::latest_activity_text(s)
+                .map(|m| crate::ui::truncate_chars(m, 48))
+                .unwrap_or_else(|| "-".into());
+            let activity_style = if s.status == kura_core::SessionStatus::Running {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
             Row::new(vec![
                 Cell::from(key).style(Style::default().add_modifier(Modifier::BOLD)),
                 Cell::from(repo).style(Style::default().fg(Color::Cyan)),
@@ -592,8 +606,10 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
                 Cell::from(t.session_status(s.status))
                     .style(Style::default().fg(session_status_color(s.status))),
                 Cell::from(format!("{:>3}%", s.progress_pct)),
+                Cell::from(elapsed).style(Style::default().fg(Color::DarkGray)),
                 Cell::from(format!("{}k", s.tokens_used / 1000))
                     .style(Style::default().fg(Color::DarkGray)),
+                Cell::from(activity).style(activity_style),
             ])
         })
         .collect();
@@ -605,11 +621,13 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(10),
             Constraint::Length(8),
             Constraint::Length(11),
-            Constraint::Fill(1),
+            Constraint::Length(12),
             Constraint::Length(6),
             Constraint::Length(13),
             Constraint::Length(4),
+            Constraint::Length(7),
             Constraint::Length(6),
+            Constraint::Fill(1),
         ],
     )
     .column_spacing(1)

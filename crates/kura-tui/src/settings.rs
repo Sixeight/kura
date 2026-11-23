@@ -72,8 +72,10 @@ impl SettingsSection {
     pub fn matches_harness(self, backend: AgentBackend) -> bool {
         matches!(
             (self, backend),
-            (Self::Claude, AgentBackend::ClaudeCode | AgentBackend::Simulated)
-                | (Self::Antigravity, AgentBackend::Antigravity)
+            (
+                Self::Claude,
+                AgentBackend::ClaudeCode | AgentBackend::Simulated
+            ) | (Self::Antigravity, AgentBackend::Antigravity)
                 | (Self::Codex, AgentBackend::Codex)
                 | (Self::Grok, AgentBackend::GrokBuild)
         )
@@ -1355,11 +1357,7 @@ fn cycle_review_mode(current: ReviewMode, forward: bool) -> ReviewMode {
 }
 
 fn display_bool(val: bool) -> String {
-    if val {
-        "true".into()
-    } else {
-        "false".into()
-    }
+    if val { "true".into() } else { "false".into() }
 }
 
 fn display_text(val: &str) -> String {

@@ -12,6 +12,7 @@ pub enum MouseTarget {
     DetailTab(DetailTab),
     TreeList,
     TreeRow(usize),
+    LiveActivityRow(usize),
     DetailPane,
     InboxList,
     InboxCard(usize),
@@ -143,12 +144,19 @@ impl App {
             MouseTarget::View(view) => self.set_view(view),
             MouseTarget::DetailTab(tab) => {
                 self.diff_scroll = 0;
+                self.logs_scroll_from_bottom.set(0);
                 self.detail_tab = tab;
             }
             MouseTarget::TreeRow(idx) => {
                 if self.tree_idx != idx {
                     self.diff_scroll = 0;
+                    self.logs_scroll_from_bottom.set(0);
                     self.tree_idx = idx;
+                }
+            }
+            MouseTarget::LiveActivityRow(idx) => {
+                if let Some(issue_id) = self.active_live_issue_ids().get(idx).cloned() {
+                    self.select_issue_in_tree(&issue_id);
                 }
             }
             MouseTarget::InboxCard(idx) => self.inbox_idx = idx,
