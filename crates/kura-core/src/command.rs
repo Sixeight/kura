@@ -20,6 +20,24 @@ pub enum Command {
         attention_id: AttentionId,
         answer: String,
     },
+    /// 完了した Sub Issue の GitHub PR を作成（または最新コミットを push）する
+    CreatePullRequest {
+        issue_id: IssueId,
+        draft: bool,
+    },
+    /// レビュー中の Sub Issue に修正フィードバックを送り、Worker を再開する
+    RequestChanges {
+        issue_id: IssueId,
+        feedback: String,
+    },
+    /// レビュー済みの Sub Issue を承認・マージし、worktree をクリーンアップして完了にする
+    ApproveIssue {
+        issue_id: IssueId,
+    },
+    /// Sub Issue の worktree / ブランチを破棄して Ready に戻す
+    DiscardWorktree {
+        issue_id: IssueId,
+    },
     /// バックグラウンドイベントを処理し、デモモードでは 1 ステップ進める
     Tick,
 }
