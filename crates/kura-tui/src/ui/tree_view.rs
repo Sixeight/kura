@@ -15,7 +15,7 @@ use crate::ui::{
 use chrono::Utc;
 use kura_core::{
     AgentSession, Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState,
-    ReviewSummary, SessionRole, SessionStatus, TodoStatus,
+    ReviewSummary, SessionRole, SessionStatus, StateSnapshot, TodoStatus,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -65,10 +65,14 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 let (done, total) = state.parent_progress(id);
                 let repos = state.parent_repo_names(id).join("+");
                 let parent_ctx = state.parent_context(id);
-                let has_att = state.pending_attention_for_issue(id).is_some();
+                let needs_human = needs_human_attention(state, issue);
 
                 let pointer = if is_selected {
-                    let color = if has_att { Color::Yellow } else { Color::Cyan };
+                    let color = if needs_human {
+                        Color::Yellow
+                    } else {
+                        Color::Cyan
+                    };
                     Span::styled("▎ ", Style::default().fg(color))
                 } else {
                     Span::raw("  ")
@@ -103,30 +107,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         ),
                     ];
 
-                    if has_att {
-                        spans.push(Span::styled(
-                            t.badge_human(),
-                            Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                    } else if let Some(s) = sess {
-                        match s.status {
-                            SessionStatus::Running => {
-                                spans.push(Span::styled(
-                                    format!("{:>2}%  ", s.progress_pct),
-                                    Style::default().fg(Color::Cyan),
-                                ));
-                            }
-                            SessionStatus::Paused => {
-                                spans.push(Span::styled(
-                                    t.badge_paused(),
-                                    Style::default().fg(Color::Magenta),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
+                    push_issue_status_badges(&mut spans, state, issue, sess, t);
 
                     if let Some(badge) = linear_status_badge(issue) {
                         spans.push(badge);
@@ -211,7 +192,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     .map(|r| r.name.as_str())
                     .unwrap_or("?");
                 let sess = state.latest_session_for_issue(id);
-                let has_att = state.pending_attention_for_issue(id).is_some();
+                let needs_human = needs_human_attention(state, issue);
 
                 let is_last_sub = rows
                     .get(logical_idx + 1)
@@ -227,7 +208,11 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 };
 
                 let pointer = if is_selected {
-                    let color = if has_att { Color::Yellow } else { Color::Cyan };
+                    let color = if needs_human {
+                        Color::Yellow
+                    } else {
+                        Color::Cyan
+                    };
                     Span::styled("▎ ", Style::default().fg(color))
                 } else {
                     Span::raw("  ")
@@ -250,48 +235,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                 ];
 
-                if has_att {
-                    spans.push(Span::styled(
-                        t.badge_human(),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                } else if state.has_running_review(&issue.id) {
-                    spans.push(Span::styled(
-                        format!("{} reviewing  ", spinner_char(state.tick_count)),
-                        Style::default()
-                            .fg(Color::Magenta)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                } else if issue.status == IssueStatus::InReview
-                    && let Some(review) = &issue.agent_review
-                {
-                    let (badge, color) = match review.verdict {
-                        kura_core::ReviewVerdict::Approved => ("AI ✓  ", Color::Green),
-                        kura_core::ReviewVerdict::ChangesRequested => ("AI !  ", Color::Yellow),
-                    };
-                    spans.push(Span::styled(
-                        badge,
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ));
-                } else if let Some(s) = sess {
-                    match s.status {
-                        SessionStatus::Running => {
-                            spans.push(Span::styled(
-                                format!("{:>2}%  ", s.progress_pct),
-                                Style::default().fg(Color::Cyan),
-                            ));
-                        }
-                        SessionStatus::Paused => {
-                            spans.push(Span::styled(
-                                t.badge_paused(),
-                                Style::default().fg(Color::Magenta),
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
+                push_issue_status_badges(&mut spans, state, issue, sess, t);
 
                 if let Some(badge) = linear_status_badge(issue) {
                     spans.push(badge);
@@ -340,13 +284,13 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         .with_offset(offset)
         .with_selected(visual_selected);
 
-    let selected_has_att = app
+    let selected_needs_human = app
         .selected_issue_id()
-        .and_then(|id| state.pending_attention_for_issue(&id))
-        .is_some();
+        .and_then(|id| state.issue_by_id(&id))
+        .is_some_and(|issue| needs_human_attention(state, issue));
 
     // Subtle tinted selection bar that preserves semantic foreground colors
-    let highlight_bg = if selected_has_att {
+    let highlight_bg = if selected_needs_human {
         Color::Rgb(56, 48, 34)
     } else {
         Color::Rgb(44, 48, 62)
@@ -364,6 +308,73 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         if let Some(idx) = logical {
             let row = Rect::new(inner.x, y, inner.width, 1);
             push_hit(app, inner, row, MouseTarget::TreeRow(*idx));
+        }
+    }
+}
+
+fn is_waiting_human_review(state: &StateSnapshot, issue: &Issue) -> bool {
+    !state.has_sub_issues(&issue.id)
+        && issue.status == IssueStatus::InReview
+        && !state.has_running_review(&issue.id)
+}
+
+fn needs_human_attention(state: &StateSnapshot, issue: &Issue) -> bool {
+    state.pending_attention_for_issue(&issue.id).is_some() || is_waiting_human_review(state, issue)
+}
+
+fn push_issue_status_badges(
+    spans: &mut Vec<Span<'static>>,
+    state: &StateSnapshot,
+    issue: &Issue,
+    sess: Option<&AgentSession>,
+    t: Text,
+) {
+    if state.pending_attention_for_issue(&issue.id).is_some() {
+        spans.push(Span::styled(
+            t.badge_human(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if state.has_running_review(&issue.id) {
+        spans.push(Span::styled(
+            format!("{} reviewing  ", spinner_char(state.tick_count)),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if issue.status == IssueStatus::InReview {
+        spans.push(Span::styled(
+            t.badge_human(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if let Some(review) = &issue.agent_review {
+            let (badge, color) = match review.verdict {
+                kura_core::ReviewVerdict::Approved => ("AI ✓  ", Color::Green),
+                kura_core::ReviewVerdict::ChangesRequested => ("AI !  ", Color::Yellow),
+            };
+            spans.push(Span::styled(
+                badge,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        }
+    } else if let Some(s) = sess {
+        match s.status {
+            SessionStatus::Running => {
+                spans.push(Span::styled(
+                    format!("{:>2}%  ", s.progress_pct),
+                    Style::default().fg(Color::Cyan),
+                ));
+            }
+            SessionStatus::Paused => {
+                spans.push(Span::styled(
+                    t.badge_paused(),
+                    Style::default().fg(Color::Magenta),
+                ));
+            }
+            _ => {}
         }
     }
 }
