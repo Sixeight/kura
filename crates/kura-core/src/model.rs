@@ -174,6 +174,7 @@ impl SessionStatus {
     }
 }
 
+/// Variant names are persisted in SQLite; the kebab-case aliases are for `harness` in config.toml.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentBackend {
     #[default]

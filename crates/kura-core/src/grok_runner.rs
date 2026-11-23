@@ -129,20 +129,19 @@ mod tests {
     #[test]
     #[ignore]
     fn grok_cli_one_shot_returns_structured_output() {
-        use crate::claude_runner::CliAgentRunner;
-        use crate::model::AgentBackend;
+        use crate::claude_runner::{
+            ClaudeCodeRunner, PARENT_DECISION_SCHEMA, ParentDecisionOutput,
+        };
         use crate::runner::{AgentRunner, RunnerEvent};
 
-        let runner = CliAgentRunner::new(AgentBackend::GrokBuild, "grok");
+        let runner = ClaudeCodeRunner::grok_build("grok");
         let mut s = spec();
         s.working_dir = std::env::temp_dir().to_string_lossy().into_owned();
-        s.prompt = "Reply with all_done set to true.".into();
+        s.prompt =
+            "There are no sub-issues left. Report all_done = true and dispatch nothing.".into();
         s.model = "grok-4.7-build-fast".into();
         s.one_shot = true;
-        s.json_schema = Some(
-            r#"{"type":"object","additionalProperties":false,"required":["all_done"],"properties":{"all_done":{"type":"boolean"}}}"#
-                .into(),
-        );
+        s.json_schema = Some(PARENT_DECISION_SCHEMA.into());
         runner.launch(&s).unwrap();
 
         let started = std::time::Instant::now();
@@ -156,10 +155,10 @@ mod tests {
                 } = ev
                 {
                     assert!(success, "grok failed: {error:?}");
-                    assert_eq!(
-                        structured_output,
-                        Some(serde_json::json!({"all_done": true}))
-                    );
+                    let decision: ParentDecisionOutput =
+                        serde_json::from_value(structured_output.expect("structured_output"))
+                            .unwrap();
+                    assert!(decision.all_done);
                     return;
                 }
             }

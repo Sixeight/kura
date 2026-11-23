@@ -18,7 +18,7 @@ kura/
 │  │     ├─ linear.rs       # Linear GraphQL client & multi-repo routing
 │  │     ├─ worktree.rs     # Isolated git worktree manager
 │  │     ├─ runner.rs       # AgentRunner trait & RunnerEvent stream
-│  │     ├─ claude_runner.rs# CLI agent runner (stream-json, --json-schema, --resume) for Claude Code / Grok Build
+│  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume); also runs Grok Build
 │  │     ├─ grok_runner.rs  # Grok Build CLI arguments (streaming-messages-json)
 │  │     └─ seed.rs         # Demo dataset for `kura --demo`
 │  └─ kura-tui/             # Thin ratatui UI layer
@@ -62,7 +62,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent
    - Operator manually wakes the parent (`w`)
-3. On wake, `CliAgentRunner` executes (with `backend = "claude-code"`):
+3. On wake, `ClaudeCodeRunner` executes (with `harness = "claude-code"`):
    ```bash
    claude -p "<compact handoff prompt>" \
      --output-format stream-json \
@@ -85,7 +85,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
 1. Before launching a Sub Worker, `worktree::ensure_worktree` creates (or reuses) a dedicated git worktree:
    - Path: `<worktree_root>/<repo-slug>/<issue-key-slug>`
    - Branch: `kura/<issue-key-slug>` (branched from `repo.default_branch` or `HEAD`)
-2. `CliAgentRunner` spawns (with `backend = "claude-code"`):
+2. `ClaudeCodeRunner` spawns (with `harness = "claude-code"`):
    ```bash
    claude -p "<issue prompt + recorded parent decisions>" \
      --output-format stream-json \
@@ -114,7 +114,7 @@ When the operator resolves an `AttentionRequest`:
 
 ## Grok Build Backend
 
-With `backend = "grok-build"`, `CliAgentRunner` runs the `grok` CLI instead of `claude`:
+With `harness = "grok-build"`, `ClaudeCodeRunner::grok_build` runs the `grok` CLI instead of `claude`:
 
 ```bash
 grok --output-format streaming-messages-json --model <model> \

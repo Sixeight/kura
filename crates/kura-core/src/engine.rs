@@ -1,5 +1,5 @@
 use crate::claude_runner::{
-    ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, CliAgentRunner,
+    ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
     PARENT_DECISION_SCHEMA, ParentDecisionOutput, extract_attention_payload,
 };
 use crate::command::Command;
@@ -52,8 +52,14 @@ impl KuraEngine {
     pub fn live(config: KuraConfig) -> Result<Self> {
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
-        let runner = CliAgentRunner::new(config.backend, config.agent_binary());
-        Self::live_with_backends(config, Box::new(store), Box::new(runner))
+        let runner: Box<dyn AgentRunner> = match config.harness {
+            AgentBackend::ClaudeCode => Box::new(ClaudeCodeRunner::new(&config.claude.binary)),
+            AgentBackend::GrokBuild => Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary)),
+            AgentBackend::Simulated => {
+                bail!("harness \"Simulated\" is only available in demo mode")
+            }
+        };
+        Self::live_with_backends(config, Box::new(store), runner)
     }
 
     pub fn live_with_backends(
@@ -408,14 +414,12 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (backend, model, permission_mode) = match &self.mode {
-            EngineMode::Live { config, .. } => (
-                config.backend,
-                config.parent_model().to_string(),
-                config.permission_mode().to_string(),
-            ),
+        let settings = match &self.mode {
+            EngineMode::Live { config, .. } => config.agent_settings(),
             EngineMode::Demo => return Ok(()),
         };
+        let model = settings.parent_model;
+        let permission_mode = settings.permission_mode;
 
         let spec = AgentLaunchSpec {
             session_id: session_id.clone(),
@@ -447,7 +451,7 @@ impl KuraEngine {
             repo_id: parent.repo_id,
             role: SessionRole::ParentOrchestrator,
             status: SessionStatus::Running,
-            backend,
+            backend: settings.backend,
             model,
             external_session_id: None,
             worktree_path: None,
@@ -481,15 +485,13 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, backend, model, permission_mode) = match &self.mode {
-            EngineMode::Live { config, .. } => (
-                config.worktree_root(),
-                config.backend,
-                config.worker_model().to_string(),
-                config.permission_mode().to_string(),
-            ),
+        let (worktree_root, settings) = match &self.mode {
+            EngineMode::Live { config, .. } => (config.worktree_root(), config.agent_settings()),
             EngineMode::Demo => return Ok(()),
         };
+        let backend = settings.backend;
+        let model = settings.worker_model;
+        let permission_mode = settings.permission_mode;
 
         let (wt_path, branch_name) = ensure_worktree(
             Path::new(&repo.local_path),
@@ -1202,7 +1204,8 @@ impl KuraEngine {
                 let failed_sid = SessionId(self.next_id("worker"));
                 let (backend, worker_model) = match &self.mode {
                     EngineMode::Live { config, .. } => {
-                        (config.backend, config.worker_model().to_string())
+                        let settings = config.agent_settings();
+                        (settings.backend, settings.worker_model)
                     }
                     EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into()),
                 };
@@ -1327,7 +1330,7 @@ impl KuraEngine {
                 );
             }
         } else {
-            let err_msg = error.unwrap_or_else(|| "Agent worker exited with error".into());
+            let err_msg = error.unwrap_or_else(|| "Worker process exited with error".into());
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::Failed;
                 sess.updated_at = now;
@@ -1348,8 +1351,7 @@ impl KuraEngine {
                 AttentionPayload {
                     severity: "blocker".into(),
                     title: format!("Worker failed on {issue_key}"),
-                    question: "The agent worker exited with an error. How should we proceed?"
-                        .into(),
+                    question: "The worker exited with an error. How should we proceed?".into(),
                     context: err_msg,
                     options: vec![
                         "Resume session and ask worker to diagnose & fix".into(),
@@ -1796,15 +1798,15 @@ mod tests {
         }
 
         let cfg = KuraConfig {
-            backend: Default::default(),
-            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            grok: Default::default(),
             storage: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
@@ -1920,15 +1922,15 @@ mod tests {
         assert!(git_init.status.success());
 
         let cfg = KuraConfig {
-            backend: Default::default(),
-            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
                 sync_interval_secs: 0,
             },
+            harness: Default::default(),
             claude: Default::default(),
+            grok: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()

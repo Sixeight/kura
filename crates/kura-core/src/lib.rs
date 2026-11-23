@@ -13,7 +13,7 @@ pub mod sqlite_store;
 pub mod store;
 pub mod worktree;
 
-pub use claude_runner::CliAgentRunner;
+pub use claude_runner::ClaudeCodeRunner;
 pub use command::Command;
 pub use config::KuraConfig;
 pub use daemon::{run_daemon, spawn_detached_daemon};

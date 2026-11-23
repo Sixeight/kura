@@ -26,7 +26,7 @@
 - Rust toolchain (Edition 2024)
 - SQLite 3 (`libsqlite3` headers/library)
 - `git`
-- `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`), or the `grok` CLI (Grok Build) when `backend = "grok-build"`
+- `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`), or the `grok` CLI (Grok Build) when `harness = "grok-build"`
 - A Linear Personal API Key (for live mode)
 
 ---
@@ -87,7 +87,7 @@ Default location: `~/.config/kura/config.toml`
 
 ```toml
 # Agent CLI for parent and worker sessions: "claude-code" (default) or "grok-build"
-backend = "claude-code"
+harness = "claude-code"
 
 [linear]
 api_key_env = "LINEAR_API_KEY"
@@ -146,22 +146,22 @@ linear_label = "repo:web"
 | `parent_model` | `"sonnet"` | Model passed to `--model` for short-lived parent orchestrator wakes. |
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
-| `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. Also applies when `backend = "grok-build"`. |
+| `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. Also applies when `harness = "grok-build"`. |
 
-### `backend`
+### `harness`
 
-Top-level key that selects the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"grok-build"` (uses `[grok]`). Sessions started before switching keep the old CLI's session IDs, so resuming them after a switch fails.
+Top-level key that selects the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"grok-build"` (uses `[grok]`). Put it above the first `[table]`; TOML reads a key placed after a table header as part of that table, and kura then keeps using Claude Code. Sessions started before switching keep the old CLI's session IDs, so resuming them after a switch fails.
 
 ### `[grok]`
 
-Used when `backend = "grok-build"`. kura runs `grok --output-format streaming-messages-json ... -p -- "<prompt>"`, whose output has the same shape as Claude Code's `stream-json`.
+Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-messages-json ... -p -- "<prompt>"`, whose output has the same shape as Claude Code's `stream-json`.
 
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"grok"` | Path or command name for the Grok Build CLI. |
 | `parent_model` | `"grok-4.7-build-fast"` | Model for parent orchestrator wakes. Parents run with `--permission-mode plan` and `--json-schema`. |
 | `worker_model` | `"grok-4.7"` | Model for Sub Issue workers. |
-| `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers. Headless Grok refuses any tool call that needs approval and still exits 0, so workers that must run shell commands (tests, git) need `bypassPermissions`. |
+| `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers. Headless Grok refuses a tool call that needs approval under your Grok permission rules and still exits 0. If workers must run shell commands (tests, git) that your rules do not allow, use `bypassPermissions`. |
 
 ### `[storage]`
 

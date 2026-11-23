@@ -59,9 +59,9 @@ pub struct AttentionPayload {
     pub options: Vec<String>,
 }
 
-/// Runs an agent CLI (Claude Code or Grok Build) whose stdout is Claude Code `stream-json`.
+/// Runs a CLI whose stdout is Claude Code `stream-json`: Claude Code itself, or Grok Build.
 /// Manages spawned child processes and streams structured events back via mpsc.
-pub struct CliAgentRunner {
+pub struct ClaudeCodeRunner {
     backend: AgentBackend,
     binary: String,
     tx: mpsc::Sender<RunnerEvent>,
@@ -69,8 +69,17 @@ pub struct CliAgentRunner {
     children: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Child>>>>>,
 }
 
-impl CliAgentRunner {
-    pub fn new(backend: AgentBackend, binary: impl Into<String>) -> Self {
+impl ClaudeCodeRunner {
+    pub fn new(binary: impl Into<String>) -> Self {
+        Self::with_backend(AgentBackend::ClaudeCode, binary)
+    }
+
+    /// Grok Build's `streaming-messages-json` output has the same shape as `stream-json`.
+    pub fn grok_build(binary: impl Into<String>) -> Self {
+        Self::with_backend(AgentBackend::GrokBuild, binary)
+    }
+
+    fn with_backend(backend: AgentBackend, binary: impl Into<String>) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             backend,
@@ -121,7 +130,7 @@ fn claude_code_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
     cmd
 }
 
-impl AgentRunner for CliAgentRunner {
+impl AgentRunner for ClaudeCodeRunner {
     fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
         let mut cmd = build_command(self.backend, &self.binary, spec);
         cmd.stdin(Stdio::null())
@@ -278,7 +287,7 @@ pub fn handle_stream_json_line(
                 let _ = tx.send(RunnerEvent::Log {
                     session_id: session_id.clone(),
                     level: LogLevel::Info,
-                    message: format!("Claude Code session initialized ({model})"),
+                    message: format!("Agent session initialized ({model})"),
                 });
             }
         }
