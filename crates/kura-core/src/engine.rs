@@ -399,6 +399,7 @@ impl KuraEngine {
             }
             Command::ResolveConflicts { issue_id } => self.resolve_conflicts(&issue_id)?,
             Command::ApproveIssue { issue_id } => self.approve_issue(&issue_id)?,
+            Command::MoveIssueToTodo { issue_id } => self.move_issue_to_todo(&issue_id)?,
             Command::DiscardWorktree { issue_id } => self.discard_worktree(&issue_id)?,
             Command::Tick => self.tick(),
         }
@@ -407,19 +408,17 @@ impl KuraEngine {
 
     /// 前回の判定以降に kura 側で変わった状態のうち、Linear に反映するものを返す。
     fn take_linear_status_changes(&mut self) -> Vec<(IssueId, String, IssueStatus)> {
-        let changes = self
-            .state
-            .issues
-            .iter()
-            .filter(|i| is_pushed_to_linear(i.status))
-            .filter(|i| {
-                self.linear_status
-                    .baseline
-                    .get(&i.id)
-                    .is_some_and(|prev| *prev != i.status)
-            })
-            .map(|i| (i.id.clone(), i.key.clone(), i.status))
-            .collect();
+        let changes =
+            self.state
+                .issues
+                .iter()
+                .filter(|i| {
+                    self.linear_status.baseline.get(&i.id).is_some_and(|prev| {
+                        *prev != i.status && is_pushed_to_linear(*prev, i.status)
+                    })
+                })
+                .map(|i| (i.id.clone(), i.key.clone(), i.status))
+                .collect();
         self.linear_status.baseline = status_baseline(&self.state);
         changes
     }
@@ -3905,6 +3904,23 @@ impl KuraEngine {
                 repo.default_branch,
                 strategy.label()
             ),
+        );
+        Ok(())
+    }
+
+    fn move_issue_to_todo(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) else {
+            bail!("Issue not found");
+        };
+        if issue.status != IssueStatus::Backlog {
+            bail!("{} is not in Backlog", issue.key);
+        }
+        issue.status = IssueStatus::Ready;
+        let (repo_id, key) = (issue.repo_id.clone(), issue.key.clone());
+        self.push_event(
+            Some(repo_id),
+            Some(key.clone()),
+            format!("Moved {key} to Todo"),
         );
         Ok(())
     }
@@ -7853,6 +7869,65 @@ linear_team = "ENG"
                 IssueStatus::Done
             ]
         );
+    }
+
+    #[test]
+    fn move_issue_to_todo_sets_ready_and_pushes_to_linear() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Backlog));
+        engine.dispatch(Command::Tick).unwrap();
+
+        engine
+            .dispatch(Command::MoveIssueToTodo {
+                issue_id: IssueId("eng-1".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&IssueId("eng-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::Ready
+        );
+        let pushed: Vec<IssueStatus> = rx.try_iter().map(|j| j.desired).collect();
+        assert_eq!(pushed, vec![IssueStatus::Ready]);
+    }
+
+    #[test]
+    fn move_issue_to_todo_rejects_non_backlog_issue() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::InProgress));
+        engine.dispatch(Command::Tick).unwrap();
+
+        let result = engine.dispatch(Command::MoveIssueToTodo {
+            issue_id: IssueId("eng-1".into()),
+        });
+
+        assert!(result.is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reset_to_ready_from_other_statuses_is_not_pushed() {
+        let (mut engine, rx) = linear_push_test_engine();
+        engine
+            .state
+            .issues
+            .push(linear_test_issue("eng-1", IssueStatus::Failed));
+        engine.dispatch(Command::Tick).unwrap();
+
+        engine.state.issues[0].status = IssueStatus::Ready;
+        engine.dispatch(Command::Tick).unwrap();
+
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
