@@ -1,6 +1,6 @@
 use crate::command::Command;
 use crate::config::KuraConfig;
-use crate::engine::KuraEngine;
+use crate::engine::{IssueDiffJob, KuraEngine, PreparedIssueDiff};
 use crate::ipc::{IPC_PROTOCOL_VERSION, IpcClient, IpcRequest, IpcResponse};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, OpenOptions};
@@ -13,9 +13,14 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+enum DaemonReply {
+    Response(IpcResponse),
+    CollectDiff(Box<IssueDiffJob>),
+}
+
 struct IncomingMessage {
     req: IpcRequest,
-    reply_tx: mpsc::Sender<IpcResponse>,
+    reply_tx: mpsc::Sender<DaemonReply>,
 }
 
 /// Run the resident `kura` daemon in the current process, listening on `socket_path`.
@@ -88,22 +93,53 @@ pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Res
                         config_path: engine
                             .config_path()
                             .map(|p| p.to_string_lossy().to_string()),
+                        state_version: engine.state_version(),
                     };
-                    let _ = incoming.reply_tx.send(resp);
+                    let _ = incoming.reply_tx.send(DaemonReply::Response(resp));
+                }
+                IpcRequest::GetStatusIfChanged { since_version } => {
+                    let current_version = engine.state_version();
+                    let resp = if since_version != 0 && since_version == current_version {
+                        IpcResponse::StatusUnchanged {
+                            tick_count: engine.state().tick_count,
+                            is_syncing: engine.is_syncing(),
+                            pid,
+                            protocol_version: IPC_PROTOCOL_VERSION,
+                            config_path: engine
+                                .config_path()
+                                .map(|p| p.to_string_lossy().to_string()),
+                            state_version: current_version,
+                        }
+                    } else {
+                        IpcResponse::Status {
+                            state: Box::new(engine.state().clone()),
+                            is_syncing: engine.is_syncing(),
+                            pid,
+                            protocol_version: IPC_PROTOCOL_VERSION,
+                            config_path: engine
+                                .config_path()
+                                .map(|p| p.to_string_lossy().to_string()),
+                            state_version: current_version,
+                        }
+                    };
+                    let _ = incoming.reply_tx.send(DaemonReply::Response(resp));
                 }
                 IpcRequest::GetIssueDiff { issue_id } => {
-                    let resp = match engine.get_issue_diff(&issue_id) {
-                        Ok(diff) => IpcResponse::IssueDiff(Box::new(diff)),
-                        Err(e) => IpcResponse::Error(format!("{e:#}")),
+                    let reply = match engine.prepare_issue_diff(&issue_id) {
+                        Ok(PreparedIssueDiff::Ready(diff)) => {
+                            DaemonReply::Response(IpcResponse::IssueDiff(diff))
+                        }
+                        Ok(PreparedIssueDiff::Collect(job)) => DaemonReply::CollectDiff(job),
+                        Err(e) => DaemonReply::Response(IpcResponse::Error(format!("{e:#}"))),
                     };
-                    let _ = incoming.reply_tx.send(resp);
+                    let _ = incoming.reply_tx.send(reply);
                 }
                 IpcRequest::Dispatch(cmd) => {
                     let resp = match engine.dispatch(cmd) {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error(format!("{e:#}")),
                     };
-                    let _ = incoming.reply_tx.send(resp);
+                    let _ = incoming.reply_tx.send(DaemonReply::Response(resp));
                 }
                 IpcRequest::McpCall {
                     parent_issue_id,
@@ -114,11 +150,13 @@ pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Res
                         Ok(val) => IpcResponse::McpResult(val),
                         Err(e) => IpcResponse::Error(format!("{e:#}")),
                     };
-                    let _ = incoming.reply_tx.send(resp);
+                    let _ = incoming.reply_tx.send(DaemonReply::Response(resp));
                 }
                 IpcRequest::Shutdown => {
                     engine.shutdown_all_running();
-                    let _ = incoming.reply_tx.send(IpcResponse::Ok);
+                    let _ = incoming
+                        .reply_tx
+                        .send(DaemonReply::Response(IpcResponse::Ok));
                     break;
                 }
             },
@@ -159,9 +197,14 @@ fn handle_connection(mut stream: UnixStream, tx: mpsc::Sender<IncomingMessage>) 
             };
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx.send(IncomingMessage { req, reply_tx }).is_ok() {
-                reply_rx
-                    .recv_timeout(reply_timeout)
-                    .unwrap_or_else(|_| IpcResponse::Error("Daemon request timed out".into()))
+                match reply_rx.recv_timeout(reply_timeout) {
+                    Ok(DaemonReply::Response(resp)) => resp,
+                    Ok(DaemonReply::CollectDiff(job)) => match job.run() {
+                        Ok(diff) => IpcResponse::IssueDiff(Box::new(diff)),
+                        Err(e) => IpcResponse::Error(format!("{e:#}")),
+                    },
+                    Err(_) => IpcResponse::Error("Daemon request timed out".into()),
+                }
             } else {
                 IpcResponse::Error("Daemon is shutting down".into())
             }
@@ -391,5 +434,62 @@ linear_team = "CORE"
         client.shutdown().unwrap();
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn daemon_status_if_changed_skips_snapshot_when_idle_and_sends_after_mutation() {
+        use crate::ipc::DaemonStatusPoll;
+
+        let sock = std::env::temp_dir().join(format!("kura-ver-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+
+        let sock_bg = sock.clone();
+        let handle = thread::spawn(move || {
+            let engine = KuraEngine::with_demo_data();
+            run_daemon_with_engine(engine, &sock_bg).unwrap();
+        });
+
+        let client = IpcClient::new(&sock);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !client.ping() {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let initial = client.fetch_status().unwrap();
+        assert!(initial.state_version > 0);
+
+        match client
+            .fetch_status_if_changed(initial.state_version)
+            .unwrap()
+        {
+            DaemonStatusPoll::Unchanged { state_version, .. } => {
+                assert_eq!(state_version, initial.state_version);
+            }
+            DaemonStatusPoll::Changed(_) => {
+                panic!("expected StatusUnchanged when state_version matches");
+            }
+        }
+
+        client
+            .dispatch(Command::ResolveAttention {
+                attention_id: AttentionId("att-1".into()),
+                answer: "承認".into(),
+            })
+            .unwrap();
+
+        match client
+            .fetch_status_if_changed(initial.state_version)
+            .unwrap()
+        {
+            DaemonStatusPoll::Changed(updated) => {
+                assert!(updated.state_version > initial.state_version);
+            }
+            DaemonStatusPoll::Unchanged { .. } => {
+                panic!("expected Status after state mutation");
+            }
+        }
+
+        client.shutdown().unwrap();
+        handle.join().unwrap();
     }
 }

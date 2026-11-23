@@ -30,7 +30,7 @@ pub use config::{
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::KuraEngine;
-pub use ipc::{DaemonStatus, IPC_PROTOCOL_VERSION, IpcClient};
+pub use ipc::{DaemonStatus, DaemonStatusPoll, IPC_PROTOCOL_VERSION, IpcClient};
 pub use linear::LinearClient;
 pub use mcp::{build_parent_mcp_config_json, mcp_tool_definitions, run_mcp_server};
 pub use model::*;

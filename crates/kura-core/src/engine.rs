@@ -391,11 +391,39 @@ struct LinearStatusSync {
     pusher: Option<StatusPusher>,
 }
 
+pub struct IssueDiffJob {
+    issue: Issue,
+    worktree_path: PathBuf,
+    repo_path: PathBuf,
+    default_branch: String,
+    configured_mode: ReviewMode,
+}
+
+impl IssueDiffJob {
+    pub fn run(self) -> Result<IssueDiff> {
+        collect_issue_diff(
+            &self.issue,
+            &self.worktree_path,
+            &self.repo_path,
+            &self.default_branch,
+            self.configured_mode,
+            DEFAULT_MAX_DIFF_BYTES,
+        )
+    }
+}
+
+pub enum PreparedIssueDiff {
+    Ready(Box<IssueDiff>),
+    Collect(Box<IssueDiffJob>),
+}
+
 /// UI から完全に独立したコアオーケストレーションエンジン。
 /// Demo モード（UX 検証用）と Live モード（SQLite + Linear GraphQL + Claude Code CLI）の両方を統一的に扱う。
 pub struct KuraEngine {
     store: Box<dyn StateStore>,
     state: StateSnapshot,
+    /// Monotonically incremented whenever persistent state mutates (not on idle ticks).
+    state_version: u64,
     mode: EngineMode,
     next_seq: u64,
     linear_status: Box<LinearStatusSync>,
@@ -416,6 +444,7 @@ impl KuraEngine {
         let mut engine = Self {
             store,
             state: initial,
+            state_version: 1,
             mode: EngineMode::Demo,
             next_seq: 100,
             linear_status: Box::new(LinearStatusSync {
@@ -507,6 +536,7 @@ impl KuraEngine {
         let mut engine = Self {
             store,
             state,
+            state_version: 1,
             mode: EngineMode::Live {
                 config: Box::new(config),
                 config_watcher,
@@ -537,6 +567,15 @@ impl KuraEngine {
         }
 
         Ok(engine)
+    }
+
+    pub fn state_version(&self) -> u64 {
+        self.state_version
+    }
+
+    fn persist_state(&mut self) -> Result<()> {
+        self.state_version = self.state_version.saturating_add(1);
+        self.store.save(&self.state)
     }
 
     pub fn config_path(&self) -> Option<&Path> {
@@ -602,60 +641,106 @@ impl KuraEngine {
         }
 
         self.push_event(None, None, "Daemon stopped gracefully".into());
-        let _ = self.store.save(&self.state);
+        let _ = self.persist_state();
     }
 
     pub fn dispatch(&mut self, cmd: Command) -> Result<()> {
         let result = self.apply_command(cmd);
         self.push_status_changes_to_linear();
-        result?;
-        self.store.save(&self.state)?;
+        let dirty = result?;
+        if dirty {
+            self.persist_state()?;
+        }
         Ok(())
     }
 
-    fn apply_command(&mut self, cmd: Command) -> Result<()> {
+    /// Returns `Ok(true)` when persistent state changed and should be saved.
+    fn apply_command(&mut self, cmd: Command) -> Result<bool> {
         match cmd {
             Command::SyncLinear => {
                 let reloaded = self.reload_config_if_changed();
                 if !(reloaded && self.is_syncing()) {
                     self.trigger_linear_sync()?;
                 }
+                Ok(true)
             }
-            Command::StartParentIssue { issue_id } => self.start_parent_issue(&issue_id)?,
-            Command::DecomposeParentIssue { issue_id } => self.decompose_parent_issue(&issue_id)?,
-            Command::StartSubIssue { issue_id } => self.start_sub_issue(&issue_id)?,
-            Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
+            Command::StartParentIssue { issue_id } => {
+                self.start_parent_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::DecomposeParentIssue { issue_id } => {
+                self.decompose_parent_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::StartSubIssue { issue_id } => {
+                self.start_sub_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::WakeParent { issue_id, reason } => {
+                self.wake_parent(&issue_id, reason)?;
+                Ok(true)
+            }
             Command::SendParentMessage { issue_id, message } => {
-                self.send_parent_message(&issue_id, message)?
+                self.send_parent_message(&issue_id, message)?;
+                Ok(true)
             }
             Command::SendWorkerMessage { issue_id, message } => {
-                self.send_worker_message(&issue_id, message)?
+                self.send_worker_message(&issue_id, message)?;
+                Ok(true)
             }
-            Command::TogglePauseSession { session_id } => self.toggle_pause_session(&session_id)?,
+            Command::TogglePauseSession { session_id } => {
+                self.toggle_pause_session(&session_id)?;
+                Ok(true)
+            }
             Command::ResolveAttention {
                 attention_id,
                 answer,
-            } => self.resolve_attention(&attention_id, answer)?,
-            Command::DismissAttention { attention_id } => self.dismiss_attention(&attention_id)?,
+            } => {
+                self.resolve_attention(&attention_id, answer)?;
+                Ok(true)
+            }
+            Command::DismissAttention { attention_id } => {
+                self.dismiss_attention(&attention_id)?;
+                Ok(true)
+            }
             Command::CreatePullRequest { issue_id, draft } => {
-                self.create_pull_request(&issue_id, draft)?
+                self.create_pull_request(&issue_id, draft)?;
+                Ok(true)
             }
             Command::RequestChanges { issue_id, feedback } => {
-                self.request_changes(&issue_id, feedback)?
+                self.request_changes(&issue_id, feedback)?;
+                Ok(true)
             }
-            Command::ResolveConflicts { issue_id } => self.resolve_conflicts(&issue_id)?,
-            Command::ApproveIssue { issue_id } => self.approve_issue(&issue_id)?,
-            Command::MoveIssueToTodo { issue_id } => self.move_issue_to_todo(&issue_id)?,
-            Command::DiscardWorktree { issue_id } => self.discard_worktree(&issue_id)?,
+            Command::ResolveConflicts { issue_id } => {
+                self.resolve_conflicts(&issue_id)?;
+                Ok(true)
+            }
+            Command::ApproveIssue { issue_id } => {
+                self.approve_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::MoveIssueToTodo { issue_id } => {
+                self.move_issue_to_todo(&issue_id)?;
+                Ok(true)
+            }
+            Command::DiscardWorktree { issue_id } => {
+                self.discard_worktree(&issue_id)?;
+                Ok(true)
+            }
             Command::SetWorkerConfig {
                 harness,
                 model,
                 effort,
-            } => self.set_worker_config(harness, model, effort)?,
-            Command::ResetWorkerConfig => self.reset_worker_config(),
-            Command::Tick => self.tick(),
+            } => {
+                self.set_worker_config(harness, model, effort)?;
+                Ok(true)
+            }
+            Command::ResetWorkerConfig => {
+                self.reset_worker_config();
+                Ok(true)
+            }
+            Command::Tick => Ok(self.tick()),
         }
-        Ok(())
     }
 
     fn effective_worker_settings(
@@ -850,11 +935,12 @@ impl KuraEngine {
         }
     }
 
-    fn drain_linear_status_results(&mut self) {
+    fn drain_linear_status_results(&mut self) -> bool {
         let results: Vec<StatusPushResult> = match &self.linear_status.pusher {
             Some(pusher) => pusher.results.try_iter().collect(),
-            None => return,
+            None => return false,
         };
+        let mut changed = false;
         for r in results {
             let message = match r.outcome {
                 Ok(StateChange::Update { state_name, .. }) => {
@@ -885,11 +971,14 @@ impl KuraEngine {
                 ),
             };
             self.push_event(None, Some(r.issue_key), message);
+            changed = true;
         }
+        changed
     }
 
-    /// Fetch the full git diff & commit list for an issue on demand (used by the TUI Diff tab).
-    pub fn get_issue_diff(&self, issue_id: &IssueId) -> Result<IssueDiff> {
+    /// Extract the inputs needed to collect an issue's git diff without running git on the
+    /// daemon's main event loop. Callers can run [`IssueDiffJob::run`] on a worker thread.
+    pub fn prepare_issue_diff(&self, issue_id: &IssueId) -> Result<PreparedIssueDiff> {
         let Some(issue) = self.state.issue_by_id(issue_id) else {
             bail!("Issue not found");
         };
@@ -899,7 +988,9 @@ impl KuraEngine {
             .unwrap_or_else(|| "main".into());
 
         if self.is_demo() {
-            return Ok(self.build_demo_issue_diff(issue, &default_branch));
+            return Ok(PreparedIssueDiff::Ready(Box::new(
+                self.build_demo_issue_diff(issue, &default_branch),
+            )));
         }
 
         let worktree_path = self.resolve_issue_worktree_path(issue);
@@ -910,7 +1001,7 @@ impl KuraEngine {
                 .map(|s| s.commit_subjects.clone())
                 .unwrap_or_default();
             let github_pr_available = self.repo_github_available(&issue.repo_id);
-            return Ok(IssueDiff {
+            return Ok(PreparedIssueDiff::Ready(Box::new(IssueDiff {
                 issue_id: issue.id.clone(),
                 base_branch: default_branch,
                 branch_name: issue.branch_name.clone(),
@@ -937,7 +1028,7 @@ impl KuraEngine {
                     .as_ref()
                     .map(|s| s.conflict_files.clone())
                     .unwrap_or_default(),
-            });
+            })));
         };
 
         let repo_path = repo
@@ -945,14 +1036,21 @@ impl KuraEngine {
             .unwrap_or_else(|| PathBuf::from("."));
         let configured_mode = self.configured_review_mode(&issue.repo_id);
 
-        collect_issue_diff(
-            issue,
-            &wt_path,
-            &repo_path,
-            &default_branch,
+        Ok(PreparedIssueDiff::Collect(Box::new(IssueDiffJob {
+            issue: issue.clone(),
+            worktree_path: wt_path,
+            repo_path,
+            default_branch,
             configured_mode,
-            DEFAULT_MAX_DIFF_BYTES,
-        )
+        })))
+    }
+
+    /// Fetch the full git diff & commit list for an issue on demand (used by the TUI Diff tab).
+    pub fn get_issue_diff(&self, issue_id: &IssueId) -> Result<IssueDiff> {
+        match self.prepare_issue_diff(issue_id)? {
+            PreparedIssueDiff::Ready(diff) => Ok(*diff),
+            PreparedIssueDiff::Collect(job) => job.run(),
+        }
     }
 
     fn build_demo_issue_diff(&self, issue: &Issue, default_branch: &str) -> IssueDiff {
@@ -2592,11 +2690,13 @@ impl KuraEngine {
     }
 
     /// Starts queued workers in FIFO order while worker slots are free.
-    fn start_queued_workers(&mut self) {
+    fn start_queued_workers(&mut self) -> bool {
+        let mut changed = false;
         while self.running_worker_count() < self.max_concurrent_workers() {
             let Some(queued) = self.queued_worker_sessions().next().cloned() else {
                 break;
             };
+            changed = true;
             let note = self.queued_worker_notes.remove(&queued.id);
             let issue = self.state.issue_by_id(&queued.issue_id).cloned();
             let startable = issue.as_ref().is_some_and(|i| {
@@ -2643,6 +2743,7 @@ impl KuraEngine {
                 format!("Started queued worker for {}", issue.key),
             );
         }
+        changed
     }
 
     /// Records a failed worker launch as a Failed session and asks the operator how to proceed.
@@ -3133,7 +3234,7 @@ impl KuraEngine {
 
         if mutated {
             self.push_status_changes_to_linear();
-            self.store.save(&self.state)?;
+            self.persist_state()?;
         }
         Ok(result)
     }
@@ -5056,7 +5157,7 @@ impl KuraEngine {
                     {
                         summary.conflict_files = conflicts;
                     }
-                    let _ = self.store.save(&self.state);
+                    let _ = self.persist_state();
                     bail!(
                         "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
                     );
@@ -5123,7 +5224,7 @@ impl KuraEngine {
                     i.review_summary = Some(summary);
                 }
             }
-            let _ = self.store.save(&self.state);
+            let _ = self.persist_state();
             bail!(
                 "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
             );
@@ -5153,7 +5254,7 @@ impl KuraEngine {
                         i.review_summary = Some(summary);
                     }
                 }
-                let _ = self.store.save(&self.state);
+                let _ = self.persist_state();
             }
             return Err(err);
         }
@@ -5459,17 +5560,21 @@ impl KuraEngine {
         }
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
         self.state.tick_count += 1;
-        if self.is_demo() {
-            self.tick_demo();
+        let mut changed = if self.is_demo() {
+            self.tick_demo()
         } else {
-            self.tick_live();
+            self.tick_live()
+        };
+        if self.start_queued_workers() {
+            changed = true;
         }
-        self.start_queued_workers();
+        changed
     }
 
-    fn tick_live(&mut self) {
+    fn tick_live(&mut self) -> bool {
+        let mut changed = false;
         // 1) Drain Linear sync results
         let sync_result = if let EngineMode::Live {
             sync_rx,
@@ -5489,6 +5594,7 @@ impl KuraEngine {
         };
 
         if let Some(outcome) = sync_result {
+            changed = true;
             if !outcome.synced_repo_ids.is_empty() {
                 let fetched: Vec<(IssueId, IssueStatus)> = outcome
                     .issues
@@ -5502,7 +5608,9 @@ impl KuraEngine {
                 self.push_event(None, None, format!("Linear sync failed: {err}"));
             }
         }
-        self.drain_linear_status_results();
+        if self.drain_linear_status_results() {
+            changed = true;
+        }
 
         // If config changed while a sync was in flight, kick off a fresh sync immediately
         let run_pending_sync = match &mut self.mode {
@@ -5519,11 +5627,12 @@ impl KuraEngine {
         };
         if run_pending_sync {
             let _ = self.trigger_linear_sync();
+            changed = true;
         }
 
         // 2) Hot-reload config.toml on changes (~1s interval) so updated repos/labels take effect immediately
-        if self.state.tick_count.is_multiple_of(4) {
-            self.reload_config_if_changed();
+        if self.state.tick_count.is_multiple_of(4) && self.reload_config_if_changed() {
+            changed = true;
         }
 
         // 3) Periodic auto-sync based on config.linear.sync_interval_secs (4 ticks ≈ 1s)
@@ -5549,8 +5658,11 @@ impl KuraEngine {
             EngineMode::Demo => Vec::new(),
         };
 
-        for ev in events {
-            self.apply_runner_event(ev);
+        if !events.is_empty() {
+            changed = true;
+            for ev in events {
+                self.apply_runner_event(ev);
+            }
         }
 
         // 4) Drain background review/PR jobs
@@ -5564,9 +5676,13 @@ impl KuraEngine {
             }
             EngineMode::Demo => Vec::new(),
         };
-        for job in review_jobs {
-            self.apply_review_job_result(job);
+        if !review_jobs.is_empty() {
+            changed = true;
+            for job in review_jobs {
+                self.apply_review_job_result(job);
+            }
         }
+        changed
     }
 
     fn apply_runner_event(&mut self, ev: RunnerEvent) {
@@ -6393,13 +6509,15 @@ impl KuraEngine {
     // Demo Simulation Mode (used only with `kura --demo`)
     // -------------------------------------------------------------------------
 
-    fn tick_demo(&mut self) {
+    fn tick_demo(&mut self) -> bool {
         let now = Utc::now();
         let tick = self.state.tick_count;
+        let mut changed = false;
 
         let mut parent_sleep_actions: Vec<IssueId> = Vec::new();
         for ctx in &mut self.state.parent_contexts {
             if ctx.state == ParentState::Awake {
+                changed = true;
                 if ctx.awake_ticks_remaining > 1 {
                     ctx.awake_ticks_remaining -= 1;
                     ctx.total_tokens += 420;
@@ -6415,7 +6533,7 @@ impl KuraEngine {
         }
 
         if !tick.is_multiple_of(8) {
-            return;
+            return changed;
         }
 
         let worker_log_samples = [
@@ -6432,6 +6550,7 @@ impl KuraEngine {
             if sess.role != SessionRole::SubWorker || sess.status != SessionStatus::Running {
                 continue;
             }
+            changed = true;
             let step = if (tick as usize + idx).is_multiple_of(2) {
                 7
             } else {
@@ -6514,6 +6633,7 @@ impl KuraEngine {
                 );
             }
         }
+        changed
     }
 
     fn finish_demo_parent_wakeup(&mut self, parent_id: &IssueId) {
@@ -12215,5 +12335,71 @@ linear_team = "ENG"
                 .any(|s| s.status == IssueStatus::InProgress)
         );
         assert!(subs_after.iter().any(|s| s.status == IssueStatus::Ready));
+    }
+
+    #[test]
+    fn idle_live_ticks_do_not_rewrite_store_or_bump_state_version() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingStore {
+            inner: InMemoryStore,
+            saves: Arc<AtomicUsize>,
+        }
+        impl StateStore for CountingStore {
+            fn load(&self) -> Result<StateSnapshot> {
+                self.inner.load()
+            }
+            fn save(&mut self, state: &StateSnapshot) -> Result<()> {
+                self.saves.fetch_add(1, Ordering::SeqCst);
+                self.inner.save(state)
+            }
+        }
+
+        struct NoopRunner;
+        impl AgentRunner for NoopRunner {
+            fn launch(&self, _spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                bail!("unused in test")
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                Vec::new()
+            }
+        }
+
+        let saves = Arc::new(AtomicUsize::new(0));
+        let store = CountingStore {
+            inner: InMemoryStore::new(StateSnapshot::default()),
+            saves: Arc::clone(&saves),
+        };
+        let mut cfg = KuraConfig::default();
+        cfg.linear.sync_interval_secs = 0;
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(NoopRunner)).unwrap();
+
+        let saves_after_init = saves.load(Ordering::SeqCst);
+        let version_after_init = engine.state_version();
+
+        for _ in 0..10 {
+            engine.dispatch(Command::Tick).unwrap();
+        }
+        assert_eq!(
+            saves.load(Ordering::SeqCst),
+            saves_after_init,
+            "idle ticks must not rewrite SQLite/StateStore"
+        );
+        assert_eq!(
+            engine.state_version(),
+            version_after_init,
+            "idle ticks must not bump state_version"
+        );
+
+        engine.dispatch(Command::ResetWorkerConfig).unwrap();
+        assert_eq!(saves.load(Ordering::SeqCst), saves_after_init + 1);
+        assert_eq!(engine.state_version(), version_after_init + 1);
     }
 }
