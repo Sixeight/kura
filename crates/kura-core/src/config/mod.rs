@@ -333,23 +333,32 @@ impl KuraConfig {
             .collect()
     }
 
-    /// `[sandbox]` with the current harness's `sandbox_profile`, if set, as the profile.
+    /// `[sandbox]` with the current harness's effective `sandbox_profile` (normalized, with
+    /// fallback to `[sandbox].profile` and `~/` expansion).
     pub fn harness_sandbox(&self) -> SandboxConfig {
         self.harness_sandbox_for(self.harness)
     }
 
-    /// `[sandbox]` with `harness`'s `sandbox_profile`, if set, as the profile.
-    pub fn harness_sandbox_for(&self, harness: AgentBackend) -> SandboxConfig {
+    /// Resolves the effective sandbox profile for `harness`:
+    /// uses the harness-specific `sandbox_profile` when non-blank, otherwise falls back to
+    /// `[sandbox].profile`. Trims whitespace, treats blank values as `None`, and expands `~/`
+    /// for path-like profiles while keeping simple profile names unchanged.
+    pub fn effective_sandbox_profile_for(&self, harness: AgentBackend) -> Option<String> {
         let harness_profile = match harness {
             AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.sandbox_profile,
             AgentBackend::Antigravity => &self.antigravity.sandbox_profile,
             AgentBackend::Codex => &self.codex.sandbox_profile,
             AgentBackend::GrokBuild => &self.grok.sandbox_profile,
         };
+        normalize_sandbox_profile(harness_profile.as_deref())
+            .or_else(|| normalize_sandbox_profile(self.sandbox.profile.as_deref()))
+    }
+
+    /// `[sandbox]` with `harness`'s effective `sandbox_profile` (normalized, with fallback to
+    /// `[sandbox].profile` and `~/` expansion).
+    pub fn harness_sandbox_for(&self, harness: AgentBackend) -> SandboxConfig {
         let mut sandbox = self.sandbox.clone();
-        if let Some(profile) = harness_profile {
-            sandbox.profile = Some(profile.clone());
-        }
+        sandbox.profile = self.effective_sandbox_profile_for(harness);
         sandbox
     }
 
@@ -1058,6 +1067,18 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(path)
+}
+
+/// Normalizes an optional sandbox profile string:
+/// trims whitespace, treats blank values as `None`, and expands a leading `~/`
+/// for path-like profiles while keeping simple profile names unchanged.
+pub fn normalize_sandbox_profile(profile: Option<&str>) -> Option<String> {
+    let trimmed = profile.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        Some(expand_tilde(trimmed).to_string_lossy().into_owned())
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 pub(super) fn default_linear_env() -> String {

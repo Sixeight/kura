@@ -375,7 +375,7 @@ impl AgentRunner for ClaudeCodeRunner {
 
         // Drain stderr in background so pipes never block
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        if let Some(err_stream) = stderr {
+        let stderr_thread = stderr.map(|err_stream| {
             let err_buf = Arc::clone(&stderr_lines);
             thread::spawn(move || {
                 let reader = BufReader::new(err_stream);
@@ -387,8 +387,8 @@ impl AgentRunner for ClaudeCodeRunner {
                         }
                     }
                 }
-            });
-        }
+            })
+        });
 
         // Stream stdout JSON lines & emit RunnerEvents
         thread::spawn(move || {
@@ -430,6 +430,10 @@ impl AgentRunner for ClaudeCodeRunner {
             {
                 let mut map = children_map.lock().unwrap();
                 map.remove(&session_id);
+            }
+
+            if let Some(handle) = stderr_thread {
+                let _ = handle.join();
             }
 
             let error = if exit_ok {
@@ -1153,5 +1157,83 @@ mod tests {
             .sum();
         assert_eq!(total_tokens, 400);
         assert!((emitted.cost_usd - 0.12).abs() < 1e-9);
+    }
+
+    #[test]
+    fn launch_captures_stderr_on_immediate_nonzero_exit() {
+        use crate::model::{IssueId, RepoId, SessionRole};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kura-claude-stderr-join-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-claude-fail");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'nono: profile \"missing\" not found' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = ClaudeCodeRunner::new(fake.to_string_lossy());
+        for i in 0..5 {
+            let sid = SessionId(format!("s-stderr-{i}"));
+            runner
+                .launch(&AgentLaunchSpec {
+                    session_id: sid.clone(),
+                    issue_id: IssueId("i".into()),
+                    repo_id: RepoId("r".into()),
+                    role: SessionRole::SubWorker,
+                    working_dir: dir.to_string_lossy().into_owned(),
+                    repo_dir: dir.to_string_lossy().into_owned(),
+                    prompt: "p".into(),
+                    append_system_prompt: None,
+                    model: "m".into(),
+                    permission_mode: "acceptEdits".into(),
+                    one_shot: false,
+                    json_schema: None,
+                    resume_session_id: None,
+                    mcp_config_json: None,
+                    builtin_tools: None,
+                    allowed_tools: vec![],
+                    add_dirs: vec![],
+                    permission_prompts: None,
+                    effort: None,
+                    max_budget_usd: None,
+                })
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let finished = loop {
+                if let Some(ev) = runner.drain_events().into_iter().find(
+                    |e| matches!(e, RunnerEvent::Finished { session_id, .. } if session_id == &sid),
+                ) {
+                    break ev;
+                }
+                assert!(Instant::now() < deadline, "fake claude did not finish");
+                thread::sleep(Duration::from_millis(10));
+            };
+
+            match finished {
+                RunnerEvent::Finished { success, error, .. } => {
+                    assert!(!success);
+                    let err = error.expect("expected stderr error message");
+                    assert!(
+                        err.contains("profile \"missing\" not found"),
+                        "iteration {i}: expected stderr content in error, got: {err}"
+                    );
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

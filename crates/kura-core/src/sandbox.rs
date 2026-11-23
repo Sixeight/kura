@@ -1,4 +1,4 @@
-use crate::config::{SandboxBackendKind, SandboxConfig, expand_tilde};
+use crate::config::{SandboxBackendKind, SandboxConfig, expand_tilde, normalize_sandbox_profile};
 use crate::review::binary_in_path;
 use crate::runner::AgentLaunchSpec;
 use std::os::unix::process::CommandExt;
@@ -69,9 +69,9 @@ impl SandboxBackend for NonoSandbox {
             args.push("--allow-unix-socket".into());
             args.push(sock.to_string_lossy().into_owned());
         }
-        if let Some(profile) = &self.profile {
+        if let Some(profile) = normalize_sandbox_profile(self.profile.as_deref()) {
             args.push("--profile".into());
-            args.push(profile.clone());
+            args.push(profile);
         }
         args.extend(self.extra_args.iter().cloned());
         args.push("--".into());
@@ -273,7 +273,7 @@ pub fn build_sandbox(cfg: &SandboxConfig) -> Box<dyn SandboxBackend> {
         SandboxBackendKind::None => Box::new(NoSandbox),
         SandboxBackendKind::Nono => Box::new(NonoSandbox {
             binary: resolve_sandbox_binary(cfg.binary.as_deref(), "nono"),
-            profile: cfg.profile.clone(),
+            profile: cfg.normalized_profile(),
             extra_args: cfg.extra_args.clone(),
         }),
         SandboxBackendKind::Safehouse => Box::new(SafehouseSandbox {
@@ -749,6 +749,68 @@ mod tests {
                 "-p",
                 "hi"
             ]
+        );
+    }
+
+    #[test]
+    fn nono_omits_blank_profile_and_expands_tilde_profile() {
+        for blank in [None, Some(String::new()), Some("   \t ".into())] {
+            let direct = NonoSandbox {
+                binary: "nono".into(),
+                profile: blank.clone(),
+                extra_args: vec![],
+            };
+            let got = direct.wrap(claude(), &ctx());
+            assert!(
+                !got.args.iter().any(|a| a == "--profile"),
+                "direct NonoSandbox must omit --profile for {blank:?}, got {:?}",
+                got.args
+            );
+
+            let cfg = SandboxConfig {
+                backend: SandboxBackendKind::Nono,
+                profile: blank.clone(),
+                ..SandboxConfig::default()
+            };
+            let built = build_sandbox(&cfg).wrap(claude(), &ctx());
+            assert!(
+                !built.args.iter().any(|a| a == "--profile"),
+                "build_sandbox must omit --profile for {blank:?}, got {:?}",
+                built.args
+            );
+        }
+
+        let tilde_cfg = SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            profile: Some("  ~/profiles/claude.json  ".into()),
+            ..SandboxConfig::default()
+        };
+        let expected_path = expand_tilde("~/profiles/claude.json")
+            .to_string_lossy()
+            .into_owned();
+        let got_tilde = build_sandbox(&tilde_cfg).wrap(claude(), &ctx());
+        assert!(
+            got_tilde
+                .args
+                .windows(2)
+                .any(|w| w == ["--profile", expected_path.as_str()]),
+            "expected expanded --profile {expected_path}, got {:?}",
+            got_tilde.args
+        );
+
+        let name_cfg = SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            profile: Some("  claude-code  ".into()),
+            ..SandboxConfig::default()
+        };
+        let got_name = build_sandbox(&name_cfg).wrap(claude(), &ctx());
+        assert!(
+            got_name
+                .args
+                .windows(2)
+                .any(|w| w == ["--profile", "claude-code"]),
+            "expected plain profile name, got {:?}",
+            got_name.args
         );
     }
 
