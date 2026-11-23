@@ -538,7 +538,12 @@ pub struct SessionProgress {
 }
 
 impl SessionProgress {
-    pub fn record_phase(&mut self, phase: SessionPhase, now: DateTime<Utc>, label: impl Into<String>) {
+    pub fn record_phase(
+        &mut self,
+        phase: SessionPhase,
+        now: DateTime<Utc>,
+        label: impl Into<String>,
+    ) {
         if self.phase != phase || self.milestones.is_empty() {
             self.phase = phase;
             self.milestones.push(SessionMilestone {

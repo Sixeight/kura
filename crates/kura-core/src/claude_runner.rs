@@ -149,6 +149,77 @@ pub struct ReviewDecisionOutput {
     pub feedback_for_worker: Option<String>,
 }
 
+/// JSON Schema enforced on one-shot Supervisor heartbeat runs (`--json-schema`).
+pub const HEARTBEAT_DECISION_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "notes_to_record", "inbox_priorities", "actions_taken"],
+  "properties": {
+    "summary": { "type": "string" },
+    "notes_to_record": { "type": "array", "items": { "type": "string" } },
+    "inbox_priorities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target_type", "target_id", "level", "reason"],
+        "properties": {
+          "target_type": { "type": "string", "enum": ["attention", "review"] },
+          "target_id": { "type": "string" },
+          "level": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "actions_taken": { "type": "array", "items": { "type": "string" } },
+    "wake_parents": { "type": "array", "items": { "type": "string" } },
+    "pause_workers": { "type": "array", "items": { "type": "string" } },
+    "resume_workers": { "type": "array", "items": { "type": "string" } },
+    "reorder_queue": { "type": "array", "items": { "type": "string" } },
+    "attention_request": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["severity", "title", "question", "context", "options"],
+      "properties": {
+        "severity": { "type": "string", "enum": ["blocker", "approval", "decision"] },
+        "title": { "type": "string" },
+        "question": { "type": "string" },
+        "context": { "type": "string" },
+        "options": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxPriorityDraft {
+    pub target_type: String,
+    pub target_id: String,
+    pub level: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatDecisionOutput {
+    pub summary: String,
+    #[serde(default)]
+    pub notes_to_record: Vec<String>,
+    #[serde(default)]
+    pub inbox_priorities: Vec<InboxPriorityDraft>,
+    #[serde(default)]
+    pub actions_taken: Vec<String>,
+    #[serde(default)]
+    pub wake_parents: Vec<String>,
+    #[serde(default)]
+    pub pause_workers: Vec<String>,
+    #[serde(default)]
+    pub resume_workers: Vec<String>,
+    #[serde(default)]
+    pub reorder_queue: Vec<String>,
+    #[serde(default)]
+    pub attention_request: Option<AttentionPayload>,
+}
+
 /// Runs a CLI whose stdout is Claude Code `stream-json`: Claude Code itself, or Grok Build.
 /// Manages spawned child processes and streams structured events back via mpsc.
 pub struct ClaudeCodeRunner {
@@ -642,11 +713,7 @@ fn extract_todo_items(name: &str, input: Option<&Value>) -> Option<Vec<crate::mo
             })
         })
         .collect();
-    if items.is_empty() {
-        None
-    } else {
-        Some(items)
-    }
+    if items.is_empty() { None } else { Some(items) }
 }
 
 fn extract_todo_progress_pct(name: &str, input: Option<&Value>) -> Option<u8> {

@@ -135,6 +135,10 @@ impl KuraEngine {
         if self.state.tick_count.is_multiple_of(20) {
             self.spawn_live_worktree_summary_probes();
         }
+        // 6) Periodic Supervisor heartbeat check
+        if self.maybe_tick_live_heartbeat() {
+            changed = true;
+        }
         changed
     }
 
@@ -268,12 +272,15 @@ impl KuraEngine {
                 usage,
             } => {
                 let mut parent_update: Option<(IssueId, u64)> = None;
+                let mut supervisor_tokens: u64 = 0;
                 if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     sess.tokens_used += tokens_used;
                     sess.token_usage.add_assign(&usage);
                     sess.updated_at = now;
                     if sess.role == SessionRole::ParentOrchestrator {
                         parent_update = Some((sess.issue_id.clone(), tokens_used));
+                    } else if sess.role == SessionRole::Supervisor {
+                        supervisor_tokens = tokens_used;
                     }
                 }
                 if let Some((pid, tok)) = parent_update
@@ -284,6 +291,9 @@ impl KuraEngine {
                         .find(|c| c.issue_id == pid)
                 {
                     ctx.total_tokens += tok;
+                }
+                if supervisor_tokens > 0 {
+                    self.state.heartbeat.total_tokens += supervisor_tokens;
                 }
             }
             RunnerEvent::Finished {
@@ -353,7 +363,17 @@ impl KuraEngine {
                             error,
                         );
                     }
-                    SessionRole::Supervisor => {}
+                    SessionRole::Supervisor => {
+                        self.handle_live_heartbeat_finished(
+                            &session_id,
+                            &issue_id,
+                            &repo_id,
+                            success,
+                            &final_text,
+                            structured_output,
+                            error,
+                        );
+                    }
                 }
             }
         }
@@ -380,6 +400,10 @@ impl KuraEngine {
 
         for parent_id in parent_sleep_actions {
             self.finish_demo_parent_wakeup(&parent_id);
+        }
+
+        if self.maybe_tick_demo_heartbeat() {
+            changed = true;
         }
 
         if !tick.is_multiple_of(8) {
