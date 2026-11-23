@@ -1104,21 +1104,31 @@ impl KuraConfig {
             fs::create_dir_all(parent)?;
         }
 
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
         let tmp_name = format!(
-            ".{}.tmp.{}",
+            ".{}.tmp.{}.{}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("config.toml"),
-            std::process::id()
+            std::process::id(),
+            nonce
         );
         let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, rendered.as_bytes())
-            .with_context(|| format!("Failed to write temporary config: {}", tmp_path.display()))?;
-        if let Err(e) = fs::rename(&tmp_path, path) {
+        // The config may hold `api_key`, so keep the original mode (0600 for new files).
+        let original_permissions = fs::metadata(path).ok().map(|m| m.permissions());
+        if let Err(e) = write_private_file(&tmp_path, rendered.as_bytes(), original_permissions) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e).with_context(|| {
-                format!("Failed to replace config file: {}", path.display())
+                format!("Failed to write temporary config: {}", tmp_path.display())
             });
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e)
+                .with_context(|| format!("Failed to replace config file: {}", path.display()));
         }
         Ok(())
     }
@@ -1237,7 +1247,8 @@ impl KuraConfig {
             t["parent_model"] = value(self.antigravity.parent_model.as_str());
             t["worker_model"] = value(self.antigravity.worker_model.as_str());
             t["mode"] = value(self.antigravity.mode.as_str());
-            t["dangerously_skip_permissions"] = value(self.antigravity.dangerously_skip_permissions);
+            t["dangerously_skip_permissions"] =
+                value(self.antigravity.dangerously_skip_permissions);
             set_opt_string(t, "sandbox_profile", &self.antigravity.sandbox_profile);
         }
 
@@ -1548,6 +1559,30 @@ fn default_parent_model() -> String {
 
 fn default_worker_model() -> String {
     "opus".into()
+}
+
+/// Create `path` exclusively (never following a pre-existing file or symlink) with mode 0600,
+/// write `contents`, then apply `permissions` when given.
+fn write_private_file(
+    path: &Path,
+    contents: &[u8],
+    permissions: Option<fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
+    Ok(())
 }
 
 fn default_permission_mode() -> String {
@@ -2174,6 +2209,36 @@ max_auto_fix_rounds = 4
         let custom_settings = custom.agent_settings();
         assert_eq!(custom_settings.review_model, "sonnet");
         assert_eq!(custom_settings.review_effort.as_deref(), Some("high"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserving_comments_keeps_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kura-save-cfg-mode-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "max_concurrent_workers = 3\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut cfg = KuraConfig::load(&path).unwrap();
+        cfg.max_concurrent_workers = Some(5);
+        cfg.save_preserving_comments(&path).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let fresh = dir.join("fresh.toml");
+        cfg.save_preserving_comments(&fresh).unwrap();
+        let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
