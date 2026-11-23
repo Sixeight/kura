@@ -2,6 +2,7 @@ pub mod claude_runner;
 pub mod command;
 pub mod config;
 pub mod daemon;
+pub mod desktop_notification;
 pub mod engine;
 pub mod ipc;
 pub mod linear;
