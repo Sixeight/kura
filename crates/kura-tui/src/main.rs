@@ -860,7 +860,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    if key.code == KeyCode::Char('q') && key.modifiers.is_empty() && !app.is_text_input_active() {
+    if matches!(key.code, KeyCode::Char('q' | 'Q'))
+        && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !app.is_text_input_active()
+    {
         app.should_quit = true;
         return;
     }
@@ -972,6 +975,24 @@ mod tests {
 
     fn press_q(app: &mut App) {
         handle_key(app, press(KeyCode::Char('q'), KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn q_quits_from_every_view() {
+        for view in [
+            app::ViewMode::Tree,
+            app::ViewMode::Inbox,
+            app::ViewMode::Board,
+        ] {
+            let mut app = App::new(KuraEngine::with_demo_data());
+            app.set_view(view);
+            press_q(&mut app);
+            assert!(app.should_quit);
+        }
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+        assert!(app.should_quit);
     }
 
     #[test]
