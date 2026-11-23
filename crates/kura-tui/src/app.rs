@@ -1,4 +1,7 @@
 use crate::backend::KuraBackend;
+use crate::notification::{
+    Notification, NotificationTracker, expire_notifications, push_notifications,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
@@ -374,6 +377,8 @@ pub struct App {
     /// `claude.binary` from config, used to attach to worker sessions interactively.
     pub claude_binary: String,
     pub toast: Option<(String, u8)>,
+    pub notifications: Vec<Notification>,
+    notification_tracker: NotificationTracker,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
 }
@@ -417,6 +422,8 @@ impl App {
             pending_viewer: None,
             claude_binary: "claude".into(),
             toast: None,
+            notifications: Vec::new(),
+            notification_tracker: NotificationTracker::default(),
             pending_g_ttl: 0,
             should_quit: false,
         }
@@ -752,7 +759,10 @@ impl App {
                 *ttl -= 1;
             }
         }
+        expire_notifications(&mut self.notifications);
         self.backend.poll_tick();
+        let new = self.notification_tracker.observe(self.backend.state());
+        push_notifications(&mut self.notifications, new);
         self.clamp_selections();
     }
 
@@ -2173,6 +2183,24 @@ mod tests {
 
     fn existing_dir() -> Option<String> {
         Some(std::env::temp_dir().to_string_lossy().to_string())
+    }
+
+    #[test]
+    fn ticking_shows_a_notification_for_a_status_change_and_expires_it() {
+        let mut app = App::new(kura_core::KuraEngine::with_demo_data());
+        let mut shown = None;
+        for _ in 0..200 {
+            app.on_tick();
+            if let Some(n) = app.notifications.first() {
+                shown = Some(n.issue_key.clone());
+                break;
+            }
+        }
+        let key = shown.expect("demo engine produces a status change within 200 ticks");
+        for _ in 0..crate::notification::NOTIFICATION_TTL {
+            app.on_tick();
+        }
+        assert!(app.notifications.iter().all(|n| n.issue_key != key));
     }
 
     #[test]
