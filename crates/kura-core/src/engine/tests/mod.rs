@@ -6,6 +6,7 @@ mod mcp;
 mod parent;
 mod pr_poll;
 mod review;
+mod rui;
 mod spec_refinement;
 mod worker;
 
