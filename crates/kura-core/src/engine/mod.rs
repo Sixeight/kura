@@ -1,7 +1,9 @@
+mod heartbeat;
 mod linear_sync;
 mod mcp;
 mod parent;
 mod review;
+mod supervisor_mcp;
 mod tick;
 mod worker;
 
@@ -11,8 +13,9 @@ mod tests;
 use crate::antigravity_runner::AntigravityRunner;
 use crate::claude_runner::{
     ATTENTION_END_MARKER, ATTENTION_START_MARKER, AttentionPayload, ClaudeCodeRunner,
-    PARENT_DECISION_SCHEMA, PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput,
-    REVIEW_DECISION_SCHEMA, ReviewDecisionOutput, SubIssueDraft, extract_attention_payload,
+    HEARTBEAT_DECISION_SCHEMA, HeartbeatDecisionOutput, InboxPriorityDraft, PARENT_DECISION_SCHEMA,
+    PR_DRAFT_SCHEMA, ParentDecisionOutput, PrDraftOutput, REVIEW_DECISION_SCHEMA,
+    ReviewDecisionOutput, SubIssueDraft, extract_attention_payload,
 };
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
@@ -23,7 +26,9 @@ use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
 };
-use crate::mcp::{build_parent_mcp_config_json, resolve_current_exe_for_mcp};
+use crate::mcp::{
+    build_parent_mcp_config_json, build_supervisor_mcp_config_json, resolve_current_exe_for_mcp,
+};
 use crate::model::*;
 use crate::review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
@@ -425,6 +430,8 @@ pub struct KuraEngine {
     queued_worker_notes: HashMap<SessionId, String>,
     /// Optional runtime override for Sub Worker harness, model, and effort (never writes `config.toml`).
     worker_override: Option<WorkerOverride>,
+    /// Trigger reason recorded when the currently running Supervisor heartbeat session was launched.
+    active_heartbeat_reason: Option<String>,
 }
 
 impl KuraEngine {
@@ -443,6 +450,7 @@ impl KuraEngine {
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
             worker_override: None,
+            active_heartbeat_reason: None,
         };
         engine.sync_worker_settings_snapshot();
         engine
@@ -551,6 +559,7 @@ impl KuraEngine {
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
             worker_override: None,
+            active_heartbeat_reason: None,
         };
         engine.sync_worker_settings_snapshot();
 
@@ -781,30 +790,6 @@ impl KuraEngine {
                 self.state.heartbeat.next_beat_at = None;
             }
         }
-    }
-
-    fn trigger_heartbeat(&mut self) -> Result<()> {
-        if self.state.heartbeat.state == HeartbeatState::Running {
-            bail!("Heartbeat is already running");
-        }
-        self.push_event(
-            None,
-            None,
-            "Manual heartbeat trigger requested (execution engine not yet wired)".into(),
-        );
-        Ok(())
-    }
-
-    fn set_heartbeat_enabled(&mut self, enabled: bool) {
-        self.state.heartbeat.enabled = enabled;
-        if !enabled {
-            self.state.heartbeat.next_beat_at = None;
-            if self.state.heartbeat.state == HeartbeatState::Paused {
-                self.state.heartbeat.state = HeartbeatState::Idle;
-            }
-        }
-        let status = if enabled { "enabled" } else { "disabled" };
-        self.push_event(None, None, format!("Supervisor heartbeat {status}"));
     }
 
     fn set_worker_config(

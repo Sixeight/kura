@@ -639,6 +639,7 @@ mod tests {
             updated_at: now,
             logs: vec![],
             final_report: None,
+            progress: kura_core::SessionProgress::default(),
         });
         // Still working while AI review runs -> no transition to done
         let while_reviewing = rex.update(&s);

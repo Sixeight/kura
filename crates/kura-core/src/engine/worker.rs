@@ -950,6 +950,19 @@ impl KuraEngine {
             .map(|i| (i.key.clone(), i.parent_id().cloned(), Some(i.status)))
             .unwrap_or_else(|| ("UNKNOWN".into(), None, None));
 
+        if role == SessionRole::Supervisor {
+            let note = format!("[Supervisor] {title} -> {answer}");
+            if !self.state.heartbeat.decisions.contains(&note) {
+                self.state.heartbeat.decisions.push(note);
+            }
+            self.push_event(
+                None,
+                None,
+                format!("Resolved Supervisor attention \"{title}\""),
+            );
+            return Ok(());
+        }
+
         let is_demo = self.is_demo();
         let (ext_session_id, prev_sess_status) = self
             .state
