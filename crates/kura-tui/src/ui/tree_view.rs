@@ -44,76 +44,127 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
                 let issue = state.issue_by_id(id).expect("parent exists");
                 let (done, total) = state.parent_progress(id);
-                // A parent without sub-issues has no progress to count; show its status instead.
-                let progress = if total == 0 {
-                    issue.status.label().to_string()
-                } else {
-                    format!("{done}/{total}")
-                };
                 let repos = state.parent_repo_names(id).join("+");
                 let parent_ctx = state.parent_context(id);
+                let has_att = state.pending_attention_for_issue(id).is_some();
 
-                let worker_running = total == 0
-                    && state
-                        .latest_worker_session_for_issue(id)
-                        .is_some_and(|s| s.status == SessionStatus::Running);
-
-                let (p_glyph, p_color) = match parent_ctx.map(|ctx| ctx.state) {
-                    Some(ParentState::Awake) => (
-                        spinner_char(state.tick_count),
-                        parent_state_color(ParentState::Awake),
-                    ),
-                    Some(ParentState::WaitingHuman) => {
-                        ("!", parent_state_color(ParentState::WaitingHuman))
-                    }
-                    _ if worker_running => (
-                        spinner_char(state.tick_count),
-                        session_status_color(SessionStatus::Running),
-                    ),
-                    Some(parent_state) => {
-                        let g = match parent_state {
-                            ParentState::Sleeping => "◦",
-                            ParentState::Idle => "·",
-                            ParentState::Completed => "✓",
-                            ParentState::Awake | ParentState::WaitingHuman => unreachable!(),
-                        };
-                        (g, parent_state_color(parent_state))
-                    }
-                    None => ("·", Color::DarkGray),
-                };
-
-                let fold_glyph = if total == 0 {
-                    "  "
-                } else if app.collapsed_parents.contains(id) {
-                    "▸ "
-                } else {
-                    "▾ "
-                };
                 let pointer = if is_selected {
-                    Span::styled("▎ ", Style::default().fg(Color::Cyan))
+                    let color = if has_att { Color::Yellow } else { Color::Cyan };
+                    Span::styled("▎ ", Style::default().fg(color))
                 } else {
                     Span::raw("  ")
                 };
 
-                let line = Line::from(vec![
-                    pointer,
-                    Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
-                    Span::styled(
-                        format!("{:<9} ", issue.key),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("({progress})  "),
+                if total == 0 {
+                    // A parent without sub-issues is implemented by its own worker;
+                    // render its status icon and progress indicator like a Sub Issue.
+                    let sess = state.latest_worker_session_for_issue(id);
+                    let (p_glyph, p_color) =
+                        if parent_ctx.is_some_and(|ctx| ctx.state == ParentState::Awake) {
+                            (
+                                spinner_char(state.tick_count),
+                                parent_state_color(ParentState::Awake),
+                            )
+                        } else if sess.is_some_and(|s| s.status == SessionStatus::Running) {
+                            (
+                                spinner_char(state.tick_count),
+                                status_color(IssueStatus::InProgress),
+                            )
+                        } else {
+                            (issue.status.icon(), status_color(issue.status))
+                        };
+
+                    let mut spans = vec![
+                        pointer,
+                        Span::raw("  "),
+                        Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
+                        Span::styled(
+                            format!("{:<9} ", issue.key),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+
+                    if has_att {
+                        spans.push(Span::styled(
+                            "human  ",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else if let Some(s) = sess {
+                        match s.status {
+                            SessionStatus::Running => {
+                                spans.push(Span::styled(
+                                    format!("{:>2}%  ", s.progress_pct),
+                                    Style::default().fg(Color::Cyan),
+                                ));
+                            }
+                            SessionStatus::Paused => {
+                                spans.push(Span::styled(
+                                    "paused  ",
+                                    Style::default().fg(Color::Magenta),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let title_style = if !is_selected && issue.status == IssueStatus::Done {
+                        Style::default().add_modifier(Modifier::DIM)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    spans.push(Span::styled(issue.title.clone(), title_style));
+                    spans.push(Span::styled(
+                        format!("  [{repos}]"),
                         Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::styled(
-                        issue.title.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
-                ]);
-                items.push(ListItem::new(line));
+                    ));
+                    items.push(ListItem::new(Line::from(spans)));
+                } else {
+                    let (p_glyph, p_color) = match parent_ctx.map(|ctx| ctx.state) {
+                        Some(ParentState::Awake) => (
+                            spinner_char(state.tick_count),
+                            parent_state_color(ParentState::Awake),
+                        ),
+                        Some(parent_state) => {
+                            let g = match parent_state {
+                                ParentState::Sleeping => "◦",
+                                ParentState::Idle => "·",
+                                ParentState::WaitingHuman => "!",
+                                ParentState::Completed => "✓",
+                                ParentState::Awake => unreachable!(),
+                            };
+                            (g, parent_state_color(parent_state))
+                        }
+                        None => ("·", Color::DarkGray),
+                    };
+
+                    let fold_glyph = if app.collapsed_parents.contains(id) {
+                        "▸ "
+                    } else {
+                        "▾ "
+                    };
+
+                    let line = Line::from(vec![
+                        pointer,
+                        Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
+                        Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
+                        Span::styled(
+                            format!("{:<9} ", issue.key),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("({done}/{total})  "),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            issue.title.clone(),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
+                    ]);
+                    items.push(ListItem::new(line));
+                }
             }
             TreeRow::Sub(id) => {
                 if is_selected {
