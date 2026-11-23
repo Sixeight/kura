@@ -732,3 +732,326 @@ fn logs_tab_auto_tails_and_scrolls_up_from_bottom() {
         "Scrolling up should reveal earliest log entries:\n{scrolled_up}"
     );
 }
+
+fn build_tree_test_app(snapshot: kura_core::StateSnapshot) -> App {
+    let repos = snapshot
+        .repos
+        .iter()
+        .map(|r| kura_core::config::RepoConfig {
+            id: r.id.0.clone(),
+            name: r.name.clone(),
+            path: r.local_path.clone(),
+            default_branch: r.default_branch.clone(),
+            linear_workspace: None,
+            linear_team: r.linear_team.clone(),
+            linear_label: None,
+            review_mode: None,
+        })
+        .collect();
+    let cfg = kura_core::KuraConfig {
+        linear: kura_core::config::LinearConfig {
+            api_key: None,
+            api_key_env: "KURA_TEST_UNSET_KEY".into(),
+            label: None,
+            assignee: vec![],
+            sync_interval_secs: 0,
+            workspaces: Default::default(),
+        },
+        repos,
+        ..Default::default()
+    };
+    let store = kura_core::InMemoryStore::new(snapshot);
+    let runner = kura_core::ClaudeCodeRunner::new("claude");
+    let engine = KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+    let mut app = App::new(engine);
+    app.set_view(ViewMode::Tree);
+    app
+}
+
+fn find_tree_row_y(terminal: &Terminal<TestBackend>, key: &str) -> u16 {
+    buffer_rows(terminal)
+        .iter()
+        .position(|r| r.chars().take(72).collect::<String>().contains(key))
+        .unwrap_or_else(|| {
+            panic!(
+                "{key} should be visible in tree pane:\n{}",
+                screen_text(terminal)
+            )
+        }) as u16
+}
+
+fn find_cell_in_row(
+    terminal: &Terminal<TestBackend>,
+    y: u16,
+    needle: &str,
+) -> Option<(u16, ratatui::style::Style)> {
+    let buf = terminal.backend().buffer();
+    let width = buf.area.width.min(72);
+    let mut cells: Vec<(u16, &str)> = Vec::new();
+    let mut x = 0u16;
+    while x < width {
+        let sym = buf[(x, y)].symbol();
+        cells.push((x, sym));
+        let step = Span::raw(sym).width().max(1) as u16;
+        x = x.saturating_add(step);
+    }
+    let row_str: String = cells.iter().map(|(_, s)| *s).collect();
+    let byte_idx = row_str.find(needle)?;
+    let mut acc = 0usize;
+    for (cx, sym) in cells {
+        if acc == byte_idx {
+            return Some((cx, buf[(cx, y)].style()));
+        }
+        acc += sym.len();
+    }
+    None
+}
+
+fn make_agent_review(verdict: kura_core::ReviewVerdict) -> kura_core::AgentReview {
+    kura_core::AgentReview {
+        verdict,
+        summary: "review summary".into(),
+        findings: vec![],
+        round: 1,
+        reviewed_at: chrono::Utc::now(),
+        auto_fix_dispatched: false,
+        auto_fix_limit_reached: false,
+    }
+}
+
+#[test]
+fn tree_in_review_sub_issue_shows_human_badge_and_yellow_selection() {
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    // CORE-101 is InReview in demo_snapshot; clear agent_review for the plain InReview case.
+    snapshot
+        .issues
+        .iter_mut()
+        .find(|i| i.key == "CORE-101")
+        .unwrap()
+        .agent_review = None;
+
+    let mut app = build_tree_test_app(snapshot);
+    let core101 = issue_id_by_key(&app, "CORE-101");
+    app.select_issue_in_tree(&core101);
+
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+
+    let y = find_tree_row_y(&terminal, "CORE-101");
+    let (_, human_style) = find_cell_in_row(&terminal, y, "human")
+        .expect("InReview sub-issue should show human badge");
+    assert_eq!(human_style.fg, Some(Color::Yellow));
+    assert!(human_style.add_modifier.contains(Modifier::BOLD));
+
+    let (_, pointer_style) =
+        find_cell_in_row(&terminal, y, "▎").expect("selected row should have pointer");
+    assert_eq!(pointer_style.fg, Some(Color::Yellow));
+    assert_eq!(pointer_style.bg, Some(Color::Rgb(56, 48, 34)));
+
+    // Japanese locale shows 要確認
+    app.language = kura_core::Language::Ja;
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let y_ja = find_tree_row_y(&terminal, "CORE-101");
+    let (_, ja_style) =
+        find_cell_in_row(&terminal, y_ja, "要確認").expect("Japanese locale should show 要確認");
+    assert_eq!(ja_style.fg, Some(Color::Yellow));
+    assert!(ja_style.add_modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn tree_in_review_sub_issue_shows_human_and_ai_verdict_badges_together() {
+    for (verdict, expected_badge, expected_color) in [
+        (kura_core::ReviewVerdict::Approved, "AI ✓", Color::Green),
+        (
+            kura_core::ReviewVerdict::ChangesRequested,
+            "AI !",
+            Color::Yellow,
+        ),
+    ] {
+        let mut snapshot = kura_core::seed::demo_snapshot();
+        snapshot
+            .issues
+            .iter_mut()
+            .find(|i| i.key == "CORE-101")
+            .unwrap()
+            .agent_review = Some(make_agent_review(verdict));
+
+        let mut app = build_tree_test_app(snapshot);
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let y = find_tree_row_y(&terminal, "CORE-101");
+        let (human_x, human_style) = find_cell_in_row(&terminal, y, "human")
+            .expect("InReview sub-issue with agent_review should still show human badge");
+        assert_eq!(human_style.fg, Some(Color::Yellow));
+        assert!(human_style.add_modifier.contains(Modifier::BOLD));
+
+        let (ai_x, ai_style) = find_cell_in_row(&terminal, y, expected_badge)
+            .expect("InReview sub-issue should also show AI review verdict badge");
+        assert_eq!(ai_style.fg, Some(expected_color));
+        assert!(ai_style.add_modifier.contains(Modifier::BOLD));
+        assert!(
+            human_x < ai_x,
+            "human badge should precede AI verdict badge"
+        );
+
+        app.language = kura_core::Language::Ja;
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let y_ja = find_tree_row_y(&terminal, "CORE-101");
+        assert!(
+            find_cell_in_row(&terminal, y_ja, "要確認").is_some(),
+            "Japanese locale should show 要確認 alongside {expected_badge}"
+        );
+        assert!(
+            find_cell_in_row(&terminal, y_ja, expected_badge).is_some(),
+            "Japanese locale should show {expected_badge}"
+        );
+    }
+}
+
+#[test]
+fn tree_childless_parent_matches_sub_issue_review_badges_and_selection() {
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    {
+        let childless = snapshot
+            .issues
+            .iter_mut()
+            .find(|i| i.key == "CLI-50")
+            .unwrap();
+        childless.status = IssueStatus::InReview;
+        childless.agent_review = Some(make_agent_review(kura_core::ReviewVerdict::Approved));
+    }
+
+    let mut app = build_tree_test_app(snapshot);
+    let cli50 = issue_id_by_key(&app, "CLI-50");
+    app.collapsed_parents
+        .insert(kura_core::IssueId("issue-core-120".into()));
+    app.collapsed_parents
+        .insert(kura_core::IssueId("issue-cli-42".into()));
+    app.select_issue_in_tree(&cli50);
+
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+
+    let y = find_tree_row_y(&terminal, "CLI-50");
+    let (_, human_style) = find_cell_in_row(&terminal, y, "human")
+        .expect("InReview childless parent should show human badge");
+    assert_eq!(human_style.fg, Some(Color::Yellow));
+    assert!(human_style.add_modifier.contains(Modifier::BOLD));
+
+    let (_, ai_style) = find_cell_in_row(&terminal, y, "AI ✓")
+        .expect("InReview childless parent should show AI ✓ badge");
+    assert_eq!(ai_style.fg, Some(Color::Green));
+    assert!(ai_style.add_modifier.contains(Modifier::BOLD));
+
+    let (_, pointer_style) =
+        find_cell_in_row(&terminal, y, "▎").expect("selected childless parent should have pointer");
+    assert_eq!(pointer_style.fg, Some(Color::Yellow));
+    assert_eq!(pointer_style.bg, Some(Color::Rgb(56, 48, 34)));
+
+    app.language = kura_core::Language::Ja;
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let y_ja = find_tree_row_y(&terminal, "CLI-50");
+    let (_, ja_style) = find_cell_in_row(&terminal, y_ja, "要確認")
+        .expect("Japanese locale should show 要確認 for childless parent");
+    assert_eq!(ja_style.fg, Some(Color::Yellow));
+    assert!(ja_style.add_modifier.contains(Modifier::BOLD));
+    assert!(
+        find_cell_in_row(&terminal, y_ja, "AI ✓").is_some(),
+        "Japanese locale should keep AI ✓ alongside 要確認 for childless parent"
+    );
+}
+
+#[test]
+fn tree_running_ai_review_shows_reviewing_without_human_badge_or_yellow_highlight() {
+    for target_key in ["CORE-101", "CLI-50"] {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(ViewMode::Tree);
+        app.collapsed_parents
+            .insert(kura_core::IssueId("issue-core-120".into()));
+        app.collapsed_parents
+            .insert(kura_core::IssueId("issue-cli-42".into()));
+
+        let issue_id = issue_id_by_key(&app, target_key);
+        app.select_issue_in_tree(&issue_id);
+
+        if target_key == "CLI-50" {
+            app.start_selected_parent();
+            for _ in 0..200 {
+                if app.state().issue_by_id(&issue_id).unwrap().status == IssueStatus::InReview {
+                    break;
+                }
+                app.on_tick();
+            }
+            assert_eq!(
+                app.state().issue_by_id(&issue_id).unwrap().status,
+                IssueStatus::InReview,
+                "CLI-50 should reach InReview in demo mode"
+            );
+        }
+
+        app.run_review_for_selection();
+        assert!(
+            app.state().has_running_review(&issue_id),
+            "{target_key} should have a running AI review session"
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let y = find_tree_row_y(&terminal, target_key);
+        let (_, rev_style) = find_cell_in_row(&terminal, y, "reviewing")
+            .unwrap_or_else(|| panic!("{target_key} should show reviewing badge during AI review"));
+        assert_eq!(rev_style.fg, Some(Color::Magenta));
+        assert!(rev_style.add_modifier.contains(Modifier::BOLD));
+
+        assert!(
+            find_cell_in_row(&terminal, y, "human").is_none(),
+            "{target_key} should not show human badge while AI review is running"
+        );
+
+        let (_, pointer_style) =
+            find_cell_in_row(&terminal, y, "▎").expect("selected row should have pointer");
+        assert_eq!(
+            pointer_style.fg,
+            Some(Color::Cyan),
+            "{target_key} pointer should stay cyan while AI review is running"
+        );
+        assert_eq!(
+            pointer_style.bg,
+            Some(Color::Rgb(44, 48, 62)),
+            "{target_key} selection bg should stay default while AI review is running"
+        );
+    }
+}
+
+#[test]
+fn tree_parent_with_sub_issues_in_review_keeps_default_selection_without_attention() {
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    snapshot
+        .issues
+        .iter_mut()
+        .find(|i| i.key == "CORE-100")
+        .unwrap()
+        .status = IssueStatus::InReview;
+
+    let mut app = build_tree_test_app(snapshot);
+    let core100 = issue_id_by_key(&app, "CORE-100");
+    app.select_issue_in_tree(&core100);
+
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+
+    let y = find_tree_row_y(&terminal, "CORE-100");
+    assert!(
+        find_cell_in_row(&terminal, y, "human").is_none(),
+        "parent with sub-issues should not show human badge for InReview alone"
+    );
+    let (_, pointer_style) =
+        find_cell_in_row(&terminal, y, "▎").expect("selected parent should have pointer");
+    assert_eq!(pointer_style.fg, Some(Color::Cyan));
+    assert_eq!(pointer_style.bg, Some(Color::Rgb(44, 48, 62)));
+}
