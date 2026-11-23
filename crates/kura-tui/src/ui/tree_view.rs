@@ -112,7 +112,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     let title_style = if !is_selected && issue.status == IssueStatus::Done {
                         Style::default().add_modifier(Modifier::DIM)
                     } else {
-                        Style::default().add_modifier(Modifier::BOLD)
+                        Style::default()
                     };
                     spans.push(Span::styled(issue.title.clone(), title_style));
                     spans.push(Span::styled(
@@ -160,10 +160,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                             format!("({done}/{total})  "),
                             Style::default().fg(Color::DarkGray),
                         ),
-                        Span::styled(
-                            issue.title.clone(),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
+                        Span::raw(issue.title.clone()),
                         Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
                     ]);
                     items.push(ListItem::new(line));
@@ -244,9 +241,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     }
                 }
 
-                let title_style = if is_selected {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else if issue.status == IssueStatus::Done {
+                let title_style = if !is_selected && issue.status == IssueStatus::Done {
                     Style::default().add_modifier(Modifier::DIM)
                 } else {
                     Style::default()
