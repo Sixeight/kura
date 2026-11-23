@@ -791,7 +791,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
 }
 
 pub fn render_help_modal(frame: &mut Frame) {
-    let area = centered_rect(64, 82, frame.area());
+    let area = centered_rect(64, 92, frame.area());
     frame.render_widget(Clear, area);
 
     let bindings = [
@@ -810,6 +810,10 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("h / l  (← / →)", "Switch detail tab / Board column"),
         ("o / L / m / d", "Jump to Overview / Logs / Memo / Diff"),
         ("J / K", "Scroll Diff tab down / up"),
+        (
+            "Click / Wheel",
+            "Select row, view, or tab / Move or scroll Diff",
+        ),
         ("v", "Open external review viewer"),
         ("O", "Open issue in Linear (browser)"),
         ("P", "Create GitHub PR for Sub Issue (manual)"),

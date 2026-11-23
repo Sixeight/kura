@@ -5,6 +5,7 @@ mod tree_view;
 mod usage_view;
 
 use crate::app::{ActiveModal, App, ViewMode};
+use crate::mouse::MouseTarget;
 use crate::notification::NotificationLevel;
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
@@ -14,6 +15,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 pub fn render(frame: &mut Frame, app: &App) {
+    app.hit_map.clear();
+
     // Generous outer breathing room (Claude Code / yazi style)
     let outer = frame.area().inner(Margin {
         horizontal: 2,
@@ -210,18 +213,23 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             left.push(Span::raw("   "));
         }
         let num = idx + 1;
+        let label = format!("{num} {}", view.name());
+        let x = cols[0].x + Line::from(left.clone()).width() as u16;
+        push_hit(
+            app,
+            cols[0],
+            Rect::new(x, cols[0].y, label.len() as u16, 1),
+            MouseTarget::View(*view),
+        );
         if app.view == *view {
             left.push(Span::styled(
-                format!("{num} {}", view.name()),
+                label,
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             ));
         } else {
-            left.push(Span::styled(
-                format!("{num} {}", view.name()),
-                Style::default().fg(Color::DarkGray),
-            ));
+            left.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
         }
     }
 
@@ -230,6 +238,23 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(right_line).alignment(Alignment::Right),
         cols[1],
     );
+}
+
+/// Records `target` for the part of `area` that lies inside `bounds` (what is actually drawn).
+pub(crate) fn push_hit(app: &App, bounds: Rect, area: Rect, target: MouseTarget) {
+    let visible = area.intersection(bounds);
+    if !visible.is_empty() {
+        app.hit_map.push(visible, target);
+    }
+}
+
+/// First visible item of a `len`-item list with `visible` slots: keep the last render's
+/// position unless that would hide the selection or leave slots empty after the list shrank.
+pub(crate) fn sticky_scroll(prev: usize, selected: usize, visible: usize, len: usize) -> usize {
+    let visible = visible.max(1);
+    prev.min(len.saturating_sub(visible))
+        .min(selected)
+        .max((selected + 1).saturating_sub(visible))
 }
 
 /// Stacks recent notifications in the bottom-right corner of the body, inset so the
@@ -579,6 +604,40 @@ pub fn format_usd(cost: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_scroll_keeps_position_while_selection_is_visible() {
+        assert_eq!(sticky_scroll(2, 3, 3, 10), 2);
+        assert_eq!(
+            sticky_scroll(2, 1, 3, 10),
+            1,
+            "scrolls up to a selection above"
+        );
+        assert_eq!(
+            sticky_scroll(2, 6, 3, 10),
+            4,
+            "scrolls down to a selection below"
+        );
+    }
+
+    #[test]
+    fn sticky_scroll_refills_viewport_after_list_shrinks() {
+        assert_eq!(sticky_scroll(5, 5, 3, 6), 3);
+        assert_eq!(sticky_scroll(5, 1, 3, 2), 0);
+    }
+
+    #[test]
+    fn help_modal_shows_every_binding() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.show_help = true;
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let rows = buffer_rows(&terminal);
+        assert!(rows.iter().any(|r| r.contains("Click / Wheel")));
+        assert!(rows.iter().any(|r| r.contains("Q / Ctrl+C")));
+    }
     use crate::app::{DetailTab, ViewMode};
     use kura_core::KuraEngine;
     use ratatui::Terminal;

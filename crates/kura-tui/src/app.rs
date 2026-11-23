@@ -1,4 +1,5 @@
 use crate::backend::KuraBackend;
+use crate::mouse::HitMap;
 use crate::notification::{
     Notification, NotificationTracker, expire_notifications, push_notifications,
 };
@@ -417,6 +418,14 @@ pub struct App {
     notification_tracker: NotificationTracker,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
+    /// Click and wheel targets recorded by the last render.
+    pub hit_map: HitMap,
+    /// First visible item of each list in the last render. Reusing it keeps rows from
+    /// shifting under the pointer when a click moves the selection within the viewport.
+    pub tree_scroll: Cell<usize>,
+    pub inbox_scroll: Cell<usize>,
+    /// (column, first visible card) of the active Board column.
+    pub board_scroll: Cell<(usize, usize)>,
 }
 
 impl App {
@@ -468,6 +477,10 @@ impl App {
             notification_tracker: NotificationTracker::default(),
             pending_g_ttl: 0,
             should_quit: false,
+            hit_map: HitMap::default(),
+            tree_scroll: Cell::new(0),
+            inbox_scroll: Cell::new(0),
+            board_scroll: Cell::new((0, 0)),
         }
     }
 
@@ -1236,7 +1249,7 @@ impl App {
         }
     }
 
-    fn clamp_selections(&mut self) {
+    pub(crate) fn clamp_selections(&mut self) {
         if let Some(rf) = &self.repo_filter
             && self.state().repo_by_id(rf).is_none()
         {

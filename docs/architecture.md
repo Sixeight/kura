@@ -32,6 +32,7 @@ kura/
 │        ├─ main.rs         # CLI (clap), daemon subcommands, terminal lifecycle, key dispatch
 │        ├─ backend.rs      # KuraBackend (in-process Local for --demo vs Unix-socket Daemon for live)
 │        ├─ app.rs          # View state, selection, folding, modal state
+│        ├─ mouse.rs        # Click / wheel handling against regions recorded by the last render
 │        └─ ui/             # Tree / Inbox / Board views & modals
 └─ docs/
    └─ architecture.md

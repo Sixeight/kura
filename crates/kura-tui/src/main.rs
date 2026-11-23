@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 mod app;
 mod backend;
+mod mouse;
 mod notification;
 mod rex_status;
 mod ui;
@@ -195,7 +196,12 @@ fn main() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend)?;
 
@@ -568,7 +574,12 @@ fn handle_message_command(config_path: &Path, issue_key: &str, message: &str) ->
 
 fn restore_terminal() -> Result<()> {
     disable_raw_mode()?;
-    execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen)?;
+    execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    )?;
     Ok(())
 }
 
@@ -763,16 +774,21 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     let mut last_tick = Instant::now();
     // Demo data must not reach the terminal's status records (and Rex notifications).
     let mut rex_status = (!app.backend.is_demo()).then(RexStatus::default);
+    // Mouse capture reports every pointer move; those alone do not warrant a redraw.
+    let mut needs_draw = true;
 
     loop {
-        app.ensure_diff_loaded();
-        app.ensure_selected_conflicts_checked();
-        // Wrap draw + hardware cursor placement in synchronized output (DEC mode 2026)
-        // so background spinner redraws never flicker or shift the IME preedit anchor.
-        let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
-        let draw_res = terminal.draw(|frame| ui::render(frame, app)).map(|_| ());
-        let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
-        draw_res?;
+        if needs_draw {
+            app.ensure_diff_loaded();
+            app.ensure_selected_conflicts_checked();
+            // Wrap draw + hardware cursor placement in synchronized output (DEC mode 2026)
+            // so background spinner redraws never flicker or shift the IME preedit anchor.
+            let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
+            let draw_res = terminal.draw(|frame| ui::render(frame, app)).map(|_| ());
+            let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+            draw_res?;
+            needs_draw = false;
+        }
 
         if let Some(launch) = app.pending_viewer.take() {
             let interactive = launch.interactive;
@@ -781,6 +797,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
             if interactive && let Some(rex) = rex_status.as_mut() {
                 rex.invalidate();
             }
+            needs_draw = true;
             continue;
         }
 
@@ -789,7 +806,15 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
             // Drain all immediately-queued events (e.g. multi-character IME commits)
             // before redrawing so committed text renders cleanly in a single frame.
             loop {
-                match event::read()? {
+                let ev = event::read()?;
+                if !matches!(
+                    &ev,
+                    Event::Mouse(m)
+                        if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+                ) {
+                    needs_draw = true;
+                }
+                match ev {
                     Event::Key(key)
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
@@ -804,6 +829,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
                     Event::Paste(text) => {
                         app.handle_paste(&text);
                     }
+                    Event::Mouse(mouse) => app.handle_mouse(mouse),
                     _ => {}
                 }
                 if !event::poll(Duration::ZERO)? {
@@ -813,6 +839,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         }
 
         if last_tick.elapsed() >= tick_rate {
+            needs_draw = true;
             app.on_tick();
             if let Some(rex) = rex_status.as_mut() {
                 write_terminal_reports(terminal, &rex.update(app.state()));
@@ -869,7 +896,12 @@ fn run_external_viewer(
         .status();
 
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     terminal.clear()?;
     app.invalidate_diff_cache();
 
