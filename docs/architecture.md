@@ -100,7 +100,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    - `summary`: Updated concise handoff summary
    - `plan`: Ordered checklist of steps
    - `decisions_to_record`: Durable decisions appended to `ParentContext.decisions`
-   - `dispatch_sub_keys`: Ready Sub Issue keys to launch now (capped by `max_concurrent_workers`). A parent with no Sub Issues dispatches its own key; its worker's clean exit marks the parent `Completed` without another wake, and `all_done` is ignored until that worker has finished
+   - `dispatch_sub_keys`: Ready Sub Issue keys to launch now. Keys over `max_concurrent_workers` wait in the worker queue (`Queued` worker sessions) and start first in first out when a worker slot frees up. A parent with no Sub Issues dispatches its own key; its worker's clean exit marks the parent `Completed` without another wake, and `all_done` is ignored until that worker has finished
    - `all_done`: Whether all Sub Issues are complete
    - `reply`: Optional direct reply to an operator message (stored in `ParentContext.messages`)
    - `attention_request`: Optional human decision request

@@ -162,7 +162,7 @@ linear_label = "repo:web"
 | `parent_model` | `"sonnet"` | Model passed to `--model` for short-lived parent orchestrator wakes. |
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
-| `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. |
+| `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. Dispatches over the limit wait in a queue and start automatically, first in first out, when a worker finishes or is paused. |
 
 ### `harness`
 
