@@ -113,6 +113,7 @@ fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
             config.antigravity.dangerously_skip_permissions,
         )),
         AgentBackend::Codex => Box::new(CodexRunner::new(&config.codex.binary)),
+        AgentBackend::GrokBuild => Box::new(ClaudeCodeRunner::grok_build(&config.grok.binary)),
         AgentBackend::Simulated => bail!("harness \"Simulated\" is only available in demo mode"),
     })
 }
@@ -771,6 +772,9 @@ impl KuraEngine {
             }
             if config.codex.binary != new_config.codex.binary {
                 restart_notes.push("codex.binary");
+            }
+            if config.grok.binary != new_config.grok.binary {
+                restart_notes.push("grok.binary");
             }
 
             **config = new_config.clone();
@@ -5328,6 +5332,7 @@ mod tests {
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
+            grok: Default::default(),
             storage: Default::default(),
             review: Default::default(),
             repos: vec![crate::config::RepoConfig {
@@ -5536,6 +5541,7 @@ linear_team = "ENG"
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
+            grok: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -5778,6 +5784,7 @@ linear_team = "ENG"
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
+            grok: Default::default(),
             storage: Default::default(),
             review: Default::default(),
             repos: vec![crate::config::RepoConfig {
@@ -5980,6 +5987,7 @@ linear_team = "ENG"
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
+            grok: Default::default(),
             storage: crate::config::StorageConfig {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
@@ -6275,6 +6283,7 @@ linear_team = "ENG"
 
         let cfg = KuraConfig {
             codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -6562,6 +6571,7 @@ linear_team = "ENG"
 
         let cfg = KuraConfig {
             codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -6804,6 +6814,7 @@ linear_team = "ENG"
 
             let cfg = KuraConfig {
                 codex: Default::default(),
+                grok: Default::default(),
                 linear: crate::config::LinearConfig {
                     api_key: None,
                     api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7023,6 +7034,7 @@ linear_team = "ENG"
 
         let cfg = KuraConfig {
             codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7197,6 +7209,7 @@ linear_team = "ENG"
 
         let cfg = KuraConfig {
             codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7601,6 +7614,7 @@ linear_team = "ENG"
 
         let cfg = KuraConfig {
             codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
@@ -7756,6 +7770,7 @@ linear_team = "ENG"
 
         let cfg = KuraConfig {
             codex: Default::default(),
+            grok: Default::default(),
             linear: crate::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),

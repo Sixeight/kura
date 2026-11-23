@@ -270,6 +270,8 @@ pub enum AgentBackend {
     Antigravity,
     #[serde(alias = "codex")]
     Codex,
+    #[serde(alias = "grok-build")]
+    GrokBuild,
     Simulated,
 }
 
@@ -279,6 +281,7 @@ impl AgentBackend {
             Self::ClaudeCode => "claude-code",
             Self::Antigravity => "antigravity",
             Self::Codex => "codex",
+            Self::GrokBuild => "grok-build",
             Self::Simulated => "claude-code (sim)",
         }
     }

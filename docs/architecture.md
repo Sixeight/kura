@@ -24,6 +24,7 @@ kura/
 │  │     ├─ claude_runner.rs# Claude Code CLI runner (stream-json, --json-schema, --resume)
 │  │     ├─ antigravity_runner.rs # Antigravity CLI runner (stream-json, --json-schema, --conversation)
 │  │     ├─ codex_runner.rs # Codex CLI runner (exec --json, --output-schema, exec resume)
+│  │     ├─ grok_runner.rs  # Grok Build CLI arguments (streaming-messages-json), run by ClaudeCodeRunner
 │  │     └─ seed.rs         # Demo dataset for `kura --demo`
 │  └─ kura-tui/             # Thin ratatui UI layer
 │     └─ src/
@@ -172,6 +173,22 @@ codex exec [resume] --json --skip-git-repo-check \
 - Codex requires every schema property to be in `required`, so `PARENT_DECISION_SCHEMA` is rewritten that way (optional fields stay nullable) and written to a temp file for `--output-schema`. The last `agent_message` is parsed as the structured output.
 - `thread.started.thread_id` becomes `external_session_id`; `command_execution`, `file_change`, and `mcp_tool_call` items become tool `LogEntry` items; all `agent_message` texts are joined into `final_text` so an attention marker in any message is found; `turn.completed.usage` is cumulative per thread, so `CodexRunner` remembers each session's last `input_tokens + output_tokens` and reports only the increase (`cached_input_tokens` is part of `input_tokens`). The totals live in memory, so the first resume after a daemon restart counts the earlier turns again.
 - Codex reports config and plugin warnings as `error` items on successful runs; kura logs them as warnings. A non-zero exit or `turn.failed` marks the run failed. Top-level `error` events (also sent for retried stream disconnects) only supply the failure message.
+
+### 6. Grok Build Harness
+
+With `harness = "grok-build"`, `ClaudeCodeRunner::grok_build` runs the `grok` CLI instead of `claude`:
+
+```bash
+grok --output-format streaming-messages-json --model <model> \
+  --permission-mode <permission_mode | plan for parents> [--json-schema '<schema>'] \
+  --rules "<system prompt addition>" [--resume <external_session_id>] \
+  -p -- "<prompt>"
+```
+
+- `streaming-messages-json` has the same shape as Claude Code's `stream-json`, so the same stream reader handles both.
+- `-p` joins every word after it into the prompt, so the prompt goes last.
+- Grok has no `--restricted`; parents run with `--permission-mode plan`, which refuses state-changing tool calls.
+- Grok parents get no `mcp__kura__*` tools and no `--add-dir`: Grok has no per-run MCP config flag, and fails the run on `--add-dir` when a session may only work in its cwd. They read only their working directory and act through the returned `ParentDecisionOutput` (`dispatch_sub_keys`, `attention_request`, ...).
 
 ---
 

@@ -28,7 +28,7 @@
 - SQLite 3 (`libsqlite3` headers/library)
 - `git`
 - [`git-waku`](https://github.com/Sixeight/waku) available in `PATH` (used to create worktrees, so `waku.*` link/copy/hook settings apply)
-- `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`)
+- `claude` CLI (Claude Code) available in `PATH` (or configured via `claude.binary`), or the `grok` CLI (Grok Build) when `harness = "grok-build"`
 - A Linear Personal API Key (for live mode)
 
 ---
@@ -90,7 +90,7 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 Default location: `~/.config/kura/config.toml`
 
 ```toml
-# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", or "codex"
+# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
 harness = "claude-code"
 
 [linear]
@@ -161,7 +161,7 @@ linear_label = "repo:web"
 
 ### `harness`
 
-Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`), `"antigravity"` (uses `[antigravity]`), or `"codex"` (uses `[codex]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code. `max_concurrent_workers` is read from `[claude]` for every harness.
+Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`), `"antigravity"` (uses `[antigravity]`), `"codex"` (uses `[codex]`), or `"grok-build"` (uses `[grok]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code. `max_concurrent_workers` is read from `[claude]` for every harness.
 
 ### `[antigravity]`
 
@@ -185,6 +185,17 @@ Parent wakes run with `--settings` deny rules for file writes and shell commands
 | `sandbox` | `"workspace-write"` | Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`). `workspace-write` has no network and keeps `.git` read-only, so workers cannot fetch dependencies or commit inside a kura worktree; use `danger-full-access` to allow both. |
 
 Parent wakes always run with `sandbox_mode = "read-only"`.
+
+### `[grok]`
+
+Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-messages-json ... -p -- "<prompt>"`, whose output has the same shape as Claude Code's `stream-json`.
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"grok"` | Path or command name for the Grok Build CLI. |
+| `parent_model` | `"grok-4.7-build-fast"` | Model for parent orchestrator wakes. Parents run with `--permission-mode plan` and `--json-schema`, without the `mcp__kura__*` tools or `--add-dir` that Claude Code parents get. |
+| `worker_model` | `"grok-4.7"` | Model for Sub Issue workers. |
+| `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers. Headless Grok refuses a tool call that needs approval under your Grok permission rules and still exits 0. If workers must run shell commands (tests, git) that your rules do not allow, use `bypassPermissions`. |
 
 ### `[storage]`
 

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KuraConfig {
-    /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, or `"codex"`).
+    /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
     #[serde(default)]
     pub harness: AgentBackend,
     #[serde(default)]
@@ -17,6 +17,8 @@ pub struct KuraConfig {
     pub antigravity: AntigravityConfig,
     #[serde(default)]
     pub codex: CodexConfig,
+    #[serde(default)]
+    pub grok: GrokConfig,
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
@@ -231,6 +233,29 @@ impl Default for CodexConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrokConfig {
+    #[serde(default = "default_grok_bin")]
+    pub binary: String,
+    #[serde(default = "default_grok_parent_model")]
+    pub parent_model: String,
+    #[serde(default = "default_grok_worker_model")]
+    pub worker_model: String,
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String,
+}
+
+impl Default for GrokConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_grok_bin(),
+            parent_model: default_grok_parent_model(),
+            worker_model: default_grok_worker_model(),
+            permission_mode: default_permission_mode(),
+        }
+    }
+}
+
 /// Launch settings of the harness selected by `KuraConfig::harness`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSettings {
@@ -324,6 +349,12 @@ impl KuraConfig {
                 worker_model: self.codex.worker_model.clone(),
                 permission_mode: self.codex.sandbox.clone(),
             },
+            AgentBackend::GrokBuild => AgentSettings {
+                backend: AgentBackend::GrokBuild,
+                parent_model: self.grok.parent_model.clone(),
+                worker_model: self.grok.worker_model.clone(),
+                permission_mode: self.grok.permission_mode.clone(),
+            },
             AgentBackend::ClaudeCode | AgentBackend::Simulated => AgentSettings {
                 backend: AgentBackend::ClaudeCode,
                 parent_model: self.claude.parent_model.clone(),
@@ -376,7 +407,7 @@ impl KuraConfig {
         let template = format!(
             r#"# kura control center configuration
 
-# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", or "codex"
+# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
 # harness = "codex"
 
 [linear]
@@ -407,6 +438,14 @@ max_concurrent_workers = 3
 # binary = "codex"
 # worker_model = "gpt-5.5-codex"
 # sandbox = "workspace-write"
+
+# Used when harness = "grok-build". Headless Grok refuses tool calls that need approval,
+# so workers whose shell commands your Grok rules do not allow need "bypassPermissions".
+# [grok]
+# binary = "grok"
+# parent_model = "grok-4.7-build-fast"
+# worker_model = "grok-4.7"
+# permission_mode = "acceptEdits"
 
 [storage]
 db_path = "~/.local/share/kura/kura.db"
@@ -492,6 +531,18 @@ fn default_codex_sandbox() -> String {
     "workspace-write".into()
 }
 
+fn default_grok_bin() -> String {
+    "grok".into()
+}
+
+fn default_grok_parent_model() -> String {
+    "grok-4.7-build-fast".into()
+}
+
+fn default_grok_worker_model() -> String {
+    "grok-4.7".into()
+}
+
 fn default_db_path() -> String {
     "~/.local/share/kura/kura.db".into()
 }
@@ -575,6 +626,34 @@ worker_model = "gpt-5.5-codex"
         assert_eq!(s.parent_model, "");
         assert_eq!(s.worker_model, "gpt-5.5-codex");
         assert_eq!(s.permission_mode, "workspace-write");
+    }
+
+    #[test]
+    fn grok_build_harness_reads_grok_section() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+harness = "grok-build"
+
+[claude]
+worker_model = "opus"
+
+[grok]
+binary = "/opt/grok"
+worker_model = "grok-4.6"
+permission_mode = "bypassPermissions"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.grok.binary, "/opt/grok");
+        assert_eq!(
+            cfg.agent_settings(),
+            AgentSettings {
+                backend: AgentBackend::GrokBuild,
+                parent_model: "grok-4.7-build-fast".into(),
+                worker_model: "grok-4.6".into(),
+                permission_mode: "bypassPermissions".into(),
+            }
+        );
     }
 
     #[test]

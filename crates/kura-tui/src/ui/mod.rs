@@ -1022,6 +1022,7 @@ mod tests {
             .collect();
         let cfg = kura_core::KuraConfig {
             codex: Default::default(),
+            grok: Default::default(),
             linear: kura_core::config::LinearConfig {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),

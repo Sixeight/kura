@@ -6,6 +6,7 @@ pub mod config;
 pub mod daemon;
 pub mod desktop_notification;
 pub mod engine;
+pub mod grok_runner;
 pub mod ipc;
 pub mod linear;
 pub mod linear_status;

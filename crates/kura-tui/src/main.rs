@@ -10,9 +10,10 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
-    ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
-    diagnose_repo_review, run_daemon_from_config_path, run_mcp_server, spawn_detached_daemon,
+    AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine,
+    ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
+    StateSnapshot, diagnose_repo_review, run_daemon_from_config_path, run_mcp_server,
+    spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -167,7 +168,13 @@ fn main() -> Result<()> {
             connect_or_spawn_daemon(&config_path, &cfg)?,
             review_cfg,
             repo_modes,
-            cfg.claude.binary.clone(),
+            match cfg.harness {
+                AgentBackend::GrokBuild => cfg.grok.binary.clone(),
+                AgentBackend::ClaudeCode
+                | AgentBackend::Antigravity
+                | AgentBackend::Codex
+                | AgentBackend::Simulated => cfg.claude.binary.clone(),
+            },
         )
     } else {
         eprintln!(
