@@ -36,6 +36,13 @@ pub fn grok_build_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
         cmd.arg("--resume").arg(resume_id);
     }
 
+    if let Some(effort) = &spec.effort {
+        let trimmed = effort.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("--effort").arg(trimmed);
+        }
+    }
+
     // `-p` joins every word after it into the prompt, flags included, so the prompt goes last.
     cmd.arg("-p").arg("--").arg(&spec.prompt);
     cmd
@@ -113,6 +120,15 @@ mod tests {
             &a[a.len() - 3..],
             ["-p", "--", "--model is part of the prompt"]
         );
+    }
+
+    #[test]
+    fn effort_flag_is_passed_before_prompt() {
+        let mut s = spec();
+        s.effort = Some("high".into());
+        let a = args(&grok_build_command("grok", &s));
+        assert!(a.windows(2).any(|w| w == ["--effort", "high"]));
+        assert_eq!(&a[a.len() - 3..], ["-p", "--", "Implement SIX-12"]);
     }
 
     #[test]

@@ -77,6 +77,9 @@ pub fn render(frame: &mut Frame, app: &App) {
             ActiveModal::ParentMessage(msg_modal) => {
                 modal::render_parent_message_modal(frame, app, msg_modal);
             }
+            ActiveModal::WorkerConfig(worker_modal) => {
+                modal::render_worker_config_modal(frame, app, worker_modal);
+            }
         }
     } else if let Some(rev_modal) = &app.review_modal {
         modal::render_review_modal(frame, app, rev_modal);
@@ -117,6 +120,13 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
         right.push(Span::styled(
             "backlog hidden",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if state.worker_settings.overridden {
+        right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+        right.push(Span::styled(
+            format!("worker {}", state.worker_settings.compact_label()),
             Style::default().fg(Color::Yellow),
         ));
     }
@@ -404,6 +414,14 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.fold_parent {
                 pairs.push(("Space", "fold", None));
             }
+            pairs.push((
+                "W",
+                "worker",
+                app.state()
+                    .worker_settings
+                    .overridden
+                    .then_some(Color::Yellow),
+            ));
             pairs.push(("?", "help", None));
             pairs.push(("Q", "quit", None));
         }
@@ -2092,6 +2110,68 @@ mod tests {
         assert!(
             memo_numbered_row > memo_bullet_row,
             "message lines must keep line breaks in Parent Memo:\n{memo_text}"
+        );
+    }
+
+    #[test]
+    fn worker_config_modal_switches_harness_model_effort_and_updates_header() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.open_worker_config_modal();
+        assert!(matches!(app.modal, Some(ActiveModal::WorkerConfig(_))));
+
+        // Render modal before applying
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let modal_text = buffer_rows(&terminal).join("\n");
+        assert!(modal_text.contains("Worker Settings (Runtime Override)"));
+        assert!(modal_text.contains("[claude-code]"));
+
+        // Cycle harness twice: claude-code -> antigravity -> codex
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        // Move to Model field, clear and type custom model
+        app.handle_modal_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(app.is_text_input_active());
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "gpt-6.2-custom".chars() {
+            app.handle_modal_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        // Move to Effort field and select "high" (default -> low -> medium -> high)
+        app.handle_modal_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!app.is_text_input_active());
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        // Apply with Enter
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+
+        let ws = &app.state().worker_settings;
+        assert!(ws.overridden);
+        assert_eq!(ws.harness, kura_core::AgentBackend::Codex);
+        assert_eq!(ws.model, "gpt-6.2-custom");
+        assert_eq!(ws.effort.as_deref(), Some("high"));
+
+        // Header shows the active runtime worker override
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let header = &buffer_rows(&terminal)[1];
+        assert!(
+            header.contains("worker codex/gpt-6.2-custom (high)"),
+            "expected worker override in header, got: {header}"
+        );
+
+        // Re-open modal and Ctrl+R resets back to config defaults
+        app.open_worker_config_modal();
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(app.modal.is_none());
+        assert!(!app.state().worker_settings.overridden);
+        assert_eq!(
+            app.state().worker_settings.harness,
+            kura_core::AgentBackend::ClaudeCode
         );
     }
 }

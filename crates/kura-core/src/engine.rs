@@ -171,8 +171,15 @@ fn worker_system_prompt(issue_key: &str, agent_language: &str) -> String {
 }
 
 fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
-    let sandbox = config.harness_sandbox();
-    Ok(match config.harness {
+    build_runner_for_backend(config, config.harness)
+}
+
+fn build_runner_for_backend(
+    config: &KuraConfig,
+    backend: AgentBackend,
+) -> Result<Box<dyn AgentRunner>> {
+    let sandbox = config.harness_sandbox_for(backend);
+    Ok(match backend {
         AgentBackend::ClaudeCode => {
             Box::new(ClaudeCodeRunner::new(&config.claude.binary).sandboxed(sandbox))
         }
@@ -191,12 +198,104 @@ fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerOverride {
+    harness: AgentBackend,
+    model: String,
+    effort: Option<String>,
+}
+
+enum EngineRunners {
+    /// Production live mode: lazily instantiates one real runner per `AgentBackend`
+    /// using the current `KuraConfig` (binary, sandbox profile, etc.), and tracks
+    /// which backend owns each active `SessionId`.
+    Dynamic {
+        runners: HashMap<AgentBackend, Box<dyn AgentRunner>>,
+        session_backends: HashMap<SessionId, AgentBackend>,
+    },
+    /// Test mode (`live_with_backends`): routes every launch/stop/drain through the injected mock.
+    Fixed(Box<dyn AgentRunner>),
+}
+
+impl EngineRunners {
+    fn dynamic(initial_backend: AgentBackend, initial_runner: Box<dyn AgentRunner>) -> Self {
+        let mut runners = HashMap::new();
+        runners.insert(initial_backend, initial_runner);
+        Self::Dynamic {
+            runners,
+            session_backends: HashMap::new(),
+        }
+    }
+
+    fn launch(
+        &mut self,
+        backend: AgentBackend,
+        config: &KuraConfig,
+        spec: &AgentLaunchSpec,
+    ) -> Result<()> {
+        match self {
+            Self::Fixed(runner) => {
+                runner.launch(spec)?;
+                Ok(())
+            }
+            Self::Dynamic {
+                runners,
+                session_backends,
+            } => {
+                if let std::collections::hash_map::Entry::Vacant(entry) = runners.entry(backend) {
+                    let built = build_runner_for_backend(config, backend)?;
+                    entry.insert(built);
+                }
+                let runner = runners.get(&backend).expect("runner inserted above");
+                runner.launch(spec)?;
+                session_backends.insert(spec.session_id.clone(), backend);
+                Ok(())
+            }
+        }
+    }
+
+    fn stop(&self, session_id: &SessionId) {
+        match self {
+            Self::Fixed(runner) => {
+                let _ = runner.stop(session_id);
+            }
+            Self::Dynamic {
+                runners,
+                session_backends,
+            } => {
+                if let Some(backend) = session_backends.get(session_id)
+                    && let Some(runner) = runners.get(backend)
+                {
+                    let _ = runner.stop(session_id);
+                    return;
+                }
+                for runner in runners.values() {
+                    let _ = runner.stop(session_id);
+                }
+            }
+        }
+    }
+
+    fn drain_events(&self) -> Vec<RunnerEvent> {
+        match self {
+            Self::Fixed(runner) => runner.drain_events(),
+            Self::Dynamic { runners, .. } => {
+                let mut events = Vec::new();
+                for runner in runners.values() {
+                    events.extend(runner.drain_events());
+                }
+                events
+            }
+        }
+    }
+}
+
 enum EngineMode {
     Demo,
     Live {
         config: Box<KuraConfig>,
         config_watcher: Option<Box<ConfigWatcher>>,
-        runner: Box<dyn AgentRunner>,
+        runners: Box<EngineRunners>,
         linear: Option<LinearClient>,
         sync_rx: mpsc::Receiver<Result<Vec<Issue>, String>>,
         sync_tx: mpsc::Sender<Result<Vec<Issue>, String>>,
@@ -230,13 +329,15 @@ pub struct KuraEngine {
     /// Instructions for queued worker dispatches, keyed by the `Queued` session.
     /// Kept in memory only: after a restart the queued worker starts without them.
     queued_worker_notes: HashMap<SessionId, String>,
+    /// Optional runtime override for Sub Worker harness, model, and effort (never writes `config.toml`).
+    worker_override: Option<WorkerOverride>,
 }
 
 impl KuraEngine {
     pub fn with_demo_data() -> Self {
         let initial = crate::seed::demo_snapshot();
         let store = Box::new(InMemoryStore::new(initial.clone()));
-        Self {
+        let mut engine = Self {
             store,
             state: initial,
             mode: EngineMode::Demo,
@@ -247,14 +348,18 @@ impl KuraEngine {
             }),
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
-        }
+            worker_override: None,
+        };
+        engine.sync_worker_settings_snapshot();
+        engine
     }
 
     pub fn live(config: KuraConfig) -> Result<Self> {
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
         let runner = build_runner(&config)?;
-        Self::live_with_backends(config, Box::new(store), runner)
+        let runners = EngineRunners::dynamic(config.harness, runner);
+        Self::live_with_runners(config, None, Box::new(store), runners)
     }
 
     pub fn live_from_path(config_path: &Path) -> Result<Self> {
@@ -266,12 +371,8 @@ impl KuraEngine {
         let db_path = config.db_path();
         let store = SqliteStore::open(&db_path)?;
         let runner = build_runner(&config)?;
-        Self::live_with_backends_and_config_path(
-            config,
-            Some((canonical, raw)),
-            Box::new(store),
-            runner,
-        )
+        let runners = EngineRunners::dynamic(config.harness, runner);
+        Self::live_with_runners(config, Some((canonical, raw)), Box::new(store), runners)
     }
 
     pub fn live_with_backends(
@@ -285,8 +386,17 @@ impl KuraEngine {
     pub fn live_with_backends_and_config_path(
         config: KuraConfig,
         config_source: Option<(PathBuf, String)>,
-        mut store: Box<dyn StateStore>,
+        store: Box<dyn StateStore>,
         runner: Box<dyn AgentRunner>,
+    ) -> Result<Self> {
+        Self::live_with_runners(config, config_source, store, EngineRunners::Fixed(runner))
+    }
+
+    fn live_with_runners(
+        config: KuraConfig,
+        config_source: Option<(PathBuf, String)>,
+        mut store: Box<dyn StateStore>,
+        runners: EngineRunners,
     ) -> Result<Self> {
         let mut state = store.load()?;
         state.repos = config.repositories();
@@ -327,7 +437,7 @@ impl KuraEngine {
             mode: EngineMode::Live {
                 config: Box::new(config),
                 config_watcher,
-                runner,
+                runners: Box::new(runners),
                 linear,
                 sync_rx,
                 sync_tx,
@@ -344,7 +454,9 @@ impl KuraEngine {
             }),
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
+            worker_override: None,
         };
+        engine.sync_worker_settings_snapshot();
 
         // Trigger initial Linear sync automatically if API key is present
         if engine.has_linear_client() {
@@ -402,9 +514,9 @@ impl KuraEngine {
             .map(|s| s.id.clone())
             .collect();
 
-        if let EngineMode::Live { runner, .. } = &self.mode {
+        if let EngineMode::Live { runners, .. } = &self.mode {
             for sid in &running_ids {
-                let _ = runner.stop(sid);
+                runners.stop(sid);
             }
         }
 
@@ -464,9 +576,155 @@ impl KuraEngine {
             Command::ApproveIssue { issue_id } => self.approve_issue(&issue_id)?,
             Command::MoveIssueToTodo { issue_id } => self.move_issue_to_todo(&issue_id)?,
             Command::DiscardWorktree { issue_id } => self.discard_worktree(&issue_id)?,
+            Command::SetWorkerConfig {
+                harness,
+                model,
+                effort,
+            } => self.set_worker_config(harness, model, effort)?,
+            Command::ResetWorkerConfig => self.reset_worker_config(),
             Command::Tick => self.tick(),
         }
         Ok(())
+    }
+
+    fn effective_worker_settings(
+        &self,
+    ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
+        match &self.mode {
+            EngineMode::Live { config, .. } => {
+                if let Some(ov) = &self.worker_override {
+                    let base = config.agent_settings_for(ov.harness);
+                    let budget = (ov.harness == AgentBackend::ClaudeCode)
+                        .then_some(config.claude.worker_max_budget_usd)
+                        .flatten();
+                    (
+                        ov.harness,
+                        ov.model.clone(),
+                        ov.effort.clone(),
+                        base.permission_mode,
+                        budget,
+                    )
+                } else {
+                    let base = config.agent_settings();
+                    let budget = (base.backend == AgentBackend::ClaudeCode)
+                        .then_some(config.claude.worker_max_budget_usd)
+                        .flatten();
+                    (
+                        base.backend,
+                        base.worker_model,
+                        base.worker_effort,
+                        base.permission_mode,
+                        budget,
+                    )
+                }
+            }
+            EngineMode::Demo => {
+                if let Some(ov) = &self.worker_override {
+                    (
+                        ov.harness,
+                        ov.model.clone(),
+                        ov.effort.clone(),
+                        "acceptEdits".into(),
+                        None,
+                    )
+                } else {
+                    (
+                        AgentBackend::ClaudeCode,
+                        "opus".into(),
+                        None,
+                        "acceptEdits".into(),
+                        None,
+                    )
+                }
+            }
+        }
+    }
+
+    fn sync_worker_settings_snapshot(&mut self) {
+        let (default_harness, default_model, default_effort, harness_defaults) = match &self.mode {
+            EngineMode::Live { config, .. } => {
+                let s = config.agent_settings();
+                (
+                    s.backend,
+                    s.worker_model,
+                    s.worker_effort,
+                    config.worker_defaults(),
+                )
+            }
+            EngineMode::Demo => {
+                let defaults = KuraConfig::default().worker_defaults();
+                (AgentBackend::ClaudeCode, "opus".into(), None, defaults)
+            }
+        };
+
+        let (harness, model, effort, overridden) = match &self.worker_override {
+            Some(ov) => (ov.harness, ov.model.clone(), ov.effort.clone(), true),
+            None => (default_harness, default_model, default_effort, false),
+        };
+
+        self.state.worker_settings = WorkerSettingsState {
+            harness,
+            model,
+            effort,
+            overridden,
+            harness_defaults,
+        };
+    }
+
+    fn set_worker_config(
+        &mut self,
+        harness: AgentBackend,
+        model: String,
+        effort: Option<String>,
+    ) -> Result<()> {
+        if harness == AgentBackend::Simulated {
+            bail!("harness \"Simulated\" cannot be selected");
+        }
+        let model = model.trim().to_string();
+        let effort = effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let (default_harness, default_model, default_effort) = match &self.mode {
+            EngineMode::Live { config, .. } => {
+                let s = config.agent_settings();
+                (s.backend, s.worker_model, s.worker_effort)
+            }
+            EngineMode::Demo => (AgentBackend::ClaudeCode, "opus".into(), None),
+        };
+
+        if harness == default_harness && model == default_model && effort == default_effort {
+            self.worker_override = None;
+        } else {
+            self.worker_override = Some(WorkerOverride {
+                harness,
+                model,
+                effort,
+            });
+        }
+
+        self.sync_worker_settings_snapshot();
+        let summary = self.state.worker_settings.compact_label();
+        let msg = if self.state.worker_settings.overridden {
+            format!("Switched worker settings to {summary} (runtime override)")
+        } else {
+            format!("Worker settings match config defaults ({summary})")
+        };
+        self.push_event(None, None, msg);
+        Ok(())
+    }
+
+    fn reset_worker_config(&mut self) {
+        self.worker_override = None;
+        self.sync_worker_settings_snapshot();
+        let summary = self.state.worker_settings.compact_label();
+        self.push_event(
+            None,
+            None,
+            format!("Reset worker settings to config defaults ({summary})"),
+        );
     }
 
     /// 前回の判定以降に kura 側で変わった状態のうち、Linear に反映するものを返す。
@@ -855,9 +1113,6 @@ impl KuraEngine {
             if config.claude.binary != new_config.claude.binary {
                 restart_notes.push("claude.binary");
             }
-            if config.harness != new_config.harness {
-                restart_notes.push("harness");
-            }
             if config.antigravity.binary != new_config.antigravity.binary
                 || config.antigravity.dangerously_skip_permissions
                     != new_config.antigravity.dangerously_skip_permissions
@@ -888,6 +1143,7 @@ impl KuraEngine {
         };
 
         self.state.repos = new_config.repositories();
+        self.sync_worker_settings_snapshot();
         let note = if restart_notes.is_empty() {
             String::new()
         } else {
@@ -1052,11 +1308,7 @@ impl KuraEngine {
             }
         }
         for issue_id in &archived_issue_ids {
-            self.resolve_pending_attentions_for_issue(
-                issue_id,
-                None,
-                "Issue archived in Linear",
-            );
+            self.resolve_pending_attentions_for_issue(issue_id, None, "Issue archived in Linear");
         }
         for parent_id in archived_parent_ids {
             if let Some(ctx) = self
@@ -1542,8 +1794,11 @@ impl KuraEngine {
             max_budget_usd: None,
         };
 
-        if let EngineMode::Live { runner, .. } = &self.mode {
-            runner.launch(&spec)?;
+        if let EngineMode::Live {
+            config, runners, ..
+        } = &mut self.mode
+        {
+            runners.launch(settings.backend, config, &spec)?;
         }
 
         if let Some(ctx) = self
@@ -1621,21 +1876,44 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, settings, worker_max_budget_usd, max_decisions, agent_language) =
-            match &self.mode {
-                EngineMode::Live { config, .. } => (
-                    config.worktree_root(),
-                    config.agent_settings(),
-                    config.claude.worker_max_budget_usd,
-                    config.claude.parent_max_decisions,
-                    config.effective_agent_language().to_string(),
-                ),
-                EngineMode::Demo => return Ok(()),
-            };
-        let backend = settings.backend;
-        let model = settings.worker_model;
-        let worker_effort = settings.worker_effort;
-        let permission_mode = settings.permission_mode;
+        let (worktree_root, max_decisions, agent_language) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.worktree_root(),
+                config.claude.parent_max_decisions,
+                config.effective_agent_language().to_string(),
+            ),
+            EngineMode::Demo => return Ok(()),
+        };
+        let (
+            mut backend,
+            mut model,
+            mut worker_effort,
+            mut permission_mode,
+            mut worker_max_budget_usd,
+        ) = self.effective_worker_settings();
+
+        // Resuming an existing external session ID must stay on the backend that created it
+        // so `--resume` / `--conversation` / `exec resume` finds the session.
+        if let Some(resume_sid) = resume.as_ref().and_then(|r| match r {
+            WorkerResumePrompt::AttentionAnswer { session_id, .. }
+            | WorkerResumePrompt::ContinueWork { session_id, .. }
+            | WorkerResumePrompt::ReviewFeedback { session_id, .. }
+            | WorkerResumePrompt::ResolveConflicts { session_id, .. }
+            | WorkerResumePrompt::ParentMessage { session_id, .. } => Some(session_id),
+            WorkerResumePrompt::RestartInWorktree { .. } => None,
+        }) && let Some(orig) = self.state.sessions.iter().find(|s| &s.id == resume_sid)
+            && orig.backend != backend
+            && let EngineMode::Live { config, .. } = &self.mode
+        {
+            let orig_settings = config.agent_settings_for(orig.backend);
+            backend = orig.backend;
+            model = orig.model.clone();
+            worker_effort = orig.effort.clone();
+            permission_mode = orig_settings.permission_mode;
+            worker_max_budget_usd = (backend == AgentBackend::ClaudeCode)
+                .then_some(config.claude.worker_max_budget_usd)
+                .flatten();
+        }
 
         let (wt_path, branch_name) = ensure_worktree(
             Path::new(&repo.local_path),
@@ -1803,7 +2081,7 @@ impl KuraEngine {
             repo_dir: repo.local_path.clone(),
             prompt,
             append_system_prompt: Some(worker_sys),
-            model,
+            model: model.clone(),
             permission_mode,
             one_shot: false,
             json_schema: None,
@@ -1817,8 +2095,11 @@ impl KuraEngine {
             max_budget_usd: worker_max_budget_usd,
         };
 
-        if let EngineMode::Live { runner, .. } = &self.mode {
-            runner.launch(&spec)?;
+        if let EngineMode::Live {
+            config, runners, ..
+        } = &mut self.mode
+        {
+            runners.launch(backend, config, &spec)?;
         }
 
         if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == sub_id) {
@@ -1828,6 +2109,8 @@ impl KuraEngine {
         if let Some(sess) = new_session {
             self.state.sessions.push(sess);
         } else if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            sess.backend = backend;
+            sess.model = model;
             sess.effort = effort;
         }
         self.resolve_pending_attentions_for_issue(
@@ -1917,15 +2200,17 @@ impl KuraEngine {
             None => {
                 let now = Utc::now();
                 let (backend, model, worker_effort) = match &self.mode {
-                    EngineMode::Live { config, .. } => {
-                        let settings = config.agent_settings();
-                        (
-                            settings.backend,
-                            settings.worker_model,
-                            settings.worker_effort,
-                        )
+                    EngineMode::Live { .. } => {
+                        let (b, m, e, _, _) = self.effective_worker_settings();
+                        (b, m, e)
                     }
-                    EngineMode::Demo => (AgentBackend::Simulated, "claude-opus-4-6".into(), None),
+                    EngineMode::Demo => {
+                        if let Some(ov) = &self.worker_override {
+                            (ov.harness, ov.model.clone(), ov.effort.clone())
+                        } else {
+                            (AgentBackend::Simulated, "claude-opus-4-6".into(), None)
+                        }
+                    }
                 };
                 let max_workers = self.max_concurrent_workers();
                 let sid = SessionId(self.next_id("worker"));
@@ -2045,15 +2330,14 @@ impl KuraEngine {
         let now = Utc::now();
         let failed_sid = SessionId(self.next_id("worker"));
         let (backend, worker_model, worker_effort) = match &self.mode {
-            EngineMode::Live { config, .. } => {
-                let settings = config.agent_settings();
-                (
-                    settings.backend,
-                    settings.worker_model,
-                    settings.worker_effort,
-                )
+            EngineMode::Live { .. } => {
+                let (b, m, e, _, _) = self.effective_worker_settings();
+                (b, m, e)
             }
-            EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into(), None),
+            EngineMode::Demo => {
+                let (b, m, e, _, _) = self.effective_worker_settings();
+                (b, m, e)
+            }
         };
         self.state.sessions.push(AgentSession {
             id: failed_sid.clone(),
@@ -2310,9 +2594,9 @@ impl KuraEngine {
         match latest_worker {
             Some((sid, status, ext_id)) => {
                 if status == SessionStatus::Running
-                    && let EngineMode::Live { runner, .. } = &self.mode
+                    && let EngineMode::Live { runners, .. } = &self.mode
                 {
-                    let _ = runner.stop(&sid);
+                    runners.stop(&sid);
                 }
 
                 match ext_id {
@@ -2916,8 +3200,8 @@ impl KuraEngine {
                 .map(|s| s.id.clone())
                 .collect();
             for sid in active_ids {
-                if let EngineMode::Live { runner, .. } = &self.mode {
-                    let _ = runner.stop(&sid);
+                if let EngineMode::Live { runners, .. } = &self.mode {
+                    runners.stop(&sid);
                 }
                 if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
                     sess.status = SessionStatus::Failed;
@@ -3191,8 +3475,8 @@ impl KuraEngine {
 
         let (new_status, log_msg) = match old_status {
             SessionStatus::Running => {
-                if let EngineMode::Live { runner, .. } = &self.mode {
-                    let _ = runner.stop(session_id);
+                if let EngineMode::Live { runners, .. } = &self.mode {
+                    runners.stop(session_id);
                 }
                 (SessionStatus::Paused, "Session paused by operator")
             }
@@ -3639,8 +3923,11 @@ impl KuraEngine {
             max_budget_usd: None,
         };
 
-        if let EngineMode::Live { runner, .. } = &self.mode {
-            runner.launch(&spec)?;
+        if let EngineMode::Live {
+            config, runners, ..
+        } = &mut self.mode
+        {
+            runners.launch(settings.backend, config, &spec)?;
         }
 
         if let EngineMode::Live {
@@ -4440,11 +4727,7 @@ impl KuraEngine {
         if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
             i.status = IssueStatus::Done;
         }
-        self.resolve_pending_attentions_for_issue(
-            issue_id,
-            None,
-            "Superseded by issue approval",
-        );
+        self.resolve_pending_attentions_for_issue(issue_id, None, "Superseded by issue approval");
         if let Some(sess) = self
             .state
             .sessions
@@ -4817,9 +5100,9 @@ impl KuraEngine {
             let _ = self.trigger_linear_sync();
         }
 
-        // 3) Drain real Claude Code RunnerEvents
+        // 3) Drain real RunnerEvents
         let events = match &self.mode {
-            EngineMode::Live { runner, .. } => runner.drain_events(),
+            EngineMode::Live { runners, .. } => runners.drain_events(),
             EngineMode::Demo => Vec::new(),
         };
 
@@ -10529,7 +10812,11 @@ linear_team = "SIX"
         let fx = worker_queue_fixture("dismiss-parent-att");
         let now = Utc::now();
         let mut initial = fx.initial.clone();
-        if let Some(ctx) = initial.parent_contexts.iter_mut().find(|c| c.issue_id.0 == "p-1") {
+        if let Some(ctx) = initial
+            .parent_contexts
+            .iter_mut()
+            .find(|c| c.issue_id.0 == "p-1")
+        {
             ctx.state = ParentState::WaitingHuman;
         } else {
             initial.parent_contexts.push(ParentContext {
@@ -10662,5 +10949,138 @@ linear_team = "SIX"
                 .is_none(),
             "approving issue must clear pending attention"
         );
+    }
+
+    #[test]
+    fn runtime_worker_config_override_changes_new_workers_without_affecting_parent() {
+        let fx = worker_queue_fixture("runtime-worker-override");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&fx.initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        // Initially uses config defaults (claude-code / opus / None)
+        assert_eq!(
+            engine.state().worker_settings.harness,
+            AgentBackend::ClaudeCode
+        );
+        assert_eq!(engine.state().worker_settings.model, "opus");
+        assert_eq!(engine.state().worker_settings.effort, None);
+        assert!(!engine.state().worker_settings.overridden);
+
+        // Switch worker harness/model/effort at runtime without touching config
+        engine
+            .dispatch(Command::SetWorkerConfig {
+                harness: AgentBackend::Codex,
+                model: "gpt-6.2-astra".into(),
+                effort: Some("high".into()),
+            })
+            .unwrap();
+        assert_eq!(engine.state().worker_settings.harness, AgentBackend::Codex);
+        assert_eq!(engine.state().worker_settings.model, "gpt-6.2-astra");
+        assert_eq!(
+            engine.state().worker_settings.effort.as_deref(),
+            Some("high")
+        );
+        assert!(engine.state().worker_settings.overridden);
+
+        // Parent wake still uses config.toml's parent harness/model (claude-code / sonnet)
+        engine
+            .dispatch(Command::WakeParent {
+                issue_id: IssueId("p-1".into()),
+                reason: "check".into(),
+            })
+            .unwrap();
+        let parent_spec = launched.lock().unwrap().last().unwrap().clone();
+        assert_eq!(parent_spec.role, SessionRole::ParentOrchestrator);
+        assert_eq!(parent_spec.model, "sonnet");
+        assert_eq!(parent_spec.effort.as_deref(), Some("low"));
+
+        // Newly dispatched worker uses the runtime override
+        engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-11" }),
+            )
+            .unwrap();
+        let worker_spec = launched.lock().unwrap().last().unwrap().clone();
+        assert_eq!(worker_spec.role, SessionRole::SubWorker);
+        assert_eq!(worker_spec.model, "gpt-6.2-astra");
+        assert_eq!(worker_spec.effort.as_deref(), Some("high"));
+        assert_eq!(worker_spec.permission_mode, "workspace-write");
+        let worker_sess = engine
+            .state()
+            .latest_worker_session_for_issue(&IssueId("s-1".into()))
+            .unwrap();
+        assert_eq!(worker_sess.backend, AgentBackend::Codex);
+        assert_eq!(worker_sess.model, "gpt-6.2-astra");
+        assert_eq!(worker_sess.effort.as_deref(), Some("high"));
+
+        // Reset restores config.toml defaults
+        engine.dispatch(Command::ResetWorkerConfig).unwrap();
+        assert!(!engine.state().worker_settings.overridden);
+        assert_eq!(
+            engine.state().worker_settings.harness,
+            AgentBackend::ClaudeCode
+        );
+        assert_eq!(engine.state().worker_settings.model, "opus");
+        assert_eq!(engine.state().worker_settings.effort, None);
+    }
+
+    #[test]
+    fn resuming_worker_preserves_original_backend_when_harness_override_changes() {
+        let fx = worker_queue_fixture("resume-preserves-backend");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&fx.initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        // Dispatch a worker under default ClaudeCode
+        engine
+            .handle_mcp_call(
+                &IssueId("p-1".into()),
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-11" }),
+            )
+            .unwrap();
+        let sid = engine
+            .state()
+            .latest_worker_session_for_issue(&IssueId("s-1".into()))
+            .unwrap()
+            .id
+            .clone();
+        // Bind an external session id and pause it
+        if let Some(sess) = engine.state.sessions.iter_mut().find(|s| s.id == sid) {
+            sess.external_session_id = Some("claude-ext-1".into());
+            sess.status = SessionStatus::Paused;
+        }
+
+        // Switch runtime override to Antigravity
+        engine
+            .dispatch(Command::SetWorkerConfig {
+                harness: AgentBackend::Antigravity,
+                model: "gemini-4-neon-high".into(),
+                effort: Some("max".into()),
+            })
+            .unwrap();
+
+        // Resuming the paused Claude session must keep Claude backend & model so `--resume` works
+        engine
+            .dispatch(Command::TogglePauseSession {
+                session_id: sid.clone(),
+            })
+            .unwrap();
+        let resumed_spec = launched.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            resumed_spec.resume_session_id.as_deref(),
+            Some("claude-ext-1")
+        );
+        assert_eq!(resumed_spec.model, "opus");
+        let resumed_sess = engine
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .unwrap();
+        assert_eq!(resumed_sess.backend, AgentBackend::ClaudeCode);
     }
 }
