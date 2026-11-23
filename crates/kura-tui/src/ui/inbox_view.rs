@@ -436,6 +436,45 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
         )));
     }
 
+    if let Some(review) = &issue.agent_review {
+        let (badge, color) = match review.verdict {
+            kura_core::ReviewVerdict::Approved => ("✓ AI Approved", Color::Green),
+            kura_core::ReviewVerdict::ChangesRequested => ("! AI Changes Requested", Color::Yellow),
+        };
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                badge,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  round {}", review.round),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        lines.push(Line::from(review.summary.clone()));
+        for f in review.findings.iter().take(4) {
+            let loc = f
+                .file
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| format!("{p}: "))
+                .unwrap_or_default();
+            lines.push(Line::from(Span::styled(
+                format!("  - [{}] {loc}{}", f.severity, f.message),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    } else if state.has_running_review(&issue.id) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "AI Review agent is currently reviewing this task...",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
     if let Some(report) = state
         .latest_worker_session_for_issue(&issue.id)
         .and_then(|s| s.final_report.as_deref())
@@ -482,6 +521,9 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
     if actions.create_pr {
         action_items.push(("P", t.btn_create_pr(), Color::Cyan));
     }
+    if actions.run_review {
+        action_items.push(("V", "AI Review", Color::Magenta));
+    }
     if actions.request_changes {
         action_items.push(("C", t.btn_request_changes(), Color::Yellow));
     }
@@ -520,6 +562,7 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
     let t = app.t();
     let rf = app.repo_filter.as_ref();
+    let now = chrono::Utc::now();
 
     let rows: Vec<Row> = state
         .sessions
@@ -540,6 +583,19 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default().fg(Color::Yellow)
             };
+            let elapsed = if s.status == kura_core::SessionStatus::Running {
+                crate::ui::format_elapsed(s.started_at, now)
+            } else {
+                crate::ui::format_elapsed(s.started_at, s.updated_at)
+            };
+            let activity = crate::ui::latest_activity_text(s)
+                .map(|m| crate::ui::truncate_chars(m, 48))
+                .unwrap_or_else(|| "-".into());
+            let activity_style = if s.status == kura_core::SessionStatus::Running {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
             Row::new(vec![
                 Cell::from(key).style(Style::default().add_modifier(Modifier::BOLD)),
                 Cell::from(repo).style(Style::default().fg(Color::Cyan)),
@@ -550,8 +606,10 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
                 Cell::from(t.session_status(s.status))
                     .style(Style::default().fg(session_status_color(s.status))),
                 Cell::from(format!("{:>3}%", s.progress_pct)),
+                Cell::from(elapsed).style(Style::default().fg(Color::DarkGray)),
                 Cell::from(format!("{}k", s.tokens_used / 1000))
                     .style(Style::default().fg(Color::DarkGray)),
+                Cell::from(activity).style(activity_style),
             ])
         })
         .collect();
@@ -563,11 +621,13 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(10),
             Constraint::Length(8),
             Constraint::Length(11),
-            Constraint::Fill(1),
+            Constraint::Length(12),
             Constraint::Length(6),
             Constraint::Length(13),
             Constraint::Length(4),
+            Constraint::Length(7),
             Constraint::Length(6),
+            Constraint::Fill(1),
         ],
     )
     .column_spacing(1)

@@ -846,6 +846,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
             branch_name: parent.branch_name.filter(|s| !s.is_empty()),
             pr_url: None,
             review_summary: None,
+            agent_review: None,
             linear_fields: Some(linear_fields(
                 &parent.state,
                 parent.priority,
@@ -879,6 +880,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
                 branch_name: child.branch_name.filter(|s| !s.is_empty()),
                 pr_url: None,
                 review_summary: None,
+                agent_review: None,
                 linear_fields: Some(linear_fields(
                     &child.state,
                     child.priority,
@@ -1252,6 +1254,7 @@ fn parse_created_sub_issue(
         branch_name,
         pr_url: None,
         review_summary: None,
+        agent_review: None,
         linear_fields: None,
     })
 }

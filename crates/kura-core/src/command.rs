@@ -34,6 +34,8 @@ pub enum Command {
     CreatePullRequest { issue_id: IssueId, draft: bool },
     /// レビュー中の Sub Issue に修正フィードバックを送り、Worker を再開する
     RequestChanges { issue_id: IssueId, feedback: String },
+    /// In Review の Issue に対して Review エージェントを手動起動（または再実行）する
+    RunReview { issue_id: IssueId },
     /// ベースブランチとのマージコンフリクト解消を Worker に依頼して再開する
     ResolveConflicts { issue_id: IssueId },
     /// レビュー済みの Sub Issue を承認・マージし、worktree をクリーンアップして完了にする

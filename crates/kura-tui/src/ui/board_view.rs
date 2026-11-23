@@ -1,7 +1,10 @@
 use crate::app::App;
 use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
-use crate::ui::{push_hit, spinner_char, sticky_scroll};
+use crate::ui::{
+    format_elapsed, latest_activity_text, push_hit, spinner_char, sticky_scroll, truncate_chars,
+};
+use chrono::Utc;
 use kura_core::{IssueStatus, ParentState, SessionStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -32,7 +35,8 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         ("✓", t.board_col_done_review(), Color::Green),
     ];
 
-    const CARD_HEIGHT: u16 = 5;
+    const CARD_HEIGHT: u16 = 6;
+    let now = Utc::now();
 
     for (col_idx, (icon, title, color)) in meta.iter().enumerate() {
         let is_active_col = app.board_col == col_idx;
@@ -155,7 +159,12 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 let text = match sess {
                     Some(s) if s.status == SessionStatus::Running => {
-                        format!("  {} {}%", spinner_char(state.tick_count), s.progress_pct)
+                        format!(
+                            "  {} {}% · {}",
+                            spinner_char(state.tick_count),
+                            s.progress_pct,
+                            format_elapsed(s.started_at, now)
+                        )
                     }
                     Some(s) if s.status == SessionStatus::Paused => t.board_badge_paused().into(),
                     Some(s) if s.status == SessionStatus::WaitingHuman => {
@@ -166,7 +175,12 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                             .parent_context(&issue.id)
                             .is_some_and(|c| c.state == ParentState::Awake) =>
                     {
-                        format!("  {}", spinner_char(state.tick_count))
+                        let elapsed = state
+                            .parent_context(&issue.id)
+                            .and_then(|c| c.last_woke_at)
+                            .map(|at| format!(" · {}", format_elapsed(at, now)))
+                            .unwrap_or_default();
+                        format!("  {}{elapsed}", spinner_char(state.tick_count))
                     }
                     _ => String::new(),
                 };
@@ -229,7 +243,31 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 ),
             ]);
 
-            let card = Paragraph::new(vec![line1, line2, line3]).block(
+            let active_note = sess
+                .filter(|s| s.status == SessionStatus::Running)
+                .and_then(latest_activity_text)
+                .or_else(|| {
+                    issue
+                        .is_parent()
+                        .then(|| state.parent_context(&issue.id))
+                        .flatten()
+                        .filter(|c| c.state == ParentState::Awake)
+                        .and_then(|c| c.last_woke_reason.as_deref())
+                });
+            let inner_w = usize::from(card_area.width).saturating_sub(8).max(8);
+            let line4 = if let Some(note) = active_note {
+                Line::from(vec![
+                    Span::styled("  ▸ ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        truncate_chars(note, inner_w),
+                        Style::default().add_modifier(Modifier::DIM),
+                    ),
+                ])
+            } else {
+                Line::from("")
+            };
+
+            let card = Paragraph::new(vec![line1, line2, line3, line4]).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
