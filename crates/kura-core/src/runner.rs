@@ -1,0 +1,62 @@
+use crate::model::{IssueId, LogLevel, RepoId, SessionId, SessionRole};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+/// 実際に Claude Code 等のエージェントプロセスを起動する際の仕様。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentLaunchSpec {
+    pub session_id: SessionId,
+    pub issue_id: IssueId,
+    pub repo_id: RepoId,
+    pub role: SessionRole,
+    pub working_dir: String,
+    pub prompt: String,
+    pub append_system_prompt: Option<String>,
+    pub model: String,
+    pub permission_mode: String,
+    /// true の場合、親エージェント用に短命 One-shot (`--restricted --json-schema`) で起動する
+    pub one_shot: bool,
+    /// `--json-schema` で構造化出力を強制する場合の JSON Schema 文字列
+    pub json_schema: Option<String>,
+    /// 既存 Claude Code セッションを `--resume` で再開する場合の外部セッション ID
+    pub resume_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerHandle {
+    pub session_id: SessionId,
+    pub external_session_id: Option<String>,
+    pub pid: Option<u32>,
+}
+
+/// バックグラウンドで動作中のエージェントプロセスから `KuraEngine` へ届く非同期イベント。
+#[derive(Debug, Clone)]
+pub enum RunnerEvent {
+    SessionBound {
+        session_id: SessionId,
+        external_session_id: String,
+    },
+    Log {
+        session_id: SessionId,
+        level: LogLevel,
+        message: String,
+    },
+    Tokens {
+        session_id: SessionId,
+        tokens_used: u64,
+    },
+    Finished {
+        session_id: SessionId,
+        success: bool,
+        final_text: String,
+        structured_output: Option<serde_json::Value>,
+        error: Option<String>,
+    },
+}
+
+/// Claude Code CLI や将来的な別エージェントバックエンドを差し替え可能にする抽象境界。
+pub trait AgentRunner: Send + Sync {
+    fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle>;
+    fn stop(&self, session_id: &SessionId) -> Result<()>;
+    fn drain_events(&self) -> Vec<RunnerEvent>;
+}

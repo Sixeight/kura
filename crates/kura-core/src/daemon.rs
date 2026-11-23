@@ -1,0 +1,248 @@
+use crate::command::Command;
+use crate::config::KuraConfig;
+use crate::engine::KuraEngine;
+use crate::ipc::{IpcClient, IpcRequest, IpcResponse};
+use anyhow::{Context, Result, bail};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct IncomingMessage {
+    req: IpcRequest,
+    reply_tx: mpsc::Sender<IpcResponse>,
+}
+
+/// Run the resident `kura` daemon in the current process, listening on `socket_path`.
+/// Keeps Linear sync, stateless parent wakes, and Claude Code worker processes running
+/// independently of any attached TUI/Web client.
+pub fn run_daemon(config: KuraConfig, socket_path: &Path) -> Result<()> {
+    let engine = KuraEngine::live(config)?;
+    run_daemon_with_engine(engine, socket_path)
+}
+
+pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Result<()> {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    if socket_path.exists() {
+        if IpcClient::new(socket_path).ping() {
+            bail!(
+                "kura daemon is already running at {}",
+                socket_path.display()
+            );
+        }
+        // Stale socket left over from a previous crash
+        let _ = fs::remove_file(socket_path);
+    }
+
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("Failed to bind Unix socket at {}", socket_path.display()))?;
+
+    let (msg_tx, msg_rx) = mpsc::channel::<IncomingMessage>();
+
+    // Accept incoming IPC connections on a dedicated thread
+    let accept_tx = msg_tx.clone();
+    thread::spawn(move || {
+        for stream_res in listener.incoming() {
+            let Ok(stream) = stream_res else {
+                continue;
+            };
+            let tx = accept_tx.clone();
+            thread::spawn(move || handle_connection(stream, tx));
+        }
+    });
+
+    let pid = std::process::id();
+    let tick_interval = Duration::from_millis(250);
+    let mut last_tick = Instant::now();
+
+    loop {
+        let wait = tick_interval
+            .saturating_sub(last_tick.elapsed())
+            .min(Duration::from_millis(50));
+
+        match msg_rx.recv_timeout(wait) {
+            Ok(incoming) => match incoming.req {
+                IpcRequest::GetStatus => {
+                    let resp = IpcResponse::Status {
+                        state: Box::new(engine.state().clone()),
+                        is_syncing: engine.is_syncing(),
+                        pid,
+                    };
+                    let _ = incoming.reply_tx.send(resp);
+                }
+                IpcRequest::Dispatch(cmd) => {
+                    let resp = match engine.dispatch(cmd) {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error(format!("{e:#}")),
+                    };
+                    let _ = incoming.reply_tx.send(resp);
+                }
+                IpcRequest::Shutdown => {
+                    engine.shutdown_all_running();
+                    let _ = incoming.reply_tx.send(IpcResponse::Ok);
+                    break;
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if last_tick.elapsed() >= tick_interval {
+            let _ = engine.dispatch(Command::Tick);
+            last_tick = Instant::now();
+        }
+    }
+
+    let _ = fs::remove_file(socket_path);
+    Ok(())
+}
+
+fn handle_connection(mut stream: UnixStream, tx: mpsc::Sender<IncomingMessage>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+        return;
+    }
+
+    let resp = match serde_json::from_str::<IpcRequest>(&line) {
+        Ok(req) => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx.send(IncomingMessage { req, reply_tx }).is_ok() {
+                reply_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|_| IpcResponse::Error("Daemon request timed out".into()))
+            } else {
+                IpcResponse::Error("Daemon is shutting down".into())
+            }
+        }
+        Err(e) => IpcResponse::Error(format!("Malformed IPC request: {e}")),
+    };
+
+    if let Ok(mut encoded) = serde_json::to_string(&resp) {
+        encoded.push('\n');
+        let _ = stream.write_all(encoded.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+/// Spawn `kura daemon run` in a detached POSIX session (`setsid`) so closing the TUI
+/// or terminal window never interrupts the daemon or its Claude Code worker processes.
+pub fn spawn_detached_daemon(
+    exe_path: &Path,
+    config_path: &Path,
+    socket_path: &Path,
+    log_path: &Path,
+) -> Result<u32> {
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let stdout_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .with_context(|| format!("Failed to open daemon log at {}", log_path.display()))?;
+    let stderr_file = stdout_file.try_clone()?;
+
+    let mut cmd = ProcessCommand::new(exe_path);
+    cmd.arg("--config")
+        .arg(config_path)
+        .args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+
+    // Detach into a brand-new POSIX session (no controlling TTY -> immune to SIGHUP / Ctrl+C)
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    cmd.spawn()
+        .with_context(|| format!("Failed to spawn detached daemon via {}", exe_path.display()))?;
+
+    // Wait up to 3 seconds for the socket to become ready
+    let client = IpcClient::new(socket_path);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(status) = client.fetch_status() {
+            return Ok(status.pid);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    bail!(
+        "Timed out waiting for kura daemon at {} (check {})",
+        socket_path.display(),
+        log_path.display()
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::*;
+
+    #[test]
+    fn daemon_serves_status_dispatch_and_graceful_shutdown() {
+        let sock = std::env::temp_dir().join(format!("kura-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+
+        let sock_bg = sock.clone();
+        let handle = thread::spawn(move || {
+            let engine = KuraEngine::with_demo_data();
+            run_daemon_with_engine(engine, &sock_bg).unwrap();
+        });
+
+        let client = IpcClient::new(&sock);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !client.ping() {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let status = client.fetch_status().unwrap();
+        assert!(!status.state.issues.is_empty());
+
+        client
+            .dispatch(Command::ResolveAttention {
+                attention_id: AttentionId("att-1".into()),
+                answer: "承認".into(),
+            })
+            .unwrap();
+
+        let updated = client.fetch_status().unwrap();
+        let att = updated
+            .state
+            .attentions
+            .iter()
+            .find(|a| a.id == AttentionId("att-1".into()))
+            .unwrap();
+        assert!(!att.is_pending());
+
+        client.shutdown().unwrap();
+        handle.join().unwrap();
+        assert!(!sock.exists());
+    }
+}

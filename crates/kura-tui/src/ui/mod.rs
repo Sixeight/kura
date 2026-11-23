@@ -1,0 +1,384 @@
+mod board_view;
+mod inbox_view;
+mod modal;
+mod tree_view;
+
+use crate::app::{App, ViewMode};
+use kura_core::{IssueStatus, ParentState, SessionStatus};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+pub fn render(frame: &mut Frame, app: &App) {
+    // Generous outer breathing room (Claude Code / yazi style)
+    let outer = frame.area().inner(Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+
+    if outer.width < 20 || outer.height < 10 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1), // calm gap below header
+            Constraint::Min(8),
+            Constraint::Length(1), // calm gap above footer
+            Constraint::Length(1),
+        ])
+        .split(outer);
+
+    render_header(
+        frame,
+        app,
+        chunks[0].inner(Margin {
+            horizontal: 1,
+            vertical: 0,
+        }),
+    );
+
+    match app.view {
+        ViewMode::Tree => tree_view::render(frame, app, chunks[2]),
+        ViewMode::Inbox => inbox_view::render(frame, app, chunks[2]),
+        ViewMode::Board => board_view::render(frame, app, chunks[2]),
+    }
+
+    render_footer(
+        frame,
+        app,
+        chunks[4].inner(Margin {
+            horizontal: 1,
+            vertical: 0,
+        }),
+    );
+
+    if app.show_help {
+        modal::render_help_modal(frame);
+    } else if let Some(att_modal) = &app.modal {
+        modal::render_attention_modal(frame, app, att_modal);
+    }
+}
+
+fn render_header(frame: &mut Frame, app: &App, area: Rect) {
+    let state = app.state();
+    let pending_count = state.pending_attentions(app.repo_filter.as_ref()).len();
+    let awake_parents = state
+        .parent_contexts
+        .iter()
+        .filter(|c| c.state == ParentState::Awake)
+        .count();
+    let sleeping_parents = state
+        .parent_contexts
+        .iter()
+        .filter(|c| c.state == ParentState::Sleeping)
+        .count();
+    let running_workers = state
+        .sessions
+        .iter()
+        .filter(|s| s.status == SessionStatus::Running)
+        .count();
+
+    // Right: compact telemetry using pure ASCII separators for guaranteed 1-cell width
+    let mut right = vec![
+        Span::styled("repo ", Style::default().fg(Color::DarkGray)),
+        Span::styled(app.active_repo_filter_label(), Style::default().fg(Color::Cyan)),
+        Span::styled("  |  ", Style::default().fg(Color::DarkGray)),
+        Span::styled("parent ", Style::default().fg(Color::DarkGray)),
+    ];
+
+    if awake_parents > 0 {
+        right.push(Span::styled(
+            format!("{awake_parents} awake"),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        right.push(Span::styled(
+            format!("{sleeping_parents} sleep"),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+
+    right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+    right.push(Span::styled("workers ", Style::default().fg(Color::DarkGray)));
+    right.push(Span::styled(
+        format!("{running_workers}"),
+        if running_workers > 0 {
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        },
+    ));
+    right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+
+    if pending_count > 0 {
+        right.push(Span::styled(
+            format!("! {pending_count} needs human"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        right.push(Span::styled("clear", Style::default().fg(Color::Green)));
+    }
+
+    if app.backend.is_disconnected() {
+        right.push(Span::styled(
+            "  |  daemon disconnected",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    } else if app.backend.is_syncing() {
+        right.push(Span::styled(
+            "  |  syncing...",
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+
+    let right_line = Line::from(right);
+    let right_width = (right_line.width() as u16).min(area.width);
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Fill(1), Constraint::Length(right_width)])
+        .split(area);
+
+    // Left: clean wordmark + understated view switcher
+    let mut left = vec![
+        Span::styled("kura", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw("    "),
+    ];
+
+    for (idx, view) in [ViewMode::Tree, ViewMode::Inbox, ViewMode::Board]
+        .iter()
+        .enumerate()
+    {
+        if idx > 0 {
+            left.push(Span::raw("   "));
+        }
+        let num = idx + 1;
+        if app.view == *view {
+            left.push(Span::styled(
+                format!("{num} {}", view.name()),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            ));
+        } else {
+            left.push(Span::styled(
+                format!("{num} {}", view.name()),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(left)), cols[0]);
+    frame.render_widget(
+        Paragraph::new(right_line).alignment(Alignment::Right),
+        cols[1],
+    );
+}
+
+fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    if let Some((msg, _)) = &app.toast {
+        let toast = Paragraph::new(Line::from(vec![
+            Span::styled("● ", Style::default().fg(Color::Cyan)),
+            Span::styled(msg.as_str(), Style::default().add_modifier(Modifier::BOLD)),
+        ]));
+        frame.render_widget(toast, area);
+        return;
+    }
+
+    let pairs: &[(&str, &str)] = match app.view {
+        ViewMode::Tree => &[
+            ("1-3", "view"),
+            ("j/k", "move"),
+            ("space", "fold"),
+            ("h/l", "tab"),
+            ("r", "repo"),
+            ("R", "sync"),
+            ("⏎", "answer / start"),
+            ("s", "start"),
+            ("w", "wake"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+        ViewMode::Inbox => &[
+            ("1-3", "view"),
+            ("j/k", "select"),
+            ("⏎", "resolve"),
+            ("r", "repo"),
+            ("R", "sync"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+        ViewMode::Board => &[
+            ("1-3", "view"),
+            ("h/l", "column"),
+            ("j/k", "card"),
+            ("⏎", "resolve"),
+            ("p", "pause"),
+            ("r", "repo"),
+            ("R", "sync"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+    };
+
+    let mut spans = Vec::new();
+    for (idx, (k, label)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(*k, Style::default().add_modifier(Modifier::BOLD)));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(*label, Style::default().fg(Color::DarkGray)));
+    }
+
+    let mode_tag = if app.backend.is_demo() {
+        "linear · demo".to_string()
+    } else if let Some(pid) = app.backend.daemon_pid() {
+        format!("daemon · pid {pid}")
+    } else {
+        "linear · live".to_string()
+    };
+
+    let right_status = if app.pending_g_ttl > 0 {
+        Span::styled(format!("g-  |  {mode_tag}"), Style::default().fg(Color::Cyan))
+    } else {
+        Span::styled(mode_tag, Style::default().fg(Color::DarkGray))
+    };
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Fill(1),
+            Constraint::Length(right_status.width() as u16),
+        ])
+        .split(area);
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), cols[0]);
+    frame.render_widget(
+        Paragraph::new(right_status).alignment(Alignment::Right),
+        cols[1],
+    );
+}
+
+pub fn status_color(status: IssueStatus) -> Color {
+    match status {
+        IssueStatus::WaitingHuman => Color::Yellow,
+        IssueStatus::InProgress => Color::Cyan,
+        IssueStatus::Done | IssueStatus::InReview => Color::Green,
+        IssueStatus::Failed => Color::Red,
+        IssueStatus::Ready => Color::Reset,
+        IssueStatus::Backlog => Color::DarkGray,
+    }
+}
+
+pub fn session_status_color(status: SessionStatus) -> Color {
+    match status {
+        SessionStatus::Running => Color::Cyan,
+        SessionStatus::WaitingHuman => Color::Yellow,
+        SessionStatus::Paused => Color::Magenta,
+        SessionStatus::Completed => Color::Green,
+        SessionStatus::Failed => Color::Red,
+        SessionStatus::Queued => Color::DarkGray,
+    }
+}
+
+pub fn parent_state_color(state: ParentState) -> Color {
+    match state {
+        ParentState::Awake => Color::Magenta,
+        ParentState::Sleeping => Color::DarkGray,
+        ParentState::WaitingHuman => Color::Yellow,
+        ParentState::Completed => Color::Green,
+        ParentState::Idle => Color::DarkGray,
+    }
+}
+
+pub fn spinner_char(tick: u64) -> &'static str {
+    const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+    FRAMES[(tick as usize) % FRAMES.len()]
+}
+
+pub fn progress_bar(pct: u8, width: usize) -> (String, String) {
+    let filled = ((pct as usize) * width + 50) / 100;
+    let filled = filled.min(width);
+    ("━".repeat(filled), "─".repeat(width - filled))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{DetailTab, ViewMode};
+    use kura_core::KuraEngine;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn renders_all_views_and_modals_without_panic() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+
+        for view in [ViewMode::Tree, ViewMode::Inbox, ViewMode::Board] {
+            app.set_view(view);
+            terminal.draw(|f| render(f, &app)).unwrap();
+        }
+
+        app.set_view(ViewMode::Tree);
+        for tab in [DetailTab::Overview, DetailTab::Logs, DetailTab::ParentMemo] {
+            app.detail_tab = tab;
+            terminal.draw(|f| render(f, &app)).unwrap();
+        }
+
+        app.set_view(ViewMode::Inbox);
+        app.open_attention_for_selection();
+        assert!(app.modal.is_some());
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.modal = None;
+        app.show_help = true;
+        terminal.draw(|f| render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn right_edges_align_across_terminal_widths() {
+        for width in [90u16, 101, 127, 140, 155, 193] {
+            let backend = TestBackend::new(width, 36);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut app = App::new(KuraEngine::with_demo_data());
+
+            for view in [ViewMode::Tree, ViewMode::Inbox, ViewMode::Board] {
+                app.set_view(view);
+                terminal.draw(|f| render(f, &app)).unwrap();
+
+                let buf = terminal.backend().buffer();
+                // Outer margin is horizontal=2, vertical=1:
+                // Header is at y=1, top border of main panels is at y=3.
+                let expected_right_x = width - 3;
+                let top_right_cell = buf[(expected_right_x, 3)].symbol();
+                assert_eq!(
+                    top_right_cell, "╮",
+                    "width={width}, view={view:?}: panel right border misaligned"
+                );
+                // Header is inset by 1 cell inside the panel border so text never overhangs ╮
+                assert_eq!(
+                    buf[(expected_right_x, 1)].symbol(),
+                    " ",
+                    "width={width}, view={view:?}: header should not overhang right border"
+                );
+                assert_ne!(
+                    buf[(expected_right_x - 1, 1)].symbol(),
+                    " ",
+                    "width={width}, view={view:?}: header right edge should align inside border"
+                );
+            }
+        }
+    }
+}

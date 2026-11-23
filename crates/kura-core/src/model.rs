@@ -1,0 +1,399 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RepoId(pub String);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Repository {
+    pub id: RepoId,
+    pub name: String,
+    pub local_path: String,
+    pub default_branch: String,
+    pub linear_team: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IssueId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IssueKind {
+    Parent,
+    Sub { parent_id: IssueId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IssueStatus {
+    Backlog,
+    Ready,
+    InProgress,
+    WaitingHuman,
+    InReview,
+    Done,
+    Failed,
+}
+
+impl IssueStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Backlog => "Backlog",
+            Self::Ready => "Ready",
+            Self::InProgress => "Running",
+            Self::WaitingHuman => "Needs Human",
+            Self::InReview => "In Review",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub fn icon(&self) -> &'static str {
+        match self {
+            Self::Backlog => "○",
+            Self::Ready => "◌",
+            Self::InProgress => "●",
+            Self::WaitingHuman => "!",
+            Self::InReview => "◈",
+            Self::Done => "✓",
+            Self::Failed => "✗",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Issue {
+    pub id: IssueId,
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub repo_id: RepoId,
+    pub kind: IssueKind,
+    pub status: IssueStatus,
+    pub linear_url: String,
+    pub branch_name: Option<String>,
+    pub pr_url: Option<String>,
+}
+
+impl Issue {
+    pub fn is_parent(&self) -> bool {
+        matches!(self.kind, IssueKind::Parent)
+    }
+
+    pub fn parent_id(&self) -> Option<&IssueId> {
+        match &self.kind {
+            IssueKind::Parent => None,
+            IssueKind::Sub { parent_id } => Some(parent_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParentState {
+    Idle,
+    Sleeping,
+    Awake,
+    WaitingHuman,
+    Completed,
+}
+
+impl ParentState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Sleeping => "Sleeping (0 tok/s)",
+            Self::Awake => "Awake (One-shot)",
+            Self::WaitingHuman => "Waiting Human",
+            Self::Completed => "Completed",
+        }
+    }
+
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::Sleeping => "ZZZ",
+            Self::Awake => "AWAKE",
+            Self::WaitingHuman => "WAIT",
+            Self::Completed => "DONE",
+        }
+    }
+}
+
+/// 親エージェントが短命起動のたびに読み書きする構造化引き継ぎメモ。
+/// 常駐させずイベント駆動で再起動するため、rate limit 消費を最小限に抑える。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParentContext {
+    pub issue_id: IssueId,
+    pub state: ParentState,
+    pub summary: String,
+    pub plan: Vec<String>,
+    pub decisions: Vec<String>,
+    pub wake_count: u32,
+    pub total_tokens: u64,
+    pub last_woke_reason: Option<String>,
+    pub last_woke_at: Option<DateTime<Utc>>,
+    pub awake_ticks_remaining: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionId(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionRole {
+    ParentOrchestrator,
+    SubWorker,
+}
+
+impl SessionRole {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ParentOrchestrator => "Parent",
+            Self::SubWorker => "Worker",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionStatus {
+    Queued,
+    Running,
+    WaitingHuman,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl SessionStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::WaitingHuman => "Waiting Human",
+            Self::Paused => "Paused",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentBackend {
+    ClaudeCode,
+    Simulated,
+}
+
+impl AgentBackend {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Simulated => "claude-code (sim)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogLevel {
+    Info,
+    Tool,
+    Warn,
+    Decision,
+    Success,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub timestamp: DateTime<Utc>,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSession {
+    pub id: SessionId,
+    pub issue_id: IssueId,
+    pub repo_id: RepoId,
+    pub role: SessionRole,
+    pub status: SessionStatus,
+    pub backend: AgentBackend,
+    pub model: String,
+    pub external_session_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub progress_pct: u8,
+    pub tokens_used: u64,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub logs: Vec<LogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttentionId(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AttentionSeverity {
+    Blocker,
+    Approval,
+    Decision,
+}
+
+impl AttentionSeverity {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Blocker => "BLOCKER",
+            Self::Approval => "APPROVAL",
+            Self::Decision => "DECISION",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttentionStatus {
+    Pending,
+    Resolved {
+        answer: String,
+        resolved_at: DateTime<Utc>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionRequest {
+    pub id: AttentionId,
+    pub issue_id: IssueId,
+    pub session_id: SessionId,
+    pub repo_id: RepoId,
+    pub role: SessionRole,
+    pub severity: AttentionSeverity,
+    pub title: String,
+    pub question: String,
+    pub context: String,
+    pub options: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub status: AttentionStatus,
+}
+
+impl AttentionRequest {
+    pub fn is_pending(&self) -> bool {
+        matches!(self.status, AttentionStatus::Pending)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemEvent {
+    pub timestamp: DateTime<Utc>,
+    pub repo_id: Option<RepoId>,
+    pub issue_key: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StateSnapshot {
+    pub repos: Vec<Repository>,
+    pub issues: Vec<Issue>,
+    pub parent_contexts: Vec<ParentContext>,
+    pub sessions: Vec<AgentSession>,
+    pub attentions: Vec<AttentionRequest>,
+    pub events: Vec<SystemEvent>,
+    pub tick_count: u64,
+}
+
+impl StateSnapshot {
+    pub fn repo_by_id(&self, id: &RepoId) -> Option<&Repository> {
+        self.repos.iter().find(|r| &r.id == id)
+    }
+
+    pub fn issue_by_id(&self, id: &IssueId) -> Option<&Issue> {
+        self.issues.iter().find(|i| &i.id == id)
+    }
+
+    pub fn parent_issues(&self, repo_filter: Option<&RepoId>) -> Vec<&Issue> {
+        self.issues
+            .iter()
+            .filter(|issue| {
+                if !issue.is_parent() {
+                    return false;
+                }
+                match repo_filter {
+                    None => true,
+                    Some(rf) => {
+                        &issue.repo_id == rf
+                            || self
+                                .issues
+                                .iter()
+                                .any(|sub| sub.parent_id() == Some(&issue.id) && &sub.repo_id == rf)
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub fn sub_issues(&self, parent_id: &IssueId, repo_filter: Option<&RepoId>) -> Vec<&Issue> {
+        self.issues
+            .iter()
+            .filter(|issue| {
+                issue.parent_id() == Some(parent_id)
+                    && repo_filter.is_none_or(|rf| &issue.repo_id == rf)
+            })
+            .collect()
+    }
+
+    pub fn parent_context(&self, parent_id: &IssueId) -> Option<&ParentContext> {
+        self.parent_contexts
+            .iter()
+            .find(|ctx| &ctx.issue_id == parent_id)
+    }
+
+    pub fn sessions_for_issue(&self, issue_id: &IssueId) -> Vec<&AgentSession> {
+        self.sessions
+            .iter()
+            .filter(|s| &s.issue_id == issue_id)
+            .collect()
+    }
+
+    pub fn latest_session_for_issue(&self, issue_id: &IssueId) -> Option<&AgentSession> {
+        self.sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id)
+    }
+
+    pub fn pending_attentions(&self, repo_filter: Option<&RepoId>) -> Vec<&AttentionRequest> {
+        let mut items: Vec<&AttentionRequest> = self
+            .attentions
+            .iter()
+            .filter(|a| a.is_pending() && repo_filter.is_none_or(|rf| &a.repo_id == rf))
+            .collect();
+        items.sort_by_key(|a| a.severity);
+        items
+    }
+
+    pub fn pending_attention_for_issue(&self, issue_id: &IssueId) -> Option<&AttentionRequest> {
+        self.attentions
+            .iter()
+            .find(|a| a.is_pending() && &a.issue_id == issue_id)
+    }
+
+    pub fn parent_progress(&self, parent_id: &IssueId) -> (usize, usize) {
+        let subs: Vec<&Issue> = self
+            .issues
+            .iter()
+            .filter(|i| i.parent_id() == Some(parent_id))
+            .collect();
+        let done = subs
+            .iter()
+            .filter(|i| matches!(i.status, IssueStatus::Done | IssueStatus::InReview))
+            .count();
+        (done, subs.len())
+    }
+
+    pub fn parent_repo_names(&self, parent_id: &IssueId) -> Vec<String> {
+        let mut ids: Vec<&RepoId> = Vec::new();
+        if let Some(parent) = self.issue_by_id(parent_id) {
+            ids.push(&parent.repo_id);
+        }
+        for sub in self.issues.iter().filter(|i| i.parent_id() == Some(parent_id)) {
+            if !ids.contains(&&sub.repo_id) {
+                ids.push(&sub.repo_id);
+            }
+        }
+        ids.into_iter()
+            .filter_map(|id| self.repo_by_id(id).map(|r| r.name.clone()))
+            .collect()
+    }
+}

@@ -1,0 +1,591 @@
+use crate::model::*;
+use crate::store::StateStore;
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, params};
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+
+/// SQLite (WAL mode) implementation of `StateStore`.
+/// Persists multi-repo definitions, Linear issues, stateless parent handoff memos,
+/// agent sessions, logs, human attention requests, and orchestrator events.
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create DB directory {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("Failed to open SQLite DB at {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS repositories (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                default_branch TEXT NOT NULL,
+                linear_team TEXT NOT NULL,
+                sort_order INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS issues (
+                id TEXT PRIMARY KEY,
+                issue_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                repo_id TEXT NOT NULL,
+                parent_id TEXT,
+                status_json TEXT NOT NULL,
+                linear_url TEXT NOT NULL,
+                branch_name TEXT,
+                pr_url TEXT,
+                sort_order INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS parent_contexts (
+                issue_id TEXT PRIMARY KEY,
+                state_json TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                plan_json TEXT NOT NULL,
+                decisions_json TEXT NOT NULL,
+                wake_count INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                last_woke_reason TEXT,
+                last_woke_at TEXT,
+                awake_ticks_remaining INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL,
+                repo_id TEXT NOT NULL,
+                role_json TEXT NOT NULL,
+                status_json TEXT NOT NULL,
+                backend_json TEXT NOT NULL,
+                model TEXT NOT NULL,
+                external_session_id TEXT,
+                worktree_path TEXT,
+                progress_pct INTEGER NOT NULL,
+                tokens_used INTEGER NOT NULL,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                logs_json TEXT NOT NULL,
+                sort_order INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS attention_requests (
+                id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                repo_id TEXT NOT NULL,
+                role_json TEXT NOT NULL,
+                severity_json TEXT NOT NULL,
+                title TEXT NOT NULL,
+                question TEXT NOT NULL,
+                context TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                status_json TEXT NOT NULL,
+                sort_order INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS system_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                repo_id TEXT,
+                issue_key TEXT,
+                message TEXT NOT NULL
+            );
+            "#,
+        )?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+}
+
+impl StateStore for SqliteStore {
+    fn load(&self) -> Result<StateSnapshot> {
+        let conn = self.conn.lock().unwrap();
+        let mut repos = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, local_path, default_branch, linear_team
+                 FROM repositories ORDER BY sort_order ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(Repository {
+                    id: RepoId(row.get(0)?),
+                    name: row.get(1)?,
+                    local_path: row.get(2)?,
+                    default_branch: row.get(3)?,
+                    linear_team: row.get(4)?,
+                })
+            })?;
+            for r in rows {
+                repos.push(r?);
+            }
+        }
+
+        let mut issues = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, issue_key, title, description, repo_id, parent_id,
+                        status_json, linear_url, branch_name, pr_url
+                 FROM issues ORDER BY sort_order ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let parent_id: Option<String> = row.get(5)?;
+                let status_json: String = row.get(6)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    parent_id,
+                    status_json,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            })?;
+            for r in rows {
+                let (
+                    id,
+                    key,
+                    title,
+                    description,
+                    repo_id,
+                    parent_id,
+                    status_json,
+                    linear_url,
+                    branch_name,
+                    pr_url,
+                ) = r?;
+                let kind = match parent_id {
+                    Some(pid) => IssueKind::Sub {
+                        parent_id: IssueId(pid),
+                    },
+                    None => IssueKind::Parent,
+                };
+                issues.push(Issue {
+                    id: IssueId(id),
+                    key,
+                    title,
+                    description,
+                    repo_id: RepoId(repo_id),
+                    kind,
+                    status: serde_json::from_str(&status_json)?,
+                    linear_url,
+                    branch_name,
+                    pr_url,
+                });
+            }
+        }
+
+        let mut parent_contexts = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT issue_id, state_json, summary, plan_json, decisions_json,
+                        wake_count, total_tokens, last_woke_reason, last_woke_at,
+                        awake_ticks_remaining
+                 FROM parent_contexts",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, u32>(5)?,
+                    row.get::<_, u64>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, u8>(9)?,
+                ))
+            })?;
+            for r in rows {
+                let (
+                    issue_id,
+                    state_json,
+                    summary,
+                    plan_json,
+                    decisions_json,
+                    wake_count,
+                    total_tokens,
+                    last_woke_reason,
+                    last_woke_at,
+                    awake_ticks_remaining,
+                ) = r?;
+                let parsed_woke_at = match last_woke_at {
+                    Some(s) => Some(parse_ts(&s)?),
+                    None => None,
+                };
+                parent_contexts.push(ParentContext {
+                    issue_id: IssueId(issue_id),
+                    state: serde_json::from_str(&state_json)?,
+                    summary,
+                    plan: serde_json::from_str(&plan_json)?,
+                    decisions: serde_json::from_str(&decisions_json)?,
+                    wake_count,
+                    total_tokens,
+                    last_woke_reason,
+                    last_woke_at: parsed_woke_at,
+                    awake_ticks_remaining,
+                });
+            }
+        }
+
+        let mut sessions = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, issue_id, repo_id, role_json, status_json, backend_json,
+                        model, external_session_id, worktree_path, progress_pct,
+                        tokens_used, started_at, updated_at, logs_json
+                 FROM sessions ORDER BY sort_order ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, u8>(9)?,
+                    row.get::<_, u64>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                ))
+            })?;
+            for r in rows {
+                let (
+                    id,
+                    issue_id,
+                    repo_id,
+                    role_json,
+                    status_json,
+                    backend_json,
+                    model,
+                    external_session_id,
+                    worktree_path,
+                    progress_pct,
+                    tokens_used,
+                    started_at,
+                    updated_at,
+                    logs_json,
+                ) = r?;
+                sessions.push(AgentSession {
+                    id: SessionId(id),
+                    issue_id: IssueId(issue_id),
+                    repo_id: RepoId(repo_id),
+                    role: serde_json::from_str(&role_json)?,
+                    status: serde_json::from_str(&status_json)?,
+                    backend: serde_json::from_str(&backend_json)?,
+                    model,
+                    external_session_id,
+                    worktree_path,
+                    progress_pct,
+                    tokens_used,
+                    started_at: parse_ts(&started_at)?,
+                    updated_at: parse_ts(&updated_at)?,
+                    logs: serde_json::from_str(&logs_json)?,
+                });
+            }
+        }
+
+        let mut attentions = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, issue_id, session_id, repo_id, role_json, severity_json,
+                        title, question, context, options_json, created_at, status_json
+                 FROM attention_requests ORDER BY sort_order ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                ))
+            })?;
+            for r in rows {
+                let (
+                    id,
+                    issue_id,
+                    session_id,
+                    repo_id,
+                    role_json,
+                    severity_json,
+                    title,
+                    question,
+                    context,
+                    options_json,
+                    created_at,
+                    status_json,
+                ) = r?;
+                attentions.push(AttentionRequest {
+                    id: AttentionId(id),
+                    issue_id: IssueId(issue_id),
+                    session_id: SessionId(session_id),
+                    repo_id: RepoId(repo_id),
+                    role: serde_json::from_str(&role_json)?,
+                    severity: serde_json::from_str(&severity_json)?,
+                    title,
+                    question,
+                    context,
+                    options: serde_json::from_str(&options_json)?,
+                    created_at: parse_ts(&created_at)?,
+                    status: serde_json::from_str(&status_json)?,
+                });
+            }
+        }
+
+        let mut events = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT timestamp, repo_id, issue_key, message
+                 FROM system_events ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (ts, repo_id, issue_key, message) = r?;
+                events.push(SystemEvent {
+                    timestamp: parse_ts(&ts)?,
+                    repo_id: repo_id.map(RepoId),
+                    issue_key,
+                    message,
+                });
+            }
+        }
+
+        Ok(StateSnapshot {
+            repos,
+            issues,
+            parent_contexts,
+            sessions,
+            attentions,
+            events,
+            tick_count: 0,
+        })
+    }
+
+    fn save(&mut self, state: &StateSnapshot) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        tx.execute("DELETE FROM repositories", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO repositories (id, name, local_path, default_branch, linear_team, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (idx, repo) in state.repos.iter().enumerate() {
+                stmt.execute(params![
+                    repo.id.0,
+                    repo.name,
+                    repo.local_path,
+                    repo.default_branch,
+                    repo.linear_team,
+                    idx as i64,
+                ])?;
+            }
+        }
+
+        tx.execute("DELETE FROM issues", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO issues (
+                    id, issue_key, title, description, repo_id, parent_id,
+                    status_json, linear_url, branch_name, pr_url, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for (idx, issue) in state.issues.iter().enumerate() {
+                let parent_id = issue.parent_id().map(|p| p.0.as_str());
+                stmt.execute(params![
+                    issue.id.0,
+                    issue.key,
+                    issue.title,
+                    issue.description,
+                    issue.repo_id.0,
+                    parent_id,
+                    serde_json::to_string(&issue.status)?,
+                    issue.linear_url,
+                    issue.branch_name,
+                    issue.pr_url,
+                    idx as i64,
+                ])?;
+            }
+        }
+
+        tx.execute("DELETE FROM parent_contexts", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO parent_contexts (
+                    issue_id, state_json, summary, plan_json, decisions_json,
+                    wake_count, total_tokens, last_woke_reason, last_woke_at,
+                    awake_ticks_remaining
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for ctx in &state.parent_contexts {
+                stmt.execute(params![
+                    ctx.issue_id.0,
+                    serde_json::to_string(&ctx.state)?,
+                    ctx.summary,
+                    serde_json::to_string(&ctx.plan)?,
+                    serde_json::to_string(&ctx.decisions)?,
+                    ctx.wake_count,
+                    ctx.total_tokens as i64,
+                    ctx.last_woke_reason,
+                    ctx.last_woke_at.map(|t| t.to_rfc3339()),
+                    ctx.awake_ticks_remaining,
+                ])?;
+            }
+        }
+
+        tx.execute("DELETE FROM sessions", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO sessions (
+                    id, issue_id, repo_id, role_json, status_json, backend_json,
+                    model, external_session_id, worktree_path, progress_pct,
+                    tokens_used, started_at, updated_at, logs_json, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            )?;
+            for (idx, sess) in state.sessions.iter().enumerate() {
+                stmt.execute(params![
+                    sess.id.0,
+                    sess.issue_id.0,
+                    sess.repo_id.0,
+                    serde_json::to_string(&sess.role)?,
+                    serde_json::to_string(&sess.status)?,
+                    serde_json::to_string(&sess.backend)?,
+                    sess.model,
+                    sess.external_session_id,
+                    sess.worktree_path,
+                    sess.progress_pct,
+                    sess.tokens_used as i64,
+                    sess.started_at.to_rfc3339(),
+                    sess.updated_at.to_rfc3339(),
+                    serde_json::to_string(&sess.logs)?,
+                    idx as i64,
+                ])?;
+            }
+        }
+
+        tx.execute("DELETE FROM attention_requests", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO attention_requests (
+                    id, issue_id, session_id, repo_id, role_json, severity_json,
+                    title, question, context, options_json, created_at, status_json, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            for (idx, att) in state.attentions.iter().enumerate() {
+                stmt.execute(params![
+                    att.id.0,
+                    att.issue_id.0,
+                    att.session_id.0,
+                    att.repo_id.0,
+                    serde_json::to_string(&att.role)?,
+                    serde_json::to_string(&att.severity)?,
+                    att.title,
+                    att.question,
+                    att.context,
+                    serde_json::to_string(&att.options)?,
+                    att.created_at.to_rfc3339(),
+                    serde_json::to_string(&att.status)?,
+                    idx as i64,
+                ])?;
+            }
+        }
+
+        tx.execute("DELETE FROM system_events", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO system_events (timestamp, repo_id, issue_key, message)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for ev in &state.events {
+                stmt.execute(params![
+                    ev.timestamp.to_rfc3339(),
+                    ev.repo_id.as_ref().map(|r| r.0.as_str()),
+                    ev.issue_key,
+                    ev.message,
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn parse_ts(raw: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(raw)?.with_timezone(&Utc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seed::demo_snapshot;
+
+    #[test]
+    fn sqlite_store_round_trips_full_snapshot() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let snapshot = demo_snapshot();
+
+        store.save(&snapshot).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert_eq!(loaded.repos.len(), snapshot.repos.len());
+        assert_eq!(loaded.issues.len(), snapshot.issues.len());
+        assert_eq!(loaded.parent_contexts.len(), snapshot.parent_contexts.len());
+        assert_eq!(loaded.sessions.len(), snapshot.sessions.len());
+        assert_eq!(loaded.attentions.len(), snapshot.attentions.len());
+        assert_eq!(loaded.events.len(), snapshot.events.len());
+        assert_eq!(loaded.issues[0].key, snapshot.issues[0].key);
+    }
+}

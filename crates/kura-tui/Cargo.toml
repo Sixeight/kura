@@ -1,0 +1,18 @@
+[package]
+name = "kura-tui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kura"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+kura-core = { path = "../kura-core" }
+ratatui.workspace = true

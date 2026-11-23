@@ -1,0 +1,696 @@
+use crate::app::{App, DetailTab, TreeRow};
+use crate::ui::{
+    parent_state_color, progress_bar, session_status_color, spinner_char, status_color,
+};
+use kura_core::{Issue, IssueStatus, LogLevel, ParentState, SessionStatus};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, ListState, Padding, Paragraph, Wrap,
+};
+
+pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .spacing(1)
+        .constraints([Constraint::Fill(46), Constraint::Fill(54)])
+        .split(area);
+
+    render_tree(frame, app, panes[0]);
+    render_detail(frame, app, panes[1]);
+}
+
+fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
+    let state = app.state();
+    let rows = app.tree_rows();
+
+    let mut items: Vec<ListItem> = Vec::new();
+    let mut visual_selected: Option<usize> = None;
+
+    for (logical_idx, row) in rows.iter().enumerate() {
+        let is_selected = logical_idx == app.tree_idx;
+
+        match row {
+            TreeRow::Parent(id) => {
+                // Breathing room between parent issue clusters
+                if logical_idx > 0 {
+                    items.push(ListItem::new(Line::from("")));
+                }
+                if is_selected {
+                    visual_selected = Some(items.len());
+                }
+
+                let issue = state.issue_by_id(id).expect("parent exists");
+                let (done, total) = state.parent_progress(id);
+                let repos = state.parent_repo_names(id).join("+");
+                let parent_ctx = state.parent_context(id);
+
+                let (p_glyph, p_color) = match parent_ctx {
+                    Some(ctx) => {
+                        let g = match ctx.state {
+                            ParentState::Awake => spinner_char(state.tick_count),
+                            ParentState::Sleeping => "◦",
+                            ParentState::Idle => "·",
+                            ParentState::WaitingHuman => "!",
+                            ParentState::Completed => "✓",
+                        };
+                        (g, parent_state_color(ctx.state))
+                    }
+                    None => ("·", Color::DarkGray),
+                };
+
+                let is_collapsed = app.collapsed_parents.contains(id);
+                let fold_glyph = if is_collapsed { "▸ " } else { "▾ " };
+                let pointer = if is_selected {
+                    Span::styled("▎ ", Style::default().fg(Color::Cyan))
+                } else {
+                    Span::raw("  ")
+                };
+
+                let line = Line::from(vec![
+                    pointer,
+                    Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
+                    Span::styled(
+                        format!("{:<9} ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("({done}/{total})  "),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        issue.title.clone(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
+                ]);
+                items.push(ListItem::new(line));
+            }
+            TreeRow::Sub(id) => {
+                if is_selected {
+                    visual_selected = Some(items.len());
+                }
+
+                let issue = state.issue_by_id(id).expect("sub exists");
+                let repo_name = state
+                    .repo_by_id(&issue.repo_id)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("?");
+                let sess = state.latest_session_for_issue(id);
+                let has_att = state.pending_attention_for_issue(id).is_some();
+
+                let is_last_sub = rows
+                    .get(logical_idx + 1)
+                    .is_none_or(|next| matches!(next, TreeRow::Parent(_)));
+                let branch = if is_last_sub { "└─" } else { "├─" };
+
+                let status_icon = if issue.status == IssueStatus::InProgress
+                    && sess.is_some_and(|s| s.status == SessionStatus::Running)
+                {
+                    spinner_char(state.tick_count)
+                } else {
+                    issue.status.icon()
+                };
+
+                let pointer = if is_selected {
+                    let color = if has_att { Color::Yellow } else { Color::Cyan };
+                    Span::styled("▎ ", Style::default().fg(color))
+                } else {
+                    Span::raw("  ")
+                };
+
+                let mut spans = vec![
+                    pointer,
+                    Span::styled(
+                        format!("  {branch} "),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        format!("{status_icon} "),
+                        Style::default().fg(status_color(issue.status)),
+                    ),
+                    Span::styled(
+                        format!("{:<9} ", issue.key),
+                        if is_selected {
+                            Style::default().add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::DarkGray)
+                        },
+                    ),
+                ];
+
+                if has_att {
+                    spans.push(Span::styled(
+                        "human  ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else if let Some(s) = sess {
+                    match s.status {
+                        SessionStatus::Running => {
+                            spans.push(Span::styled(
+                                format!("{:>2}%  ", s.progress_pct),
+                                Style::default().fg(Color::Cyan),
+                            ));
+                        }
+                        SessionStatus::Paused => {
+                            spans.push(Span::styled(
+                                "paused  ",
+                                Style::default().fg(Color::Magenta),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+
+                let title_style = if is_selected {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else if issue.status == IssueStatus::Done {
+                    Style::default().add_modifier(Modifier::DIM)
+                } else {
+                    Style::default()
+                };
+                spans.push(Span::styled(issue.title.clone(), title_style));
+                spans.push(Span::styled(
+                    format!("  {repo_name}"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+
+                items.push(ListItem::new(Line::from(spans)));
+            }
+        }
+    }
+
+    let mut list_state = ListState::default();
+    list_state.select(visual_selected);
+
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("Tasks", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .padding(Padding::new(1, 1, 1, 1));
+
+    let selected_has_att = app
+        .selected_issue_id()
+        .and_then(|id| state.pending_attention_for_issue(&id))
+        .is_some();
+
+    // Subtle tinted selection bar that preserves semantic foreground colors
+    let highlight_bg = if selected_has_att {
+        Color::Rgb(56, 48, 34)
+    } else {
+        Color::Rgb(44, 48, 62)
+    };
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::default().bg(highlight_bg));
+    frame.render_stateful_widget(list, area, &mut list_state);
+}
+
+fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
+    let state = app.state();
+
+    // lazygit-style inline tabs in the panel title border — removes redundant nested boxes
+    let tab_title = build_detail_tab_title(app.detail_tab);
+    let block = Block::default()
+        .title(tab_title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .padding(Padding::new(2, 2, 1, 1));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let Some(issue_id) = app.selected_issue_id() else {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "No tasks match the current filter.",
+                Style::default().fg(Color::DarkGray),
+            )),
+            inner,
+        );
+        return;
+    };
+
+    let Some(issue) = state.issue_by_id(&issue_id) else {
+        return;
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Length(2), // clean divider + breathing room
+            Constraint::Min(4),
+        ])
+        .split(inner);
+
+    render_issue_header(frame, app, issue, chunks[0]);
+
+    let divider = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(Color::DarkGray));
+    frame.render_widget(divider, chunks[1]);
+
+    match app.detail_tab {
+        DetailTab::Overview => render_overview_tab(frame, app, issue, chunks[2]),
+        DetailTab::Logs => render_logs_tab(frame, app, issue, chunks[2]),
+        DetailTab::ParentMemo => render_parent_memo_tab(frame, app, issue, chunks[2]),
+    }
+}
+
+fn build_detail_tab_title(active: DetailTab) -> Line<'static> {
+    let tabs = [
+        (DetailTab::Overview, "o", "Overview"),
+        (DetailTab::Logs, "L", "Logs"),
+        (DetailTab::ParentMemo, "m", "Parent Memo"),
+    ];
+
+    let mut spans = vec![Span::raw(" ")];
+    for (idx, (tab, key, label)) in tabs.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        }
+        if active == *tab {
+            spans.push(Span::styled(
+                format!("{key} {label}"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("{key} {label}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
+fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let state = app.state();
+    let repo_name = state
+        .repo_by_id(&issue.repo_id)
+        .map(|r| r.name.as_str())
+        .unwrap_or("?");
+    let kind_label = if issue.is_parent() {
+        "Parent Issue"
+    } else {
+        "Sub Issue"
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("{} ", issue.status.icon()),
+                Style::default().fg(status_color(issue.status)),
+            ),
+            Span::styled(
+                format!("{}  ", issue.key),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                issue.status.label(),
+                Style::default()
+                    .fg(status_color(issue.status))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(kind_label, Style::default().fg(Color::DarkGray)),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(repo_name, Style::default().fg(Color::Cyan)),
+        ]),
+        Line::from(Span::styled(
+            issue.title.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    let mut meta = vec![Span::styled(
+        issue.linear_url.clone(),
+        Style::default().fg(Color::DarkGray),
+    )];
+    if let Some(branch) = &issue.branch_name {
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled(
+            branch.clone(),
+            Style::default().fg(Color::Green),
+        ));
+    }
+    if let Some(pr) = &issue.pr_url {
+        let short_pr = pr
+            .rsplit('/')
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("/");
+        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        meta.push(Span::styled(
+            format!("PR {short_pr}"),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    lines.push(Line::from(meta));
+
+    if issue.is_parent()
+        && (matches!(issue.status, IssueStatus::Ready | IssueStatus::Backlog)
+            || state
+                .parent_context(&issue.id)
+                .is_none_or(|c| c.state == ParentState::Idle))
+    {
+        lines.push(Line::from(Span::styled(
+            "→ Press s or Enter to start Parent Orchestrator",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+}
+
+fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let state = app.state();
+    let mut lines: Vec<Line> = Vec::new();
+
+    if let Some(att) = state.pending_attention_for_issue(&issue.id) {
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                format!("! {}  ", att.severity.label()),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                att.title.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Yellow)),
+            Span::raw(att.question.clone()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                "Press Enter or a to answer / approve",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "Description",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(issue.description.clone()));
+    lines.push(Line::from(""));
+
+    if issue.is_parent() {
+        if let Some(ctx) = state.parent_context(&issue.id) {
+            lines.push(Line::from(Span::styled(
+                "Parent Orchestrator",
+                Style::default().fg(Color::DarkGray),
+            )));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    ctx.state.label(),
+                    Style::default()
+                        .fg(parent_state_color(ctx.state))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(format!("{} wakes", ctx.wake_count)),
+                Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(format!("{} tok total", ctx.total_tokens)),
+            ]));
+            if let Some(reason) = &ctx.last_woke_reason {
+                lines.push(Line::from(vec![
+                    Span::styled("Last wake  ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(reason.clone()),
+                ]));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Latest Summary",
+                Style::default().fg(Color::DarkGray),
+            )));
+            lines.push(Line::from(ctx.summary.clone()));
+        }
+    } else if let Some(sess) = state.latest_session_for_issue(&issue.id) {
+        let s_color = session_status_color(sess.status);
+        let (filled, track) = progress_bar(sess.progress_pct, 16);
+
+        lines.push(Line::from(Span::styled(
+            "Worker Session",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled(
+                sess.status.label(),
+                Style::default().fg(s_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(filled, Style::default().fg(s_color)),
+            Span::styled(track, Style::default().fg(Color::DarkGray)),
+            Span::raw(format!(" {:>3}%", sess.progress_pct)),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{}k tok", sess.tokens_used / 1000)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{} ({})", sess.model, sess.backend.label())),
+        ]));
+        if let Some(wt) = &sess.worktree_path {
+            lines.push(Line::from(vec![
+                Span::styled("Worktree  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(wt.clone(), Style::default().fg(Color::Green)),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("Recent Logs  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "(press L for full stream)",
+                Style::default().add_modifier(Modifier::DIM),
+            ),
+        ]));
+        for entry in sess.logs.iter().rev().take(4).rev() {
+            lines.push(format_log_line(entry));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Worker Session",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Queued — waiting for the parent orchestrator to dispatch once dependencies clear.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let state = app.state();
+    let mut lines: Vec<Line> = Vec::new();
+
+    if issue.is_parent() {
+        let sub_ids: Vec<_> = state
+            .sub_issues(&issue.id, None)
+            .into_iter()
+            .map(|s| s.id.clone())
+            .collect();
+        lines.push(Line::from(Span::styled(
+            "Related Sub-Issue Event Stream",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(""));
+        for ev in state.events.iter().rev().take(20).rev() {
+            let match_key = ev.issue_key.as_deref() == Some(issue.key.as_str())
+                || sub_ids.iter().any(|sid| {
+                    state
+                        .issue_by_id(sid)
+                        .is_some_and(|si| ev.issue_key.as_deref() == Some(si.key.as_str()))
+                });
+            if match_key {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", ev.timestamp.format("%H:%M:%S")),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        format!("{:<9} ", ev.issue_key.as_deref().unwrap_or("-")),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::raw(ev.message.clone()),
+                ]));
+            }
+        }
+    } else if let Some(sess) = state.latest_session_for_issue(&issue.id) {
+        lines.push(Line::from(vec![
+            Span::styled("Session ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                sess.id.0.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  {}", sess.model),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        for entry in &sess.logs {
+            lines.push(format_log_line(entry));
+        }
+    } else {
+        let matching_events: Vec<_> = state
+            .events
+            .iter()
+            .rev()
+            .filter(|ev| ev.issue_key.as_deref() == Some(issue.key.as_str()))
+            .take(20)
+            .collect();
+        if matching_events.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No logs yet.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Issue Events",
+                Style::default().fg(Color::DarkGray),
+            )));
+            lines.push(Line::from(""));
+            for ev in matching_events.into_iter().rev() {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", ev.timestamp.format("%H:%M:%S")),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::raw(ev.message.clone()),
+                ]));
+            }
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let state = app.state();
+    let parent_id = if issue.is_parent() {
+        &issue.id
+    } else {
+        match issue.parent_id() {
+            Some(pid) => pid,
+            None => return,
+        }
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(ctx) = state.parent_context(parent_id) {
+        let parent_key = state
+            .issue_by_id(parent_id)
+            .map(|i| i.key.as_str())
+            .unwrap_or("?");
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{parent_key} Parent Handoff Memo  "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                ctx.state.label(),
+                Style::default().fg(parent_state_color(ctx.state)),
+            ),
+        ]));
+        lines.push(Line::from(Span::styled(
+            "Stateless checkpoint — loaded fresh on each event-driven wake.",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Summary",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(ctx.summary.clone()));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Execution Plan",
+            Style::default().fg(Color::DarkGray),
+        )));
+        for step in &ctx.plan {
+            let style = if step.starts_with("[x]") {
+                Style::default().add_modifier(Modifier::DIM)
+            } else if step.starts_with("[!]") {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(format!("  {step}"), style)));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Recorded Decisions",
+            Style::default().fg(Color::DarkGray),
+        )));
+        if ctx.decisions.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No decisions recorded yet.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            for d in &ctx.decisions {
+                lines.push(Line::from(vec![
+                    Span::styled("  · ", Style::default().fg(Color::Cyan)),
+                    Span::raw(d.clone()),
+                ]));
+            }
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "No parent context available.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn format_log_line(entry: &kura_core::LogEntry) -> Line<'static> {
+    let (tag, color) = match entry.level {
+        LogLevel::Info => ("info", Color::DarkGray),
+        LogLevel::Tool => ("tool", Color::Cyan),
+        LogLevel::Warn => ("warn", Color::Yellow),
+        LogLevel::Decision => ("user", Color::Magenta),
+        LogLevel::Success => ("done", Color::Green),
+    };
+    Line::from(vec![
+        Span::styled(
+            format!("{}  ", entry.timestamp.format("%H:%M:%S")),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(format!("{tag:<4}  "), Style::default().fg(color)),
+        Span::raw(entry.message.clone()),
+    ])
+}

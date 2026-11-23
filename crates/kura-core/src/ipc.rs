@@ -1,0 +1,113 @@
+use crate::command::Command;
+use crate::model::StateSnapshot;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcRequest {
+    GetStatus,
+    Dispatch(Command),
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcResponse {
+    Status {
+        state: Box<StateSnapshot>,
+        is_syncing: bool,
+        pid: u32,
+    },
+    Ok,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonStatus {
+    pub state: StateSnapshot,
+    pub is_syncing: bool,
+    pub pid: u32,
+}
+
+/// Thin IPC client connecting UI layers (TUI, CLI, future Web UI) to the resident `kura` daemon.
+#[derive(Debug, Clone)]
+pub struct IpcClient {
+    socket_path: PathBuf,
+}
+
+impl IpcClient {
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+        }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn ping(&self) -> bool {
+        self.fetch_status().is_ok()
+    }
+
+    pub fn fetch_status(&self) -> Result<DaemonStatus> {
+        match self.send(&IpcRequest::GetStatus)? {
+            IpcResponse::Status {
+                state,
+                is_syncing,
+                pid,
+            } => Ok(DaemonStatus {
+                state: *state,
+                is_syncing,
+                pid,
+            }),
+            IpcResponse::Error(msg) => bail!("Daemon error: {msg}"),
+            other => bail!("Unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub fn dispatch(&self, cmd: Command) -> Result<()> {
+        match self.send(&IpcRequest::Dispatch(cmd))? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error(msg) => bail!("{msg}"),
+            other => bail!("Unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub fn shutdown(&self) -> Result<()> {
+        match self.send(&IpcRequest::Shutdown)? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error(msg) => bail!("{msg}"),
+            other => bail!("Unexpected daemon response: {other:?}"),
+        }
+    }
+
+    fn send(&self, req: &IpcRequest) -> Result<IpcResponse> {
+        let mut stream = UnixStream::connect(&self.socket_path).with_context(|| {
+            format!(
+                "Failed to connect to kura daemon socket at {}",
+                self.socket_path.display()
+            )
+        })?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+        let mut encoded = serde_json::to_string(req)?;
+        encoded.push('\n');
+        stream.write_all(encoded.as_bytes())?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line.trim().is_empty() {
+            bail!("Empty response from kura daemon");
+        }
+        let resp: IpcResponse =
+            serde_json::from_str(&line).context("Invalid JSON response from kura daemon")?;
+        Ok(resp)
+    }
+}

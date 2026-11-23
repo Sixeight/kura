@@ -1,0 +1,452 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use kura_core::{IpcClient, KuraConfig, KuraEngine, SessionStatus, run_daemon, spawn_detached_daemon};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use std::io;
+use std::panic;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+mod app;
+mod backend;
+mod ui;
+
+use app::App;
+use backend::KuraBackend;
+
+#[derive(Debug, Parser)]
+#[command(name = "kura", about = "Linear-driven multi-agent control center")]
+struct Cli {
+    /// Path to config.toml (defaults to ~/.config/kura/config.toml)
+    #[arg(short, long, env = "KURA_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Run with built-in demo dataset instead of live Linear + Claude Code
+    #[arg(long)]
+    demo: bool,
+
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+enum CliCommand {
+    /// Generate a starter ~/.config/kura/config.toml
+    Init {
+        /// Overwrite existing config file if present
+        #[arg(long)]
+        force: bool,
+    },
+    /// Diagnose Linear connectivity, team keys, labels, and matching issues
+    Doctor,
+    /// Manage the background kura daemon (keeps agents running after closing TUI)
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonAction {
+    /// Start the detached background daemon if not already running
+    Start,
+    /// Gracefully stop the running background daemon and its child workers
+    Stop,
+    /// Show daemon status, PID, active workers, and pending attention requests
+    Status,
+    /// Run the daemon in the foreground (used internally by auto-spawn or systemd)
+    Run,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config_path = cli.config.unwrap_or_else(KuraConfig::default_config_path);
+
+    if let Some(cmd) = cli.command {
+        match cmd {
+            CliCommand::Init { force } => {
+                if config_path.exists() && !force {
+                    eprintln!(
+                        "Config already exists at {}\nUse `kura init --force` to overwrite.",
+                        config_path.display()
+                    );
+                    return Ok(());
+                }
+                let cwd =
+                    std::env::current_dir().context("Failed to determine current directory")?;
+                KuraConfig::write_starter_config(&config_path, &cwd)?;
+                println!("Created starter config at {}", config_path.display());
+                println!("\nNext steps:");
+                println!(
+                    "  1. Edit {} to configure your repositories and Linear team",
+                    config_path.display()
+                );
+                println!("  2. Export LINEAR_API_KEY=\"lin_api_...\"");
+                println!("  3. Run `kura` (or `kura --demo` to try the UI with dummy data)");
+                return Ok(());
+            }
+            CliCommand::Doctor => return run_doctor(&config_path),
+            CliCommand::Daemon { action } => return handle_daemon_command(&config_path, action),
+        }
+    }
+
+    let backend = if cli.demo {
+        KuraBackend::local(KuraEngine::with_demo_data())
+    } else if config_path.exists() {
+        let cfg = KuraConfig::load(&config_path)?;
+        connect_or_spawn_daemon(&config_path, &cfg)?
+    } else {
+        eprintln!(
+            "No config file found at {}.\n\
+             Run `kura init` to create one, or `kura --demo` to preview with dummy data.",
+            config_path.display()
+        );
+        return Ok(());
+    };
+
+    let attached_pid = backend.daemon_pid();
+
+    let original_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        let _ = restore_terminal();
+        original_hook(info);
+    }));
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let term_backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(term_backend)?;
+
+    let mut app = App::with_backend(backend);
+
+    let run_result = run_loop(&mut terminal, &mut app);
+
+    restore_terminal()?;
+    terminal.show_cursor()?;
+
+    if let Some(pid) = attached_pid {
+        println!(
+            "Detached from kura daemon (pid {pid}). Agents continue running in the background."
+        );
+        println!("Run `kura` to reattach, or `kura daemon stop` to stop the daemon.");
+    }
+
+    run_result
+}
+
+fn connect_or_spawn_daemon(config_path: &Path, cfg: &KuraConfig) -> Result<KuraBackend> {
+    let socket_path = cfg.socket_path();
+    let client = IpcClient::new(&socket_path);
+    if !client.ping() {
+        let exe = std::env::current_exe().context("Failed to determine kura binary path")?;
+        spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
+    }
+    KuraBackend::connect_daemon(client)
+}
+
+fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()> {
+    if !config_path.exists() {
+        eprintln!(
+            "Config file not found at {}. Run `kura init` first.",
+            config_path.display()
+        );
+        return Ok(());
+    }
+    let cfg = KuraConfig::load(config_path)?;
+    let socket_path = cfg.socket_path();
+    let client = IpcClient::new(&socket_path);
+
+    match action {
+        DaemonAction::Run => run_daemon(cfg, &socket_path),
+        DaemonAction::Start => {
+            if let Ok(status) = client.fetch_status() {
+                println!(
+                    "kura daemon is already running (pid {}, socket {}).",
+                    status.pid,
+                    socket_path.display()
+                );
+                return Ok(());
+            }
+            let exe = std::env::current_exe().context("Failed to determine kura binary path")?;
+            let pid = spawn_detached_daemon(&exe, config_path, &socket_path, &cfg.daemon_log_path())?;
+            println!(
+                "Started kura daemon (pid {pid}, socket {}).",
+                socket_path.display()
+            );
+            Ok(())
+        }
+        DaemonAction::Stop => {
+            if !client.ping() {
+                println!("kura daemon is not running.");
+                return Ok(());
+            }
+            client.shutdown()?;
+            println!("Stopped kura daemon.");
+            Ok(())
+        }
+        DaemonAction::Status => {
+            match client.fetch_status() {
+                Ok(status) => {
+                    let workers = status
+                        .state
+                        .sessions
+                        .iter()
+                        .filter(|s| s.status == SessionStatus::Running)
+                        .count();
+                    let pending = status.state.pending_attentions(None).len();
+                    println!("kura daemon: running (pid {})", status.pid);
+                    println!("  socket:          {}", socket_path.display());
+                    println!("  issues synced:   {}", status.state.issues.len());
+                    println!("  running workers: {workers}");
+                    println!("  needs human:     {pending}");
+                }
+                Err(_) => {
+                    println!("kura daemon: stopped");
+                    println!("  socket: {}", socket_path.display());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn restore_terminal() -> Result<()> {
+    disable_raw_mode()?;
+    execute!(io::stdout(), LeaveAlternateScreen)?;
+    Ok(())
+}
+
+fn run_doctor(config_path: &Path) -> Result<()> {
+    println!("Config: {}", config_path.display());
+    if !config_path.exists() {
+        println!("  [ERR] Config file not found. Run `kura init` first.");
+        return Ok(());
+    }
+    let cfg = KuraConfig::load(config_path)?;
+    let teams: Vec<&str> = cfg.repos.iter().map(|r| r.linear_team.as_str()).collect();
+    println!("  Configured teams: {:?}", teams);
+    println!(
+        "  Configured parent label filter: {}",
+        cfg.linear.label.as_deref().unwrap_or("(none — all parent issues)")
+    );
+
+    println!("\nRepositories:");
+    for repo in cfg.repositories() {
+        let path = Path::new(&repo.local_path);
+        if !path.exists() {
+            println!("  [ERR] {} -> path does not exist: {}", repo.name, repo.local_path);
+        } else if kura_core::git_commit_exists(path, &repo.default_branch) {
+            println!(
+                "  [OK]  {} -> {} (branch: {})",
+                repo.name, repo.local_path, repo.default_branch
+            );
+        } else if kura_core::git_commit_exists(path, "HEAD") {
+            println!(
+                "  [OK]  {} -> {} (default_branch '{}' not found, will fall back to HEAD)",
+                repo.name, repo.local_path, repo.default_branch
+            );
+        } else {
+            println!(
+                "  [ERR] {} -> {} has no git commits yet (HEAD is unborn; run `git add -A && git commit -m \"Initial commit\"` so kura can create worktrees)",
+                repo.name, repo.local_path
+            );
+        }
+    }
+
+    let Some(api_key) = cfg.linear.resolve_api_key() else {
+        println!(
+            "  [ERR] Linear API key missing (checked config linear.api_key and env {})",
+            cfg.linear.api_key_env
+        );
+        return Ok(());
+    };
+    println!("  Linear API key: OK (loaded)");
+
+    let client = kura_core::LinearClient::new(api_key)?;
+    let diag = client.diagnose()?;
+    println!("\nLinear Viewer: {}", diag.viewer);
+    println!("Available Teams:");
+    for (key, name) in &diag.teams {
+        let marker = if teams.iter().any(|t| t.eq_ignore_ascii_case(key)) {
+            "<- configured"
+        } else {
+            ""
+        };
+        println!("  - {:<8} {} {}", key, name, marker);
+    }
+
+    println!("\nRecent 10 Issues in Workspace:");
+    for i in &diag.recent_issues {
+        let kind = match &i.parent_key {
+            Some(p) => format!("sub of {p}"),
+            None => "parent".into(),
+        };
+        let labels = if i.labels.is_empty() {
+            "(no labels)".into()
+        } else {
+            i.labels.join(", ")
+        };
+        println!(
+            "  - {:<10} [team:{} | {} | {}] labels=[{}] {}",
+            i.identifier, i.team_key, kind, i.state_name, labels, i.title
+        );
+    }
+
+    let matched = client.fetch_issues(&cfg)?;
+    println!(
+        "\nCurrent config matches {} issue(s) (parents + subs).",
+        matched.len()
+    );
+    Ok(())
+}
+
+fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+    let tick_rate = Duration::from_millis(250);
+    let mut last_tick = Instant::now();
+
+    loop {
+        terminal.draw(|frame| ui::render(frame, app))?;
+
+        let timeout = tick_rate.saturating_sub(last_tick.elapsed());
+        if event::poll(timeout)?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            handle_key(app, key);
+            if app.should_quit {
+                break;
+            }
+        }
+
+        if last_tick.elapsed() >= tick_rate {
+            app.on_tick();
+            last_tick = Instant::now();
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_key(app: &mut App, key: KeyEvent) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.should_quit = true;
+        return;
+    }
+
+    if app.show_help {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => app.show_help = false,
+            _ => {}
+        }
+        return;
+    }
+
+    if app.modal.is_some() {
+        app.pending_g_ttl = 0;
+        app.handle_modal_key(key);
+        return;
+    }
+
+    // Vim `gg` chord (jump to top)
+    if key.code == KeyCode::Char('g') && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        if app.pending_g_ttl > 0 {
+            app.pending_g_ttl = 0;
+            app.move_top();
+        } else {
+            app.pending_g_ttl = 4;
+        }
+        return;
+    }
+    app.pending_g_ttl = 0;
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('d') => {
+                app.move_half_page_down();
+                return;
+            }
+            KeyCode::Char('u') => {
+                app.move_half_page_up();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    match key.code {
+        KeyCode::Char('q') => app.should_quit = true,
+        KeyCode::Char('?') => app.show_help = true,
+        KeyCode::Char('1') => app.set_view(app::ViewMode::Tree),
+        KeyCode::Char('2') => app.set_view(app::ViewMode::Inbox),
+        KeyCode::Char('3') => app.set_view(app::ViewMode::Board),
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => app.cycle_view_prev(),
+        KeyCode::BackTab => app.cycle_view_prev(),
+        KeyCode::Tab => app.cycle_view(),
+        KeyCode::Char('r') => app.cycle_repo_filter(),
+        KeyCode::Char('R') => app.sync_linear(),
+        KeyCode::Char(' ') => app.toggle_fold_selected_parent(),
+        KeyCode::Char('j') | KeyCode::Down => app.move_down(),
+        KeyCode::Char('k') | KeyCode::Up => app.move_up(),
+        KeyCode::Char('G') => app.move_bottom(),
+        KeyCode::Char('}') => app.move_next_parent(),
+        KeyCode::Char('{') => app.move_prev_parent(),
+        KeyCode::Char('h') | KeyCode::Left => app.move_left(),
+        KeyCode::Char('l') | KeyCode::Right => app.move_right(),
+        KeyCode::Char('o') => app.detail_tab = app::DetailTab::Overview,
+        KeyCode::Char('L') => app.detail_tab = app::DetailTab::Logs,
+        KeyCode::Char('m') => app.detail_tab = app::DetailTab::ParentMemo,
+        KeyCode::Char('s') => app.start_selected_parent(),
+        KeyCode::Char('w') => app.wake_selected_parent(),
+        KeyCode::Char('p') => app.toggle_pause_selected_session(),
+        KeyCode::Char('a') | KeyCode::Enter => app.open_attention_for_selection(),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn vim_motions_work_in_tree() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let total = app.tree_rows().len();
+        assert!(total > 5);
+
+        handle_key(&mut app, press(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert_eq!(app.tree_idx, total - 1);
+
+        handle_key(&mut app, press(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.tree_idx, total - 1);
+        handle_key(&mut app, press(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.tree_idx, 0);
+
+        handle_key(&mut app, press(KeyCode::Char('}'), KeyModifiers::SHIFT));
+        assert!(app.tree_idx > 0);
+        assert!(matches!(app.tree_rows()[app.tree_idx], app::TreeRow::Parent(_)));
+
+        handle_key(&mut app, press(KeyCode::Char('{'), KeyModifiers::SHIFT));
+        assert_eq!(app.tree_idx, 0);
+
+        handle_key(&mut app, press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.tree_idx, 5);
+        handle_key(&mut app, press(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.tree_idx, 0);
+
+        handle_key(&mut app, press(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(app.tree_rows().len() < total);
+        handle_key(&mut app, press(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(app.tree_rows().len(), total);
+    }
+}
