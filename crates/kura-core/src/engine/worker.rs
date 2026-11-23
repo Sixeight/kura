@@ -19,18 +19,7 @@ impl KuraEngine {
         if is_archived {
             bail!("{key} is archived");
         }
-        let has_active_or_queued_worker = self.state.sessions.iter().any(|s| {
-            &s.issue_id == issue_id
-                && s.role == SessionRole::SubWorker
-                && matches!(
-                    s.status,
-                    SessionStatus::Queued
-                        | SessionStatus::Running
-                        | SessionStatus::WaitingHuman
-                        | SessionStatus::Paused
-                )
-        });
-        if has_active_or_queued_worker {
+        if self.has_active_or_queued_worker(issue_id) {
             bail!("{key} already has an active or queued worker");
         }
         if !matches!(
@@ -500,6 +489,20 @@ impl KuraEngine {
                 && matches!(
                     s.status,
                     SessionStatus::Running | SessionStatus::WaitingHuman | SessionStatus::Paused
+                )
+        })
+    }
+
+    pub(super) fn has_active_or_queued_worker(&self, issue_id: &IssueId) -> bool {
+        self.state.sessions.iter().any(|s| {
+            &s.issue_id == issue_id
+                && s.role == SessionRole::SubWorker
+                && matches!(
+                    s.status,
+                    SessionStatus::Queued
+                        | SessionStatus::Running
+                        | SessionStatus::WaitingHuman
+                        | SessionStatus::Paused
                 )
         })
     }

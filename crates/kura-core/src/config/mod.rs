@@ -765,6 +765,7 @@ impl KuraConfig {
             set_opt_string(t, "model", &self.heartbeat.model);
             set_opt_string(t, "effort", &self.heartbeat.effort);
             t["skip_when_idle"] = value(self.heartbeat.skip_when_idle);
+            t["auto_start_todo"] = value(self.heartbeat.auto_start_todo);
             t["max_history"] = value(self.heartbeat.max_history as i64);
         }
 
@@ -1050,6 +1051,8 @@ interval_secs = 300
 # effort = "low"              # optional override (defaults to the active harness's parent_effort)
 # Skip automatic heartbeat when no parent, worker, or inbox item is active
 skip_when_idle = true
+# Allow Supervisor heartbeat to auto-start Ready (Todo) issues when worker slots are available
+auto_start_todo = false
 max_history = 20
 
 [knowledge]

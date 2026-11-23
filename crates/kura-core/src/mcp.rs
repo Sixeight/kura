@@ -495,6 +495,25 @@ pub fn supervisor_mcp_tool_definitions() -> Value {
                 "required": ["title"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "kura_supervisor_start_issue",
+            "description": "Start a Ready (Todo) parent or sub-issue when `[heartbeat].auto_start_todo` is enabled and a worker slot is available. Enforces engine guardrails (auto_start_todo enabled, available worker slot, non-archived Ready status, and no active or queued worker).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue_key": {
+                        "type": "string",
+                        "description": "Issue key (e.g. SIX-83) or issue ID of a Ready (Todo) parent or sub-issue to start."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional reason why this issue was selected to start."
+                    }
+                },
+                "required": ["issue_key"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -853,7 +872,7 @@ mod tests {
         let list_req = json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" });
         let list_resp = handle_supervisor_jsonrpc_message(&list_req, |_, _| Ok(json!({}))).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         for expected in [
             "kura_supervisor_overview",
             "kura_supervisor_get_worker_logs",
@@ -865,6 +884,7 @@ mod tests {
             "kura_supervisor_reorder_queue",
             "kura_supervisor_dismiss_attention",
             "kura_supervisor_create_parent_issue",
+            "kura_supervisor_start_issue",
         ] {
             assert!(
                 tools.iter().any(|t| t["name"] == expected),
