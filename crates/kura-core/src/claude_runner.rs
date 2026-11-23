@@ -366,7 +366,7 @@ fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
     name.to_string()
 }
 
-fn truncate_line(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_line(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let truncated: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {

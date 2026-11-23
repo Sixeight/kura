@@ -86,6 +86,9 @@ In live mode (`kura`), `kura` automatically starts a detached background daemon 
 Default location: `~/.config/kura/config.toml`
 
 ```toml
+# Agent CLI for parent and worker sessions: "claude-code" (default) or "antigravity"
+harness = "claude-code"
+
 [linear]
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
@@ -138,6 +141,20 @@ linear_label = "repo:web"
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
 | `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. |
+
+### `harness`
+
+Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`) or `"antigravity"` (uses `[antigravity]`).
+
+### `[antigravity]`
+
+| Key | Default | Description |
+|---|---|---|
+| `binary` | `"antigravity"` | Path or command name for the Antigravity CLI. |
+| `parent_model` | `""` | Model passed to `--model` for parent wakes. Empty uses the CLI default (see `antigravity models`). |
+| `worker_model` | `""` | Model passed to `--model` for Sub Workers. Empty uses the CLI default. |
+| `mode` | `"accept-edits"` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty omits the flag. |
+| `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Headless Antigravity auto-denies tools that need a prompt (e.g. shell commands under `accept-edits`), so workers cannot run tests unless this is set or the commands are allowed in Antigravity's `settings.json`. |
 
 ### `[storage]`
 
