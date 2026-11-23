@@ -442,13 +442,25 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         ]));
         lines.push(Line::from(""));
     } else if !state.has_sub_issues(&issue.id) && issue.status == IssueStatus::InReview {
+        let conflicts = issue
+            .review_summary
+            .as_ref()
+            .map(|s| s.conflict_files.as_slice())
+            .unwrap_or(&[]);
+        let accent = if conflicts.is_empty() {
+            Color::Green
+        } else {
+            Color::Red
+        };
         let mut header = vec![
-            Span::styled("│ ", Style::default().fg(Color::Green)),
+            Span::styled("│ ", Style::default().fg(accent)),
             Span::styled(
-                "◈ READY FOR REVIEW",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
+                if conflicts.is_empty() {
+                    "◈ READY FOR REVIEW"
+                } else {
+                    "! MERGE CONFLICT"
+                },
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
         ];
         if let Some(summary) = &issue.review_summary {
@@ -468,13 +480,27 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             ));
         }
         lines.push(Line::from(header));
+        if !conflicts.is_empty() {
+            let preview = if conflicts.len() <= 3 {
+                conflicts.join(", ")
+            } else {
+                format!("{} (+{} more)", conflicts[..3].join(", "), conflicts.len() - 3)
+            };
+            lines.push(Line::from(vec![
+                Span::styled("│ ", Style::default().fg(Color::Red)),
+                Span::styled(
+                    format!("Conflicting files: {preview}  —  press [M] to ask worker to resolve"),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]));
+        }
         let actions = if issue.pr_url.is_some() {
-            "d Diff  ·  v Open viewer  ·  C Request changes  ·  A Approve & merge"
+            "d Diff  ·  v Viewer  ·  C Changes  ·  M Conflicts  ·  A Approve & merge"
         } else {
-            "d Diff  ·  v Open viewer  ·  P Create PR  ·  C Request changes  ·  A Approve"
+            "d Diff  ·  v Viewer  ·  P Create PR  ·  C Changes  ·  M Conflicts  ·  A Approve"
         };
         lines.push(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(Color::Green)),
+            Span::styled("│ ", Style::default().fg(accent)),
             Span::styled(actions, Style::default().fg(Color::Cyan)),
         ]));
         lines.push(Line::from(""));
@@ -929,11 +955,39 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         Span::styled(" create PR   ", Style::default().fg(Color::DarkGray)),
         Span::styled("C", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(" changes   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("M", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(" conflicts   ", Style::default().fg(Color::DarkGray)),
         Span::styled("A", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(" approve   ", Style::default().fg(Color::DarkGray)),
         Span::styled("J/K", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(" scroll", Style::default().fg(Color::DarkGray)),
     ]));
+    if !diff.conflict_files.is_empty() {
+        let preview = if diff.conflict_files.len() <= 3 {
+            diff.conflict_files.join(", ")
+        } else {
+            format!(
+                "{} (+{} more)",
+                diff.conflict_files[..3].join(", "),
+                diff.conflict_files.len() - 3
+            )
+        };
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Red)),
+            Span::styled(
+                format!("! Merge conflict with `{}`: {preview}", diff.base_branch),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Red)),
+            Span::styled(
+                "Press [M] to ask the worker to merge base & resolve conflicts.",
+                Style::default().fg(Color::Yellow),
+            ),
+        ]));
+    }
     lines.push(Line::from(""));
 
     if diff.worktree_path.is_none() && diff.commits.is_empty() && diff.files.is_empty() {

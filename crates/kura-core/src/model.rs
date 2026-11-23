@@ -69,6 +69,8 @@ pub struct ReviewSummary {
     pub deletions: usize,
     pub has_uncommitted_changes: bool,
     pub commit_subjects: Vec<String>,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
 }
 
 /// Per-file diff statistics returned on demand by `GetIssueDiff`.
@@ -96,6 +98,8 @@ pub struct IssueDiff {
     pub truncated: bool,
     pub pr_url: Option<String>,
     pub github_pr_available: bool,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

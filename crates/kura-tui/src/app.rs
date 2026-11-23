@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus, ParentState,
     RepoId, ReviewConfig, ReviewMode, SessionStatus, StateSnapshot, binary_in_path,
-    collect_issue_diff, detect_github_remote,
+    collect_issue_diff, detect_github_remote, detect_merge_conflicts,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -259,6 +259,13 @@ pub enum ReviewModal {
     RequestChanges {
         issue_id: IssueId,
         feedback: String,
+    },
+    ResolveConflicts {
+        issue_id: IssueId,
+        base_branch: String,
+        conflict_files: Vec<String>,
+        trigger_error: Option<String>,
+        selected_option: usize, // 0 = Ask worker to resolve, 1 = Cancel
     },
 }
 
@@ -1236,6 +1243,79 @@ impl App {
         });
     }
 
+    pub fn open_resolve_conflicts_modal(&mut self) {
+        let Some(issue_id) = self.selected_issue_id() else {
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            return;
+        };
+        if self.state().has_sub_issues(&issue.id) {
+            self.set_toast("Select a Sub Issue to resolve conflicts");
+            return;
+        }
+        if issue.status == IssueStatus::Done {
+            self.set_toast(format!("{} is already Done", issue.key));
+            return;
+        }
+        if issue.status == IssueStatus::InProgress {
+            self.set_toast("Worker is already running");
+            return;
+        }
+        let (base_branch, conflict_files) = self.detect_issue_conflicts(&issue_id);
+        self.review_modal = Some(ReviewModal::ResolveConflicts {
+            issue_id,
+            base_branch,
+            conflict_files,
+            trigger_error: None,
+            selected_option: 0,
+        });
+    }
+
+    fn detect_issue_conflicts(&self, issue_id: &IssueId) -> (String, Vec<String>) {
+        let state = self.state();
+        let Some(issue) = state.issue_by_id(issue_id) else {
+            return ("main".into(), Vec::new());
+        };
+        let repo = state.repo_by_id(&issue.repo_id);
+        let base_branch = repo
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+
+        if !self.backend.is_demo() {
+            let wt_path = state
+                .latest_worker_session_for_issue(issue_id)
+                .and_then(|s| s.worktree_path.as_deref())
+                .map(Path::new);
+            if let Some(wt) = wt_path.filter(|p| p.exists()) {
+                let detected = detect_merge_conflicts(wt, &base_branch, "HEAD");
+                if !detected.is_empty() {
+                    return (base_branch, detected);
+                }
+            }
+            if let (Some(r), Some(branch)) = (repo, issue.branch_name.as_deref()) {
+                let detected =
+                    detect_merge_conflicts(Path::new(&r.local_path), &base_branch, branch);
+                if !detected.is_empty() {
+                    return (base_branch, detected);
+                }
+            }
+        }
+
+        if let Some(diff) = self.cached_diff.as_ref().filter(|d| &d.issue_id == issue_id)
+            && !diff.conflict_files.is_empty()
+        {
+            return (base_branch, diff.conflict_files.clone());
+        }
+        if let Some(summary) = &issue.review_summary
+            && !summary.conflict_files.is_empty()
+        {
+            return (base_branch, summary.conflict_files.clone());
+        }
+
+        (base_branch, Vec::new())
+    }
+
     pub fn open_external_viewer(&mut self) {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
@@ -1489,6 +1569,47 @@ impl App {
                 }
                 _ => {}
             },
+            ReviewModal::ResolveConflicts {
+                issue_id,
+                base_branch,
+                conflict_files,
+                trigger_error,
+                selected_option,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error,
+                        selected_option: (selected_option + 1).min(1),
+                    });
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error,
+                        selected_option: selected_option.saturating_sub(1),
+                    });
+                }
+                KeyCode::Char('1') => {
+                    self.review_modal = None;
+                    self.dispatch_resolve_conflicts(issue_id);
+                }
+                KeyCode::Char('2') => {
+                    self.review_modal = None;
+                }
+                KeyCode::Enter => {
+                    self.review_modal = None;
+                    if selected_option == 0 {
+                        self.dispatch_resolve_conflicts(issue_id);
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1507,10 +1628,40 @@ impl App {
     }
 
     fn dispatch_approve(&mut self, issue_id: IssueId) {
-        match self.backend.dispatch(Command::ApproveIssue { issue_id }) {
+        match self.backend.dispatch(Command::ApproveIssue {
+            issue_id: issue_id.clone(),
+        }) {
             Ok(()) => {
                 self.invalidate_diff_cache();
                 self.set_toast("Approved & merged task");
+            }
+            Err(e) => {
+                let err_str = format!("{e:#}");
+                if err_str.contains("Merge conflict") {
+                    self.invalidate_diff_cache();
+                    let (base_branch, conflict_files) = self.detect_issue_conflicts(&issue_id);
+                    self.review_modal = Some(ReviewModal::ResolveConflicts {
+                        issue_id,
+                        base_branch,
+                        conflict_files,
+                        trigger_error: Some(err_str),
+                        selected_option: 0,
+                    });
+                } else {
+                    self.set_toast(format!("Error: {e}"));
+                }
+            }
+        }
+    }
+
+    fn dispatch_resolve_conflicts(&mut self, issue_id: IssueId) {
+        match self
+            .backend
+            .dispatch(Command::ResolveConflicts { issue_id })
+        {
+            Ok(()) => {
+                self.invalidate_diff_cache();
+                self.set_toast("Conflict resolution requested — worker resumed");
             }
             Err(e) => self.set_toast(format!("Error: {e}")),
         }

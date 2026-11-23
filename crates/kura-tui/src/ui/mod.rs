@@ -421,6 +421,29 @@ mod tests {
         terminal.draw(|f| render(f, &app)).unwrap();
         app.review_modal = None;
 
+        app.open_resolve_conflicts_modal();
+        assert!(matches!(
+            app.review_modal,
+            Some(crate::app::ReviewModal::ResolveConflicts {
+                selected_option: 0,
+                ..
+            })
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        // Confirming option 0 dispatches ResolveConflicts and resumes the demo worker
+        app.handle_review_modal_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(app.review_modal.is_none());
+        assert_eq!(
+            app.state()
+                .issue_by_id(&issue_id_by_key(&app, "CORE-101"))
+                .unwrap()
+                .status,
+            kura_core::IssueStatus::InProgress
+        );
+
         app.set_view(ViewMode::Inbox);
         app.open_attention_for_selection();
         assert!(app.modal.is_some());
