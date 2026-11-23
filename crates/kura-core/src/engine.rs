@@ -12377,6 +12377,7 @@ linear_team = "ENG"
             saves: Arc::clone(&saves),
         };
         let mut cfg = KuraConfig::default();
+        cfg.linear.api_key_env = "KURA_TEST_UNSET_KEY".into();
         cfg.linear.sync_interval_secs = 0;
         let mut engine =
             KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(NoopRunner)).unwrap();
