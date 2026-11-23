@@ -809,7 +809,7 @@ fn run_external_viewer(
         .status();
 
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen)?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     terminal.clear()?;
     app.invalidate_diff_cache();
 
