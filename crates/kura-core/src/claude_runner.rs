@@ -23,6 +23,7 @@ pub const PARENT_DECISION_SCHEMA: &str = r#"{
     "decisions_to_record": { "type": "array", "items": { "type": "string" } },
     "dispatch_sub_keys": { "type": "array", "items": { "type": "string" } },
     "all_done": { "type": "boolean" },
+    "reply": { "type": ["string", "null"] },
     "attention_request": {
       "type": ["object", "null"],
       "additionalProperties": false,
@@ -45,6 +46,8 @@ pub struct ParentDecisionOutput {
     pub decisions_to_record: Vec<String>,
     pub dispatch_sub_keys: Vec<String>,
     pub all_done: bool,
+    #[serde(default)]
+    pub reply: Option<String>,
     #[serde(default)]
     pub attention_request: Option<AttentionPayload>,
 }

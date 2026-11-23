@@ -117,6 +117,34 @@ impl ParentState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParentMessageSender {
+    Operator,
+    Parent,
+}
+
+impl ParentMessageSender {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Operator => "You",
+            Self::Parent => "Parent",
+        }
+    }
+}
+
+fn default_delivered() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParentMessage {
+    pub sender: ParentMessageSender,
+    pub content: String,
+    pub timestamp: DateTime<Utc>,
+    #[serde(default = "default_delivered")]
+    pub delivered: bool,
+}
+
 /// 親エージェントが短命起動のたびに読み書きする構造化引き継ぎメモ。
 /// 常駐させずイベント駆動で再起動するため、rate limit 消費を最小限に抑える。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +154,8 @@ pub struct ParentContext {
     pub summary: String,
     pub plan: Vec<String>,
     pub decisions: Vec<String>,
+    #[serde(default)]
+    pub messages: Vec<ParentMessage>,
     pub wake_count: u32,
     pub total_tokens: u64,
     pub last_woke_reason: Option<String>,

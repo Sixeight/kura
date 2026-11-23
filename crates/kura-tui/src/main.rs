@@ -5,7 +5,10 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use kura_core::{IpcClient, KuraConfig, KuraEngine, SessionStatus, run_daemon, spawn_detached_daemon};
+use kura_core::{
+    Command, IpcClient, KuraConfig, KuraEngine, ParentState, SessionStatus, run_daemon,
+    spawn_detached_daemon,
+};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io;
@@ -50,6 +53,15 @@ enum CliCommand {
         #[command(subcommand)]
         action: DaemonAction,
     },
+    /// Send a message to a Parent Issue's management agent (via running daemon)
+    #[command(alias = "msg")]
+    Message {
+        /// Linear Parent Issue key (e.g. CORE-100; sub-issue keys resolve to their parent)
+        issue_key: String,
+        /// Message text to send to the Parent Orchestrator
+        #[arg(required = true, num_args = 1..)]
+        message: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -93,6 +105,9 @@ fn main() -> Result<()> {
             }
             CliCommand::Doctor => return run_doctor(&config_path),
             CliCommand::Daemon { action } => return handle_daemon_command(&config_path, action),
+            CliCommand::Message { issue_key, message } => {
+                return handle_message_command(&config_path, &issue_key, &message.join(" "));
+            }
         }
     }
 
@@ -215,6 +230,77 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
             Ok(())
         }
     }
+}
+
+fn handle_message_command(config_path: &Path, issue_key: &str, message: &str) -> Result<()> {
+    if !config_path.exists() {
+        eprintln!(
+            "Config file not found at {}. Run `kura init` first.",
+            config_path.display()
+        );
+        return Ok(());
+    }
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Message cannot be empty");
+    }
+
+    let cfg = KuraConfig::load(config_path)?;
+    let socket_path = cfg.socket_path();
+    let client = IpcClient::new(&socket_path);
+    let status = client.fetch_status().with_context(|| {
+        format!(
+            "kura daemon is not running (socket {}). Start it with `kura` or `kura daemon start`.",
+            socket_path.display()
+        )
+    })?;
+
+    let matched = status
+        .state
+        .issues
+        .iter()
+        .find(|i| i.key.eq_ignore_ascii_case(issue_key))
+        .ok_or_else(|| anyhow::anyhow!("Issue `{issue_key}` not found in synced Linear issues"))?;
+
+    let parent_issue = if matched.is_parent() {
+        matched
+    } else if let Some(pid) = matched.parent_id() {
+        status
+            .state
+            .issue_by_id(pid)
+            .ok_or_else(|| anyhow::anyhow!("Parent issue for `{issue_key}` not found"))?
+    } else {
+        anyhow::bail!("Issue `{issue_key}` is not associated with a parent issue");
+    };
+
+    let was_awake = status
+        .state
+        .parent_context(&parent_issue.id)
+        .is_some_and(|c| c.state == ParentState::Awake);
+
+    client.dispatch(Command::SendParentMessage {
+        issue_id: parent_issue.id.clone(),
+        message: trimmed.to_string(),
+    })?;
+
+    if !matched.is_parent() {
+        println!(
+            "Resolved {} -> parent issue {} ({}).",
+            matched.key, parent_issue.key, parent_issue.title
+        );
+    }
+    if was_awake {
+        println!(
+            "Queued message for parent agent {} (currently awake; will process next).",
+            parent_issue.key
+        );
+    } else {
+        println!(
+            "Sent message to parent agent {} — parent woken (one-shot).",
+            parent_issue.key
+        );
+    }
+    Ok(())
 }
 
 fn restore_terminal() -> Result<()> {
@@ -404,6 +490,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('m') => app.detail_tab = app::DetailTab::ParentMemo,
         KeyCode::Char('s') => app.start_selected_parent(),
         KeyCode::Char('w') => app.wake_selected_parent(),
+        KeyCode::Char('c') => app.open_parent_message_modal(),
         KeyCode::Char('p') => app.toggle_pause_selected_session(),
         KeyCode::Char('a') | KeyCode::Enter => app.open_attention_for_selection(),
         _ => {}
@@ -448,5 +535,64 @@ mod tests {
         assert!(app.tree_rows().len() < total);
         handle_key(&mut app, press(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(app.tree_rows().len(), total);
+    }
+
+    #[test]
+    fn parent_message_modal_sends_utf8_message_and_receives_reply() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let parent_id = app.selected_parent_id().unwrap();
+        let before = app
+            .state()
+            .parent_context(&parent_id)
+            .unwrap()
+            .messages
+            .len();
+
+        handle_key(&mut app, press(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(app::ActiveModal::ParentMessage(_))));
+
+        for ch in "進捗教えて！".chars() {
+            handle_key(&mut app, press(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        // Test cursor movement & backspace/delete with multi-byte UTF-8 characters:
+        // "進捗教えて！" -> Backspace -> "進捗教えて"
+        // -> Home, Right x2 -> "進捗|教えて" -> insert 'を' -> "進捗を教えて"
+        // -> insert 'X', Left, Delete -> "進捗を教えて"
+        handle_key(&mut app, press(KeyCode::Backspace, KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Home, KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Right, KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Right, KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Char('を'), KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Char('X'), KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Left, KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Delete, KeyModifiers::NONE));
+
+        handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+
+        // Modal stays open so operator can watch live reply, input cleared
+        match &app.modal {
+            Some(app::ActiveModal::ParentMessage(m)) => {
+                assert!(m.input.is_empty());
+                assert_eq!(m.cursor, 0);
+            }
+            _ => panic!("Expected ParentMessage modal to stay open"),
+        }
+
+        let ctx = app.state().parent_context(&parent_id).unwrap();
+        assert_eq!(ctx.messages.len(), before + 1);
+        assert_eq!(ctx.messages.last().unwrap().content, "進捗を教えて");
+
+        for _ in 0..6 {
+            app.on_tick();
+        }
+        let ctx = app.state().parent_context(&parent_id).unwrap();
+        assert_eq!(ctx.messages.len(), before + 2);
+        assert_eq!(
+            ctx.messages.last().unwrap().sender,
+            kura_core::ParentMessageSender::Parent
+        );
+
+        handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
     }
 }

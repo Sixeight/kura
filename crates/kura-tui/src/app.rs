@@ -1,7 +1,7 @@
 use crate::backend::KuraBackend;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
-    AttentionId, Command, IssueId, IssueStatus, RepoId, SessionStatus, StateSnapshot,
+    AttentionId, Command, IssueId, IssueStatus, ParentState, RepoId, SessionStatus, StateSnapshot,
 };
 use std::collections::HashSet;
 
@@ -51,6 +51,114 @@ pub struct AttentionModal {
     pub custom_input: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ParentMessageModal {
+    pub parent_id: IssueId,
+    pub input: String,
+    /// Character index (not byte index) within `input` for UTF-8-safe cursor editing.
+    pub cursor: usize,
+    /// Number of wrapped lines scrolled up from the bottom of the message history (0 = pinned to bottom).
+    pub scroll_offset: u16,
+}
+
+impl ParentMessageModal {
+    pub fn new(parent_id: IssueId) -> Self {
+        Self {
+            parent_id,
+            input: String::new(),
+            cursor: 0,
+            scroll_offset: 0,
+        }
+    }
+
+    fn byte_idx(&self, char_idx: usize) -> usize {
+        self.input
+            .char_indices()
+            .nth(char_idx)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.input.len())
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.input.chars().count()
+    }
+
+    pub fn split_at_cursor(&self) -> (&str, &str) {
+        let b = self.byte_idx(self.cursor);
+        (&self.input[..b], &self.input[b..])
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        let b = self.byte_idx(self.cursor);
+        self.input.insert(b, c);
+        self.cursor += 1;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.byte_idx(self.cursor - 1);
+        let curr = self.byte_idx(self.cursor);
+        self.input.replace_range(prev..curr, "");
+        self.cursor -= 1;
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor >= self.char_len() {
+            return;
+        }
+        let curr = self.byte_idx(self.cursor);
+        let next = self.byte_idx(self.cursor + 1);
+        self.input.replace_range(curr..next, "");
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.char_len());
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.char_len();
+    }
+
+    pub fn clear(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    pub fn delete_prev_word(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut new_cursor = self.cursor;
+        while new_cursor > 0 && chars[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        while new_cursor > 0 && !chars[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        let start = self.byte_idx(new_cursor);
+        let end = self.byte_idx(self.cursor);
+        self.input.replace_range(start..end, "");
+        self.cursor = new_cursor;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ActiveModal {
+    Attention(AttentionModal),
+    ParentMessage(ParentMessageModal),
+}
+
 pub struct App {
     pub backend: KuraBackend,
     pub view: ViewMode,
@@ -62,7 +170,7 @@ pub struct App {
     pub board_row: usize,
     pub collapsed_parents: HashSet<IssueId>,
     pub show_help: bool,
-    pub modal: Option<AttentionModal>,
+    pub modal: Option<ActiveModal>,
     pub toast: Option<(String, u8)>,
     pub pending_g_ttl: u8,
     pub should_quit: bool,
@@ -548,12 +656,12 @@ impl App {
         };
 
         if let Some(attention_id) = pending_id {
-            self.modal = Some(AttentionModal {
+            self.modal = Some(ActiveModal::Attention(AttentionModal {
                 attention_id,
                 selected_option: 0,
                 custom_mode: false,
                 custom_input: String::new(),
-            });
+            }));
             return;
         }
 
@@ -566,7 +674,7 @@ impl App {
                 || self
                     .state()
                     .parent_context(&issue_id)
-                    .is_none_or(|c| c.state == kura_core::ParentState::Idle))
+                    .is_none_or(|c| c.state == ParentState::Idle))
         {
             self.start_selected_parent();
             return;
@@ -584,8 +692,26 @@ impl App {
         }
     }
 
+    pub fn open_parent_message_modal(&mut self) {
+        let Some(parent_id) = self.selected_parent_id() else {
+            self.set_toast("Select an issue to message its parent agent");
+            return;
+        };
+        self.modal = Some(ActiveModal::ParentMessage(ParentMessageModal::new(
+            parent_id,
+        )));
+    }
+
     pub fn handle_modal_key(&mut self, key: KeyEvent) {
-        let Some(modal) = &mut self.modal else {
+        match self.modal {
+            Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),
+            Some(ActiveModal::ParentMessage(_)) => self.handle_parent_message_modal_key(key),
+            None => {}
+        }
+    }
+
+    fn handle_attention_modal_key(&mut self, key: KeyEvent) {
+        let Some(ActiveModal::Attention(modal)) = &mut self.modal else {
             return;
         };
 
@@ -669,6 +795,94 @@ impl App {
                         Err(e) => self.set_toast(format!("Error: {e}")),
                     }
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_parent_message_modal_key(&mut self, key: KeyEvent) {
+        let Some(ActiveModal::ParentMessage(modal)) = &mut self.modal else {
+            return;
+        };
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('a') => {
+                    modal.move_home();
+                    return;
+                }
+                KeyCode::Char('e') => {
+                    modal.move_end();
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    modal.clear();
+                    return;
+                }
+                KeyCode::Char('w') => {
+                    modal.delete_prev_word();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = None;
+            }
+            KeyCode::Enter => {
+                let message = modal.input.trim().to_string();
+                if message.is_empty() {
+                    return;
+                }
+                let parent_id = modal.parent_id.clone();
+                let was_awake = self
+                    .backend
+                    .state()
+                    .parent_context(&parent_id)
+                    .is_some_and(|c| c.state == ParentState::Awake);
+                let parent_key = self
+                    .backend
+                    .state()
+                    .issue_by_id(&parent_id)
+                    .map(|i| i.key.clone())
+                    .unwrap_or_else(|| parent_id.0.clone());
+
+                match self.backend.dispatch(Command::SendParentMessage {
+                    issue_id: parent_id,
+                    message,
+                }) {
+                    Ok(()) => {
+                        if let Some(ActiveModal::ParentMessage(m)) = &mut self.modal {
+                            m.clear();
+                            m.scroll_offset = 0;
+                        }
+                        if was_awake && !self.backend.is_demo() {
+                            self.set_toast(format!(
+                                "Queued message for {parent_key} (parent is currently awake)"
+                            ));
+                        } else {
+                            self.set_toast(format!(
+                                "Message sent to {parent_key} — parent agent woken"
+                            ));
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Error: {e}")),
+                }
+            }
+            KeyCode::Backspace => modal.backspace(),
+            KeyCode::Delete => modal.delete(),
+            KeyCode::Left => modal.move_left(),
+            KeyCode::Right => modal.move_right(),
+            KeyCode::Home => modal.move_home(),
+            KeyCode::End => modal.move_end(),
+            KeyCode::Up => modal.scroll_offset = modal.scroll_offset.saturating_add(1),
+            KeyCode::Down => modal.scroll_offset = modal.scroll_offset.saturating_sub(1),
+            KeyCode::PageUp => modal.scroll_offset = modal.scroll_offset.saturating_add(5),
+            KeyCode::PageDown => modal.scroll_offset = modal.scroll_offset.saturating_sub(5),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                modal.insert_char(c);
             }
             _ => {}
         }

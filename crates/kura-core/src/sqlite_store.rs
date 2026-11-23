@@ -116,6 +116,15 @@ impl SqliteStore {
                 issue_key TEXT,
                 message TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS parent_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                parent_issue_id TEXT NOT NULL,
+                sender_json TEXT NOT NULL,
+                content TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 1
+            );
             "#,
         )?;
 
@@ -250,12 +259,43 @@ impl StateStore for SqliteStore {
                     summary,
                     plan: serde_json::from_str(&plan_json)?,
                     decisions: serde_json::from_str(&decisions_json)?,
+                    messages: Vec::new(),
                     wake_count,
                     total_tokens,
                     last_woke_reason,
                     last_woke_at: parsed_woke_at,
                     awake_ticks_remaining,
                 });
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT parent_issue_id, sender_json, content, timestamp, delivered
+                 FROM parent_messages ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            for r in rows {
+                let (parent_issue_id, sender_json, content, ts, delivered) = r?;
+                if let Some(ctx) = parent_contexts
+                    .iter_mut()
+                    .find(|c| c.issue_id.0 == parent_issue_id)
+                {
+                    ctx.messages.push(ParentMessage {
+                        sender: serde_json::from_str(&sender_json)?,
+                        content,
+                        timestamp: parse_ts(&ts)?,
+                        delivered: delivered != 0,
+                    });
+                }
             }
         }
 
@@ -558,6 +598,25 @@ impl StateStore for SqliteStore {
             }
         }
 
+        tx.execute("DELETE FROM parent_messages", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO parent_messages (parent_issue_id, sender_json, content, timestamp, delivered)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for ctx in &state.parent_contexts {
+                for msg in &ctx.messages {
+                    stmt.execute(params![
+                        ctx.issue_id.0,
+                        serde_json::to_string(&msg.sender)?,
+                        msg.content,
+                        msg.timestamp.to_rfc3339(),
+                        i64::from(msg.delivered),
+                    ])?;
+                }
+            }
+        }
+
         tx.commit()?;
         Ok(())
     }
@@ -583,6 +642,10 @@ mod tests {
         assert_eq!(loaded.repos.len(), snapshot.repos.len());
         assert_eq!(loaded.issues.len(), snapshot.issues.len());
         assert_eq!(loaded.parent_contexts.len(), snapshot.parent_contexts.len());
+        assert_eq!(
+            loaded.parent_contexts[0].messages.len(),
+            snapshot.parent_contexts[0].messages.len()
+        );
         assert_eq!(loaded.sessions.len(), snapshot.sessions.len());
         assert_eq!(loaded.attentions.len(), snapshot.attentions.len());
         assert_eq!(loaded.events.len(), snapshot.events.len());
