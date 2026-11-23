@@ -9,6 +9,8 @@ pub enum Command {
     SyncLinear,
     /// Linear の親 Issue に対してオーケストレーションを開始する（セッション生成の唯一の入口）
     StartParentIssue { issue_id: IssueId },
+    /// 親 Issue を強いモデルで分析し、Sub Issue に分割して実行する
+    DecomposeParentIssue { issue_id: IssueId },
     /// Sub Issue を InProgress にして親エージェントを起動（または再評価キューに追加）する
     StartSubIssue { issue_id: IssueId },
     /// 親エージェントを明示的に短命起動して進捗確認・次手判断させる

@@ -1974,6 +1974,25 @@ impl App {
         }
     }
 
+    pub fn decompose_selected_parent(&mut self) {
+        let Some(parent_id) = self.selected_parent_id() else {
+            return;
+        };
+        let key = self
+            .state()
+            .issue_by_id(&parent_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| parent_id.0.clone());
+        match self.backend.dispatch(Command::DecomposeParentIssue {
+            issue_id: parent_id,
+        }) {
+            Ok(()) => self.set_toast(format!(
+                "Decomposing {key} into Sub Issues with planner model..."
+            )),
+            Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
     pub fn toggle_pause_selected_session(&mut self) {
         let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {

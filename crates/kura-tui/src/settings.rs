@@ -175,6 +175,7 @@ pub enum SettingsFieldId {
     RepoName(usize),
     RepoPath(usize),
     RepoDefaultBranch(usize),
+    RepoLinearWorkspace(usize),
     RepoLinearTeam(usize),
     RepoLinearLabel(usize),
     RepoReviewMode(usize),
@@ -192,6 +193,7 @@ impl SettingsFieldId {
             | Self::RepoName(i)
             | Self::RepoPath(i)
             | Self::RepoDefaultBranch(i)
+            | Self::RepoLinearWorkspace(i)
             | Self::RepoLinearTeam(i)
             | Self::RepoLinearLabel(i)
             | Self::RepoReviewMode(i) => Some(i),
@@ -448,6 +450,7 @@ impl SettingsState {
             name: id,
             path: ".".into(),
             default_branch: "main".into(),
+            linear_workspace: None,
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
@@ -458,8 +461,8 @@ impl SettingsState {
             .unwrap_or(0);
         self.section_idx = repo_section_idx;
         self.focus = SettingsPaneFocus::Fields;
-        // Jump to the first field of the newly added repository (7 fields per repo).
-        self.field_idx = (self.draft.repos.len() - 1) * 7;
+        // Jump to the first field of the newly added repository (8 fields per repo).
+        self.field_idx = (self.draft.repos.len() - 1) * 8;
         self.clamp();
     }
 
@@ -1237,6 +1240,18 @@ impl SettingsState {
                         restart_required: false,
                     });
                     fields.push(SettingsField {
+                        id: SettingsFieldId::RepoLinearWorkspace(i),
+                        key: "linear_workspace".into(),
+                        group: None,
+                        description: "Optional Linear workspace name from [linear.workspaces.<name>] (empty = default [linear]).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&repo.linear_workspace),
+                        edit_seed: repo.linear_workspace.clone().unwrap_or_default(),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.linear_workspace != repo.linear_workspace),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
                         id: SettingsFieldId::RepoLinearTeam(i),
                         key: "linear_team".into(),
                         group: None,
@@ -1583,6 +1598,11 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
             }
             if let Some(repo) = cfg.repos.get_mut(idx) {
                 repo.default_branch = trimmed.to_string();
+            }
+        }
+        SettingsFieldId::RepoLinearWorkspace(idx) => {
+            if let Some(repo) = cfg.repos.get_mut(idx) {
+                repo.linear_workspace = parse_optional_string(raw);
             }
         }
         SettingsFieldId::RepoLinearTeam(idx) => {

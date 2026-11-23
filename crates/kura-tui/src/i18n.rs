@@ -1312,10 +1312,9 @@ impl Text {
         match self.lang {
             Language::En => [
                 (
-                    "1-5 / Tab / S-Tab",
+                    "1-5 / , / Tab",
                     "Switch view (Tree / Inbox / Board / Usage / Settings)",
                 ),
-                (",", "Open Settings view"),
                 ("r / R", "Cycle repo filter / Sync Linear issues"),
                 ("b", "Show / hide Backlog issues"),
                 ("j / k  (↑ / ↓)", "Move selection"),
@@ -1341,6 +1340,7 @@ impl Text {
                 ("x", "Dismiss pending attention notification"),
                 ("T", "Move Backlog issue to Todo"),
                 ("s", "Start selected issue (parent or sub-issue)"),
+                ("S", "Split parent issue into Sub Issues & run"),
                 ("w", "Wake parent orchestrator (one-shot)"),
                 ("c", "Message parent orchestrator agent"),
                 ("p", "Pause / resume selected worker"),
@@ -1351,10 +1351,9 @@ impl Text {
             ],
             Language::Ja => [
                 (
-                    "1-5 / Tab / S-Tab",
+                    "1-5 / , / Tab",
                     "画面切替 (ツリー / 受信箱 / ボード / 使用量 / 設定)",
                 ),
-                (",", "設定画面を開く"),
                 ("r / R", "リポジトリフィルタ切替 / Linear 同期"),
                 ("b", "Backlog イシューの表示・非表示切替"),
                 ("j / k  (↑ / ↓)", "選択を移動"),
@@ -1380,6 +1379,7 @@ impl Text {
                 ("x", "確認待ち通知を消去"),
                 ("T", "Backlog イシューを Todo へ移動"),
                 ("s", "選択中のイシューを開始 (親・サブ)"),
+                ("S", "親イシューをサブイシューに分割して実行"),
                 ("w", "親オーケストレーターを起動 (ワンショット)"),
                 ("c", "親オーケストレーターへメッセージ送信"),
                 ("p", "選択中のワーカーを一時停止・再開"),

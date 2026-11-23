@@ -1,6 +1,7 @@
 use crate::model::{AgentBackend, HarnessWorkerDefaults, RepoId, Repository};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -243,47 +244,61 @@ pub struct SandboxConfig {
     pub extra_args: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinearConfig {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearWorkspaceConfig {
     /// Linear API key directly (optional; prefer `api_key_env`)
     pub api_key: Option<String>,
-    /// Environment variable name holding the Linear API key (default: LINEAR_API_KEY)
-    #[serde(default = "default_linear_env")]
-    pub api_key_env: String,
-    /// Optional Linear label filter (e.g. "kura") to scope synced parent issues
+    /// Environment variable name holding the Linear API key
+    pub api_key_env: Option<String>,
+    /// Optional Linear label filter override for this workspace.
+    /// Unset (`None`) inherits `[linear].label`; empty string (`""`) disables the label filter.
     pub label: Option<String>,
-    /// Optional Linear assignee filter to scope synced parent issues.
-    /// Accepts a single value or a list of values: `"me"` (API key viewer),
-    /// email address, display name, or full name.
-    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
-    pub assignee: Vec<String>,
-    /// Auto-sync interval in seconds (0 disables periodic auto-sync)
-    #[serde(default = "default_sync_interval")]
-    pub sync_interval_secs: u64,
+    /// Optional Linear assignee filter override for this workspace.
+    /// Unset (`None`) inherits `[linear].assignee`; empty list (`[]`) or `""` disables the filter.
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
+    pub assignee: Option<Vec<String>>,
 }
 
-impl Default for LinearConfig {
-    fn default() -> Self {
-        Self {
-            api_key: None,
-            api_key_env: default_linear_env(),
-            label: None,
-            assignee: Vec::new(),
-            sync_interval_secs: default_sync_interval(),
-        }
-    }
-}
-
-impl LinearConfig {
+impl LinearWorkspaceConfig {
     pub fn resolve_api_key(&self) -> Option<String> {
         if let Some(k) = &self.api_key
             && !k.trim().is_empty()
         {
             return Some(k.trim().to_string());
         }
-        std::env::var(&self.api_key_env)
+        let env_name = self
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        std::env::var(env_name)
             .ok()
             .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Effective Linear connection and filter settings for a single workspace (`None` = default `[linear]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLinearWorkspace {
+    pub name: Option<String>,
+    pub api_key: Option<String>,
+    pub api_key_env: Option<String>,
+    pub label: Option<String>,
+    pub assignee: Vec<String>,
+    /// True when a repository references a workspace name not present in `[linear.workspaces]`.
+    pub undefined: bool,
+}
+
+impl ResolvedLinearWorkspace {
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or("default")
+    }
+
+    pub fn normalized_label(&self) -> Option<&str> {
+        self.label
+            .as_deref()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
     }
 
@@ -304,6 +319,194 @@ impl LinearConfig {
             Some(assignees.join(", "))
         }
     }
+
+    pub fn api_key_hint(&self) -> String {
+        if let Some(name) = &self.name {
+            if self.undefined {
+                return format!(
+                    "Linear workspace '{name}' is not defined in [linear.workspaces] in config.toml"
+                );
+            }
+            if let Some(env_name) = self
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return format!(
+                    "Export {env_name} or set linear.workspaces.{name}.api_key in config.toml"
+                );
+            }
+            return format!(
+                "Set linear.workspaces.{name}.api_key_env or linear.workspaces.{name}.api_key in config.toml"
+            );
+        }
+        let env_name = self.api_key_env.as_deref().unwrap_or("LINEAR_API_KEY");
+        format!("Export {env_name} or set linear.api_key in config.toml")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearConfig {
+    /// Linear API key directly (optional; prefer `api_key_env`)
+    pub api_key: Option<String>,
+    /// Environment variable name holding the Linear API key (default: LINEAR_API_KEY)
+    #[serde(default = "default_linear_env")]
+    pub api_key_env: String,
+    /// Optional Linear label filter (e.g. "kura") to scope synced parent issues
+    pub label: Option<String>,
+    /// Optional Linear assignee filter to scope synced parent issues.
+    /// Accepts a single value or a list of values: `"me"` (API key viewer),
+    /// email address, display name, or full name.
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub assignee: Vec<String>,
+    /// Auto-sync interval in seconds (0 disables periodic auto-sync)
+    #[serde(default = "default_sync_interval")]
+    pub sync_interval_secs: u64,
+    /// Named Linear workspaces (`[linear.workspaces.<name>]`), referenced by `[[repos]] linear_workspace`.
+    #[serde(default)]
+    pub workspaces: BTreeMap<String, LinearWorkspaceConfig>,
+}
+
+impl Default for LinearConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            api_key_env: default_linear_env(),
+            label: None,
+            assignee: Vec::new(),
+            sync_interval_secs: default_sync_interval(),
+            workspaces: BTreeMap::new(),
+        }
+    }
+}
+
+impl LinearConfig {
+    pub fn resolve_api_key(&self) -> Option<String> {
+        if let Some(k) = &self.api_key
+            && !k.trim().is_empty()
+        {
+            return Some(k.trim().to_string());
+        }
+        std::env::var(&self.api_key_env)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn resolve_workspace(&self, name: Option<&str>) -> ResolvedLinearWorkspace {
+        let Some(ws_name) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return ResolvedLinearWorkspace {
+                name: None,
+                api_key: self.resolve_api_key(),
+                api_key_env: Some(self.api_key_env.clone()),
+                label: self.label.clone(),
+                assignee: self.assignee.clone(),
+                undefined: false,
+            };
+        };
+
+        match self.workspaces.get(ws_name) {
+            Some(ws) => ResolvedLinearWorkspace {
+                name: Some(ws_name.to_string()),
+                api_key: ws.resolve_api_key(),
+                api_key_env: ws.api_key_env.clone(),
+                label: match &ws.label {
+                    Some(l) => Some(l.clone()),
+                    None => self.label.clone(),
+                },
+                assignee: match &ws.assignee {
+                    Some(a) => a.clone(),
+                    None => self.assignee.clone(),
+                },
+                undefined: false,
+            },
+            None => ResolvedLinearWorkspace {
+                name: Some(ws_name.to_string()),
+                api_key: None,
+                api_key_env: None,
+                label: self.label.clone(),
+                assignee: self.assignee.clone(),
+                undefined: true,
+            },
+        }
+    }
+
+    pub fn normalized_assignees(&self) -> Vec<&str> {
+        self.assignee
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn assignee_filter_display(&self) -> Option<String> {
+        let assignees = self.normalized_assignees();
+        if assignees.is_empty() {
+            None
+        } else {
+            Some(assignees.join(", "))
+        }
+    }
+}
+
+fn deserialize_opt_string_or_vec<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptStringOrVec;
+
+    impl<'de> serde::de::Visitor<'de> for OptStringOrVec {
+        type Value = Option<Vec<String>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null, a string, or a list of strings")
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(vec![value.to_string()]))
+        }
+
+        fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(vec![value]))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut values = Vec::new();
+            while let Some(item) = seq.next_element::<String>()? {
+                values.push(item);
+            }
+            Ok(Some(values))
+        }
+    }
+
+    deserializer.deserialize_any(OptStringOrVec)
 }
 
 fn deserialize_string_or_vec<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
@@ -354,6 +557,10 @@ pub struct ClaudeConfig {
     pub binary: String,
     #[serde(default = "default_parent_model")]
     pub parent_model: String,
+    /// Optional stronger model for task decomposition / sub-issue planning wakes.
+    /// Falls back to `worker_model` when unset.
+    #[serde(default)]
+    pub planner_model: Option<String>,
     #[serde(default = "default_worker_model")]
     pub worker_model: String,
     #[serde(default = "default_permission_mode")]
@@ -365,6 +572,10 @@ pub struct ClaudeConfig {
     /// Set to "" to use Claude CLI's default.
     #[serde(default = "default_parent_effort")]
     pub parent_effort: Option<String>,
+    /// Optional effort level passed to `--effort` for task decomposition / planning wakes.
+    /// Falls back to `worker_effort` when unset.
+    #[serde(default)]
+    pub planner_effort: Option<String>,
     /// Optional effort level passed to `--effort` for Sub Workers (e.g. "medium", "high").
     #[serde(default)]
     pub worker_effort: Option<String>,
@@ -384,10 +595,12 @@ impl Default for ClaudeConfig {
         Self {
             binary: default_claude_bin(),
             parent_model: default_parent_model(),
+            planner_model: None,
             worker_model: default_worker_model(),
             permission_mode: default_permission_mode(),
             max_concurrent_workers: None,
             parent_effort: default_parent_effort(),
+            planner_effort: None,
             worker_effort: None,
             worker_max_budget_usd: None,
             parent_max_decisions: default_parent_max_decisions(),
@@ -403,6 +616,10 @@ pub struct AntigravityConfig {
     /// Empty uses the CLI's default model.
     #[serde(default = "default_antigravity_parent_model")]
     pub parent_model: String,
+    /// Optional stronger model for task decomposition / sub-issue planning wakes.
+    /// Falls back to `worker_model` when unset.
+    #[serde(default)]
+    pub planner_model: Option<String>,
     /// Empty uses the CLI's default model.
     #[serde(default = "default_antigravity_worker_model")]
     pub worker_model: String,
@@ -425,6 +642,7 @@ impl Default for AntigravityConfig {
         Self {
             binary: default_antigravity_bin(),
             parent_model: default_antigravity_parent_model(),
+            planner_model: None,
             worker_model: default_antigravity_worker_model(),
             worker_effort: None,
             mode: String::new(),
@@ -441,6 +659,10 @@ pub struct CodexConfig {
     /// Empty uses the model from `~/.codex/config.toml`.
     #[serde(default = "default_codex_parent_model")]
     pub parent_model: String,
+    /// Optional stronger model for task decomposition / sub-issue planning wakes.
+    /// Falls back to `worker_model` when unset.
+    #[serde(default)]
+    pub planner_model: Option<String>,
     /// Empty uses the model from `~/.codex/config.toml`.
     #[serde(default = "default_codex_worker_model")]
     pub worker_model: String,
@@ -461,6 +683,7 @@ impl Default for CodexConfig {
         Self {
             binary: default_codex_bin(),
             parent_model: default_codex_parent_model(),
+            planner_model: None,
             worker_model: default_codex_worker_model(),
             worker_effort: None,
             sandbox: default_codex_sandbox(),
@@ -475,6 +698,10 @@ pub struct GrokConfig {
     pub binary: String,
     #[serde(default = "default_grok_parent_model")]
     pub parent_model: String,
+    /// Optional stronger model for task decomposition / sub-issue planning wakes.
+    /// Falls back to `worker_model` when unset.
+    #[serde(default)]
+    pub planner_model: Option<String>,
     #[serde(default = "default_grok_worker_model")]
     pub worker_model: String,
     /// Optional reasoning effort passed to `--effort` for Sub Workers.
@@ -492,6 +719,7 @@ impl Default for GrokConfig {
         Self {
             binary: default_grok_bin(),
             parent_model: default_grok_parent_model(),
+            planner_model: None,
             worker_model: default_grok_worker_model(),
             worker_effort: None,
             permission_mode: default_permission_mode(),
@@ -505,8 +733,10 @@ impl Default for GrokConfig {
 pub struct AgentSettings {
     pub backend: AgentBackend,
     pub parent_model: String,
+    pub planner_model: String,
     pub worker_model: String,
     pub parent_effort: Option<String>,
+    pub planner_effort: Option<String>,
     pub worker_effort: Option<String>,
     pub permission_mode: String,
 }
@@ -549,6 +779,10 @@ pub struct RepoConfig {
     pub path: String,
     #[serde(default = "default_branch")]
     pub default_branch: String,
+    /// Optional Linear workspace name defined under `[linear.workspaces.<name>]`.
+    /// When unset, uses the default `[linear]` configuration.
+    #[serde(default)]
+    pub linear_workspace: Option<String>,
     pub linear_team: String,
     /// Optional Linear label (e.g. "repo:api") to route sub-issues to this repository
     pub linear_label: Option<String>,
@@ -560,6 +794,13 @@ pub struct RepoConfig {
 impl RepoConfig {
     pub fn effective_review_mode(&self, global: ReviewMode) -> ReviewMode {
         self.review_mode.unwrap_or(global)
+    }
+
+    pub fn normalized_linear_workspace(&self) -> Option<&str> {
+        self.linear_workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn to_repository(&self) -> Repository {
@@ -621,35 +862,64 @@ impl KuraConfig {
             AgentBackend::Antigravity => AgentSettings {
                 backend: AgentBackend::Antigravity,
                 parent_model: self.antigravity.parent_model.clone(),
+                planner_model: self
+                    .antigravity
+                    .planner_model
+                    .clone()
+                    .unwrap_or_else(|| self.antigravity.worker_model.clone()),
                 worker_model: self.antigravity.worker_model.clone(),
                 parent_effort: None,
+                planner_effort: None,
                 worker_effort: normalize_effort(&self.antigravity.worker_effort),
                 permission_mode: self.antigravity.mode.clone(),
             },
             AgentBackend::Codex => AgentSettings {
                 backend: AgentBackend::Codex,
                 parent_model: self.codex.parent_model.clone(),
+                planner_model: self
+                    .codex
+                    .planner_model
+                    .clone()
+                    .unwrap_or_else(|| self.codex.worker_model.clone()),
                 worker_model: self.codex.worker_model.clone(),
                 parent_effort: None,
+                planner_effort: None,
                 worker_effort: normalize_effort(&self.codex.worker_effort),
                 permission_mode: self.codex.sandbox.clone(),
             },
             AgentBackend::GrokBuild => AgentSettings {
                 backend: AgentBackend::GrokBuild,
                 parent_model: self.grok.parent_model.clone(),
+                planner_model: self
+                    .grok
+                    .planner_model
+                    .clone()
+                    .unwrap_or_else(|| self.grok.worker_model.clone()),
                 worker_model: self.grok.worker_model.clone(),
                 parent_effort: None,
+                planner_effort: None,
                 worker_effort: normalize_effort(&self.grok.worker_effort),
                 permission_mode: self.grok.permission_mode.clone(),
             },
-            AgentBackend::ClaudeCode | AgentBackend::Simulated => AgentSettings {
-                backend: AgentBackend::ClaudeCode,
-                parent_model: self.claude.parent_model.clone(),
-                worker_model: self.claude.worker_model.clone(),
-                parent_effort: normalize_effort(&self.claude.parent_effort),
-                worker_effort: normalize_effort(&self.claude.worker_effort),
-                permission_mode: self.claude.permission_mode.clone(),
-            },
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => {
+                let worker_effort = normalize_effort(&self.claude.worker_effort);
+                let planner_effort =
+                    normalize_effort(&self.claude.planner_effort).or_else(|| worker_effort.clone());
+                AgentSettings {
+                    backend: AgentBackend::ClaudeCode,
+                    parent_model: self.claude.parent_model.clone(),
+                    planner_model: self
+                        .claude
+                        .planner_model
+                        .clone()
+                        .unwrap_or_else(|| self.claude.worker_model.clone()),
+                    worker_model: self.claude.worker_model.clone(),
+                    parent_effort: normalize_effort(&self.claude.parent_effort),
+                    planner_effort,
+                    worker_effort,
+                    permission_mode: self.claude.permission_mode.clone(),
+                }
+            }
         }
     }
 
@@ -980,6 +1250,7 @@ impl KuraConfig {
                     t["name"] = value(repo.name.as_str());
                     t["path"] = value(repo.path.as_str());
                     t["default_branch"] = value(repo.default_branch.as_str());
+                    set_opt_string(&mut t, "linear_workspace", &repo.linear_workspace);
                     t["linear_team"] = value(repo.linear_team.as_str());
                     set_opt_string(&mut t, "linear_label", &repo.linear_label);
                     match repo.review_mode {
@@ -995,6 +1266,53 @@ impl KuraConfig {
                 doc["repos"] = Item::ArrayOfTables(arr);
             }
         }
+    }
+
+    /// Groups configured repositories by their target Linear workspace (`None` = default `[linear]`,
+    /// `Some(name)` = `[linear.workspaces.<name>]`), ordered deterministically (`default` first,
+    /// then named workspaces alphabetically).
+    pub fn linear_workspace_groups(&self) -> Vec<(ResolvedLinearWorkspace, Vec<RepoConfig>)> {
+        let mut grouped: BTreeMap<Option<String>, Vec<RepoConfig>> = BTreeMap::new();
+        for repo in &self.repos {
+            let key = repo.normalized_linear_workspace().map(str::to_string);
+            grouped.entry(key).or_default().push(repo.clone());
+        }
+        grouped
+            .into_iter()
+            .map(|(ws_name, repos)| (self.linear.resolve_workspace(ws_name.as_deref()), repos))
+            .collect()
+    }
+
+    /// Resolves all Linear workspaces referenced by `repos` (or the default `[linear]` workspace
+    /// when `repos` is empty).
+    pub fn resolve_linear_workspaces(&self) -> Vec<ResolvedLinearWorkspace> {
+        if self.repos.is_empty() {
+            return vec![self.linear.resolve_workspace(None)];
+        }
+        self.linear_workspace_groups()
+            .into_iter()
+            .map(|(ws, _)| ws)
+            .collect()
+    }
+
+    /// Resolves the Linear workspace configuration for a specific repository.
+    pub fn linear_workspace_for_repo(&self, repo_id: &RepoId) -> ResolvedLinearWorkspace {
+        let ws_name = self
+            .repos
+            .iter()
+            .find(|r| r.id == repo_id.0)
+            .and_then(RepoConfig::normalized_linear_workspace);
+        self.linear.resolve_workspace(ws_name)
+    }
+
+    /// Returns all repositories belonging to the specified Linear workspace (`None` = default).
+    pub fn repos_in_linear_workspace(&self, workspace: Option<&str>) -> Vec<RepoConfig> {
+        let target = workspace.map(str::trim).filter(|s| !s.is_empty());
+        self.repos
+            .iter()
+            .filter(|r| r.normalized_linear_workspace() == target)
+            .cloned()
+            .collect()
     }
 
     /// Generate a starter `config.toml`, auto-detecting the current working directory if it is a git repo.
@@ -1032,13 +1350,22 @@ api_key_env = "LINEAR_API_KEY"
 # assignee = "me"
 sync_interval_secs = 60
 
+# Optional: define additional Linear workspaces (referenced by `[[repos]] linear_workspace`)
+# [linear.workspaces.work]
+# api_key_env = "LINEAR_WORK_API_KEY"
+# label = "kura"       # optional override (inherits [linear].label if unset; "" disables)
+# assignee = "me"      # optional override (inherits [linear].assignee if unset; [] disables)
+
 [claude]
 binary = "claude"
 # Parent orchestrator runs one-shot with --restricted to conserve rate limits
 parent_model = "sonnet"
+# Optional stronger model for task decomposition into Sub Issues (defaults to worker_model)
+# planner_model = "opus"
 worker_model = "opus"
 permission_mode = "acceptEdits"
 parent_effort = "low"
+# planner_effort = "high"
 # worker_effort = "high"
 # worker_max_budget_usd = 5.0
 parent_max_decisions = 20
@@ -1047,6 +1374,7 @@ parent_max_decisions = 20
 # [antigravity]
 # binary = "antigravity"
 # parent_model = "gemini-4-neon-medium"
+# planner_model = "gemini-4-neon-high"
 # worker_model = "gemini-4-neon-high"
 # mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
 # dangerously_skip_permissions = false
@@ -1056,6 +1384,7 @@ parent_max_decisions = 20
 # [codex]
 # binary = "codex"
 # parent_model = "gpt-6.2-sol"
+# planner_model = "gpt-6.2-astra"
 # worker_model = "gpt-6.2-astra"
 # sandbox = "workspace-write"
 
@@ -1064,6 +1393,7 @@ parent_max_decisions = 20
 # [grok]
 # binary = "grok"
 # parent_model = "grok-4.7-build-fast"
+# planner_model = "grok-4.7"
 # worker_model = "grok-4.7"
 # permission_mode = "acceptEdits"
 
@@ -1103,6 +1433,7 @@ id = "{detected_id}"
 name = "{detected_name}"
 path = "{detected_path}"
 default_branch = "main"
+# linear_workspace = "work"  # optional; defaults to [linear]
 linear_team = "ENG"
 # linear_label = "repo:{detected_id}"
 # review_mode = "auto"
@@ -1483,12 +1814,69 @@ permission_mode = "bypassPermissions"
             AgentSettings {
                 backend: AgentBackend::GrokBuild,
                 parent_model: "grok-4.7-build-fast".into(),
+                planner_model: "grok-4.6".into(),
                 worker_model: "grok-4.6".into(),
                 parent_effort: None,
+                planner_effort: None,
                 worker_effort: None,
                 permission_mode: "bypassPermissions".into(),
             }
         );
+    }
+
+    #[test]
+    fn planner_model_and_effort_fall_back_to_worker_and_support_overrides() {
+        let defaults: KuraConfig = toml::from_str("").unwrap();
+        let ds = defaults.agent_settings();
+        assert_eq!(ds.parent_model, "sonnet");
+        assert_eq!(ds.planner_model, "opus");
+        assert_eq!(ds.worker_model, "opus");
+        assert_eq!(ds.planner_effort, None);
+
+        let fallback_effort: KuraConfig = toml::from_str(
+            r#"
+[claude]
+worker_model = "opus"
+worker_effort = "high"
+"#,
+        )
+        .unwrap();
+        let fs = fallback_effort.agent_settings();
+        assert_eq!(fs.planner_model, "opus");
+        assert_eq!(fs.planner_effort.as_deref(), Some("high"));
+
+        let overridden: KuraConfig = toml::from_str(
+            r#"
+[claude]
+parent_model = "sonnet"
+planner_model = "opus-4-6"
+worker_model = "sonnet"
+planner_effort = "max"
+worker_effort = "medium"
+"#,
+        )
+        .unwrap();
+        let os = overridden.agent_settings();
+        assert_eq!(os.parent_model, "sonnet");
+        assert_eq!(os.planner_model, "opus-4-6");
+        assert_eq!(os.worker_model, "sonnet");
+        assert_eq!(os.planner_effort.as_deref(), Some("max"));
+        assert_eq!(os.worker_effort.as_deref(), Some("medium"));
+
+        let codex_override: KuraConfig = toml::from_str(
+            r#"
+harness = "codex"
+
+[codex]
+parent_model = "gpt-6.2-sol"
+planner_model = "gpt-6.2-pro"
+worker_model = "gpt-6.2-astra"
+"#,
+        )
+        .unwrap();
+        let cs = codex_override.agent_settings();
+        assert_eq!(cs.planner_model, "gpt-6.2-pro");
+        assert_eq!(cs.worker_model, "gpt-6.2-astra");
     }
 
     #[test]
@@ -1739,6 +2127,7 @@ linear_team = "ENG"
             name: "my-api".into(),
             path: "/tmp/my-api".into(),
             default_branch: "main".into(),
+            linear_workspace: None,
             linear_team: "API".into(),
             linear_label: Some("repo:api".into()),
             review_mode: Some(ReviewMode::Local),
@@ -1766,5 +2155,138 @@ linear_team = "ENG"
         let notes = base.restart_required_changes(&needs_restart);
         assert!(notes.contains(&"claude.binary"));
         assert!(notes.contains(&"storage.socket_path"));
+    }
+
+    #[test]
+    fn linear_workspaces_parse_inherit_override_and_group_repos() {
+        let cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key = "lin_default"
+label = "kura"
+assignee = "me"
+
+[linear.workspaces.work]
+api_key = "lin_work"
+label = "ship"
+assignee = ["alice@example.com", "bob"]
+
+[linear.workspaces.oss]
+api_key = "lin_oss"
+label = ""
+assignee = []
+
+[linear.workspaces.inherit_filters]
+api_key = "lin_inherit"
+
+[linear.workspaces.missing_key]
+api_key_env = "KURA_TEST_UNSET_WORKSPACE_KEY"
+
+[[repos]]
+id = "personal"
+name = "personal"
+path = "/tmp/personal"
+linear_team = "SIX"
+
+[[repos]]
+id = "work-api"
+name = "work-api"
+path = "/tmp/work-api"
+linear_workspace = "work"
+linear_team = "ENG"
+linear_label = "repo:api"
+
+[[repos]]
+id = "work-web"
+name = "work-web"
+path = "/tmp/work-web"
+linear_workspace = "work"
+linear_team = "ENG"
+linear_label = "repo:web"
+
+[[repos]]
+id = "oss-repo"
+name = "oss-repo"
+path = "/tmp/oss"
+linear_workspace = "oss"
+linear_team = "OSS"
+
+[[repos]]
+id = "inherit-repo"
+name = "inherit-repo"
+path = "/tmp/inherit"
+linear_workspace = "inherit_filters"
+linear_team = "INH"
+
+[[repos]]
+id = "broken-repo"
+name = "broken-repo"
+path = "/tmp/broken"
+linear_workspace = "does-not-exist"
+linear_team = "ERR"
+"#,
+        )
+        .unwrap();
+
+        let groups = cfg.linear_workspace_groups();
+        let names: Vec<&str> = groups.iter().map(|(ws, _)| ws.display_name()).collect();
+        // Default workspace comes first, followed by named workspaces alphabetically.
+        assert_eq!(
+            names,
+            vec![
+                "default",
+                "does-not-exist",
+                "inherit_filters",
+                "oss",
+                "work"
+            ]
+        );
+
+        let default_ws = &groups[0].0;
+        assert_eq!(default_ws.api_key.as_deref(), Some("lin_default"));
+        assert_eq!(default_ws.normalized_label(), Some("kura"));
+        assert_eq!(default_ws.normalized_assignees(), vec!["me"]);
+        assert!(!default_ws.undefined);
+
+        let undefined_ws = &groups[1].0;
+        assert!(undefined_ws.undefined);
+        assert_eq!(undefined_ws.api_key, None);
+        assert!(undefined_ws.api_key_hint().contains("does-not-exist"));
+
+        let inherit_ws = &groups[2].0;
+        assert_eq!(inherit_ws.api_key.as_deref(), Some("lin_inherit"));
+        assert_eq!(inherit_ws.normalized_label(), Some("kura"));
+        assert_eq!(inherit_ws.normalized_assignees(), vec!["me"]);
+
+        let oss_ws = &groups[3].0;
+        assert_eq!(oss_ws.api_key.as_deref(), Some("lin_oss"));
+        assert_eq!(oss_ws.normalized_label(), None);
+        assert!(oss_ws.normalized_assignees().is_empty());
+
+        let (work_ws, work_repos) = &groups[4];
+        assert_eq!(work_ws.api_key.as_deref(), Some("lin_work"));
+        assert_eq!(work_ws.normalized_label(), Some("ship"));
+        assert_eq!(
+            work_ws.normalized_assignees(),
+            vec!["alice@example.com", "bob"]
+        );
+        let work_repo_ids: Vec<&str> = work_repos.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(work_repo_ids, vec!["work-api", "work-web"]);
+
+        // Named workspace without an API key does NOT inherit `[linear].api_key`.
+        let missing = cfg.linear.resolve_workspace(Some("missing_key"));
+        assert!(!missing.undefined);
+        assert_eq!(missing.api_key, None);
+        assert!(
+            missing
+                .api_key_hint()
+                .contains("KURA_TEST_UNSET_WORKSPACE_KEY")
+        );
+
+        // `repos_in_linear_workspace` scopes strictly to that workspace.
+        let default_repos = cfg.repos_in_linear_workspace(None);
+        assert_eq!(default_repos.len(), 1);
+        assert_eq!(default_repos[0].id, "personal");
+        assert_eq!(cfg.repos_in_linear_workspace(Some("work")).len(), 2);
     }
 }
