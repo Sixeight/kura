@@ -813,25 +813,20 @@ fn run_external_viewer(
     terminal.clear()?;
     app.invalidate_diff_cache();
 
-    match status {
-        Ok(s) if s.success() => {
-            let msg = launch
-                .closed_toast
-                .unwrap_or_else(|| format!("Closed {}", launch.label));
-            app.set_toast(msg);
-        }
-        Ok(s) => {
-            app.set_toast(format!(
-                "{} exited with status {}",
-                launch.label,
-                s.code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "signal".into())
-            ));
-        }
-        Err(e) => {
-            app.set_toast(format!("Failed to launch {}: {e}", launch.label));
-        }
+    let msg = match status {
+        Ok(s) if s.success() => format!("Closed {}", launch.label),
+        Ok(s) => format!(
+            "{} exited with status {}",
+            launch.label,
+            s.code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into())
+        ),
+        Err(e) => format!("Failed to launch {}: {e}", launch.label),
+    };
+    match launch.exit_note {
+        Some(note) => app.set_toast(format!("{msg} — {note}")),
+        None => app.set_toast(msg),
     }
     Ok(())
 }
@@ -1053,6 +1048,29 @@ mod tests {
 
         handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn t_key_on_running_worker_in_demo_only_explains_attach() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let idx = app
+            .tree_rows()
+            .iter()
+            .position(|row| match row {
+                app::TreeRow::Sub(id) => app
+                    .state()
+                    .latest_worker_session_for_issue(id)
+                    .is_some_and(|s| s.status == SessionStatus::Running),
+                _ => false,
+            })
+            .expect("demo data has a running worker");
+        app.tree_idx = idx;
+
+        handle_key(&mut app, press(KeyCode::Char('t'), KeyModifiers::NONE));
+
+        assert!(app.pending_viewer.is_none());
+        let (toast, _) = app.toast.clone().unwrap();
+        assert!(toast.contains("--resume"), "{toast}");
     }
 
     #[test]

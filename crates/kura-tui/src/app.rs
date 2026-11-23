@@ -279,8 +279,8 @@ pub struct ExternalViewerLaunch {
     /// false for background openers (e.g. browser `xdg-open` / `gh pr view --web`) that must not
     /// tear down the TUI alternate screen.
     pub interactive: bool,
-    /// Toast shown after an interactive launch exits successfully (default: "Closed {label}").
-    pub closed_toast: Option<String>,
+    /// Appended to the toast shown when an interactive launch exits, whatever its status.
+    pub exit_note: Option<String>,
 }
 
 pub struct App {
@@ -1432,7 +1432,7 @@ impl App {
                     args: vec!["-c".into(), cmd_str],
                     label: format!("PR viewer ({})", issue.key),
                     interactive: true,
-                    closed_toast: None,
+                    exit_note: None,
                 });
                 return;
             }
@@ -1443,7 +1443,7 @@ impl App {
                     args,
                     label: format!("PR in browser ({})", issue.key),
                     interactive: false,
-                    closed_toast: None,
+                    exit_note: None,
                 });
                 return;
             }
@@ -1454,7 +1454,7 @@ impl App {
                     args: vec!["pr".into(), "view".into(), "--web".into(), pr_url.clone()],
                     label: format!("PR in browser ({})", issue.key),
                     interactive: false,
-                    closed_toast: None,
+                    exit_note: None,
                 });
                 return;
             }
@@ -1489,7 +1489,7 @@ impl App {
                 args: vec!["-c".into(), cmd_str],
                 label: format!("viewer ({})", issue.key),
                 interactive: true,
-                closed_toast: None,
+                exit_note: None,
             });
             return;
         }
@@ -1503,7 +1503,7 @@ impl App {
             args: vec!["-c".into(), fallback_cmd],
             label: format!("git diff ({})", issue.key),
             interactive: true,
-            closed_toast: None,
+            exit_note: None,
         });
     }
 
@@ -1784,14 +1784,11 @@ pub fn plan_attach(
         return Err(format!("{issue_key}: worker worktree is not on disk"));
     };
     let pause_first = session.status == SessionStatus::Running;
-    let closed_toast = if matches!(
+    let exit_note = matches!(
         session.status,
         SessionStatus::Running | SessionStatus::Paused
-    ) {
-        format!("Detached from {issue_key} — worker stays Paused, press p to resume it")
-    } else {
-        format!("Detached from {issue_key}")
-    };
+    )
+    .then(|| "worker stays Paused, press p to resume it".to_string());
     Ok(AttachPlan {
         pause_first,
         launch: ExternalViewerLaunch {
@@ -1800,7 +1797,7 @@ pub fn plan_attach(
             args: vec!["--resume".into(), external_id],
             label: format!("Claude Code session ({issue_key})"),
             interactive: true,
-            closed_toast: Some(closed_toast),
+            exit_note,
         },
     })
 }
