@@ -201,6 +201,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         // --- Parent 3 (Idle / Ready to launch!) ---
         Issue {
@@ -273,6 +274,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
         Issue {
             id: p5_s1.clone(),
@@ -286,6 +288,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             branch_name: None,
             pr_url: None,
             review_summary: None,
+            linear_fields: None,
         },
     ];
 
