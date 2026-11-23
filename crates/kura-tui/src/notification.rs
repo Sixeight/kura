@@ -95,7 +95,10 @@ impl NotificationTracker {
                 IssueStatus::InReview => NotificationLevel::Info,
                 IssueStatus::Done => NotificationLevel::Success,
                 IssueStatus::Failed => NotificationLevel::Error,
-                IssueStatus::Backlog | IssueStatus::Ready | IssueStatus::InProgress => continue,
+                IssueStatus::Backlog
+                | IssueStatus::Ready
+                | IssueStatus::InProgress
+                | IssueStatus::Archived => continue,
             };
             transitions.push(notification(
                 level,
