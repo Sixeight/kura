@@ -158,16 +158,23 @@ struct LinkedWorktreeGitDirs {
 
 /// `None` unless `working_dir` is a linked worktree whose shared git dir lives outside it.
 /// The shared git dir comes from `repo_dir` because the worktree's own `.git` file is
-/// agent-writable; the worktree's git dir is granted only if it sits under `<common>/worktrees/`.
+/// agent-writable; the worktree's git dir is granted only if it sits under `<common>/worktrees/`
+/// and its `gitdir` file points back to this worktree.
 fn linked_worktree_git_dirs(working_dir: &Path, repo_dir: &Path) -> Option<LinkedWorktreeGitDirs> {
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let common = git_rev_parse_path(repo_dir, "--git-common-dir")?;
     let canonical_common = canonical(&common);
-    if canonical_common.starts_with(canonical(working_dir)) {
+    let canonical_wd = canonical(working_dir);
+    if canonical_common.starts_with(&canonical_wd) {
         return None;
     }
-    let worktree_git_dir = git_rev_parse_path(working_dir, "--git-dir")
-        .filter(|d| canonical(d).parent() == Some(canonical_common.join("worktrees").as_path()));
+    // `<git_dir>/gitdir` is written by git when the worktree is added and lives outside this
+    // worktree, so it tells whether `git_dir` really belongs to `working_dir`.
+    let worktree_git_dir = git_rev_parse_path(working_dir, "--git-dir").filter(|d| {
+        canonical(d).parent() == Some(canonical_common.join("worktrees").as_path())
+            && std::fs::read_to_string(d.join("gitdir"))
+                .is_ok_and(|back| canonical(Path::new(back.trim())) == canonical_wd.join(".git"))
+    });
     let writable = worktree_git_dir
         .into_iter()
         .chain(["objects", "refs", "logs"].map(|d| common.join(d)))
@@ -322,6 +329,8 @@ mod tests {
         git(&repo, &["init", "-q"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
         git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        let other = tmp.join("other");
+        git(&repo, &["worktree", "add", "-q", other.to_str().unwrap()]);
 
         let cfg = SandboxConfig {
             allow_dirs: vec!["/tmp/extra".into()],
@@ -370,6 +379,23 @@ mod tests {
             tampered.writable_dirs
         );
         assert_eq!(tampered.readable_dirs[0].canonicalize().unwrap(), common);
+
+        // Pointing it at another worker's git dir must not grant that dir either.
+        let other_git_dir = common.join("worktrees").join("other");
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", other_git_dir.to_string_lossy()),
+        )
+        .unwrap();
+        let borrowed = sandbox_context(&wt, &repo, &SandboxConfig::default());
+        assert!(
+            borrowed
+                .writable_dirs
+                .iter()
+                .all(|d| d.canonicalize().unwrap_or(d.clone()) != other_git_dir),
+            "another worktree's git dir became writable: {:?}",
+            borrowed.writable_dirs
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
