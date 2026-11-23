@@ -228,6 +228,10 @@ impl Text {
         self.pick("start", "開始")
     }
 
+    pub const fn action_refine(self) -> &'static str {
+        self.pick("refine", "仕様検討")
+    }
+
     pub const fn action_todo(self) -> &'static str {
         self.pick("todo", "Todo化")
     }
@@ -374,8 +378,8 @@ impl Text {
 
     pub const fn press_s_to_start_parent(self) -> &'static str {
         self.pick(
-            "→ Press s or Enter to start Parent Orchestrator",
-            "→ s または Enter で親オーケストレーターを開始",
+            "→ Press s or Enter to start Parent Orchestrator (f to refine spec)",
+            "→ s または Enter で親オーケストレーターを開始 (f で仕様検討)",
         )
     }
 
@@ -1308,7 +1312,7 @@ impl Text {
         self.pick(" to close", " で閉じる")
     }
 
-    pub const fn help_bindings(self) -> [(&'static str, &'static str); 31] {
+    pub const fn help_bindings(self) -> [(&'static str, &'static str); 32] {
         match self.lang {
             Language::En => [
                 (
@@ -1340,6 +1344,7 @@ impl Text {
                 ("x", "Dismiss pending attention notification"),
                 ("T", "Move Backlog issue to Todo"),
                 ("s", "Start selected issue (parent or sub-issue)"),
+                ("f", "Refine spec for Backlog/Ready parent (no worker)"),
                 ("S", "Split parent issue into Sub Issues & run"),
                 ("w", "Wake parent orchestrator (one-shot)"),
                 ("c", "Message parent orchestrator agent"),
@@ -1379,6 +1384,7 @@ impl Text {
                 ("x", "確認待ち通知を消去"),
                 ("T", "Backlog イシューを Todo へ移動"),
                 ("s", "選択中のイシューを開始 (親・サブ)"),
+                ("f", "Backlog/Ready の親イシューの仕様検討を開始 (実装せず)"),
                 ("S", "親イシューをサブイシューに分割して実行"),
                 ("w", "親オーケストレーターを起動 (ワンショット)"),
                 ("c", "親オーケストレーターへメッセージ送信"),
@@ -1506,6 +1512,13 @@ impl Text {
             "Parent agent woken (one-shot) — dispatching workers soon",
             "親エージェントを起動しました (ワンショット) — まもなくワーカーを割り当てます",
         )
+    }
+
+    pub fn toast_refining_spec(self, key: &str) -> String {
+        match self.lang {
+            Language::En => format!("Refining spec for {key} with planner model..."),
+            Language::Ja => format!("{key} の仕様検討を開始しました (プランナーモデル)..."),
+        }
     }
 
     pub const fn toast_parent_woken(self) -> &'static str {

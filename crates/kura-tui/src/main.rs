@@ -1244,7 +1244,11 @@ fn run_config_editor(
     let editor_raw = std::env::var("VISUAL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_else(|| "vi".into());
     let mut parts = editor_raw.split_whitespace();
     let program = parts.next().unwrap_or("vi").to_string();
@@ -1444,14 +1448,18 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.start_selected_parent();
             }
         }
-        KeyCode::Char('S') if !matches!(app.view, app::ViewMode::Usage | app::ViewMode::Settings) =>
+        KeyCode::Char('S')
+            if !matches!(app.view, app::ViewMode::Usage | app::ViewMode::Settings) =>
         {
             app.decompose_selected_parent();
         }
-        KeyCode::Char('w') if app.view != app::ViewMode::Settings => app.wake_selected_parent(),
-        KeyCode::Char('W') if app.view != app::ViewMode::Settings => {
-            app.open_worker_config_modal()
+        KeyCode::Char('f')
+            if !matches!(app.view, app::ViewMode::Usage | app::ViewMode::Settings) =>
+        {
+            app.refine_selected_parent();
         }
+        KeyCode::Char('w') if app.view != app::ViewMode::Settings => app.wake_selected_parent(),
+        KeyCode::Char('W') if app.view != app::ViewMode::Settings => app.open_worker_config_modal(),
         KeyCode::Char('c') if app.view != app::ViewMode::Settings => {
             app.open_parent_message_modal()
         }
@@ -1604,7 +1612,10 @@ mod tests {
 
         // Now `e` queues external editor launch
         handle_key(&mut app, press(KeyCode::Char('e'), KeyModifiers::NONE));
-        assert_eq!(app.pending_config_editor.as_deref(), Some(cfg_path.as_path()));
+        assert_eq!(
+            app.pending_config_editor.as_deref(),
+            Some(cfg_path.as_path())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2152,5 +2163,55 @@ mod tests {
 
         let subs_after = app.state().sub_issues(&parent_id, None).len();
         assert_eq!(subs_after, subs_before + 2);
+    }
+
+    #[test]
+    fn f_key_refines_selected_backlog_or_ready_parent_without_starting_worker() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        // Select a Backlog or Ready parent in the tree.
+        let target_idx = app
+            .tree_rows()
+            .iter()
+            .position(|row| {
+                app.state().issue_by_id(row.issue_id()).is_some_and(|i| {
+                    i.is_parent()
+                        && matches!(
+                            i.status,
+                            kura_core::IssueStatus::Backlog | kura_core::IssueStatus::Ready
+                        )
+                })
+            })
+            .expect("demo has a Backlog or Ready parent row");
+        app.tree_idx = target_idx;
+        let parent_id = app.selected_issue_id().unwrap();
+        let initial_status = app.state().issue_by_id(&parent_id).unwrap().status;
+
+        assert!(app.available_actions().refine_parent);
+
+        handle_key(&mut app, press(KeyCode::Char('f'), KeyModifiers::NONE));
+
+        assert_eq!(
+            app.state().issue_by_id(&parent_id).unwrap().status,
+            initial_status
+        );
+        assert!(
+            app.state()
+                .latest_worker_session_for_issue(&parent_id)
+                .is_none()
+        );
+        assert!(
+            app.state()
+                .pending_attention_for_issue(&parent_id)
+                .is_some()
+        );
+        assert!(app.toast.is_some());
+    }
+
+    #[test]
+    fn help_bindings_include_refine_key_in_english_and_japanese() {
+        let en = i18n::Text::new(kura_core::Language::En).help_bindings();
+        let ja = i18n::Text::new(kura_core::Language::Ja).help_bindings();
+        assert!(en.iter().any(|(k, d)| *k == "f" && d.contains("Refine")));
+        assert!(ja.iter().any(|(k, d)| *k == "f" && d.contains("仕様検討")));
     }
 }

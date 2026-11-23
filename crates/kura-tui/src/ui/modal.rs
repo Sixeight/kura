@@ -783,7 +783,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
 }
 
 pub fn render_help_modal(frame: &mut Frame, app: &App) {
-    let area = centered_rect(64, 92, frame.area());
+    let area = centered_rect(64, 96, frame.area());
     frame.render_widget(Clear, area);
 
     let t = app.t();
@@ -827,7 +827,7 @@ pub fn render_help_modal(frame: &mut Frame, app: &App) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Cyan))
-            .padding(Padding::new(3, 3, 1, 1)),
+            .padding(Padding::new(3, 3, 0, 0)),
     );
     frame.render_widget(p, area);
 }

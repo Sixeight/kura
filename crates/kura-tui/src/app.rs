@@ -477,6 +477,7 @@ pub struct ExternalViewerLaunch {
 pub struct AvailableActions {
     pub resolve_attention: bool,
     pub start_parent: bool,
+    pub refine_parent: bool,
     pub wake_parent: bool,
     pub message_parent: bool,
     /// `Some("pause")` when Running, `Some("resume")` when Paused.
@@ -817,6 +818,9 @@ impl App {
             } else {
                 can_start_sub
             };
+            actions.refine_parent = issue.is_parent()
+                && matches!(issue.status, IssueStatus::Backlog | IssueStatus::Ready)
+                && !has_active_or_queued_worker;
             actions.wake_parent = !can_start_parent
                 && matches!(
                     parent_state,
@@ -1197,7 +1201,9 @@ impl App {
             return;
         }
         if let Some(name) = self.settings.delete_selected_repo() {
-            self.set_toast(format!("Removed repo `{name}` from draft — press S to save"));
+            self.set_toast(format!(
+                "Removed repo `{name}` from draft — press S to save"
+            ));
         }
     }
 
@@ -1990,6 +1996,24 @@ impl App {
                 "Decomposing {key} into Sub Issues with planner model..."
             )),
             Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
+    pub fn refine_selected_parent(&mut self) {
+        let t = self.t();
+        let Some(parent_id) = self.selected_parent_id() else {
+            return;
+        };
+        let key = self
+            .state()
+            .issue_by_id(&parent_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| parent_id.0.clone());
+        match self.backend.dispatch(Command::RefineParentIssue {
+            issue_id: parent_id,
+        }) {
+            Ok(()) => self.set_toast(t.toast_refining_spec(&key)),
+            Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
 
