@@ -40,17 +40,6 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
         match row {
             TreeRow::Parent(id) => {
-                // Breathing room around expanded parent clusters, while keeping
-                // consecutive standalone/collapsed parent rows compact.
-                if logical_idx > 0 {
-                    let prev_was_sub = matches!(rows[logical_idx - 1], TreeRow::Sub(_));
-                    let has_visible_subs =
-                        matches!(rows.get(logical_idx + 1), Some(TreeRow::Sub(_)));
-                    if prev_was_sub || has_visible_subs {
-                        items.push(ListItem::new(Line::from("")));
-                        item_rows.push(None);
-                    }
-                }
                 item_rows.push(Some(logical_idx));
                 if is_selected {
                     visual_selected = Some(items.len());

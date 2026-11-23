@@ -1599,14 +1599,14 @@ mod tests {
     }
 
     #[test]
-    fn tree_omits_blank_lines_between_standalone_or_collapsed_parents() {
+    fn tree_renders_rows_without_blank_lines_between_parents() {
         let backend = TestBackend::new(140, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new(KuraEngine::with_demo_data());
         app.set_view(ViewMode::Tree);
 
         // Collapse CLI-42 so it sits directly above standalone parent CLI-50,
-        // while keeping CORE-100 and CORE-120 expanded.
+        // while keeping CORE-100, CORE-120, and CLI-60 expanded.
         app.collapsed_parents
             .insert(kura_core::IssueId("issue-cli-42".into()));
 
@@ -1623,42 +1623,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} should be visible in tree pane:\n{screen}"))
         };
 
-        // Expanded parent cluster CORE-100..CORE-104 is followed by a blank line before CORE-120.
         assert_eq!(
             line_of(&screen, "CORE-120"),
-            line_of(&screen, "CORE-104") + 2,
-            "blank line expected after expanded CORE-100 cluster:\n{screen}"
+            line_of(&screen, "CORE-104") + 1,
+            "no blank line expected after expanded CORE-100 cluster:\n{screen}"
         );
-        // Expanded parent cluster CORE-120..CORE-123 is followed by a blank line before CLI-42.
         assert_eq!(
             line_of(&screen, "CLI-42"),
-            line_of(&screen, "CORE-123") + 2,
-            "blank line expected after expanded CORE-120 cluster:\n{screen}"
+            line_of(&screen, "CORE-123") + 1,
+            "no blank line expected after expanded CORE-120 cluster:\n{screen}"
         );
-        // Collapsed CLI-42 and standalone CLI-50 have no blank line between them.
         assert_eq!(
             line_of(&screen, "CLI-50"),
             line_of(&screen, "CLI-42") + 1,
             "no blank line expected between collapsed/standalone parents:\n{screen}"
         );
-        // Standalone CLI-50 followed by expanded CLI-60 keeps a blank line before the cluster.
         assert_eq!(
             line_of(&screen, "CLI-60"),
-            line_of(&screen, "CLI-50") + 2,
-            "blank line expected before expanded CLI-60 cluster:\n{screen}"
-        );
-
-        // Now also collapse CORE-100 so it sits above expanded CORE-120:
-        // blank line is still kept before an expanded cluster.
-        app.collapsed_parents
-            .insert(kura_core::IssueId("issue-core-100".into()));
-        terminal.clear().unwrap();
-        terminal.draw(|f| render(f, &app)).unwrap();
-        let screen2 = screen_text(&terminal);
-        assert_eq!(
-            line_of(&screen2, "CORE-120"),
-            line_of(&screen2, "CORE-100") + 2,
-            "blank line expected before expanded CORE-120 cluster:\n{screen2}"
+            line_of(&screen, "CLI-50") + 1,
+            "no blank line expected before expanded CLI-60 cluster:\n{screen}"
         );
     }
 }
