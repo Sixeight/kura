@@ -971,6 +971,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Tab => app.cycle_view(),
         KeyCode::Char('r') => app.cycle_repo_filter(),
         KeyCode::Char('R') => app.sync_linear(),
+        KeyCode::Char('b') => app.toggle_backlog_visible(),
+        KeyCode::Char('T') => app.move_selected_issue_to_todo(),
         KeyCode::Char(' ') => app.toggle_fold_selected_parent(),
         KeyCode::Char('j') | KeyCode::Down => app.move_down(),
         KeyCode::Char('k') | KeyCode::Up => app.move_up(),
@@ -1198,6 +1200,72 @@ mod tests {
             .collect()
     }
 
+    fn select_tree_key(app: &mut App, key: &str) {
+        app.tree_idx = tree_keys(app).iter().position(|k| k == key).unwrap();
+    }
+
+    fn issue_status(app: &App, key: &str) -> kura_core::IssueStatus {
+        app.state()
+            .issues
+            .iter()
+            .find(|i| i.key == key)
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn b_toggles_backlog_issues_in_tree_and_board() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        assert!(tree_keys(&app).contains(&"CORE-123".to_string()));
+        app.set_view(app::ViewMode::Board);
+        assert!(board_keys(&app).contains(&"CORE-123".to_string()));
+
+        handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(!board_keys(&app).contains(&"CORE-123".to_string()));
+        app.set_view(app::ViewMode::Tree);
+        let keys = tree_keys(&app);
+        assert!(!keys.contains(&"CORE-123".to_string()));
+        assert!(keys.contains(&"CORE-122".to_string()));
+
+        handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(tree_keys(&app).contains(&"CORE-123".to_string()));
+    }
+
+    #[test]
+    fn hidden_backlog_parent_stays_while_it_has_a_non_backlog_sub_issue() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
+
+        let keys = tree_keys(&app);
+        assert!(keys.contains(&"CLI-60".to_string()));
+        assert!(keys.contains(&"CLI-61".to_string()));
+        app.set_view(app::ViewMode::Board);
+        assert!(board_keys(&app).contains(&"CLI-61".to_string()));
+    }
+
+    #[test]
+    fn shift_t_moves_selected_backlog_issue_to_todo() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        select_tree_key(&mut app, "CLI-60");
+        assert!(app.available_actions().move_to_todo);
+
+        handle_key(&mut app, press(KeyCode::Char('T'), KeyModifiers::SHIFT));
+
+        assert_eq!(issue_status(&app, "CLI-60"), kura_core::IssueStatus::Ready);
+        assert!(!app.available_actions().move_to_todo);
+    }
+
+    #[test]
+    fn shift_t_ignores_non_backlog_issue() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        select_tree_key(&mut app, "CLI-50");
+        assert!(!app.available_actions().move_to_todo);
+
+        handle_key(&mut app, press(KeyCode::Char('T'), KeyModifiers::SHIFT));
+
+        assert_eq!(issue_status(&app, "CLI-50"), kura_core::IssueStatus::Ready);
+    }
+
     #[test]
     fn slash_search_filters_tree_by_title_live() {
         let mut app = App::new(KuraEngine::with_demo_data());
@@ -1212,7 +1280,10 @@ mod tests {
         let mut app = App::new(KuraEngine::with_demo_data());
         handle_key(&mut app, press(KeyCode::Char('/'), KeyModifiers::NONE));
         type_text(&mut app, "core-120");
-        assert_eq!(tree_keys(&app), vec!["CORE-120", "CORE-121", "CORE-122"]);
+        assert_eq!(
+            tree_keys(&app),
+            vec!["CORE-120", "CORE-121", "CORE-122", "CORE-123"]
+        );
     }
 
     #[test]

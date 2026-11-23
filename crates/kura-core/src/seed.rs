@@ -53,6 +53,9 @@ pub fn demo_snapshot() -> StateSnapshot {
 
     // Parent 4: no sub-issues; its own worker implements it
     let p4 = IssueId("issue-cli-50".into());
+    let p5 = IssueId("issue-cli-60".into());
+    let p5_s1 = IssueId("issue-cli-61".into());
+    let p2_s3 = IssueId("issue-core-123".into());
 
     let issues = vec![
         // --- Parent 1 ---
@@ -186,6 +189,19 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             linear_fields: None,
         },
+        Issue {
+            id: p2_s3.clone(),
+            key: "CORE-123".into(),
+            title: "Webhook 再送のメトリクスをダッシュボードに出す".into(),
+            description: "Backlog の Sub Issue。今回のスコープ外で後回し。".into(),
+            repo_id: repo_api.clone(),
+            kind: IssueKind::Sub { parent_id: p2.clone() },
+            status: IssueStatus::Backlog,
+            linear_url: "https://linear.app/acme/issue/CORE-123".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+        },
         // --- Parent 3 (Idle / Ready to launch!) ---
         Issue {
             id: p3.clone(),
@@ -243,6 +259,33 @@ pub fn demo_snapshot() -> StateSnapshot {
             pr_url: None,
             review_summary: None,
             linear_fields: None,
+        },
+        // --- Parent 5 (Backlog) ---
+        Issue {
+            id: p5.clone(),
+            key: "CLI-60".into(),
+            title: "kura status コマンドの JSON 出力".into(),
+            description: "Backlog のタスク。[b] で表示を切り替え、[T] で Todo に変更できる。".into(),
+            repo_id: repo_cli.clone(),
+            kind: IssueKind::Parent,
+            status: IssueStatus::Backlog,
+            linear_url: "https://linear.app/acme/issue/CLI-60".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+        },
+        Issue {
+            id: p5_s1.clone(),
+            key: "CLI-61".into(),
+            title: "status の JSON スキーマを決める".into(),
+            description: "親は Backlog だが、この Sub Issue は先に Todo になっている。".into(),
+            repo_id: repo_cli.clone(),
+            kind: IssueKind::Sub { parent_id: p5.clone() },
+            status: IssueStatus::Ready,
+            linear_url: "https://linear.app/acme/issue/CLI-61".into(),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
         },
     ];
 
