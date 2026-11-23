@@ -1,3 +1,4 @@
+use crate::i18n::Text;
 use kura_core::{AttentionId, IssueId, IssueStatus, SessionId, SessionStatus, StateSnapshot};
 use std::collections::{HashMap, HashSet};
 
@@ -33,7 +34,12 @@ pub struct NotificationTracker {
 }
 
 impl NotificationTracker {
+    #[cfg(test)]
     pub fn observe(&mut self, state: &StateSnapshot) -> Vec<Notification> {
+        self.observe_in(state, Text::new(kura_core::Language::En))
+    }
+
+    pub fn observe_in(&mut self, state: &StateSnapshot, text: Text) -> Vec<Notification> {
         if !self.seeded {
             self.remember(state);
             return Vec::new();
@@ -60,8 +66,8 @@ impl NotificationTracker {
                 continue;
             }
             let message = match new_attentions.iter().find(|a| a.issue_id == sess.issue_id) {
-                Some(att) => format!("agent failed: {}", att.title),
-                None => "agent failed".into(),
+                Some(att) => text.notif_agent_failed_with_title(&att.title),
+                None => text.notif_agent_failed().into(),
             };
             failures.push(notification(
                 NotificationLevel::Error,
@@ -78,7 +84,7 @@ impl NotificationTracker {
             attentions.push(notification(
                 NotificationLevel::Attention,
                 issue_key(state, &att.issue_id),
-                format!("needs a decision: {}", att.title),
+                text.notif_needs_decision(&att.title),
             ));
         }
 
@@ -103,7 +109,7 @@ impl NotificationTracker {
             transitions.push(notification(
                 level,
                 issue.key.clone(),
-                format!("{}: {}", issue.status.label(), issue.title),
+                format!("{}: {}", text.issue_status(issue.status), issue.title),
             ));
         }
 
@@ -386,5 +392,32 @@ mod tests {
         assert_eq!(q.len(), 3);
         expire_notifications(&mut q);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn japanese_notifications_use_localized_messages() {
+        let ja = Text::new(kura_core::Language::Ja);
+        let mut t = NotificationTracker::default();
+        let mut s = snapshot(vec![issue("a", IssueStatus::InProgress)]);
+        s.sessions.push(session("s1", "a", SessionStatus::Running));
+        assert!(t.observe_in(&s, ja).is_empty());
+
+        s.issues[0].status = IssueStatus::InReview;
+        let review_notifs = t.observe_in(&s, ja);
+        assert_eq!(review_notifs.len(), 1);
+        assert!(
+            review_notifs[0].message.contains("レビュー待ち"),
+            "{}",
+            review_notifs[0].message
+        );
+
+        s.attentions.push(attention("att", "a"));
+        let att_notifs = t.observe_in(&s, ja);
+        assert_eq!(att_notifs.len(), 1);
+        assert!(
+            att_notifs[0].message.contains("判断待ち: pick one"),
+            "{}",
+            att_notifs[0].message
+        );
     }
 }

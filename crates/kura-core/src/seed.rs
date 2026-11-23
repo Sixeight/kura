@@ -686,5 +686,12 @@ pub fn demo_snapshot() -> StateSnapshot {
         attentions,
         events,
         tick_count: 0,
+        worker_settings: WorkerSettingsState {
+            harness: AgentBackend::ClaudeCode,
+            model: "opus".into(),
+            effort: None,
+            overridden: false,
+            harness_defaults: crate::config::KuraConfig::default().worker_defaults(),
+        },
     }
 }

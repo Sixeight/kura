@@ -172,6 +172,7 @@ pub struct StatusPushJob {
 }
 
 pub struct StatusPushResult {
+    pub issue_id: String,
     pub issue_key: String,
     pub desired: IssueStatus,
     pub outcome: Result<StateChange, String>,
@@ -194,6 +195,7 @@ impl StatusPusher {
                     .push_issue_status(&job.issue_id, job.desired)
                     .map_err(|e| format!("{e:#}"));
                 let sent = result_tx.send(StatusPushResult {
+                    issue_id: job.issue_id,
                     issue_key: job.issue_key,
                     desired: job.desired,
                     outcome,

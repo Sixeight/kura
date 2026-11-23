@@ -68,7 +68,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     );
 
     if app.show_help {
-        modal::render_help_modal(frame);
+        modal::render_help_modal(frame, app);
     } else if let Some(active_modal) = &app.modal {
         match active_modal {
             ActiveModal::Attention(att_modal) => {
@@ -76,6 +76,9 @@ pub fn render(frame: &mut Frame, app: &App) {
             }
             ActiveModal::ParentMessage(msg_modal) => {
                 modal::render_parent_message_modal(frame, app, msg_modal);
+            }
+            ActiveModal::WorkerConfig(worker_modal) => {
+                modal::render_worker_config_modal(frame, app, worker_modal);
             }
         }
     } else if let Some(rev_modal) = &app.review_modal {
@@ -87,6 +90,7 @@ pub fn render(frame: &mut Frame, app: &App) {
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
+    let t = app.t();
     let pending_count = state.pending_attentions(app.repo_filter.as_ref()).len();
     let review_count = state.pending_reviews(app.repo_filter.as_ref()).len();
     let awake_parents = state
@@ -107,7 +111,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 
     // Right: compact telemetry using pure ASCII separators for guaranteed 1-cell width
     let mut right = vec![
-        Span::styled("repo ", Style::default().fg(Color::DarkGray)),
+        Span::styled(t.header_repo(), Style::default().fg(Color::DarkGray)),
         Span::styled(
             app.active_repo_filter_label(),
             Style::default().fg(Color::Cyan),
@@ -116,32 +120,39 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     if !app.backlog_visible {
         right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
         right.push(Span::styled(
-            "backlog hidden",
+            t.header_backlog_hidden(),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if state.worker_settings.overridden {
+        right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+        right.push(Span::styled(
+            format!("worker {}", state.worker_settings.compact_label()),
             Style::default().fg(Color::Yellow),
         ));
     }
     right.extend([
         Span::styled("  |  ", Style::default().fg(Color::DarkGray)),
-        Span::styled("parent ", Style::default().fg(Color::DarkGray)),
+        Span::styled(t.header_parent(), Style::default().fg(Color::DarkGray)),
     ]);
 
     if awake_parents > 0 {
         right.push(Span::styled(
-            format!("{awake_parents} awake"),
+            t.header_parent_awake(awake_parents),
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
         right.push(Span::styled(
-            format!("{sleeping_parents} sleep"),
+            t.header_parent_sleep(sleeping_parents),
             Style::default().add_modifier(Modifier::DIM),
         ));
     }
 
     right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
     right.push(Span::styled(
-        "workers ",
+        t.header_workers(),
         Style::default().fg(Color::DarkGray),
     ));
     right.push(Span::styled(
@@ -158,7 +169,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 
     if pending_count > 0 {
         right.push(Span::styled(
-            format!("! {pending_count} needs human"),
+            t.header_needs_human(pending_count),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -169,31 +180,34 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             right.push(Span::raw("  "));
         }
         right.push(Span::styled(
-            format!("◈ {review_count} review"),
+            t.header_review(review_count),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         ));
     }
     if pending_count == 0 && review_count == 0 {
-        right.push(Span::styled("clear", Style::default().fg(Color::Green)));
+        right.push(Span::styled(
+            t.header_clear(),
+            Style::default().fg(Color::Green),
+        ));
     }
 
     if app.backend.is_disconnected() {
         right.push(Span::styled(
-            "  |  daemon disconnected",
+            t.header_daemon_disconnected(),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
     } else if app.backend.is_outdated_daemon() {
         right.push(Span::styled(
-            "  |  daemon outdated",
+            t.header_daemon_outdated(),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
     } else if app.backend.is_syncing() {
         right.push(Span::styled(
-            "  |  syncing...",
+            t.header_syncing(),
             Style::default().fg(Color::Cyan),
         ));
     }
@@ -230,12 +244,13 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             left.push(Span::raw("   "));
         }
         let num = idx + 1;
-        let label = format!("{num} {}", view.name());
+        let label = format!("{num} {}", t.view_name(*view));
         let x = cols[0].x + Line::from(left.clone()).width() as u16;
+        let label_width = Span::raw(&label).width() as u16;
         push_hit(
             app,
             cols[0],
-            Rect::new(x, cols[0].y, label.len() as u16, 1),
+            Rect::new(x, cols[0].y, label_width, 1),
             MouseTarget::View(*view),
         );
         if app.view == *view {
@@ -344,161 +359,197 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    let t = app.t();
     let actions = app.available_actions();
     let mut pairs: Vec<(&str, &str, Option<Color>)> = Vec::new();
     let search_label = format!("/{}", app.search.value);
     if app.is_searching() {
         pairs.push((search_label.as_str(), "", Some(Color::Cyan)));
-        pairs.push(("esc", "clear", None));
+        pairs.push(("esc", t.action_clear(), None));
     } else if app.view != ViewMode::Inbox {
-        pairs.push(("/", "search", None));
+        pairs.push(("/", t.action_search(), None));
     }
 
     match app.view {
         ViewMode::Tree => {
-            pairs.push(("1-4", "view", None));
+            pairs.push(("1-4", t.action_view(), None));
             if !app.tree_rows().is_empty() {
-                pairs.push(("j/k", "move", None));
-                pairs.push(("h/l", "tab", None));
+                pairs.push(("j/k", t.action_move(), None));
+                pairs.push(("h/l", t.action_tab(), None));
             }
             if actions.resolve_attention {
-                pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+                pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
+                pairs.push(("x", t.action_dismiss(), None));
             }
             if actions.start_parent {
-                pairs.push(("s", "start", Some(Color::Green)));
+                pairs.push(("s", t.action_start(), Some(Color::Green)));
             }
             if actions.move_to_todo {
-                pairs.push(("T", "todo", None));
+                pairs.push(("T", t.action_todo(), None));
             }
             if actions.resolve_conflicts {
-                pairs.push(("M", "conflicts", Some(Color::Yellow)));
+                pairs.push(("M", t.action_conflicts(), Some(Color::Yellow)));
             }
             if actions.view_diff {
-                pairs.push(("d", "diff", None));
+                pairs.push(("d", t.action_diff(), None));
             }
             if actions.scroll_diff {
-                pairs.push(("J/K", "scroll", None));
+                pairs.push(("J/K", t.action_scroll(), None));
             }
             if actions.open_viewer {
-                pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+                pairs.push((
+                    "v",
+                    if actions.has_pr {
+                        t.action_open_pr()
+                    } else {
+                        t.action_viewer()
+                    },
+                    None,
+                ));
             }
             if actions.create_pr {
-                pairs.push(("P", "PR", None));
+                pairs.push(("P", t.action_pr(), None));
             }
             if actions.run_review {
                 pairs.push(("V", "review", Some(Color::Magenta)));
             }
             if actions.request_changes {
-                pairs.push(("C", "changes", None));
+                pairs.push(("C", t.action_changes(), None));
             }
             if actions.approve {
-                pairs.push(("A", "approve", Some(Color::Green)));
+                pairs.push(("A", t.action_approve(), Some(Color::Green)));
             }
             if let Some(pause_label) = actions.toggle_pause_label {
                 pairs.push(("p", pause_label, None));
             }
             if actions.attach_worker {
-                pairs.push(("t", "attach", None));
+                pairs.push(("t", t.action_attach(), None));
             }
             if actions.message_parent {
-                pairs.push(("c", "msg", None));
+                pairs.push(("c", t.action_msg(), None));
             }
             if actions.fold_parent {
-                pairs.push(("Space", "fold", None));
+                pairs.push(("Space", t.action_fold(), None));
             }
-            pairs.push(("?", "help", None));
-            pairs.push(("Q", "quit", None));
+            pairs.push((
+                "W",
+                t.action_worker(),
+                app.state()
+                    .worker_settings
+                    .overridden
+                    .then_some(Color::Yellow),
+            ));
+            pairs.push(("?", t.action_help(), None));
+            pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Inbox => {
-            pairs.push(("1-4", "view", None));
+            pairs.push(("1-4", t.action_view(), None));
             if !app.inbox_items().is_empty() {
-                pairs.push(("j/k", "select", None));
+                pairs.push(("j/k", t.action_select(), None));
             }
             if actions.resolve_attention {
-                pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+                pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
+                pairs.push(("x", t.action_dismiss(), None));
             }
             if actions.view_diff {
-                pairs.push(("⏎/d", "diff", Some(Color::Cyan)));
+                pairs.push(("⏎/d", t.action_diff(), Some(Color::Cyan)));
             }
             if actions.open_viewer {
-                pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+                pairs.push((
+                    "v",
+                    if actions.has_pr {
+                        t.action_open_pr()
+                    } else {
+                        t.action_viewer()
+                    },
+                    None,
+                ));
             }
             if actions.resolve_conflicts {
-                pairs.push(("M", "conflicts", Some(Color::Yellow)));
+                pairs.push(("M", t.action_conflicts(), Some(Color::Yellow)));
             }
             if actions.create_pr {
-                pairs.push(("P", "PR", None));
+                pairs.push(("P", t.action_pr(), None));
             }
             if actions.run_review {
                 pairs.push(("V", "review", Some(Color::Magenta)));
             }
             if actions.request_changes {
-                pairs.push(("C", "changes", None));
+                pairs.push(("C", t.action_changes(), None));
             }
             if actions.approve {
-                pairs.push(("A", "approve", Some(Color::Green)));
+                pairs.push(("A", t.action_approve(), Some(Color::Green)));
             }
             if actions.message_parent {
-                pairs.push(("c", "msg", None));
+                pairs.push(("c", t.action_msg(), None));
             }
-            pairs.push(("r", "repo", None));
-            pairs.push(("R", "sync", None));
-            pairs.push(("?", "help", None));
-            pairs.push(("Q", "quit", None));
+            pairs.push(("r", t.action_repo(), None));
+            pairs.push(("R", t.action_sync(), None));
+            pairs.push(("?", t.action_help(), None));
+            pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Board => {
-            pairs.push(("1-4", "view", None));
-            pairs.push(("h/l", "column", None));
+            pairs.push(("1-4", t.action_view(), None));
+            pairs.push(("h/l", t.action_column(), None));
             if app.selected_issue_id().is_some() {
-                pairs.push(("j/k", "card", None));
+                pairs.push(("j/k", t.action_card(), None));
             }
             if actions.resolve_attention {
-                pairs.push(("⏎", "resolve", Some(Color::Yellow)));
+                pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
+                pairs.push(("x", t.action_dismiss(), None));
             }
             if actions.start_parent {
-                pairs.push(("s", "start", Some(Color::Green)));
+                pairs.push(("s", t.action_start(), Some(Color::Green)));
             }
             if actions.move_to_todo {
-                pairs.push(("T", "todo", None));
+                pairs.push(("T", t.action_todo(), None));
             }
             if actions.resolve_conflicts {
-                pairs.push(("M", "conflicts", Some(Color::Yellow)));
+                pairs.push(("M", t.action_conflicts(), Some(Color::Yellow)));
             }
             if actions.open_viewer {
-                pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+                pairs.push((
+                    "v",
+                    if actions.has_pr {
+                        t.action_open_pr()
+                    } else {
+                        t.action_viewer()
+                    },
+                    None,
+                ));
             }
             if actions.create_pr {
-                pairs.push(("P", "PR", None));
+                pairs.push(("P", t.action_pr(), None));
             }
             if actions.run_review {
                 pairs.push(("V", "review", Some(Color::Magenta)));
             }
             if actions.request_changes {
-                pairs.push(("C", "changes", None));
+                pairs.push(("C", t.action_changes(), None));
             }
             if actions.approve {
-                pairs.push(("A", "approve", Some(Color::Green)));
+                pairs.push(("A", t.action_approve(), Some(Color::Green)));
             }
             if let Some(pause_label) = actions.toggle_pause_label {
                 pairs.push(("p", pause_label, None));
             }
             if actions.attach_worker {
-                pairs.push(("t", "attach", None));
+                pairs.push(("t", t.action_attach(), None));
             }
             if actions.message_parent {
-                pairs.push(("c", "msg", None));
+                pairs.push(("c", t.action_msg(), None));
             }
-            pairs.push(("?", "help", None));
-            pairs.push(("Q", "quit", None));
+            pairs.push(("?", t.action_help(), None));
+            pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Usage => {
-            pairs.push(("1-4", "view", None));
-            pairs.push(("j/k", "select", None));
-            pairs.push(("s", "sort", None));
-            pairs.push(("a", "archived", None));
-            pairs.push(("r", "repo", None));
-            pairs.push(("?", "help", None));
-            pairs.push(("q", "quit", None));
+            pairs.push(("1-4", t.action_view(), None));
+            pairs.push(("j/k", t.action_select(), None));
+            pairs.push(("s", t.action_sort(), None));
+            pairs.push(("a", t.action_archived(), None));
+            pairs.push(("r", t.action_repo(), None));
+            pairs.push(("?", t.action_help(), None));
+            pairs.push(("q", t.action_quit(), None));
         }
     }
 
@@ -523,11 +574,11 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let mode_tag = if app.backend.is_demo() {
-        "linear · demo".to_string()
+        t.mode_demo().to_string()
     } else if let Some(pid) = app.backend.daemon_pid() {
-        format!("daemon · pid {pid}")
+        t.mode_daemon(pid)
     } else {
-        "linear · live".to_string()
+        t.mode_live().to_string()
     };
 
     let right_status = if app.pending_g_ttl > 0 {
@@ -558,7 +609,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 /// IME preedit text anchors correctly.
 fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
     let (before, after) = app.search.split_at_cursor();
-    let hint = "   ⏎ apply   esc clear";
+    let hint = app.t().search_input_hint();
     let line = Line::from(vec![
         Span::styled(
             "/",
@@ -813,6 +864,7 @@ mod tests {
                 name: r.name.clone(),
                 path: r.local_path.clone(),
                 default_branch: r.default_branch.clone(),
+                linear_workspace: None,
                 linear_team: r.linear_team.clone(),
                 linear_label: None,
                 review_mode: None,
@@ -827,9 +879,11 @@ mod tests {
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
@@ -1511,6 +1565,7 @@ mod tests {
                 name: r.name.clone(),
                 path: r.local_path.clone(),
                 default_branch: r.default_branch.clone(),
+                linear_workspace: None,
                 linear_team: r.linear_team.clone(),
                 linear_label: None,
                 review_mode: None,
@@ -1525,9 +1580,11 @@ mod tests {
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
@@ -1639,6 +1696,7 @@ mod tests {
                 name: r.name.clone(),
                 path: r.local_path.clone(),
                 default_branch: r.default_branch.clone(),
+                linear_workspace: None,
                 linear_team: r.linear_team.clone(),
                 linear_label: None,
                 review_mode: None,
@@ -1653,9 +1711,11 @@ mod tests {
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
@@ -1976,7 +2036,7 @@ mod tests {
         ctx.decisions = vec!["**Markdown** を `ratatui` の `Line` に変換する".into()];
         ctx.messages.push(kura_core::ParentMessage {
             sender: kura_core::ParentMessageSender::Parent,
-            content: "ソースコードを確認したところ、`main` に入っている。\n- **SIX-40 (`O` で Linear を開く) **: `30848e3b`\n1. **バイナリ未再ビルド**: 再起動が必要".into(),
+            content: "ソースコードを確認したところ、`main` に入っている。\n- **SIX-40 (`O` で Linear を開く)**: `30848e3b`\n1. **バイナリ未再ビルド**: 再起動が必要".into(),
             timestamp: chrono::Utc::now(),
             delivered: true,
         });
@@ -1989,6 +2049,7 @@ mod tests {
                 name: r.name.clone(),
                 path: r.local_path.clone(),
                 default_branch: r.default_branch.clone(),
+                linear_workspace: None,
                 linear_team: r.linear_team.clone(),
                 linear_label: None,
                 review_mode: None,
@@ -2003,9 +2064,11 @@ mod tests {
                 label: None,
                 assignee: vec![],
                 sync_interval_secs: 0,
+                workspaces: Default::default(),
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
@@ -2039,7 +2102,7 @@ mod tests {
         );
         let bullet_row = overview_rows
             .iter()
-            .position(|r| r.contains("• SIX-40 (O ") && r.contains("30848e3b"))
+            .position(|r| r.contains("• SIX-40 (") && r.contains("30848e3b"))
             .unwrap_or_else(|| {
                 panic!("bullet list line should render separately:\n{overview_text}")
             });
@@ -2083,7 +2146,7 @@ mod tests {
         );
         let memo_bullet_row = memo_rows
             .iter()
-            .position(|r| r.contains("• SIX-40 (O ") && r.contains("30848e3b"))
+            .position(|r| r.contains("• SIX-40 (") && r.contains("30848e3b"))
             .unwrap_or_else(|| panic!("message bullet list missing in Parent Memo:\n{memo_text}"));
         let memo_numbered_row = memo_rows
             .iter()
@@ -2094,6 +2157,159 @@ mod tests {
         assert!(
             memo_numbered_row > memo_bullet_row,
             "message lines must keep line breaks in Parent Memo:\n{memo_text}"
+        );
+    }
+
+    #[test]
+    fn japanese_ui_renders_all_views_and_modals_and_keeps_hitboxes() {
+        let logical_screen = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    let mut row = String::new();
+                    let mut x = 0;
+                    while x < buf.area.width {
+                        let sym = buf[(x, y)].symbol();
+                        row.push_str(sym);
+                        x += Span::raw(sym).width().max(1) as u16;
+                    }
+                    row
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut app = App::with_backend_and_config(
+            crate::backend::KuraBackend::local(KuraEngine::with_demo_data()),
+            kura_core::ReviewConfig::default(),
+            std::collections::HashMap::new(),
+            kura_core::UiConfig {
+                show_backlog: true,
+                language: "ja".into(),
+            },
+        );
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Tree view & detail tabs
+        for tab in [
+            DetailTab::Overview,
+            DetailTab::Logs,
+            DetailTab::ParentMemo,
+            DetailTab::Diff,
+        ] {
+            app.detail_tab = tab;
+            app.ensure_diff_loaded();
+            terminal.draw(|f| render(f, &app)).unwrap();
+        }
+        app.detail_tab = DetailTab::Overview;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let tree_screen = logical_screen(&terminal);
+        assert!(tree_screen.contains("ツリー"), "{tree_screen}");
+        assert!(tree_screen.contains("タスク"), "{tree_screen}");
+        assert!(tree_screen.contains("概要"), "{tree_screen}");
+        assert!(tree_screen.contains("親メモ"), "{tree_screen}");
+        assert!(tree_screen.contains("全リポジトリ"), "{tree_screen}");
+
+        // Verify CJK mouse hitbox for "2 受信箱" switches view to Inbox
+        let header_y = 1u16;
+        let inbox_hit = app
+            .hit_map
+            .rect_for(MouseTarget::View(ViewMode::Inbox))
+            .expect("Inbox view tab hitbox recorded");
+        assert_eq!(inbox_hit.y, header_y);
+        // "2 受信箱" = '2'(1) + ' '(1) + 3 CJK chars(6) = 8 display cells (not 11 UTF-8 bytes)
+        assert_eq!(inbox_hit.width, 8);
+
+        // Inbox view
+        app.set_view(ViewMode::Inbox);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let inbox_screen = logical_screen(&terminal);
+        assert!(inbox_screen.contains("確認待ち受信箱"), "{inbox_screen}");
+        assert!(inbox_screen.contains("セッション"), "{inbox_screen}");
+        assert!(inbox_screen.contains("アクティビティ"), "{inbox_screen}");
+
+        // Board view
+        app.set_view(ViewMode::Board);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let board_screen = logical_screen(&terminal);
+        assert!(board_screen.contains("要確認"), "{board_screen}");
+        assert!(board_screen.contains("実行中"), "{board_screen}");
+
+        // Usage view
+        app.set_view(ViewMode::Usage);
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let usage_screen = logical_screen(&terminal);
+        assert!(usage_screen.contains("総消費量"), "{usage_screen}");
+        assert!(usage_screen.contains("イシュー別使用量"), "{usage_screen}");
+
+        // Help modal
+        app.show_help = true;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let help_screen = logical_screen(&terminal);
+        assert!(help_screen.contains("ヘルプ"), "{help_screen}");
+        assert!(help_screen.contains("キー操作一覧"), "{help_screen}");
+    }
+
+    #[test]
+    fn worker_config_modal_switches_harness_model_effort_and_updates_header() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.open_worker_config_modal();
+        assert!(matches!(app.modal, Some(ActiveModal::WorkerConfig(_))));
+
+        // Render modal before applying
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let modal_text = buffer_rows(&terminal).join("\n");
+        assert!(modal_text.contains("Worker Settings (Runtime Override)"));
+        assert!(modal_text.contains("[claude-code]"));
+
+        // Cycle harness twice: claude-code -> antigravity -> codex
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        // Move to Model field, clear and type custom model
+        app.handle_modal_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(app.is_text_input_active());
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "gpt-6.2-custom".chars() {
+            app.handle_modal_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        // Move to Effort field and select "high" (default -> low -> medium -> high)
+        app.handle_modal_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!app.is_text_input_active());
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        // Apply with Enter
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+
+        let ws = &app.state().worker_settings;
+        assert!(ws.overridden);
+        assert_eq!(ws.harness, kura_core::AgentBackend::Codex);
+        assert_eq!(ws.model, "gpt-6.2-custom");
+        assert_eq!(ws.effort.as_deref(), Some("high"));
+
+        // Header shows the active runtime worker override
+        terminal.clear().unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let header = &buffer_rows(&terminal)[1];
+        assert!(
+            header.contains("worker codex/gpt-6.2-custom (high)"),
+            "expected worker override in header, got: {header}"
+        );
+
+        // Re-open modal and Ctrl+R resets back to config defaults
+        app.open_worker_config_modal();
+        app.handle_modal_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(app.modal.is_none());
+        assert!(!app.state().worker_settings.overridden);
+        assert_eq!(
+            app.state().worker_settings.harness,
+            kura_core::AgentBackend::ClaudeCode
         );
     }
 }

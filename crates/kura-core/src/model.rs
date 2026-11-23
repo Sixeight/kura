@@ -331,7 +331,7 @@ impl SessionStatus {
 }
 
 /// Variant names are persisted in SQLite; the kebab-case aliases are for `harness` in config.toml.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AgentBackend {
     #[default]
     #[serde(alias = "claude-code")]
@@ -346,6 +346,24 @@ pub enum AgentBackend {
 }
 
 impl AgentBackend {
+    /// All selectable live harnesses in display order.
+    pub const LIVE_HARNESSES: [Self; 4] = [
+        Self::ClaudeCode,
+        Self::Antigravity,
+        Self::Codex,
+        Self::GrokBuild,
+    ];
+
+    pub fn parse_harness_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude-code" | "claude" | "claudecode" => Some(Self::ClaudeCode),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "codex" => Some(Self::Codex),
+            "grok-build" | "grok" | "grokbuild" => Some(Self::GrokBuild),
+            _ => None,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
@@ -557,6 +575,73 @@ pub struct SystemEvent {
     pub message: String,
 }
 
+/// Configured default Sub Worker model and effort for one harness (from `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessWorkerDefaults {
+    pub harness: AgentBackend,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+/// Effective Sub Worker launch settings (config defaults merged with any runtime override).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerSettingsState {
+    pub harness: AgentBackend,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// True when a runtime override is active (differs from `config.toml` defaults).
+    #[serde(default)]
+    pub overridden: bool,
+    /// Per-harness default worker settings from `config.toml`.
+    #[serde(default)]
+    pub harness_defaults: Vec<HarnessWorkerDefaults>,
+}
+
+impl Default for WorkerSettingsState {
+    fn default() -> Self {
+        Self {
+            harness: AgentBackend::ClaudeCode,
+            model: "opus".into(),
+            effort: None,
+            overridden: false,
+            harness_defaults: Vec::new(),
+        }
+    }
+}
+
+impl WorkerSettingsState {
+    pub fn display_model(&self) -> &str {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            "default"
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn display_effort(&self) -> Option<&str> {
+        self.effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn compact_label(&self) -> String {
+        let harness = self.harness.short_label();
+        let model = self.display_model();
+        match self.display_effort() {
+            Some(effort) => format!("{harness}/{model} ({effort})"),
+            None => format!("{harness}/{model}"),
+        }
+    }
+
+    pub fn default_for(&self, harness: AgentBackend) -> Option<&HarnessWorkerDefaults> {
+        self.harness_defaults.iter().find(|d| d.harness == harness)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StateSnapshot {
     pub repos: Vec<Repository>,
@@ -566,6 +651,8 @@ pub struct StateSnapshot {
     pub attentions: Vec<AttentionRequest>,
     pub events: Vec<SystemEvent>,
     pub tick_count: u64,
+    #[serde(default)]
+    pub worker_settings: WorkerSettingsState,
 }
 
 impl StateSnapshot {

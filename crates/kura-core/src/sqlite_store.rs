@@ -514,6 +514,7 @@ impl StateStore for SqliteStore {
             attentions,
             events,
             tick_count: 0,
+            worker_settings: Default::default(),
         })
     }
 

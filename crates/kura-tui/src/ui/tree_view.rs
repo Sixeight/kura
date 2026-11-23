@@ -1,5 +1,6 @@
 use crate::app::{App, DetailTab, TreeRow};
 use crate::hyperlink::format_pr_label;
+use crate::i18n::Text;
 use crate::mouse::MouseTarget;
 use crate::ui::markdown::{render_inline, render_markdown, render_markdown_indented};
 use crate::ui::{
@@ -30,6 +31,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
+    let t = app.t();
     let state = app.state();
     let rows = app.tree_rows();
 
@@ -97,7 +99,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
                     if has_att {
                         spans.push(Span::styled(
-                            "human  ",
+                            t.badge_human(),
                             Style::default()
                                 .fg(Color::Yellow)
                                 .add_modifier(Modifier::BOLD),
@@ -112,7 +114,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                             }
                             SessionStatus::Paused => {
                                 spans.push(Span::styled(
-                                    "paused  ",
+                                    t.badge_paused(),
                                     Style::default().fg(Color::Magenta),
                                 ));
                             }
@@ -244,7 +246,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
                 if has_att {
                     spans.push(Span::styled(
-                        "human  ",
+                        t.badge_human(),
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
@@ -277,7 +279,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         }
                         SessionStatus::Paused => {
                             spans.push(Span::styled(
-                                "paused  ",
+                                t.badge_paused(),
                                 Style::default().fg(Color::Magenta),
                             ));
                         }
@@ -308,7 +310,10 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .title(Line::from(vec![
             Span::raw(" "),
-            Span::styled("Tasks", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                t.tasks_title(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" "),
         ]))
         .borders(Borders::ALL)
@@ -370,10 +375,11 @@ fn linear_status_badge(issue: &Issue) -> Option<Span<'static>> {
 }
 
 fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
+    let t = app.t();
     let state = app.state();
 
     // lazygit-style inline tabs in the panel title border — removes redundant nested boxes
-    let (tab_title, span_tabs) = build_detail_tab_title(app.detail_tab);
+    let (tab_title, span_tabs) = build_detail_tab_title(app.detail_tab, t);
     let block = Block::default()
         .title(tab_title.clone())
         .borders(Borders::ALL)
@@ -398,7 +404,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     let Some(issue_id) = app.selected_issue_id() else {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "No tasks match the current filter.",
+                t.no_matching_tasks(),
                 Style::default().fg(Color::DarkGray),
             )),
             inner,
@@ -440,12 +446,20 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The title line, and the tab each of its spans selects (`None` for padding and separators).
-fn build_detail_tab_title(active: DetailTab) -> (Line<'static>, Vec<Option<DetailTab>>) {
+fn build_detail_tab_title(active: DetailTab, t: Text) -> (Line<'static>, Vec<Option<DetailTab>>) {
     let tabs = [
-        (DetailTab::Overview, "o", "Overview"),
-        (DetailTab::Logs, "L", "Logs"),
-        (DetailTab::ParentMemo, "m", "Parent Memo"),
-        (DetailTab::Diff, "d", "Diff"),
+        (
+            DetailTab::Overview,
+            "o",
+            t.detail_tab_label(DetailTab::Overview),
+        ),
+        (DetailTab::Logs, "L", t.detail_tab_label(DetailTab::Logs)),
+        (
+            DetailTab::ParentMemo,
+            "m",
+            t.detail_tab_label(DetailTab::ParentMemo),
+        ),
+        (DetailTab::Diff, "d", t.detail_tab_label(DetailTab::Diff)),
     ];
 
     let mut spans = vec![Span::raw(" ")];
@@ -476,15 +490,16 @@ fn build_detail_tab_title(active: DetailTab) -> (Line<'static>, Vec<Option<Detai
 }
 
 fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let t = app.t();
     let state = app.state();
     let repo_name = state
         .repo_by_id(&issue.repo_id)
         .map(|r| r.name.as_str())
         .unwrap_or("?");
     let kind_label = if issue.is_parent() {
-        "Parent Issue"
+        t.issue_kind_parent()
     } else {
-        "Sub Issue"
+        t.issue_kind_sub()
     };
 
     let mut lines = vec![
@@ -498,7 +513,7 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                issue.status.label(),
+                t.issue_status(issue.status),
                 Style::default()
                     .fg(status_color(issue.status))
                     .add_modifier(Modifier::BOLD),
@@ -515,7 +530,7 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     ];
 
     if let Some(fields) = &issue.linear_fields {
-        lines.push(linear_fields_line(fields));
+        lines.push(linear_fields_line(fields, t));
     }
 
     let mut meta = vec![Span::styled(
@@ -545,7 +560,7 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 .is_none_or(|c| c.state == ParentState::Idle))
     {
         lines.push(Line::from(Span::styled(
-            "→ Press s or Enter to start Parent Orchestrator",
+            t.press_s_to_start_parent(),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
@@ -580,7 +595,7 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
 }
 
 /// kura の状態とは別に、Linear 上の state・priority・担当者・ラベルを 1 行で見せる。
-fn linear_fields_line(fields: &LinearFields) -> Line<'static> {
+fn linear_fields_line(fields: &LinearFields, t: Text) -> Line<'static> {
     let sep = || Span::styled("  ·  ", Style::default().fg(Color::DarkGray));
     let mut spans = vec![
         Span::styled("Linear: ", Style::default().fg(Color::DarkGray)),
@@ -589,7 +604,7 @@ fn linear_fields_line(fields: &LinearFields) -> Line<'static> {
             Style::default().add_modifier(Modifier::BOLD),
         ),
     ];
-    if let Some(priority) = fields.priority_label() {
+    if let Some(priority) = t.linear_priority(fields.priority) {
         spans.push(sep());
         spans.push(Span::styled(priority, Style::default().fg(Color::Yellow)));
     }
@@ -608,6 +623,7 @@ fn linear_fields_line(fields: &LinearFields) -> Line<'static> {
 }
 
 fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let t = app.t();
     let state = app.state();
     let mut lines: Vec<Line> = Vec::new();
 
@@ -615,7 +631,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Yellow)),
             Span::styled(
-                format!("! {}  ", att.severity.label()),
+                format!("! {}  ", t.attention_severity(att.severity)),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -632,7 +648,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Yellow)),
             Span::styled(
-                "Press Enter or a to answer / approve",
+                t.press_enter_to_answer(),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -651,19 +667,18 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             Span::styled("│ ", Style::default().fg(accent)),
             Span::styled(
                 if conflicts.is_empty() {
-                    "◈ READY FOR REVIEW"
+                    t.ready_for_review()
                 } else {
-                    "! MERGE CONFLICT"
+                    t.merge_conflict_banner()
                 },
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
         ];
         if let Some(summary) = &issue.review_summary {
             header.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-            header.push(Span::raw(format!(
-                "{} commit(s) · {} file(s)  ",
-                summary.commits_ahead, summary.files_changed
-            )));
+            header.push(Span::raw(
+                t.commits_and_files(summary.commits_ahead, summary.files_changed),
+            ));
             header.push(Span::styled(
                 format!("+{}", summary.insertions),
                 Style::default().fg(Color::Green),
@@ -680,15 +695,15 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 conflicts.join(", ")
             } else {
                 format!(
-                    "{} (+{} more)",
+                    "{} {}",
                     conflicts[..3].join(", "),
-                    conflicts.len() - 3
+                    t.more_items(conflicts.len() - 3)
                 )
             };
             lines.push(Line::from(vec![
                 Span::styled("│ ", Style::default().fg(Color::Red)),
                 Span::styled(
-                    format!("Conflicting files: {preview}  —  approve disabled until resolved"),
+                    t.conflicting_files_overview(&preview),
                     Style::default().fg(Color::Yellow),
                 ),
             ]));
@@ -696,34 +711,38 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
 
         let mut action_items: Vec<(&str, &str, Color)> = Vec::new();
         if actions.view_diff {
-            action_items.push(("d", "Diff", Color::Cyan));
+            action_items.push(("d", t.btn_diff(), Color::Cyan));
         }
         if actions.open_viewer {
             action_items.push((
                 "v",
-                if actions.has_pr { "Open PR" } else { "Viewer" },
+                if actions.has_pr {
+                    t.btn_open_pr()
+                } else {
+                    t.btn_viewer()
+                },
                 Color::Cyan,
             ));
         }
         if actions.resolve_conflicts {
-            action_items.push(("M", "Resolve conflicts", Color::Yellow));
+            action_items.push(("M", t.btn_resolve_conflicts(), Color::Yellow));
         }
         if actions.create_pr {
-            action_items.push(("P", "Create PR", Color::Cyan));
+            action_items.push(("P", t.btn_create_pr(), Color::Cyan));
         }
         if actions.run_review {
             action_items.push(("V", "AI Review", Color::Magenta));
         }
         if actions.request_changes {
-            action_items.push(("C", "Changes", Color::Cyan));
+            action_items.push(("C", t.btn_changes(), Color::Cyan));
         }
         if actions.approve {
             action_items.push((
                 "A",
                 if actions.has_pr {
-                    "Approve & merge"
+                    t.btn_approve_merge()
                 } else {
-                    "Approve"
+                    t.btn_approve()
                 },
                 Color::Green,
             ));
@@ -791,7 +810,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                     Style::default().fg(Color::DarkGray),
                 ),
             ]));
-            lines.extend(render_markdown(&review.summary));
+            lines.extend(render_markdown(&review.summary, area.width));
             for f in &review.findings {
                 let sev_color = match f.severity.as_str() {
                     "critical" => Color::Red,
@@ -825,57 +844,57 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             .and_then(|s| s.final_report.as_deref())
     {
         lines.push(Line::from(Span::styled(
-            "Worker Report",
+            t.worker_report(),
             Style::default().fg(Color::DarkGray),
         )));
-        lines.extend(render_markdown(report));
+        lines.extend(render_markdown(report, area.width));
         lines.push(Line::from(""));
     }
 
     lines.push(Line::from(Span::styled(
-        "Description",
+        t.description(),
         Style::default().fg(Color::DarkGray),
     )));
-    lines.extend(render_markdown(&issue.description));
+    lines.extend(render_markdown(&issue.description, area.width));
     lines.push(Line::from(""));
 
     if issue.is_parent()
         && let Some(ctx) = state.parent_context(&issue.id)
     {
         lines.push(Line::from(Span::styled(
-            "Parent Orchestrator",
+            t.parent_orchestrator(),
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(vec![
             Span::styled(
-                ctx.state.label(),
+                t.parent_state(ctx.state),
                 Style::default()
                     .fg(parent_state_color(ctx.state))
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{} wakes", ctx.wake_count)),
+            Span::raw(t.wakes_count(ctx.wake_count)),
             Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{} tok total", ctx.total_tokens)),
+            Span::raw(t.tok_total(ctx.total_tokens)),
         ]));
         if let Some(reason) = &ctx.last_woke_reason {
             lines.push(Line::from(vec![
-                Span::styled("Last wake  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.last_wake(), Style::default().fg(Color::DarkGray)),
                 Span::raw(reason.clone()),
             ]));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Latest Summary",
+            t.latest_summary(),
             Style::default().fg(Color::DarkGray),
         )));
-        lines.extend(render_markdown(&ctx.summary));
+        lines.extend(render_markdown(&ctx.summary, area.width));
         if let Some(last_msg) = ctx.messages.last() {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
-                Span::styled("Latest Message  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.latest_message(), Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    "(press c to chat with parent)",
+                    t.press_c_to_chat_parent(),
                     Style::default().add_modifier(Modifier::DIM),
                 ),
             ]));
@@ -885,7 +904,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             };
             lines.push(Line::from(vec![
                 Span::styled(
-                    last_msg.sender.label(),
+                    t.sender_label(last_msg.sender),
                     Style::default()
                         .fg(sender_color)
                         .add_modifier(Modifier::BOLD),
@@ -895,11 +914,15 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                     Style::default().fg(Color::DarkGray),
                 ),
             ]));
-            lines.extend(render_markdown_indented(&last_msg.content, "  "));
+            lines.extend(render_markdown_indented(
+                &last_msg.content,
+                "  ",
+                area.width,
+            ));
         } else {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Press c to send a message to the Parent Orchestrator",
+                t.press_c_to_send_parent_msg(),
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -913,12 +936,12 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             let (filled, track) = progress_bar(sess.progress_pct, 16);
 
             lines.push(Line::from(Span::styled(
-                "Worker Session",
+                t.worker_session(),
                 Style::default().fg(Color::DarkGray),
             )));
             lines.push(Line::from(vec![
                 Span::styled(
-                    sess.status.label(),
+                    t.session_status(sess.status),
                     Style::default().fg(s_color).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("   "),
@@ -933,7 +956,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             ]));
             if !sess.token_usage.is_zero() {
                 lines.push(Line::from(vec![
-                    Span::styled("Usage     ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(t.label_usage(), Style::default().fg(Color::DarkGray)),
                     Span::styled("cr ", Style::default().fg(Color::Cyan)),
                     Span::raw(format!(
                         "{}  ",
@@ -965,20 +988,20 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 ),
             };
             lines.push(Line::from(vec![
-                Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.label_model(), Style::default().fg(Color::DarkGray)),
                 Span::raw(model_summary),
             ]));
             if let Some(wt) = &sess.worktree_path {
                 lines.push(Line::from(vec![
-                    Span::styled("Worktree  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(t.label_worktree(), Style::default().fg(Color::DarkGray)),
                     Span::styled(wt.clone(), Style::default().fg(Color::Green)),
                 ]));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
-                Span::styled("Recent Logs  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.recent_logs(), Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    "(press L for full stream)",
+                    t.press_l_for_full_stream(),
                     Style::default().add_modifier(Modifier::DIM),
                 ),
             ]));
@@ -987,12 +1010,12 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             }
         } else {
             let waiting = if issue.is_parent() {
-                "Not dispatched — the Parent Orchestrator dispatches a worker for this issue."
+                t.waiting_parent_worker()
             } else {
-                "Queued — waiting for the parent orchestrator to dispatch once dependencies clear."
+                t.waiting_sub_worker()
             };
             lines.push(Line::from(Span::styled(
-                "Worker Session",
+                t.worker_session(),
                 Style::default().fg(Color::DarkGray),
             )));
             lines.push(Line::from(Span::styled(
@@ -1006,6 +1029,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
 }
 
 fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let t = app.t();
     let state = app.state();
     let mut lines: Vec<Line> = Vec::new();
 
@@ -1019,9 +1043,9 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             .map(|s| s.id.clone())
             .collect();
         let stream_title = if has_sub_issues {
-            "Related Sub-Issue Event Stream"
+            t.related_sub_event_stream()
         } else {
-            "Event Stream"
+            t.event_stream()
         };
         lines.push(Line::from(Span::styled(
             stream_title,
@@ -1053,7 +1077,9 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         let mut sessions_to_show: Vec<&kura_core::AgentSession> = Vec::new();
         // If a review session is running or newer, show it first so live review logs are immediately visible.
         match (review_session, worker_session) {
-            (Some(rev), Some(wrk)) if rev.status == SessionStatus::Running || rev.started_at >= wrk.started_at => {
+            (Some(rev), Some(wrk))
+                if rev.status == SessionStatus::Running || rev.started_at >= wrk.started_at =>
+            {
                 sessions_to_show.push(rev);
                 sessions_to_show.push(wrk);
             }
@@ -1071,7 +1097,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             }
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{} Session ", sess.role.label()),
+                    format!("{} {}", sess.role.label(), t.session_prefix()),
                     Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled(
@@ -1110,12 +1136,12 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             .collect();
         if matching_events.is_empty() {
             lines.push(Line::from(Span::styled(
-                "No logs yet.",
+                t.no_logs_yet(),
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
             lines.push(Line::from(Span::styled(
-                "Issue Events",
+                t.issue_events(),
                 Style::default().fg(Color::DarkGray),
             )));
             lines.push(Line::from(""));
@@ -1135,6 +1161,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
 }
 
 fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let t = app.t();
     let state = app.state();
     let parent_id = if issue.is_parent() {
         &issue.id
@@ -1153,27 +1180,27 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
             .unwrap_or("?");
         lines.push(Line::from(vec![
             Span::styled(
-                format!("{parent_key} Parent Handoff Memo  "),
+                t.parent_handoff_memo(parent_key),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                ctx.state.label(),
+                t.parent_state(ctx.state),
                 Style::default().fg(parent_state_color(ctx.state)),
             ),
         ]));
         lines.push(Line::from(Span::styled(
-            "Stateless checkpoint — loaded fresh on each event-driven wake.",
+            t.stateless_checkpoint_hint(),
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Summary",
+            t.summary(),
             Style::default().fg(Color::DarkGray),
         )));
-        lines.extend(render_markdown(&ctx.summary));
+        lines.extend(render_markdown(&ctx.summary, area.width));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Execution Plan",
+            t.execution_plan(),
             Style::default().fg(Color::DarkGray),
         )));
         for step in &ctx.plan {
@@ -1222,17 +1249,18 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Recorded Decisions",
+            t.recorded_decisions(),
             Style::default().fg(Color::DarkGray),
         )));
         if ctx.decisions.is_empty() {
             lines.push(Line::from(Span::styled(
-                "  No decisions recorded yet.",
+                t.no_decisions_yet(),
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
+            let decision_width = area.width.saturating_sub(4).max(1);
             for d in &ctx.decisions {
-                let rendered = render_markdown(d);
+                let rendered = render_markdown(d, decision_width);
                 if let Some((first, rest)) = rendered.split_first() {
                     let mut first_spans =
                         vec![Span::styled("  · ", Style::default().fg(Color::Cyan))];
@@ -1248,15 +1276,15 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
         }
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled("Messages  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(t.messages_heading(), Style::default().fg(Color::DarkGray)),
             Span::styled(
-                "(press c to message parent)",
+                t.press_c_to_message_parent(),
                 Style::default().add_modifier(Modifier::DIM),
             ),
         ]));
         if ctx.messages.is_empty() {
             lines.push(Line::from(Span::styled(
-                "  No messages yet.",
+                t.no_messages_yet_indented(),
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
@@ -1274,7 +1302,7 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::styled(
-                        msg.sender.label(),
+                        t.sender_label(msg.sender),
                         Style::default()
                             .fg(sender_color)
                             .add_modifier(Modifier::BOLD),
@@ -1282,17 +1310,17 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                 ];
                 if msg.sender == ParentMessageSender::Operator && !msg.delivered {
                     meta_spans.push(Span::styled(
-                        "  (queued)",
+                        t.queued_tag(),
                         Style::default().fg(Color::Yellow),
                     ));
                 }
                 lines.push(Line::from(meta_spans));
-                lines.extend(render_markdown_indented(&msg.content, "    "));
+                lines.extend(render_markdown_indented(&msg.content, "    ", area.width));
             }
         }
     } else {
         lines.push(Line::from(Span::styled(
-            "No parent context available.",
+            t.no_parent_context(),
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -1301,11 +1329,12 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
 }
 
 fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
+    let t = app.t();
     let mut lines: Vec<Line> = Vec::new();
 
     if app.state().has_sub_issues(&issue.id) {
         lines.push(Line::from(Span::styled(
-            "Select a Sub Issue to inspect its git diff, open an external viewer, create a PR, or approve.",
+            t.select_sub_for_diff(),
             Style::default().fg(Color::DarkGray),
         )));
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
@@ -1315,17 +1344,17 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     let Some(diff) = app.cached_diff.as_ref().filter(|d| d.issue_id == issue.id) else {
         if let Some((_, err)) = app.diff_error.as_ref().filter(|(id, _)| id == &issue.id) {
             lines.push(Line::from(Span::styled(
-                format!("Failed to load diff: {err}"),
+                t.failed_to_load_diff(err),
                 Style::default().fg(Color::Red),
             )));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Tip: if an older kura daemon is running, restart it with `kura daemon stop && kura`.",
+                t.older_daemon_tip(),
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
             lines.push(Line::from(Span::styled(
-                "Loading diff...",
+                t.loading_diff(),
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -1337,7 +1366,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Yellow)),
             Span::styled(
-                "Older daemon detected — reading diff locally. Restart daemon (`kura daemon stop && kura`) for PR/Approve/Changes commands.",
+                t.older_daemon_fallback(),
                 Style::default().fg(Color::Yellow),
             ),
         ]));
@@ -1347,7 +1376,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     // Review action header
     let mut meta = vec![
         Span::styled(
-            diff.branch_name.as_deref().unwrap_or("(no branch)"),
+            diff.branch_name.as_deref().unwrap_or_else(|| t.no_branch()),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
@@ -1357,7 +1386,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             Style::default().fg(Color::DarkGray),
         ),
         Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::raw(format!("{} commit(s)  ", diff.commits.len())),
+        Span::raw(t.commits_count(diff.commits.len())),
         Span::styled(
             format!("+{}", diff.total_insertions),
             Style::default().fg(Color::Green),
@@ -1371,7 +1400,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     if diff.has_uncommitted_changes {
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         meta.push(Span::styled(
-            "uncommitted",
+            t.uncommitted(),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -1385,13 +1414,13 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     } else if diff.github_pr_available {
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         meta.push(Span::styled(
-            "GitHub ready (P to create PR)",
+            t.github_ready_hint(),
             Style::default().fg(Color::DarkGray),
         ));
     } else {
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         meta.push(Span::styled(
-            "Local review",
+            t.local_review(),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -1402,30 +1431,38 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
 
     let mut action_pairs: Vec<(&str, &str, Option<Color>)> = Vec::new();
     if actions.open_viewer {
-        action_pairs.push(("v", if actions.has_pr { "open PR" } else { "viewer" }, None));
+        action_pairs.push((
+            "v",
+            if actions.has_pr {
+                t.action_open_pr()
+            } else {
+                t.action_viewer()
+            },
+            None,
+        ));
     }
     if actions.resolve_conflicts {
-        action_pairs.push(("M", "resolve conflicts", Some(Color::Yellow)));
+        action_pairs.push(("M", t.action_resolve_conflicts_lower(), Some(Color::Yellow)));
     }
     if actions.create_pr {
-        action_pairs.push(("P", "create PR", None));
+        action_pairs.push(("P", t.action_create_pr_lower(), None));
     }
     if actions.request_changes {
-        action_pairs.push(("C", "changes", None));
+        action_pairs.push(("C", t.action_changes(), None));
     }
     if actions.approve {
         action_pairs.push((
             "A",
             if actions.has_pr {
-                "approve & merge"
+                t.action_approve_merge_lower()
             } else {
-                "approve"
+                t.action_approve()
             },
             Some(Color::Green),
         ));
     }
     if actions.scroll_diff {
-        action_pairs.push(("J/K", "scroll", None));
+        action_pairs.push(("J/K", t.action_scroll(), None));
     }
     if !action_pairs.is_empty() {
         let mut bar = Vec::new();
@@ -1452,23 +1489,23 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             conflicts.join(", ")
         } else {
             format!(
-                "{} (+{} more)",
+                "{} {}",
                 conflicts[..3].join(", "),
-                conflicts.len() - 3
+                t.more_items(conflicts.len() - 3)
             )
         };
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Red)),
             Span::styled(
-                format!("! Merge conflict with `{}`: {preview}", diff.base_branch),
+                t.merge_conflict_with_base(&diff.base_branch, &preview),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
         ]));
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Red)),
             Span::styled(
-                "Approve is disabled until conflicts are resolved — press [M] to ask worker to resolve.",
+                t.approve_disabled_conflict_hint(),
                 Style::default().fg(Color::Yellow),
             ),
         ]));
@@ -1477,9 +1514,9 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
 
     if diff.worktree_path.is_none() && diff.commits.is_empty() && diff.files.is_empty() {
         let msg = if issue.status == IssueStatus::Done {
-            "Worktree cleaned up after approval."
+            t.worktree_cleaned_up()
         } else {
-            "No worktree diff available yet."
+            t.no_worktree_diff_yet()
         };
         lines.push(Line::from(Span::styled(
             msg,
@@ -1491,7 +1528,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
 
     if !diff.commits.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Commits",
+            t.commits(),
             Style::default().fg(Color::DarkGray),
         )));
         for c in &diff.commits {
@@ -1505,7 +1542,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
 
     if !diff.files.is_empty() {
         lines.push(Line::from(Span::styled(
-            format!("Changed Files ({})", diff.files.len()),
+            t.changed_files(diff.files.len()),
             Style::default().fg(Color::DarkGray),
         )));
         for f in &diff.files {
@@ -1533,7 +1570,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
 
     if !diff.unified_diff.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Diff",
+            t.diff_heading(),
             Style::default().fg(Color::DarkGray),
         )));
         for raw_line in diff.unified_diff.lines() {
@@ -1575,7 +1612,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         if diff.truncated {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "… diff truncated — press [v] to inspect full diff in external viewer",
+                t.diff_truncated_hint(),
                 Style::default().fg(Color::Yellow),
             )));
         }

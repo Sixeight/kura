@@ -10,7 +10,7 @@
 
 - **Linear as the Single Entry Point**
   Agent sessions are only spawned from Linear Parent Issues and their Sub Issues—no untracked ad-hoc sessions.
-  A Parent Issue without Sub Issues is implemented directly: the parent dispatches its own key and a single worker runs on it.
+  When a Parent Issue without Sub Issues is started, the parent orchestrator wakes with the stronger `planner_model` (defaulting to `worker_model`), inspects the codebase, and either implements it directly or decomposes it into Linear Sub Issues and executes them right away. You can also explicitly trigger decomposition anytime with `S`.
 - **Rate-Limit-Safe Parent Orchestrator (Stateless & One-Shot)**
   A parent agent never sits idle burning tokens. `kura-core` watches events in Rust (0 tokens/sec) and wakes the parent agent on demand (`claude -p --restricted --json-schema`) with only a structured handoff memo (`ParentContext`). The parent decides which Sub Issues to dispatch, updates its memo, and immediately sleeps.
 - **Isolated Sub-Issue Workers**
@@ -68,10 +68,12 @@ Commands:
   doctor    Diagnose Linear connectivity, team keys, labels, and matching issues
   daemon    Manage the background daemon (start | stop | restart | status | run)
   message   Send a message to a Parent Issue's management agent (alias: msg)
+  worker    Inspect or switch Sub Worker harness, model, and effort at runtime (status | set | reset)
 
 Options:
   -c, --config <PATH>   Path to config.toml [env: KURA_CONFIG]
       --demo            Run with built-in demo dataset instead of live Linear + Claude Code
+      --lang <LANG>     Override UI display language ("en" or "ja") [env: KURA_LANG]
 ```
 
 ### Background Daemon & Detaching
@@ -93,6 +95,8 @@ Default location: `~/.config/kura/config.toml`
 # Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
 harness = "claude-code"
 max_concurrent_workers = 3
+# Language for agent messages, reports, and attention requests (defaults to `[ui] language`)
+# agent_language = "ja"
 
 [linear]
 api_key_env = "LINEAR_API_KEY"
@@ -127,6 +131,8 @@ cleanup_worktree_on_approve = true
 [ui]
 # Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
 show_backlog = true
+# UI display language: "en" (default) | "ja" (also used as the default for `agent_language`)
+language = "en"
 
 [sandbox]
 # "none" (default) | "nono" | "safehouse" (Agent Safehouse, macOS only)
@@ -161,21 +167,60 @@ linear_label = "repo:web"
 | `assignee` | *(unset)* | If set, only syncs Linear parent issues assigned to the specified user(s). Accepts a single string or a list of strings: `"me"` (API key owner), email address, display name, or full name. |
 | `sync_interval_secs` | `60` | Background polling interval in seconds. Set to `0` to disable automatic polling (manual `R` still works). |
 
+#### Multiple Linear Workspaces (`[linear.workspaces.<name>]`)
+
+To connect repositories to different Linear workspaces (separate API keys), define named workspaces under `[linear.workspaces.<name>]` and set `linear_workspace = "<name>"` on each `[[repos]]` entry:
+
+```toml
+[linear]
+api_key_env = "LINEAR_API_KEY"
+sync_interval_secs = 60
+
+[linear.workspaces.work]
+api_key_env = "LINEAR_WORK_API_KEY"
+# Optional per-workspace filter overrides (inherit from `[linear]` when unset;
+# set `label = ""` or `assignee = []` to disable an inherited filter):
+# label = "kura"
+# assignee = "me"
+
+[[repos]]
+id = "personal"
+name = "kura"
+path = "~/src/kura"
+linear_team = "SIX"
+
+[[repos]]
+id = "company-api"
+name = "company-api"
+path = "~/src/company/api"
+linear_workspace = "work"
+linear_team = "ENG"
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `api_key_env` | *(unset)* | Environment variable name holding this workspace's Linear Personal API Key. |
+| `api_key` | *(unset)* | Direct API key string for this workspace (takes precedence over `api_key_env` if set). |
+| `label` | *(`[linear] label`)* | Optional parent issue label filter override for this workspace. Set `""` to disable an inherited label filter. |
+| `assignee` | *(`[linear] assignee`)* | Optional parent issue assignee filter override (string or list). Set `[]` or `""` to disable an inherited assignee filter. |
+
 ### `[claude]`
 
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"claude"` | Path or command name for the Claude Code CLI. |
-| `parent_model` | `"sonnet"` | Model passed to `--model` for short-lived parent orchestrator wakes. |
+| `parent_model` | `"sonnet"` | Model passed to `--model` for routine parent orchestrator wakes. |
+| `planner_model` | *(`worker_model`)* | Optional stronger model for task decomposition / Sub Issue planning wakes. Falls back to `worker_model` when unset. |
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
-| `parent_effort` | `"low"` | Effort level passed to `--effort` for Parent Orchestrator & PR draft runs (`low`, `medium`, `high`). Set `""` to use CLI default. |
+| `parent_effort` | `"low"` | Effort level passed to `--effort` for routine Parent Orchestrator & PR draft runs (`low`, `medium`, `high`). Set `""` to use CLI default. |
+| `planner_effort` | *(`worker_effort`)* | Optional effort level passed to `--effort` for task decomposition / planning wakes. Falls back to `worker_effort` when unset. |
 | `worker_effort` | *(unset)* | Optional effort level passed to `--effort` for Sub Workers. |
 | `worker_max_budget_usd` | *(unset)* | Optional per-run USD budget cap passed to `--max-budget-usd` for Sub Workers. |
 | `parent_max_decisions` | `20` | Maximum number of recent `Recorded Decisions` injected into parent/worker prompts (`0` = unlimited). |
 | `sandbox_profile` | *(unset)* | nono profile used when `harness = "claude-code"`. Overrides `[sandbox] profile`. |
 
-### Top-level (`harness`, `max_concurrent_workers`)
+### Top-level (`harness`, `max_concurrent_workers`, `agent_language`)
 
 Write top-level keys before the first `[section]`; TOML assigns any key written later to that section.
 
@@ -183,13 +228,15 @@ Write top-level keys before the first `[section]`; TOML assigns any key written 
 |---|---|---|
 | `harness` | `"claude-code"` | Agent CLI for parent and worker sessions: `"claude-code"` (uses `[claude]`), `"antigravity"` (uses `[antigravity]`), `"codex"` (uses `[codex]`), or `"grok-build"` (uses `[grok]`). |
 | `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories (applies to every harness). Dispatches over the limit wait in a queue and start automatically, first in first out, when a worker finishes or is paused. Legacy `[claude] max_concurrent_workers` is still accepted as a fallback when this key is unset. |
+| `agent_language` | *(`[ui] language`)* | Language for agent messages, reports, and attention requests (e.g. `"ja"`, `"en"`, `"Japanese"`). Defaults to `[ui] language` when unset or blank; set it to override (for example, English UI with Japanese agent messages). |
 
 ### `[antigravity]`
 
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"antigravity"` | Path or command name for the Antigravity CLI. |
-| `parent_model` | `"gemini-4-neon-medium"` | Model passed to `--model` for parent wakes. Set to `""` to use the CLI default (see `antigravity models`). |
+| `parent_model` | `"gemini-4-neon-medium"` | Model passed to `--model` for routine parent wakes. Set to `""` to use the CLI default (see `antigravity models`). |
+| `planner_model` | *(`worker_model`)* | Optional stronger model for task decomposition / Sub Issue planning wakes. Falls back to `worker_model` when unset. |
 | `worker_model` | `"gemini-4-neon-high"` | Model passed to `--model` for Sub Workers. Set to `""` to use the CLI default. |
 | `mode` | `""` | Value passed to `--mode` for Sub Workers (`accept-edits`, `auto`, `plan`). Empty uses the CLI default. Headless `accept-edits` auto-denies shell commands, so workers cannot run tests under it. |
 | `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` to Sub Workers. Use it only when the CLI default mode still denies commands your workers need; allowing them in Antigravity's `settings.json` is narrower. |
@@ -202,7 +249,8 @@ Parent wakes run with `--settings` deny rules for file writes and shell commands
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"codex"` | Path or command name for the Codex CLI. |
-| `parent_model` | `"gpt-6.2-sol"` | Model passed to `-m` for parent wakes. Set to `""` to use the model in `~/.codex/config.toml`. |
+| `parent_model` | `"gpt-6.2-sol"` | Model passed to `-m` for routine parent wakes. Set to `""` to use the model in `~/.codex/config.toml`. |
+| `planner_model` | *(`worker_model`)* | Optional stronger model for task decomposition / Sub Issue planning wakes. Falls back to `worker_model` when unset. |
 | `worker_model` | `"gpt-6.2-astra"` | Model passed to `-m` for Sub Workers. Set to `""` to use the model in `~/.codex/config.toml`. |
 | `sandbox` | `"workspace-write"` | Codex `sandbox_mode` for Sub Workers (`read-only`, `workspace-write`, `danger-full-access`). `workspace-write` has no network and keeps `.git` read-only, so workers cannot fetch dependencies or commit inside a kura worktree; use `danger-full-access` to allow both. |
 | `sandbox_profile` | *(unset)* | nono profile used when `harness = "codex"`. Overrides `[sandbox] profile`. The parent's `--output-schema` file is written to the system temp directory, so the profile must allow reading it. |
@@ -216,7 +264,8 @@ Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-me
 | Key | Default | Description |
 |---|---|---|
 | `binary` | `"grok"` | Path or command name for the Grok Build CLI. |
-| `parent_model` | `"grok-4.7-build-fast"` | Model for parent orchestrator wakes. Parents run with `--permission-mode plan` and `--json-schema`, without the `mcp__kura__*` tools or `--add-dir` that Claude Code parents get. |
+| `parent_model` | `"grok-4.7-build-fast"` | Model for routine parent orchestrator wakes. Parents run with `--permission-mode plan` and `--json-schema`, without the `mcp__kura__*` tools or `--add-dir` that Claude Code parents get. |
+| `planner_model` | *(`worker_model`)* | Optional stronger model for task decomposition / Sub Issue planning wakes. Falls back to `worker_model` when unset. |
 | `worker_model` | `"grok-4.7"` | Model for Sub Issue workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers. Headless Grok refuses a tool call that needs approval under your Grok permission rules and still exits 0. If workers must run shell commands (tests, git) that your rules do not allow, use `bypassPermissions`. |
 | `sandbox_profile` | *(unset)* | nono profile used when `harness = "grok-build"`. Overrides `[sandbox] profile`. |
@@ -248,6 +297,7 @@ Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-me
 | Key | Default | Description |
 |---|---|---|
 | `show_backlog` | `true` | Initial visibility of `Backlog` issues in Tree and Board on startup. Can still be toggled anytime with `b`. |
+| `language` | `"en"` | UI display language: `"en"` (English) or `"ja"` (Japanese). Can be overridden per launch with `--lang` or `KURA_LANG`. Also serves as the default language for agents when `agent_language` is unset. |
 
 ### `[sandbox]`
 
@@ -275,6 +325,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `name` | Yes | — | Display name in TUI and subdirectory name under `worktree_root`. |
 | `path` | Yes | — | Path to the local git repository (`~/` expansion supported). |
 | `default_branch` | No | `"main"` | Base branch used when creating worktrees (falls back to `HEAD` if missing locally). |
+| `linear_workspace` | No | *(default `[linear]`)* | Optional Linear workspace name defined under `[linear.workspaces.<name>]`. |
 | `linear_team` | Yes | — | Linear team key (e.g. `"CORE"`, `"ENG"`). All configured teams are synced. |
 | `linear_label` | No | *(unset)* | Optional label (e.g. `"repo:api"`) used to route issues when multiple repos share one Linear team. |
 
@@ -320,8 +371,10 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `b` | Show / hide `Backlog` issues in Tree / Board (a `Backlog` parent stays while it has a non-`Backlog` Sub Issue) |
 | `T` | Move the selected `Backlog` issue to `Ready` and its Linear state to Todo |
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
-| `s` | Start the selected issue (Parent Issue or Sub Issue: moves to In Progress and wakes the parent) |
+| `s` | Start the selected issue (Parent Issue or Sub Issue: moves to In Progress and wakes the parent; childless parents wake in planning mode with `planner_model`) |
+| `S` | Explicitly decompose the selected Parent Issue into Sub Issues with `planner_model` and execute runnable ones |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
+| `W` | Open Worker Settings modal to switch worker harness, model, and effort at runtime without modifying `config.toml` |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
 | `t` | Attach to the selected worker's interactive agent session (`claude --resume`, `codex resume`, `antigravity --conversation`, or `grok --resume` in its worktree). Opens in a floating pane when running inside Rex. A running worker is paused while attached and automatically resumed when the session/pane closes |

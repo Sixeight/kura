@@ -1,6 +1,7 @@
 use crate::app::{App, InboxItem};
 use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
+use crate::ui::markdown::render_markdown;
 use crate::ui::{push_hit, session_status_color, sticky_scroll};
 use kura_core::{AttentionRequest, AttentionSeverity, Issue};
 use ratatui::Frame;
@@ -31,10 +32,11 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
     let items = app.inbox_items();
+    let t = app.t();
 
     if items.is_empty() {
         let block = Block::default()
-            .title(" Attention Inbox (0) ")
+            .title(format!(" {} ", t.attention_inbox_title(0)))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Green))
@@ -43,13 +45,13 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(vec![
                 Span::styled("✓ ", Style::default().fg(Color::Green)),
                 Span::styled(
-                    "Inbox clear — no pending decisions or reviews",
+                    t.inbox_clear_title(),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(""),
             Line::from(Span::styled(
-                "Agents are running autonomously. Press 1 for Tree view to inspect progress and parent memos.",
+                t.inbox_clear_subtitle(),
                 Style::default().fg(Color::DarkGray),
             )),
         ])
@@ -77,7 +79,7 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
         .title(Line::from(vec![
             Span::raw(" "),
             Span::styled(
-                format!("Attention Inbox ({})", items.len()),
+                t.attention_inbox_title(items.len()),
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
@@ -140,7 +142,7 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
     match items.get(selected_idx) {
         Some(InboxItem::Attention(att_id)) => {
             if let Some(att) = state.attentions.iter().find(|a| &a.id == att_id) {
-                render_attention_details(frame, att, cols[1]);
+                render_attention_details(frame, app, att, cols[1]);
             }
         }
         Some(InboxItem::Review(issue_id)) => {
@@ -160,6 +162,7 @@ fn render_attention_card(
     card_area: Rect,
 ) {
     let state = app.state();
+    let t = app.t();
     let issue_key = state
         .issue_by_id(&att.issue_id)
         .map(|i| i.key.as_str())
@@ -192,7 +195,7 @@ fn render_attention_card(
     let line1 = Line::from(vec![
         pointer,
         Span::styled(
-            format!("! {:<9} ", att.severity.label()),
+            format!("! {:<9} ", t.attention_severity(att.severity)),
             Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -232,15 +235,16 @@ fn render_review_card(
     card_area: Rect,
 ) {
     let state = app.state();
+    let t = app.t();
     let repo_name = state
         .repo_by_id(&issue.repo_id)
         .map(|r| r.name.as_str())
         .unwrap_or("?");
     let has_conflicts = !app.conflicts_for_issue(&issue.id).is_empty();
     let (badge, color) = if has_conflicts {
-        ("! CONFLICT ", Color::Red)
+        (t.card_badge_conflict(), Color::Red)
     } else {
-        ("◈ REVIEW   ", Color::Green)
+        (t.card_badge_review(), Color::Green)
     };
 
     let border_style = if selected {
@@ -302,7 +306,8 @@ fn render_review_card(
     frame.render_widget(card, card_area);
 }
 
-fn render_attention_details(frame: &mut Frame, att: &AttentionRequest, area: Rect) {
+fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest, area: Rect) {
+    let t = app.t();
     let mut lines = vec![
         Line::from(Span::styled(
             att.title.clone(),
@@ -310,13 +315,13 @@ fn render_attention_details(frame: &mut Frame, att: &AttentionRequest, area: Rec
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Question",
+            t.question(),
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(att.question.clone()),
         Line::from(""),
         Line::from(Span::styled(
-            "Context",
+            t.context(),
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(Span::styled(
@@ -325,9 +330,9 @@ fn render_attention_details(frame: &mut Frame, att: &AttentionRequest, area: Rec
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("Options  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(t.options_heading(), Style::default().fg(Color::DarkGray)),
             Span::styled(
-                "(press Enter or a to answer)",
+                t.press_enter_or_a_to_answer(),
                 Style::default().fg(Color::Yellow),
             ),
         ]),
@@ -341,7 +346,7 @@ fn render_attention_details(frame: &mut Frame, att: &AttentionRequest, area: Rec
 
     let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
-            .title(" Decision Details ")
+            .title(t.decision_details_title())
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray))
@@ -352,6 +357,7 @@ fn render_attention_details(frame: &mut Frame, att: &AttentionRequest, area: Rec
 
 fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     let state = app.state();
+    let t = app.t();
     let conflicts = app.conflicts_for_issue(&issue.id);
     let actions = app.available_actions();
     let accent = if conflicts.is_empty() {
@@ -364,9 +370,9 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
         Line::from(vec![
             Span::styled(
                 if conflicts.is_empty() {
-                    "◈ READY FOR REVIEW"
+                    t.ready_for_review()
                 } else {
-                    "! MERGE CONFLICT"
+                    t.merge_conflict_banner()
                 },
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
@@ -401,10 +407,7 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
 
     if let Some(summary) = &issue.review_summary {
         lines.push(Line::from(vec![
-            Span::raw(format!(
-                "{} commit(s) · {} file(s)  ",
-                summary.commits_ahead, summary.files_changed
-            )),
+            Span::raw(t.commits_and_files(summary.commits_ahead, summary.files_changed)),
             Span::styled(
                 format!("+{}", summary.insertions),
                 Style::default().fg(Color::Green),
@@ -422,13 +425,13 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
             conflicts.join(", ")
         } else {
             format!(
-                "{} (+{} more)",
+                "{} {}",
                 conflicts[..3].join(", "),
-                conflicts.len() - 3
+                t.more_items(conflicts.len() - 3)
             )
         };
         lines.push(Line::from(Span::styled(
-            format!("Conflicting files: {preview} — approve disabled until resolved"),
+            t.conflicting_files_inbox(&preview),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -480,16 +483,15 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
     {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Worker Report",
+            t.worker_report(),
             Style::default().fg(Color::DarkGray),
         )));
-        for line in report.lines().take(6) {
-            lines.push(Line::from(line.to_string()));
-        }
+        let inner_width = area.width.saturating_sub(6).max(1);
+        lines.extend(render_markdown(report, inner_width).into_iter().take(6));
     } else if !issue.description.trim().is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Description",
+            t.description(),
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(Span::styled(
@@ -500,29 +502,33 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
 
     let mut action_items: Vec<(&str, &str, Color)> = Vec::new();
     if actions.view_diff {
-        action_items.push(("⏎/d", "Diff", Color::Cyan));
+        action_items.push(("⏎/d", t.btn_diff(), Color::Cyan));
     }
     if actions.open_viewer {
         action_items.push((
             "v",
-            if actions.has_pr { "Open PR" } else { "Viewer" },
+            if actions.has_pr {
+                t.btn_open_pr()
+            } else {
+                t.btn_viewer()
+            },
             Color::Cyan,
         ));
     }
     if actions.resolve_conflicts {
-        action_items.push(("M", "Resolve conflicts", Color::Yellow));
+        action_items.push(("M", t.btn_resolve_conflicts(), Color::Yellow));
     }
     if actions.create_pr {
-        action_items.push(("P", "Create PR", Color::Cyan));
+        action_items.push(("P", t.btn_create_pr(), Color::Cyan));
     }
     if actions.run_review {
         action_items.push(("V", "AI Review", Color::Magenta));
     }
     if actions.request_changes {
-        action_items.push(("C", "Request changes", Color::Yellow));
+        action_items.push(("C", t.btn_request_changes(), Color::Yellow));
     }
     if actions.approve {
-        action_items.push(("A", "Approve & merge", Color::Green));
+        action_items.push(("A", t.btn_approve_merge(), Color::Green));
     }
 
     if !action_items.is_empty() {
@@ -543,7 +549,7 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
 
     let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
-            .title(" Review Details ")
+            .title(t.review_details_title())
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray))
@@ -554,6 +560,7 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
 
 fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
+    let t = app.t();
     let rf = app.repo_filter.as_ref();
 
     let rows: Vec<Row> = state
@@ -578,11 +585,11 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
             Row::new(vec![
                 Cell::from(key).style(Style::default().add_modifier(Modifier::BOLD)),
                 Cell::from(repo).style(Style::default().fg(Color::Cyan)),
-                Cell::from(s.role.label()).style(Style::default().fg(Color::DarkGray)),
+                Cell::from(t.session_role(s.role)).style(Style::default().fg(Color::DarkGray)),
                 Cell::from(s.backend.short_label()).style(Style::default().fg(Color::Magenta)),
                 Cell::from(s.display_model()),
                 Cell::from(effort).style(effort_style),
-                Cell::from(s.status.label())
+                Cell::from(t.session_status(s.status))
                     .style(Style::default().fg(session_status_color(s.status))),
                 Cell::from(format!("{:>3}%", s.progress_pct)),
                 Cell::from(format!("{}k", s.tokens_used / 1000))
@@ -596,7 +603,7 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
         [
             Constraint::Length(9),
             Constraint::Length(10),
-            Constraint::Length(6),
+            Constraint::Length(8),
             Constraint::Length(11),
             Constraint::Fill(1),
             Constraint::Length(6),
@@ -607,15 +614,13 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
     )
     .column_spacing(1)
     .header(
-        Row::new(vec![
-            "Issue", "Repo", "Role", "Harness", "Model", "Effort", "Status", "Prog", "Tok",
-        ])
-        .style(Style::default().fg(Color::DarkGray))
-        .bottom_margin(1),
+        Row::new(t.sessions_table_headers().to_vec())
+            .style(Style::default().fg(Color::DarkGray))
+            .bottom_margin(1),
     )
     .block(
         Block::default()
-            .title(" Sessions ")
+            .title(t.sessions_title())
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray))
@@ -627,6 +632,7 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_event_timeline(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
+    let t = app.t();
     let rf = app.repo_filter.as_ref();
 
     let lines: Vec<Line> = state
@@ -652,7 +658,7 @@ fn render_event_timeline(frame: &mut Frame, app: &App, area: Rect) {
 
     let p = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
         Block::default()
-            .title(" Activity ")
+            .title(t.activity_title())
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray))

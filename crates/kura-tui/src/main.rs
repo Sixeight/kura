@@ -10,9 +10,10 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
-    ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot, UiConfig,
-    diagnose_repo_review, run_daemon_from_config_path, run_mcp_server, spawn_detached_daemon,
+    AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine,
+    Language, ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
+    StateSnapshot, UiConfig, diagnose_repo_review, run_daemon_from_config_path, run_mcp_server,
+    spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 mod app;
 mod backend;
 mod hyperlink;
+mod i18n;
 mod mouse;
 mod notification;
 mod rex_pane;
@@ -46,6 +48,10 @@ struct Cli {
     /// Run with built-in demo dataset instead of live Linear + Claude Code
     #[arg(long)]
     demo: bool,
+
+    /// Override UI display language ("en" or "ja")
+    #[arg(long, env = "KURA_LANG")]
+    lang: Option<Language>,
 
     #[command(subcommand)]
     command: Option<CliCommand>,
@@ -75,6 +81,11 @@ enum CliCommand {
         #[arg(required = true, num_args = 1..)]
         message: Vec<String>,
     },
+    /// Inspect or switch Sub Worker harness, model, and effort at runtime (without editing config.toml)
+    Worker {
+        #[command(subcommand)]
+        action: Option<WorkerAction>,
+    },
     /// Run the stdio MCP server for Parent Orchestrator tool calls (used internally by kura)
     Mcp {
         /// Linear Parent Issue ID this MCP server is scoped to
@@ -102,6 +113,26 @@ enum DaemonAction {
     Status,
     /// Run the daemon in the foreground (used internally by auto-spawn or systemd)
     Run,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerAction {
+    /// Show the effective Sub Worker harness, model, and effort
+    Status,
+    /// Override Sub Worker harness, model, and/or effort without modifying config.toml
+    Set {
+        /// Agent harness: claude-code, antigravity, codex, or grok-build
+        #[arg(long)]
+        harness: Option<String>,
+        /// Worker model name (use "" or "default" for the CLI default)
+        #[arg(long)]
+        model: Option<String>,
+        /// Worker effort level (e.g. low, medium, high, xhigh, max; "" or "default" to clear)
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Reset Sub Worker overrides back to config.toml defaults
+    Reset,
 }
 
 fn main() -> Result<()> {
@@ -136,6 +167,9 @@ fn main() -> Result<()> {
             CliCommand::Message { issue_key, message } => {
                 return handle_message_command(&config_path, &issue_key, &message.join(" "));
             }
+            CliCommand::Worker { action } => {
+                return handle_worker_command(&config_path, action.unwrap_or(WorkerAction::Status));
+            }
             CliCommand::Mcp {
                 parent_issue,
                 socket,
@@ -151,7 +185,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let (backend, review_config, repo_review_modes, ui_config, agent_binaries) = if cli.demo {
+    let (backend, review_config, repo_review_modes, mut ui_config, agent_binaries) = if cli.demo {
         (
             KuraBackend::local(KuraEngine::with_demo_data()),
             ReviewConfig::default(),
@@ -184,6 +218,9 @@ fn main() -> Result<()> {
         );
         return Ok(());
     };
+    if let Some(lang) = cli.lang {
+        ui_config.language = lang.code().to_string();
+    }
 
     let attached_pid = backend.daemon_pid();
 
@@ -208,9 +245,7 @@ fn main() -> Result<()> {
         App::with_backend_and_config(backend, review_config, repo_review_modes, ui_config);
     app.agent_binaries = agent_binaries;
     if app.backend.is_outdated_daemon() {
-        app.set_toast(
-            "Outdated daemon with active workers — run `kura daemon restart --force` to upgrade & auto-resume",
-        );
+        app.set_toast(app.t().toast_outdated_daemon());
     }
 
     let run_result = run_loop(&mut terminal, &mut app);
@@ -360,6 +395,12 @@ fn handle_daemon_command(config_path: &Path, action: DaemonAction) -> Result<()>
                             "  warning:         outdated daemon (current binary expects v{IPC_PROTOCOL_VERSION}; run `kura daemon restart`)"
                         );
                     }
+                    let ws = &status.state.worker_settings;
+                    println!(
+                        "  worker:          {} ({})",
+                        ws.compact_label(),
+                        if ws.overridden { "override" } else { "config" }
+                    );
                     println!("  issues synced:   {}", status.state.issues.len());
                     println!("  running workers: {workers}");
                     println!("  needs human:     {pending}");
@@ -576,6 +617,126 @@ fn handle_message_command(config_path: &Path, issue_key: &str, message: &str) ->
     Ok(())
 }
 
+fn handle_worker_command(config_path: &Path, action: WorkerAction) -> Result<()> {
+    if !config_path.exists() {
+        eprintln!(
+            "Config file not found at {}. Run `kura init` first.",
+            config_path.display()
+        );
+        return Ok(());
+    }
+    let cfg = KuraConfig::load(config_path)?;
+    let socket_path = cfg.socket_path();
+    let client = IpcClient::new(&socket_path);
+    let status = client.fetch_status().with_context(|| {
+        format!(
+            "kura daemon is not running (socket {}). Start it with `kura` or `kura daemon start`.",
+            socket_path.display()
+        )
+    })?;
+
+    match action {
+        WorkerAction::Status => {
+            let ws = &status.state.worker_settings;
+            println!("worker harness: {}", ws.harness.label());
+            println!("worker model:   {}", ws.display_model());
+            println!(
+                "worker effort:  {}",
+                ws.display_effort().unwrap_or("default")
+            );
+            println!(
+                "source:         {}",
+                if ws.overridden {
+                    "runtime override (config.toml unchanged)"
+                } else {
+                    "config.toml"
+                }
+            );
+            Ok(())
+        }
+        WorkerAction::Reset => {
+            client.dispatch(Command::ResetWorkerConfig)?;
+            let updated = client.fetch_status()?;
+            println!(
+                "Reset worker settings to config defaults: {}",
+                updated.state.worker_settings.compact_label()
+            );
+            Ok(())
+        }
+        WorkerAction::Set {
+            harness,
+            model,
+            effort,
+        } => {
+            if harness.is_none() && model.is_none() && effort.is_none() {
+                anyhow::bail!(
+                    "Specify at least one of --harness, --model, or --effort (or run `kura worker reset`)."
+                );
+            }
+            let current = &status.state.worker_settings;
+            let target_harness = match harness {
+                Some(raw) => AgentBackend::parse_harness_name(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unknown harness `{raw}`. Expected one of: claude-code, antigravity, codex, grok-build."
+                    )
+                })?,
+                None => current.harness,
+            };
+            let harness_changed = target_harness != current.harness;
+            let defaults = current.default_for(target_harness);
+
+            let target_model = match model {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.eq_ignore_ascii_case("default") {
+                        String::new()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                None if harness_changed => defaults.map(|d| d.model.clone()).unwrap_or_default(),
+                None => current.model.clone(),
+            };
+
+            let target_effort = match effort {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("default")
+                        || trimmed.eq_ignore_ascii_case("none")
+                    {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                None if harness_changed => defaults.and_then(|d| d.effort.clone()),
+                None => current.effort.clone(),
+            };
+
+            client.dispatch(Command::SetWorkerConfig {
+                harness: target_harness,
+                model: target_model,
+                effort: target_effort,
+            })?;
+            let updated = client.fetch_status()?;
+            let ws = &updated.state.worker_settings;
+            if ws.overridden {
+                println!(
+                    "Updated worker settings (runtime override): {}",
+                    ws.compact_label()
+                );
+            } else {
+                println!(
+                    "Worker settings match config defaults: {}",
+                    ws.compact_label()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 fn restore_terminal() -> Result<()> {
     disable_raw_mode()?;
     execute!(
@@ -585,6 +746,116 @@ fn restore_terminal() -> Result<()> {
         LeaveAlternateScreen
     )?;
     Ok(())
+}
+
+fn diagnose_linear_workspace(
+    ws: &kura_core::config::ResolvedLinearWorkspace,
+    ws_repos: &[kura_core::config::RepoConfig],
+    show_header: bool,
+) -> Result<Vec<kura_core::Issue>> {
+    let ws_teams: Vec<&str> = ws_repos.iter().map(|r| r.linear_team.as_str()).collect();
+    if show_header {
+        println!("\nLinear Workspace: {}", ws.display_name());
+        println!("  Configured teams: {:?}", ws_teams);
+        println!(
+            "  Parent label filter: {}",
+            ws.normalized_label()
+                .unwrap_or("(none — all parent issues)")
+        );
+        println!(
+            "  Parent assignee filter: {}",
+            ws.assignee_filter_display()
+                .as_deref()
+                .unwrap_or("(none — all assignees)")
+        );
+    }
+
+    if ws.undefined {
+        println!("  [ERR] {}", ws.api_key_hint());
+        return Ok(Vec::new());
+    }
+
+    let Some(api_key) = ws.api_key.clone() else {
+        println!("  [ERR] Linear API key missing ({})", ws.api_key_hint());
+        return Ok(Vec::new());
+    };
+    println!("  Linear API key: OK (loaded)");
+
+    let client = kura_core::LinearClient::new(api_key)?;
+    let diag = match client.diagnose() {
+        Ok(d) => d,
+        Err(err) => {
+            println!("  [ERR] Linear diagnose failed: {err:#}");
+            return Ok(Vec::new());
+        }
+    };
+    println!("\nLinear Viewer: {}", diag.viewer);
+    println!("Available Teams:");
+    for (key, name) in &diag.teams {
+        let marker = if ws_teams.iter().any(|t| t.eq_ignore_ascii_case(key)) {
+            "<- configured"
+        } else {
+            ""
+        };
+        println!("  - {:<8} {} {}", key, name, marker);
+    }
+
+    println!("\nRecent 10 Issues in Workspace:");
+    for i in &diag.recent_issues {
+        let kind = match &i.parent_key {
+            Some(p) => format!("sub of {p}"),
+            None => "parent".into(),
+        };
+        let labels = if i.labels.is_empty() {
+            "(no labels)".into()
+        } else {
+            i.labels.join(", ")
+        };
+        let assignee = i.assignee.as_deref().unwrap_or("(unassigned)");
+        println!(
+            "  - {:<10} [team:{} | {} | {} | assignee:{}] labels=[{}] {}",
+            i.identifier, i.team_key, kind, i.state_name, assignee, labels, i.title
+        );
+    }
+
+    if ws_repos.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let assignees = ws.normalized_assignees();
+    let matched =
+        match client.fetch_issues_for_workspace(ws_repos, ws.normalized_label(), &assignees) {
+            Ok(m) => m,
+            Err(err) => {
+                println!("  [ERR] Failed to fetch matching issues: {err:#}");
+                return Ok(Vec::new());
+            }
+        };
+    println!(
+        "\nCurrent config matches {} issue(s) (parents + subs):",
+        matched.len()
+    );
+    for issue in &matched {
+        let repo_name = ws_repos
+            .iter()
+            .find(|r| r.id == issue.repo_id.0)
+            .map(|r| r.name.as_str())
+            .unwrap_or(issue.repo_id.0.as_str());
+        let prefix = if issue.is_parent() {
+            "  -"
+        } else {
+            "    └─"
+        };
+        println!(
+            "{prefix} {:<10} [{} | {}] {}",
+            issue.key,
+            issue.status.label(),
+            repo_name,
+            issue.title
+        );
+    }
+
+    Ok(matched)
 }
 
 fn run_doctor(config_path: &Path) -> Result<()> {
@@ -629,10 +900,14 @@ fn run_doctor(config_path: &Path) -> Result<()> {
     for (repo, repo_cfg) in cfg.repositories().iter().zip(cfg.repos.iter()) {
         let path = Path::new(&repo.local_path);
         let configured_mode = repo_cfg.effective_review_mode(cfg.review.mode);
+        let ws_tag = match repo_cfg.normalized_linear_workspace() {
+            Some(ws) => format!(" | linear_workspace={ws}"),
+            None => String::new(),
+        };
         if !path.exists() {
             println!(
-                "  [ERR] {} -> path does not exist: {}",
-                repo.name, repo.local_path
+                "  [ERR] {} -> path does not exist: {}{}",
+                repo.name, repo.local_path, ws_tag
             );
         } else {
             let diag = diagnose_repo_review(path, configured_mode);
@@ -649,87 +924,37 @@ fn run_doctor(config_path: &Path) -> Result<()> {
             };
             if kura_core::git_commit_exists(path, &repo.default_branch) {
                 println!(
-                    "  [OK]  {} -> {} (branch: {}) | {}",
-                    repo.name, repo.local_path, repo.default_branch, review_info
+                    "  [OK]  {} -> {} (branch: {}) | {}{}",
+                    repo.name, repo.local_path, repo.default_branch, review_info, ws_tag
                 );
             } else if kura_core::git_commit_exists(path, "HEAD") {
                 println!(
-                    "  [OK]  {} -> {} (default_branch '{}' not found, will fall back to HEAD) | {}",
-                    repo.name, repo.local_path, repo.default_branch, review_info
+                    "  [OK]  {} -> {} (default_branch '{}' not found, will fall back to HEAD) | {}{}",
+                    repo.name, repo.local_path, repo.default_branch, review_info, ws_tag
                 );
             } else {
                 println!(
-                    "  [ERR] {} -> {} has no git commits yet (HEAD is unborn; run `git add -A && git commit -m \"Initial commit\"` so kura can create worktrees)",
-                    repo.name, repo.local_path
+                    "  [ERR] {} -> {} has no git commits yet (HEAD is unborn; run `git add -A && git commit -m \"Initial commit\"` so kura can create worktrees){}",
+                    repo.name, repo.local_path, ws_tag
                 );
             }
         }
     }
 
-    let Some(api_key) = cfg.linear.resolve_api_key() else {
-        println!(
-            "  [ERR] Linear API key missing (checked config linear.api_key and env {})",
-            cfg.linear.api_key_env
-        );
-        return Ok(());
-    };
-    println!("  Linear API key: OK (loaded)");
+    let workspace_groups = cfg.linear_workspace_groups();
+    let multi_workspace = workspace_groups.len() > 1
+        || workspace_groups
+            .first()
+            .is_some_and(|(ws, _)| ws.name.is_some());
 
-    let client = kura_core::LinearClient::new(api_key)?;
-    let diag = client.diagnose()?;
-    println!("\nLinear Viewer: {}", diag.viewer);
-    println!("Available Teams:");
-    for (key, name) in &diag.teams {
-        let marker = if teams.iter().any(|t| t.eq_ignore_ascii_case(key)) {
-            "<- configured"
-        } else {
-            ""
-        };
-        println!("  - {:<8} {} {}", key, name, marker);
-    }
-
-    println!("\nRecent 10 Issues in Workspace:");
-    for i in &diag.recent_issues {
-        let kind = match &i.parent_key {
-            Some(p) => format!("sub of {p}"),
-            None => "parent".into(),
-        };
-        let labels = if i.labels.is_empty() {
-            "(no labels)".into()
-        } else {
-            i.labels.join(", ")
-        };
-        let assignee = i.assignee.as_deref().unwrap_or("(unassigned)");
-        println!(
-            "  - {:<10} [team:{} | {} | {} | assignee:{}] labels=[{}] {}",
-            i.identifier, i.team_key, kind, i.state_name, assignee, labels, i.title
-        );
-    }
-
-    let matched = client.fetch_issues(&cfg)?;
-    println!(
-        "\nCurrent config matches {} issue(s) (parents + subs):",
-        matched.len()
-    );
-    for issue in &matched {
-        let repo_name = cfg
-            .repos
-            .iter()
-            .find(|r| r.id == issue.repo_id.0)
-            .map(|r| r.name.as_str())
-            .unwrap_or(issue.repo_id.0.as_str());
-        let prefix = if issue.is_parent() {
-            "  -"
-        } else {
-            "    └─"
-        };
-        println!(
-            "{prefix} {:<10} [{} | {}] {}",
-            issue.key,
-            issue.status.label(),
-            repo_name,
-            issue.title
-        );
+    let mut matched = Vec::new();
+    if workspace_groups.is_empty() {
+        let ws = cfg.linear.resolve_workspace(None);
+        matched.extend(diagnose_linear_workspace(&ws, &[], false)?);
+    } else {
+        for (ws, ws_repos) in &workspace_groups {
+            matched.extend(diagnose_linear_workspace(ws, ws_repos, multi_workspace)?);
+        }
     }
 
     let socket_path = cfg.socket_path();
@@ -906,9 +1131,10 @@ fn run_external_viewer(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
+        let t = app.t();
         match spawn_res {
-            Ok(_) => app.set_toast(format!("Opened {}", launch.label)),
-            Err(e) => app.set_toast(format!("Failed to open {}: {e}", launch.label)),
+            Ok(_) => app.set_toast(t.toast_opened(&launch.label)),
+            Err(e) => app.set_toast(t.toast_failed_to_open(&launch.label, e)),
         }
         return Ok(false);
     }
@@ -917,7 +1143,8 @@ fn run_external_viewer(
         && let Some(rex_session_id) = rex_pane::current_session_id()
         && let Ok(block_id) = rex_pane::open_floating_pane(&rex_session_id, &launch)
     {
-        let msg = format!("Opened {} in Rex floating pane", launch.label);
+        let t = app.t();
+        let msg = t.toast_opened_in_rex(&launch.label);
         if let Some(worker_session_id) = launch.resume_session_on_exit {
             if let Some(block_id) = block_id {
                 let tx = app.attach_resume_sender();
@@ -925,9 +1152,9 @@ fn run_external_viewer(
                 rex_pane::spawn_wait_for_block(rex_session_id, block_id, move || {
                     let _ = tx.send((worker_session_id, label));
                 });
-                app.set_toast(format!("{msg} — worker will auto-resume when closed"));
+                app.set_toast(format!("{msg} — {}", t.attach_rex_auto_resume_note()));
             } else {
-                app.set_toast(format!("{msg} — worker stays Paused, press p to resume it"));
+                app.set_toast(format!("{msg} — {}", t.attach_exit_note_paused()));
             }
         } else {
             match launch.exit_note {
@@ -959,16 +1186,17 @@ fn run_external_viewer(
     terminal.clear()?;
     app.invalidate_diff_cache();
 
+    let t = app.t();
     let msg = match status {
-        Ok(s) if s.success() => format!("Closed {}", launch.label),
-        Ok(s) => format!(
-            "{} exited with status {}",
-            launch.label,
-            s.code()
+        Ok(s) if s.success() => t.toast_closed(&launch.label),
+        Ok(s) => {
+            let code = s
+                .code()
                 .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".into())
-        ),
-        Err(e) => format!("Failed to launch {}: {e}", launch.label),
+                .unwrap_or_else(|| "signal".into());
+            t.toast_exited_with_status(&launch.label, &code)
+        }
+        Err(e) => t.toast_failed_to_launch(&launch.label, e),
     };
     let note = if let Some(worker_session_id) = launch.resume_session_on_exit {
         match app.resume_session_if_paused(&worker_session_id) {
@@ -1108,7 +1336,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.start_selected_parent();
             }
         }
+        KeyCode::Char('S') if app.view != app::ViewMode::Usage => {
+            app.decompose_selected_parent();
+        }
         KeyCode::Char('w') => app.wake_selected_parent(),
+        KeyCode::Char('W') => app.open_worker_config_modal(),
         KeyCode::Char('c') => app.open_parent_message_modal(),
         KeyCode::Char('p') => app.toggle_pause_selected_session(),
         KeyCode::Char('t') => app.attach_selected_worker(),
@@ -1119,6 +1351,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.open_attention_for_selection();
             }
         }
+        KeyCode::Char('x') => app.dismiss_attention_for_selection(),
         KeyCode::Enter => app.open_attention_for_selection(),
         _ => {}
     }
@@ -1727,5 +1960,56 @@ mod tests {
             .as_ref()
             .expect("demo review completed");
         assert_eq!(review.verdict, kura_core::ReviewVerdict::Approved);
+    }
+
+    #[test]
+    fn cli_lang_flag_parses_en_and_ja() {
+        let ja = Cli::try_parse_from(["kura", "--demo", "--lang", "ja"]).unwrap();
+        assert!(ja.demo);
+        assert_eq!(ja.lang, Some(Language::Ja));
+
+        let en = Cli::try_parse_from(["kura", "--lang", "en"]).unwrap();
+        assert_eq!(en.lang, Some(Language::En));
+
+        assert!(Cli::try_parse_from(["kura", "--lang", "fr"]).is_err());
+    }
+
+    #[test]
+    fn x_dismisses_pending_attention_in_inbox_and_in_attention_modal() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(app::ViewMode::Inbox);
+        let initial_att_count = app.state().pending_attentions(None).len();
+        assert!(initial_att_count >= 2);
+
+        // Pressing `x` directly in Inbox dismisses the selected pending attention
+        handle_key(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(
+            app.state().pending_attentions(None).len(),
+            initial_att_count - 1
+        );
+
+        // Opening AttentionModal and pressing `x` dismisses it and closes the modal
+        handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(app::ActiveModal::Attention(_))));
+        handle_key(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert_eq!(
+            app.state().pending_attentions(None).len(),
+            initial_att_count - 2
+        );
+    }
+
+    #[test]
+    fn shift_s_decomposes_selected_parent_issue() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        let parent_id = app
+            .selected_parent_id()
+            .expect("demo selects a parent or sub under a parent");
+        let subs_before = app.state().sub_issues(&parent_id, None).len();
+
+        handle_key(&mut app, press(KeyCode::Char('S'), KeyModifiers::SHIFT));
+
+        let subs_after = app.state().sub_issues(&parent_id, None).len();
+        assert_eq!(subs_after, subs_before + 2);
     }
 }

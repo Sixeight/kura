@@ -266,18 +266,31 @@ impl LinearClient {
         Ok(Self { api_key, http })
     }
 
+    #[cfg(test)]
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
     pub fn fetch_issues(&self, config: &KuraConfig) -> Result<Vec<Issue>> {
-        if config.repos.is_empty() {
+        let assignees = config.linear.normalized_assignees();
+        self.fetch_issues_for_workspace(&config.repos, config.linear.label.as_deref(), &assignees)
+    }
+
+    pub fn fetch_issues_for_workspace(
+        &self,
+        repos: &[RepoConfig],
+        label: Option<&str>,
+        assignees: &[&str],
+    ) -> Result<Vec<Issue>> {
+        if repos.is_empty() {
             bail!("No repositories configured in config.toml");
         }
 
-        let mut team_keys: Vec<String> =
-            config.repos.iter().map(|r| r.linear_team.clone()).collect();
+        let mut team_keys: Vec<String> = repos.iter().map(|r| r.linear_team.clone()).collect();
         team_keys.sort();
         team_keys.dedup();
 
-        let assignees = config.linear.normalized_assignees();
-        let filter = build_sync_filter(&team_keys, config.linear.label.as_deref(), &assignees);
+        let filter = build_sync_filter(&team_keys, label, assignees);
         let payload = json!({
             "query": SYNC_QUERY,
             "variables": {
@@ -316,7 +329,7 @@ impl LinearClient {
             .data
             .context("Linear GraphQL response contained no data")?;
 
-        Ok(convert_nodes_to_issues(data.issues.nodes, &config.repos))
+        Ok(convert_nodes_to_issues(data.issues.nodes, repos))
     }
 
     pub fn post_comment(&self, issue_id: &str, comment_body: &str) -> Result<()> {
@@ -1350,6 +1363,7 @@ mod tests {
                 name: "api-server".into(),
                 path: "/tmp/api".into(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "CORE".into(),
                 linear_label: Some("repo:api".into()),
                 review_mode: None,
@@ -1359,6 +1373,7 @@ mod tests {
                 name: "web-console".into(),
                 path: "/tmp/web".into(),
                 default_branch: "main".into(),
+                linear_workspace: None,
                 linear_team: "CORE".into(),
                 linear_label: Some("repo:web".into()),
                 review_mode: None,
@@ -1440,6 +1455,7 @@ mod tests {
             name: "api".into(),
             path: "/tmp/api".into(),
             default_branch: "main".into(),
+            linear_workspace: None,
             linear_team: "CORE".into(),
             linear_label: None,
             review_mode: None,
@@ -1524,6 +1540,7 @@ mod tests {
             name: "api-server".into(),
             path: "/tmp/api".into(),
             default_branch: "main".into(),
+            linear_workspace: None,
             linear_team: "CORE".into(),
             linear_label: Some("repo:api".into()),
             review_mode: None,
@@ -1587,6 +1604,7 @@ mod tests {
             name: "api-server".into(),
             path: "/tmp/api".into(),
             default_branch: "main".into(),
+            linear_workspace: None,
             linear_team: "CORE".into(),
             linear_label: None,
             review_mode: None,

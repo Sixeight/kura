@@ -56,6 +56,12 @@ pub fn build_args(spec: &AgentLaunchSpec, schema_path: Option<&Path>) -> Vec<Str
     if !spec.model.is_empty() {
         args.extend(["-m".into(), spec.model.clone()]);
     }
+    if let Some(effort) = &spec.effort {
+        let trimmed = effort.trim();
+        if !trimmed.is_empty() {
+            args.extend(["-c".into(), format!("model_reasoning_effort=\"{trimmed}\"")]);
+        }
+    }
     let sandbox = if spec.one_shot {
         "read-only"
     } else {
@@ -592,6 +598,17 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|w| w == ["--output-schema", "/tmp/schema.json"])
+        );
+    }
+
+    #[test]
+    fn effort_sets_model_reasoning_effort_config_override() {
+        let mut s = spec(false, None);
+        s.effort = Some("high".into());
+        let args = build_args(&s, None);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", "model_reasoning_effort=\"high\""])
         );
     }
 
