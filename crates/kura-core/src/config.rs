@@ -35,17 +35,66 @@ pub struct KuraConfig {
     pub repos: Vec<RepoConfig>,
 }
 
+/// Supported display and agent languages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    #[serde(alias = "english", alias = "en-US", alias = "en_US")]
+    En,
+    #[serde(alias = "japanese", alias = "jp", alias = "ja-JP", alias = "ja_JP")]
+    Ja,
+}
+
+impl Language {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Ja => "ja",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Ja => "日本語",
+        }
+    }
+}
+
+impl std::fmt::Display for Language {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::str::FromStr for Language {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "en" | "english" | "en-us" | "en_us" => Ok(Self::En),
+            "ja" | "jp" | "japanese" | "ja-jp" | "ja_jp" => Ok(Self::Ja),
+            other => anyhow::bail!("Unsupported language `{other}` (expected \"en\" or \"ja\")"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiConfig {
     /// Show Backlog issues in Tree and Board on startup (toggle anytime with `b`).
     #[serde(default = "default_show_backlog")]
     pub show_backlog: bool,
+    /// UI display language (`"en"` or `"ja"`, default: `"en"`).
+    #[serde(default)]
+    pub language: Language,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             show_backlog: default_show_backlog(),
+            language: Language::default(),
         }
     }
 }
@@ -600,6 +649,8 @@ cleanup_worktree_on_approve = true
 [ui]
 # Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
 show_backlog = true
+# UI display language: "en" (default) | "ja"
+language = "en"
 
 [sandbox]
 # Wrap the agent CLI in a sandbox tool: "none" | "nono" | "safehouse" (macOS only)
@@ -995,5 +1046,37 @@ show_backlog = false
         )
         .unwrap();
         assert!(!hidden.ui.show_backlog);
+    }
+
+    #[test]
+    fn ui_language_defaults_to_en_and_parses_ja_and_aliases() {
+        let default_cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.ui.language, Language::En);
+        assert_eq!(default_cfg.ui.language.code(), "en");
+        assert_eq!(default_cfg.ui.language.display_name(), "English");
+
+        let empty_section: KuraConfig = toml::from_str("[ui]\n").unwrap();
+        assert_eq!(empty_section.ui.language, Language::En);
+
+        for raw in ["ja", "japanese", "jp", "ja-JP", "ja_JP"] {
+            let parsed: KuraConfig = toml::from_str(&format!("[ui]\nlanguage = \"{raw}\"\n"))
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(parsed.ui.language, Language::Ja, "raw={raw}");
+            assert_eq!(parsed.ui.language.code(), "ja");
+            assert_eq!(parsed.ui.language.display_name(), "日本語");
+        }
+
+        for raw in ["en", "english", "en-US", "en_US"] {
+            let parsed: KuraConfig = toml::from_str(&format!("[ui]\nlanguage = \"{raw}\"\n"))
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(parsed.ui.language, Language::En, "raw={raw}");
+        }
+
+        assert!(toml::from_str::<KuraConfig>("[ui]\nlanguage = \"fr\"\n").is_err());
+
+        assert_eq!("ja".parse::<Language>().unwrap(), Language::Ja);
+        assert_eq!("JA".parse::<Language>().unwrap(), Language::Ja);
+        assert_eq!("en".parse::<Language>().unwrap(), Language::En);
+        assert!("fr".parse::<Language>().is_err());
     }
 }
