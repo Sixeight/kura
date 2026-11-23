@@ -2,6 +2,7 @@ use crate::app::{App, DetailTab, TreeRow};
 use crate::mouse::MouseTarget;
 use crate::ui::{
     parent_state_color, progress_bar, push_hit, session_status_color, spinner_char, status_color,
+    sticky_scroll,
 };
 use kura_core::{Issue, IssueStatus, LogLevel, ParentMessageSender, ParentState, SessionStatus};
 use ratatui::Frame;
@@ -268,10 +269,6 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    let mut list_state = ListState::default()
-        .with_offset(app.tree_scroll.get())
-        .with_selected(visual_selected);
-
     let block = Block::default()
         .title(Line::from(vec![
             Span::raw(" "),
@@ -282,6 +279,19 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
         .padding(Padding::new(1, 1, 1, 1));
+
+    let inner = block.inner(area);
+    // Every item is one line tall, so the inner height is the number of visible items.
+    let visible_items = usize::from(inner.height);
+    let offset = sticky_scroll(
+        app.tree_scroll.get(),
+        visual_selected.unwrap_or(0),
+        visible_items,
+        items.len(),
+    );
+    let mut list_state = ListState::default()
+        .with_offset(offset)
+        .with_selected(visual_selected);
 
     let selected_has_att = app
         .selected_issue_id()
@@ -295,7 +305,6 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         Color::Rgb(44, 48, 62)
     };
 
-    let inner = block.inner(area);
     let list = List::new(items)
         .block(block)
         .highlight_style(Style::default().bg(highlight_bg));

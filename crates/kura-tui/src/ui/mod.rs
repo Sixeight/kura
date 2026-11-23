@@ -232,11 +232,13 @@ pub(crate) fn push_hit(app: &App, bounds: Rect, area: Rect, target: MouseTarget)
     }
 }
 
-/// First visible item of a list with `visible` slots: keep the last render's position
-/// unless that would hide the selection.
-pub(crate) fn sticky_scroll(prev: usize, selected: usize, visible: usize) -> usize {
-    prev.min(selected)
-        .max((selected + 1).saturating_sub(visible.max(1)))
+/// First visible item of a `len`-item list with `visible` slots: keep the last render's
+/// position unless that would hide the selection or leave slots empty after the list shrank.
+pub(crate) fn sticky_scroll(prev: usize, selected: usize, visible: usize, len: usize) -> usize {
+    let visible = visible.max(1);
+    prev.min(len.saturating_sub(visible))
+        .min(selected)
+        .max((selected + 1).saturating_sub(visible))
 }
 
 /// Stacks recent notifications in the bottom-right corner of the body, inset so the
@@ -547,6 +549,40 @@ pub fn progress_bar(pct: u8, width: usize) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_scroll_keeps_position_while_selection_is_visible() {
+        assert_eq!(sticky_scroll(2, 3, 3, 10), 2);
+        assert_eq!(
+            sticky_scroll(2, 1, 3, 10),
+            1,
+            "scrolls up to a selection above"
+        );
+        assert_eq!(
+            sticky_scroll(2, 6, 3, 10),
+            4,
+            "scrolls down to a selection below"
+        );
+    }
+
+    #[test]
+    fn sticky_scroll_refills_viewport_after_list_shrinks() {
+        assert_eq!(sticky_scroll(5, 5, 3, 6), 3);
+        assert_eq!(sticky_scroll(5, 1, 3, 2), 0);
+    }
+
+    #[test]
+    fn help_modal_shows_every_binding() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.show_help = true;
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        let rows = buffer_rows(&terminal);
+        assert!(rows.iter().any(|r| r.contains("Click / Wheel")));
+        assert!(rows.iter().any(|r| r.contains("Q / Ctrl+C")));
+    }
     use crate::app::{DetailTab, ViewMode};
     use kura_core::KuraEngine;
     use ratatui::Terminal;

@@ -393,4 +393,29 @@ mod tests {
         let after = find_text(&terminal, &key, 0..70).expect("row is still visible");
         assert_eq!(after, before);
     }
+    #[test]
+    fn tree_refills_viewport_after_list_shrinks() {
+        // 8 visible lines: the full tree scrolls, the collapsed one (7 lines) fits.
+        let mut terminal = Terminal::new(TestBackend::new(140, 18)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.tree_idx = app.tree_rows().len() - 1;
+        draw(&mut terminal, &app);
+        assert!(app.tree_scroll.get() > 0, "the full tree is scrolled");
+
+        let parents: Vec<_> = app
+            .tree_rows()
+            .iter()
+            .filter(|r| matches!(r, TreeRow::Parent(_)))
+            .map(|r| r.issue_id().clone())
+            .collect();
+        app.collapsed_parents.extend(parents);
+        app.clamp_selections();
+        draw(&mut terminal, &app);
+
+        let first = tree_key(&app, 0);
+        assert!(
+            find_text(&terminal, &first, 0..70).is_some(),
+            "all collapsed parents fit, so the first one is shown"
+        );
+    }
 }

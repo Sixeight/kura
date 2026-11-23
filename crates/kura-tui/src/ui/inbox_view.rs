@@ -87,7 +87,12 @@ fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
     const CARD_HEIGHT: u16 = 4;
     let visible_slots = (inbox_inner.height / CARD_HEIGHT).max(1) as usize;
     let selected_idx = app.inbox_idx.min(pending.len().saturating_sub(1));
-    let scroll_start = sticky_scroll(app.inbox_scroll.get(), selected_idx, visible_slots);
+    let scroll_start = sticky_scroll(
+        app.inbox_scroll.get(),
+        selected_idx,
+        visible_slots,
+        pending.len(),
+    );
     app.inbox_scroll.set(scroll_start);
 
     for (slot_idx, (idx, att)) in pending

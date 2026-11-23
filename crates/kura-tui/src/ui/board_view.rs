@@ -94,7 +94,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         let scroll_start = if is_active_col {
             let (scroll_col, prev) = app.board_scroll.get();
             let prev = if scroll_col == col_idx { prev } else { 0 };
-            let start = sticky_scroll(prev, selected_row, visible_slots);
+            let start = sticky_scroll(prev, selected_row, visible_slots, issues.len());
             app.board_scroll.set((col_idx, start));
             start
         } else {
