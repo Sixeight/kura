@@ -1720,7 +1720,7 @@ impl KuraEngine {
 
     fn max_concurrent_workers(&self) -> usize {
         match &self.mode {
-            EngineMode::Live { config, .. } => config.claude.max_concurrent_workers,
+            EngineMode::Live { config, .. } => config.max_concurrent_workers(),
             EngineMode::Demo => 3,
         }
     }
@@ -5848,6 +5848,7 @@ mod tests {
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6076,6 +6077,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6322,6 +6324,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6527,6 +6530,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6844,6 +6848,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -7155,6 +7160,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: crate::config::ClaudeConfig {
                 worker_effort: Some("high".into()),
                 ..Default::default()
@@ -7388,6 +7394,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: crate::config::ClaudeConfig {
                 worker_effort: Some("high".into()),
                 ..Default::default()
@@ -7558,6 +7565,7 @@ linear_team = "ENG"
                     sync_interval_secs: 0,
                 },
                 harness: Default::default(),
+            max_concurrent_workers: None,
                 claude: Default::default(),
                 antigravity: Default::default(),
                 review: Default::default(),
@@ -7780,6 +7788,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -7976,6 +7985,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: Default::default(),
@@ -8446,6 +8456,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: crate::config::ClaudeConfig::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -8604,6 +8615,7 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
+            max_concurrent_workers: None,
             claude: crate::config::ClaudeConfig::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -9544,10 +9556,8 @@ linear_team = "ENG"
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
-            claude: crate::config::ClaudeConfig {
-                max_concurrent_workers: 1,
-                ..Default::default()
-            },
+            max_concurrent_workers: Some(1),
+            claude: Default::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
                 db_path: base.join("kura.db").to_string_lossy().to_string(),

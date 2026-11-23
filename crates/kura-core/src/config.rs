@@ -9,6 +9,10 @@ pub struct KuraConfig {
     /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
     #[serde(default)]
     pub harness: AgentBackend,
+    /// Maximum number of Sub Workers running concurrently across all repositories (default: 3).
+    /// Takes precedence over the legacy `[claude].max_concurrent_workers` if both are set.
+    #[serde(default)]
+    pub max_concurrent_workers: Option<usize>,
     #[serde(default)]
     pub linear: LinearConfig,
     #[serde(default)]
@@ -191,8 +195,9 @@ pub struct ClaudeConfig {
     pub worker_model: String,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
-    #[serde(default = "default_max_workers")]
-    pub max_concurrent_workers: usize,
+    /// Legacy location for top-level `max_concurrent_workers`; used as fallback when top-level is unset.
+    #[serde(default)]
+    pub max_concurrent_workers: Option<usize>,
     /// Effort level passed to `--effort` for Parent Orchestrator & PR draft one-shot runs (default: "low").
     /// Set to "" to use Claude CLI's default.
     #[serde(default = "default_parent_effort")]
@@ -218,7 +223,7 @@ impl Default for ClaudeConfig {
             parent_model: default_parent_model(),
             worker_model: default_worker_model(),
             permission_mode: default_permission_mode(),
-            max_concurrent_workers: default_max_workers(),
+            max_concurrent_workers: None,
             parent_effort: default_parent_effort(),
             worker_effort: None,
             worker_max_budget_usd: None,
@@ -409,6 +414,14 @@ impl KuraConfig {
         Ok(cfg)
     }
 
+    /// Maximum number of Sub Workers allowed to run concurrently across all repositories.
+    /// Prefers top-level `max_concurrent_workers`, falling back to legacy `[claude].max_concurrent_workers`, then `3`.
+    pub fn max_concurrent_workers(&self) -> usize {
+        self.max_concurrent_workers
+            .or(self.claude.max_concurrent_workers)
+            .unwrap_or_else(default_max_workers)
+    }
+
     pub fn agent_settings(&self) -> AgentSettings {
         match self.harness {
             AgentBackend::Antigravity => AgentSettings {
@@ -506,6 +519,8 @@ impl KuraConfig {
 
 # Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
 # harness = "codex"
+# Maximum number of Sub Workers running concurrently across all repositories
+max_concurrent_workers = 3
 
 [linear]
 # Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
@@ -520,7 +535,6 @@ binary = "claude"
 parent_model = "sonnet"
 worker_model = "opus"
 permission_mode = "acceptEdits"
-max_concurrent_workers = 3
 parent_effort = "low"
 # worker_effort = "high"
 # worker_max_budget_usd = 5.0
@@ -844,6 +858,52 @@ worker_model = "gpt-6.2-sol"
         assert!(content.contains(r#"# worker_model = "gemini-4-neon-high""#));
         assert!(content.contains(r#"# parent_model = "gpt-6.2-sol""#));
         assert!(content.contains(r#"# worker_model = "gpt-6.2-astra""#));
+
+        // Top-level `max_concurrent_workers` must appear before the first `[section]`.
+        let max_workers_pos = content.find("max_concurrent_workers = 3").unwrap();
+        let first_section_pos = content.find("[linear]").unwrap();
+        assert!(max_workers_pos < first_section_pos);
+        let parsed: KuraConfig = toml::from_str(&content).unwrap();
+        assert_eq!(parsed.max_concurrent_workers, Some(3));
+        assert_eq!(parsed.claude.max_concurrent_workers, None);
+        assert_eq!(parsed.max_concurrent_workers(), 3);
+    }
+
+    #[test]
+    fn max_concurrent_workers_prefers_top_level_and_falls_back_to_claude_section() {
+        let default_cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.max_concurrent_workers(), 3);
+
+        let top_level: KuraConfig = toml::from_str(
+            r#"
+harness = "codex"
+max_concurrent_workers = 5
+"#,
+        )
+        .unwrap();
+        assert_eq!(top_level.max_concurrent_workers(), 5);
+
+        let legacy: KuraConfig = toml::from_str(
+            r#"
+harness = "antigravity"
+
+[claude]
+max_concurrent_workers = 2
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.max_concurrent_workers(), 2);
+
+        let both: KuraConfig = toml::from_str(
+            r#"
+max_concurrent_workers = 4
+
+[claude]
+max_concurrent_workers = 1
+"#,
+        )
+        .unwrap();
+        assert_eq!(both.max_concurrent_workers(), 4);
     }
 
     #[test]

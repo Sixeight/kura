@@ -92,6 +92,7 @@ Default location: `~/.config/kura/config.toml`
 ```toml
 # Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
 harness = "claude-code"
+max_concurrent_workers = 3
 
 [linear]
 api_key_env = "LINEAR_API_KEY"
@@ -104,7 +105,6 @@ binary = "claude"
 parent_model = "sonnet"
 worker_model = "opus"
 permission_mode = "acceptEdits"
-max_concurrent_workers = 3
 
 [storage]
 db_path = "~/.local/share/kura/kura.db"
@@ -162,16 +162,20 @@ linear_label = "repo:web"
 | `parent_model` | `"sonnet"` | Model passed to `--model` for short-lived parent orchestrator wakes. |
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
-| `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. Dispatches over the limit wait in a queue and start automatically, first in first out, when a worker finishes or is paused. |
 | `parent_effort` | `"low"` | Effort level passed to `--effort` for Parent Orchestrator & PR draft runs (`low`, `medium`, `high`). Set `""` to use CLI default. |
 | `worker_effort` | *(unset)* | Optional effort level passed to `--effort` for Sub Workers. |
 | `worker_max_budget_usd` | *(unset)* | Optional per-run USD budget cap passed to `--max-budget-usd` for Sub Workers. |
 | `parent_max_decisions` | `20` | Maximum number of recent `Recorded Decisions` injected into parent/worker prompts (`0` = unlimited). |
 | `sandbox_profile` | *(unset)* | nono profile used when `harness = "claude-code"`. Overrides `[sandbox] profile`. |
 
-### `harness`
+### Top-level (`harness`, `max_concurrent_workers`)
 
-Top-level key selecting the agent CLI: `"claude-code"` (default, uses `[claude]`), `"antigravity"` (uses `[antigravity]`), `"codex"` (uses `[codex]`), or `"grok-build"` (uses `[grok]`). Write it before the first `[section]`; TOML assigns a key written later to that section, and kura then falls back to Claude Code. `max_concurrent_workers` is read from `[claude]` for every harness.
+Write top-level keys before the first `[section]`; TOML assigns any key written later to that section.
+
+| Key | Default | Description |
+|---|---|---|
+| `harness` | `"claude-code"` | Agent CLI for parent and worker sessions: `"claude-code"` (uses `[claude]`), `"antigravity"` (uses `[antigravity]`), `"codex"` (uses `[codex]`), or `"grok-build"` (uses `[grok]`). |
+| `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories (applies to every harness). Dispatches over the limit wait in a queue and start automatically, first in first out, when a worker finishes or is paused. Legacy `[claude] max_concurrent_workers` is still accepted as a fallback when this key is unset. |
 
 ### `[antigravity]`
 
