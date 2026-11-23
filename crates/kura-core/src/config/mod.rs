@@ -626,6 +626,15 @@ impl KuraConfig {
             t["cleanup_worktree_on_approve"] = value(self.review.cleanup_worktree_on_approve);
             set_opt_string(t, "viewer_command", &self.review.viewer_command);
             set_opt_string(t, "pr_viewer_command", &self.review.pr_viewer_command);
+            if t.contains_key("rui_enabled") || self.review.rui_enabled != default_rui_enabled() {
+                t["rui_enabled"] = value(self.review.rui_enabled);
+            }
+            set_opt_string(t, "rui_socket_path", &self.review.rui_socket_path);
+            if t.contains_key("pr_poll_interval_secs")
+                || self.review.pr_poll_interval_secs != default_pr_poll_interval_secs()
+            {
+                t["pr_poll_interval_secs"] = value(self.review.pr_poll_interval_secs as i64);
+            }
         }
 
         // [ui]
@@ -848,6 +857,11 @@ max_auto_fix_rounds = 2
 # Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
 # viewer_command = "rui --local"       # or "lazygit", "git diff {{base}}...HEAD | delta"
 # pr_viewer_command = "rui {{pr_url}}"
+# Integrate with a running `rui` instance via its `control.sock` (default: true)
+# rui_enabled = true
+# rui_socket_path = "~/.cache/rui/owner_repo/control.sock"
+# GitHub PR status/review polling interval in seconds (0 disables polling)
+# pr_poll_interval_secs = 60
 
 [ui]
 # Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
@@ -1007,6 +1021,14 @@ pub(super) fn default_auto_review() -> bool {
 
 pub(super) fn default_max_auto_fix_rounds() -> u32 {
     2
+}
+
+pub(super) fn default_rui_enabled() -> bool {
+    true
+}
+
+pub(super) fn default_pr_poll_interval_secs() -> u64 {
+    60
 }
 
 pub(super) fn default_show_backlog() -> bool {
