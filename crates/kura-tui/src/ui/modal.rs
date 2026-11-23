@@ -795,7 +795,7 @@ pub fn render_help_modal(frame: &mut Frame) {
     frame.render_widget(Clear, area);
 
     let bindings = [
-        ("1-3 / Tab / S-Tab", "Switch view (Tree / Inbox / Board)"),
+        ("1-4 / Tab / S-Tab", "Switch view (Tree / Inbox / Board / Usage)"),
         ("r / R", "Cycle repo filter / Sync Linear issues"),
         ("j / k  (↑ / ↓)", "Move selection"),
         ("gg / G", "Jump to top / bottom"),

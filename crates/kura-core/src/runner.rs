@@ -1,4 +1,4 @@
-use crate::model::{IssueId, LogLevel, RepoId, SessionId, SessionRole};
+use crate::model::{IssueId, LogLevel, RepoId, SessionId, SessionRole, TokenUsage};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,12 @@ pub struct AgentLaunchSpec {
     /// `--permission-prompts` の指定（例: "none"）
     #[serde(default)]
     pub permission_prompts: Option<String>,
+    /// `--effort` の指定（例: "low", "medium", "high"）
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// `--max-budget-usd` の上限指定（Claude Code の暴走防止用）
+    #[serde(default)]
+    pub max_budget_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +65,7 @@ pub enum RunnerEvent {
     Tokens {
         session_id: SessionId,
         tokens_used: u64,
+        usage: TokenUsage,
     },
     Finished {
         session_id: SessionId,

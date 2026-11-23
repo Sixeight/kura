@@ -157,6 +157,10 @@ linear_label = "repo:web"
 | `worker_model` | `"opus"` | Model passed to `--model` for Sub Issue implementation workers. |
 | `permission_mode` | `"acceptEdits"` | Value passed to `--permission-mode` for Sub Workers (e.g. `acceptEdits`, `auto`, `bypassPermissions`). |
 | `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories. |
+| `parent_effort` | `"low"` | Effort level passed to `--effort` for Parent Orchestrator & PR draft runs (`low`, `medium`, `high`). Set `""` to use CLI default. |
+| `worker_effort` | *(unset)* | Optional effort level passed to `--effort` for Sub Workers. |
+| `worker_max_budget_usd` | *(unset)* | Optional per-run USD budget cap passed to `--max-budget-usd` for Sub Workers. |
+| `parent_max_decisions` | `20` | Maximum number of recent `Recorded Decisions` injected into parent/worker prompts (`0` = unlimited). |
 
 ### `harness`
 
@@ -216,17 +220,18 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 
 ## TUI Views & Keybindings
 
-`kura` provides three switchable views over the same live state:
+`kura` provides four switchable views over the same live state:
 
 1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`, `Diff`).
 2. **Inbox (`2`)** — Prioritized human attention cards (`Blocker`, `Approval`, `Decision`), active sessions table, and orchestrator event log.
 3. **Board (`3`)** — 4-column status board (`Needs Human`, `Queued`, `Running`, `Done / Review`) with card navigation.
+4. **Usage (`4`)** — Token consumption & cost dashboard: Worker vs Parent split, `cache_read` / `cache_write` / `output` / `input` stacked breakdown, sortable per-issue bar chart (`s`: tokens / cost / sessions, `a`: all vs active), and per-session history.
 
 ### Keybindings
 
 | Key | Action |
 |---|---|
-| `1` / `2` / `3` | Jump to Tree / Inbox / Board view |
+| `1` / `2` / `3` / `4` | Jump to Tree / Inbox / Board / Usage view |
 | `Tab` / `Shift+Tab` | Cycle views forward / backward |
 | `j` / `k` (`↑` / `↓`) | Move selection down / up |
 | `gg` / `G` | Jump to top / bottom of list |

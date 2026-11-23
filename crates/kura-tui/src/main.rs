@@ -911,6 +911,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('1') => app.set_view(app::ViewMode::Tree),
         KeyCode::Char('2') => app.set_view(app::ViewMode::Inbox),
         KeyCode::Char('3') => app.set_view(app::ViewMode::Board),
+        KeyCode::Char('4') => app.set_view(app::ViewMode::Usage),
         KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => app.cycle_view_prev(),
         KeyCode::BackTab => app.cycle_view_prev(),
         KeyCode::Tab => app.cycle_view(),
@@ -947,12 +948,25 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('A') => app.open_approve_modal(),
         KeyCode::Char('C') => app.open_request_changes_modal(),
         KeyCode::Char('M') => app.open_resolve_conflicts_modal(),
-        KeyCode::Char('s') => app.start_selected_parent(),
+        KeyCode::Char('s') => {
+            if app.view == app::ViewMode::Usage {
+                app.cycle_usage_sort();
+            } else {
+                app.start_selected_parent();
+            }
+        }
         KeyCode::Char('w') => app.wake_selected_parent(),
         KeyCode::Char('c') => app.open_parent_message_modal(),
         KeyCode::Char('p') => app.toggle_pause_selected_session(),
         KeyCode::Char('t') => app.attach_selected_worker(),
-        KeyCode::Char('a') | KeyCode::Enter => app.open_attention_for_selection(),
+        KeyCode::Char('a') => {
+            if app.view == app::ViewMode::Usage {
+                app.toggle_usage_archived();
+            } else {
+                app.open_attention_for_selection();
+            }
+        }
+        KeyCode::Enter => app.open_attention_for_selection(),
         _ => {}
     }
 }

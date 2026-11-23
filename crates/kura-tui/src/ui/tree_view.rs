@@ -1,6 +1,7 @@
 use crate::app::{App, DetailTab, TreeRow};
 use crate::ui::{
-    parent_state_color, progress_bar, session_status_color, spinner_char, status_color,
+    format_tokens, format_usd, parent_state_color, progress_bar, session_status_color,
+    spinner_char, status_color,
 };
 use kura_core::{Issue, IssueStatus, LogLevel, ParentMessageSender, ParentState, SessionStatus};
 use ratatui::Frame;
@@ -688,8 +689,29 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 Span::styled(track, Style::default().fg(Color::DarkGray)),
                 Span::raw(format!(" {:>3}%", sess.progress_pct)),
                 Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{}k tok", sess.tokens_used / 1000)),
+                Span::raw(format!("{} tok", format_tokens(sess.effective_total_tokens()))),
             ]));
+            if !sess.token_usage.is_zero() {
+                lines.push(Line::from(vec![
+                    Span::styled("Usage     ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("cr ", Style::default().fg(Color::Cyan)),
+                    Span::raw(format!(
+                        "{}  ",
+                        format_tokens(sess.token_usage.cache_read_input_tokens)
+                    )),
+                    Span::styled("cw ", Style::default().fg(Color::Yellow)),
+                    Span::raw(format!(
+                        "{}  ",
+                        format_tokens(sess.token_usage.cache_creation_input_tokens)
+                    )),
+                    Span::styled("out ", Style::default().fg(Color::Green)),
+                    Span::raw(format!("{}  ", format_tokens(sess.token_usage.output_tokens))),
+                    Span::styled(
+                        format_usd(sess.effective_cost_usd()),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]));
+            }
             lines.push(Line::from(vec![
                 Span::styled("Model     ", Style::default().fg(Color::DarkGray)),
                 Span::raw(format!("{} ({})", sess.model, sess.backend.label())),

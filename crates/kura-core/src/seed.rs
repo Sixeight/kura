@@ -319,6 +319,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/api-server/core-101".into()),
             progress_pct: 100,
             tokens_used: 42_180,
+            token_usage: TokenUsage {
+                input_tokens: 480,
+                output_tokens: 2_900,
+                cache_creation_input_tokens: 6_800,
+                cache_read_input_tokens: 32_000,
+                cost_usd: 0.40,
+            },
             started_at: now - Duration::minutes(18),
             updated_at: now - Duration::minutes(5),
             logs: vec![
@@ -356,6 +363,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/api-server/core-102".into()),
             progress_pct: 55,
             tokens_used: 29_800,
+            token_usage: TokenUsage {
+                input_tokens: 320,
+                output_tokens: 1_980,
+                cache_creation_input_tokens: 5_500,
+                cache_read_input_tokens: 22_000,
+                cost_usd: 0.29,
+            },
             started_at: now - Duration::minutes(12),
             updated_at: now - Duration::minutes(2),
             logs: vec![
@@ -389,6 +403,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/web-console/core-103".into()),
             progress_pct: 68,
             tokens_used: 31_450,
+            token_usage: TokenUsage {
+                input_tokens: 350,
+                output_tokens: 2_100,
+                cache_creation_input_tokens: 5_200,
+                cache_read_input_tokens: 23_800,
+                cost_usd: 0.30,
+            },
             started_at: now - Duration::minutes(10),
             updated_at: now - Duration::seconds(15),
             logs: vec![
@@ -422,6 +443,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/api-server/core-121".into()),
             progress_pct: 40,
             tokens_used: 19_600,
+            token_usage: TokenUsage {
+                input_tokens: 200,
+                output_tokens: 1_200,
+                cache_creation_input_tokens: 4_200,
+                cache_read_input_tokens: 14_000,
+                cost_usd: 0.19,
+            },
             started_at: now - Duration::minutes(9),
             updated_at: now - Duration::minutes(3),
             logs: vec![
@@ -451,6 +479,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             worktree_path: Some("~/.kura/worktrees/api-server/core-122".into()),
             progress_pct: 42,
             tokens_used: 22_900,
+            token_usage: TokenUsage {
+                input_tokens: 250,
+                output_tokens: 1_450,
+                cache_creation_input_tokens: 4_700,
+                cache_read_input_tokens: 16_500,
+                cost_usd: 0.22,
+            },
             started_at: now - Duration::minutes(8),
             updated_at: now - Duration::seconds(20),
             logs: vec![
