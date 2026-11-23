@@ -52,8 +52,8 @@ fn mat_worker_sender() -> &'static mpsc::Sender<RenderKey> {
                 if let Ok(mut guard) = in_flight_store().lock() {
                     guard.remove(&key);
                 }
-                PENDING_JOBS.fetch_sub(1, Ordering::AcqRel);
                 MARKDOWN_DIRTY.store(true, Ordering::Release);
+                PENDING_JOBS.fetch_sub(1, Ordering::AcqRel);
             }
         });
         tx
