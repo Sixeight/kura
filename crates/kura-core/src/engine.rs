@@ -7573,7 +7573,7 @@ linear_team = "ENG"
                     sync_interval_secs: 0,
                 },
                 harness: Default::default(),
-            max_concurrent_workers: None,
+                max_concurrent_workers: None,
                 claude: Default::default(),
                 antigravity: Default::default(),
                 review: Default::default(),
