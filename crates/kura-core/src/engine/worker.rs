@@ -170,9 +170,9 @@ impl KuraEngine {
             mut permission_mode,
             mut worker_max_budget_usd,
         ) = if is_conflict_resolution {
-            self.effective_conflict_settings()
+            self.effective_conflict_settings(&sub.repo_id)
         } else {
-            self.effective_worker_settings()
+            self.effective_worker_settings(&sub.repo_id)
         };
 
         // Resuming an existing external session ID must stay on the backend that created it
@@ -603,7 +603,7 @@ impl KuraEngine {
                 let now = Utc::now();
                 let (backend, model, worker_effort) = match &self.mode {
                     EngineMode::Live { .. } => {
-                        let (b, m, e, _, _) = self.effective_worker_settings();
+                        let (b, m, e, _, _) = self.effective_worker_settings(&issue.repo_id);
                         (b, m, e)
                     }
                     EngineMode::Demo => {
@@ -737,11 +737,11 @@ impl KuraEngine {
         let failed_sid = SessionId(self.next_id("worker"));
         let (backend, worker_model, worker_effort) = match &self.mode {
             EngineMode::Live { .. } => {
-                let (b, m, e, _, _) = self.effective_worker_settings();
+                let (b, m, e, _, _) = self.effective_worker_settings(repo_id);
                 (b, m, e)
             }
             EngineMode::Demo => {
-                let (b, m, e, _, _) = self.effective_worker_settings();
+                let (b, m, e, _, _) = self.effective_worker_settings(repo_id);
                 (b, m, e)
             }
         };
@@ -992,7 +992,8 @@ impl KuraEngine {
                     {
                         let (base_ref, conflict_files) =
                             self.refresh_conflict_context(&issue_id, &conflict_ctx);
-                        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings();
+                        let (conflict_backend, _, _, _, _) =
+                            self.effective_conflict_settings(&repo_id);
                         match ext_id {
                             Some(external_session_id) if sess_backend == conflict_backend => {
                                 WorkerResumePrompt::ResolveConflicts {
@@ -1139,7 +1140,8 @@ impl KuraEngine {
                     } else {
                         let (base_ref, conflict_files) =
                             self.refresh_conflict_context(&issue_id, &conflict_ctx);
-                        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings();
+                        let (conflict_backend, _, _, _, _) =
+                            self.effective_conflict_settings(&repo_id);
                         let operator_note =
                             (!is_standard_resume_answer(&answer)).then(|| answer.clone());
                         if let Some(ext_id) = ext_session_id.clone()

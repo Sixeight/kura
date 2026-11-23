@@ -7,6 +7,7 @@ mod linear_comments;
 mod mcp;
 mod parent;
 mod pr_poll;
+mod repo_harnesses;
 mod review;
 mod rui;
 mod sandbox_reload;
@@ -174,6 +175,7 @@ pub(super) fn worker_queue_fixture(name: &str) -> QueueFixture {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
