@@ -1,5 +1,5 @@
 use crate::app::{ActiveModal, App, DetailTab, ViewMode};
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::cell::RefCell;
 
@@ -64,6 +64,18 @@ impl HitMap {
 
 impl App {
     pub fn handle_mouse(&mut self, event: MouseEvent) {
+        // Fallback for terminals that forward Ctrl/Cmd+Click instead of intercepting OSC 8.
+        if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+            && event
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+            && let Some(span) = self.link_map.find(event.column, event.row)
+        {
+            self.pending_g_ttl = 0;
+            self.open_url_in_browser(&span.url, span.url.clone());
+            return;
+        }
+
         if self.show_help || self.review_modal.is_some() || self.search_editing {
             return;
         }
@@ -419,6 +431,39 @@ mod tests {
         assert!(
             find_text(&terminal, &first, 0..70).is_some(),
             "all collapsed parents fit, so the first one is shown"
+        );
+    }
+
+    #[test]
+    fn ctrl_click_on_hyperlink_opens_url_while_plain_click_selects_row() {
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+        draw(&mut terminal, &app);
+
+        let target = 2;
+        let key = tree_key(&app, target);
+        let pos = find_text(&terminal, &key, 0..70).expect("issue key is visible in tree");
+
+        // Plain left-click selects the row and does not open the browser.
+        click(&mut app, pos);
+        assert_eq!(app.tree_idx, target);
+        assert!(app.toast.is_none());
+
+        // Ctrl+Click opens the resolved hyperlink URL (toast in demo mode).
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pos.0,
+            row: pos.1,
+            modifiers: KeyModifiers::CONTROL,
+        });
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|(msg, _)| msg.as_str())
+            .unwrap_or("");
+        assert!(
+            toast.starts_with("Demo mode: would open https://"),
+            "expected browser open toast, got {toast:?}"
         );
     }
 }
