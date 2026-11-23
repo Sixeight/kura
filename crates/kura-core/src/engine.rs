@@ -168,6 +168,9 @@ pub struct KuraEngine {
     mode: EngineMode,
     next_seq: u64,
     linear_status: Box<LinearStatusSync>,
+    /// Instructions for queued worker dispatches, keyed by the `Queued` session.
+    /// Kept in memory only: after a restart the queued worker starts without them.
+    queued_worker_notes: HashMap<SessionId, String>,
     /// Parents that were awake when one of their sub-issues moved to In Progress in Linear;
     /// they are woken again once the current one-shot run finishes.
     parents_to_rewake: Vec<IssueId>,
@@ -186,6 +189,7 @@ impl KuraEngine {
                 baseline: HashMap::new(),
                 pusher: None,
             }),
+            queued_worker_notes: HashMap::new(),
             parents_to_rewake: Vec::new(),
         }
     }
@@ -282,6 +286,7 @@ impl KuraEngine {
                 baseline: linear_status_baseline,
                 pusher: Some(StatusPusher::spawn()),
             }),
+            queued_worker_notes: HashMap::new(),
             parents_to_rewake: Vec::new(),
         };
 
@@ -1666,6 +1671,240 @@ impl KuraEngine {
         })
     }
 
+    fn max_concurrent_workers(&self) -> usize {
+        match &self.mode {
+            EngineMode::Live { config, .. } => config.claude.max_concurrent_workers,
+            EngineMode::Demo => 3,
+        }
+    }
+
+    fn running_worker_count(&self) -> usize {
+        self.state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .count()
+    }
+
+    fn queued_worker_sessions(&self) -> impl Iterator<Item = &AgentSession> {
+        self.state
+            .sessions
+            .iter()
+            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Queued)
+    }
+
+    /// 1-based position of the issue in the worker queue.
+    fn worker_queue_position(&self, issue_id: &IssueId) -> Option<usize> {
+        self.queued_worker_sessions()
+            .position(|s| &s.issue_id == issue_id)
+            .map(|i| i + 1)
+    }
+
+    /// A new dispatch also waits while others are queued, so it cannot overtake them.
+    fn must_queue_worker(&self) -> bool {
+        self.running_worker_count() >= self.max_concurrent_workers()
+            || self.queued_worker_sessions().next().is_some()
+    }
+
+    /// Adds the issue to the worker queue and returns its 1-based position.
+    /// An issue already in the queue keeps its place; new instructions are appended.
+    fn enqueue_worker(
+        &mut self,
+        issue_id: &IssueId,
+        instructions: Option<String>,
+    ) -> Result<usize> {
+        let issue = self
+            .state
+            .issue_by_id(issue_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Issue not found"))?;
+
+        let existing = self
+            .queued_worker_sessions()
+            .find(|s| &s.issue_id == issue_id)
+            .map(|s| s.id.clone());
+        let session_id = match existing {
+            Some(sid) => sid,
+            None => {
+                let now = Utc::now();
+                let (backend, model) = match &self.mode {
+                    EngineMode::Live { config, .. } => {
+                        let settings = config.agent_settings();
+                        (settings.backend, settings.worker_model)
+                    }
+                    EngineMode::Demo => (AgentBackend::Simulated, "claude-opus-4-6".into()),
+                };
+                let max_workers = self.max_concurrent_workers();
+                let sid = SessionId(self.next_id("worker"));
+                self.state.sessions.push(AgentSession {
+                    id: sid.clone(),
+                    issue_id: issue_id.clone(),
+                    repo_id: issue.repo_id.clone(),
+                    role: SessionRole::SubWorker,
+                    status: SessionStatus::Queued,
+                    backend,
+                    model,
+                    external_session_id: None,
+                    worktree_path: None,
+                    progress_pct: 0,
+                    tokens_used: 0,
+                    token_usage: TokenUsage::default(),
+                    started_at: now,
+                    updated_at: now,
+                    logs: vec![LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Info,
+                        message: format!(
+                            "Queued: starts when one of the {max_workers} worker slots frees up"
+                        ),
+                    }],
+                    final_report: None,
+                });
+                sid
+            }
+        };
+        if let Some(note) = instructions {
+            self.append_queued_worker_note(&session_id, note);
+        }
+
+        let position = self.worker_queue_position(issue_id).unwrap_or(1);
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("Worker for {} queued (#{position})", issue.key),
+        );
+        Ok(position)
+    }
+
+    fn append_queued_worker_note(&mut self, session_id: &SessionId, note: String) {
+        self.queued_worker_notes
+            .entry(session_id.clone())
+            .and_modify(|existing| {
+                existing.push_str("\n\n");
+                existing.push_str(&note);
+            })
+            .or_insert(note);
+    }
+
+    /// Starts queued workers in FIFO order while worker slots are free.
+    fn start_queued_workers(&mut self) {
+        while self.running_worker_count() < self.max_concurrent_workers() {
+            let Some(queued) = self.queued_worker_sessions().next().cloned() else {
+                break;
+            };
+            let note = self.queued_worker_notes.remove(&queued.id);
+            let issue = self.state.issue_by_id(&queued.issue_id).cloned();
+            let startable = issue.as_ref().is_some_and(|i| {
+                !self.state.is_issue_archived(i)
+                    && !matches!(i.status, IssueStatus::Done | IssueStatus::InReview)
+                    && !self.has_active_worker(&i.id)
+            });
+            let Some(issue) = issue.filter(|_| startable) else {
+                self.state.sessions.retain(|s| s.id != queued.id);
+                self.push_event(
+                    Some(queued.repo_id.clone()),
+                    None,
+                    "Dropped a queued worker: its issue is done, archived, or already running"
+                        .into(),
+                );
+                continue;
+            };
+
+            if self.is_demo() {
+                let now = Utc::now();
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == queued.id) {
+                    sess.status = SessionStatus::Running;
+                    sess.progress_pct = 5;
+                    sess.updated_at = now;
+                }
+                if let Some(i) = self.state.issues.iter_mut().find(|i| i.id == issue.id) {
+                    i.status = IssueStatus::InProgress;
+                }
+            } else {
+                self.state.sessions.retain(|s| s.id != queued.id);
+                if let Err(e) = self.launch_live_worker_session_with_note(&issue.id, None, note) {
+                    self.record_worker_launch_failure(
+                        &issue.id,
+                        &issue.repo_id,
+                        &issue.key,
+                        format!("{e:#}"),
+                    );
+                    continue;
+                }
+            }
+            self.push_event(
+                Some(issue.repo_id.clone()),
+                Some(issue.key.clone()),
+                format!("Started queued worker for {}", issue.key),
+            );
+        }
+    }
+
+    /// Records a failed worker launch as a Failed session and asks the operator how to proceed.
+    fn record_worker_launch_failure(
+        &mut self,
+        issue_id: &IssueId,
+        repo_id: &RepoId,
+        issue_key: &str,
+        err_msg: String,
+    ) {
+        let now = Utc::now();
+        let failed_sid = SessionId(self.next_id("worker"));
+        let (backend, worker_model) = match &self.mode {
+            EngineMode::Live { config, .. } => {
+                let settings = config.agent_settings();
+                (settings.backend, settings.worker_model)
+            }
+            EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into()),
+        };
+        self.state.sessions.push(AgentSession {
+            id: failed_sid.clone(),
+            issue_id: issue_id.clone(),
+            repo_id: repo_id.clone(),
+            role: SessionRole::SubWorker,
+            status: SessionStatus::Failed,
+            backend,
+            model: worker_model,
+            external_session_id: None,
+            worktree_path: None,
+            progress_pct: 0,
+            tokens_used: 0,
+            token_usage: TokenUsage::default(),
+            started_at: now,
+            updated_at: now,
+            logs: vec![LogEntry {
+                timestamp: now,
+                level: LogLevel::Warn,
+                message: format!("Failed to launch worker: {err_msg}"),
+            }],
+            final_report: None,
+        });
+        if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            issue.status = IssueStatus::WaitingHuman;
+        }
+        self.push_event(
+            Some(repo_id.clone()),
+            Some(issue_key.to_string()),
+            format!("Failed to launch worker: {err_msg}"),
+        );
+        self.raise_attention(
+            issue_id,
+            &failed_sid,
+            repo_id,
+            SessionRole::SubWorker,
+            AttentionPayload {
+                severity: "blocker".into(),
+                title: format!("Failed to launch worker for {issue_key}"),
+                question: "Launching the sub-issue worker failed. Resolve the underlying issue and choose how to proceed.".into(),
+                context: err_msg,
+                options: vec![
+                    "Retry worker launch".into(),
+                    "Wake parent orchestrator".into(),
+                ],
+            },
+        );
+    }
+
     fn build_parent_prompt(&self, parent_id: &IssueId, reason: &str) -> String {
         let parent = self.state.issue_by_id(parent_id);
         let ctx = self.state.parent_context(parent_id);
@@ -1788,6 +2027,24 @@ impl KuraEngine {
                     resolved_at: now,
                 };
             }
+        }
+
+        let queued_session = self
+            .queued_worker_sessions()
+            .find(|s| &s.issue_id == issue_id)
+            .map(|s| s.id.clone());
+        if let Some(sid) = queued_session {
+            self.append_queued_worker_note(&sid, message.clone());
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!(
+                    "Message for queued worker {} will be sent when it starts: {}",
+                    issue.key,
+                    truncate_preview(&message, 80)
+                ),
+            );
+            return Ok(());
         }
 
         if self.is_demo() {
@@ -2136,16 +2393,13 @@ impl KuraEngine {
                 .collect(),
         };
 
-        let max_concurrent_workers = match &self.mode {
-            EngineMode::Live { config, .. } => config.claude.max_concurrent_workers,
-            EngineMode::Demo => 3,
-        };
-        let running_workers = self
-            .state
-            .sessions
-            .iter()
-            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
-            .count();
+        let max_concurrent_workers = self.max_concurrent_workers();
+        let running_workers = self.running_worker_count();
+        let queued_workers: Vec<&str> = self
+            .queued_worker_sessions()
+            .filter_map(|s| self.state.issue_by_id(&s.issue_id))
+            .map(|i| i.key.as_str())
+            .collect();
 
         Ok(serde_json::json!({
             "parent": {
@@ -2174,6 +2428,7 @@ impl KuraEngine {
             "capacity": {
                 "running_workers": running_workers,
                 "max_concurrent_workers": max_concurrent_workers,
+                "queued_workers": queued_workers,
             }
         }))
     }
@@ -2260,21 +2515,17 @@ impl KuraEngine {
             );
         }
 
-        let max_workers = match &self.mode {
-            EngineMode::Live { config, .. } => config.claude.max_concurrent_workers,
-            EngineMode::Demo => 3,
-        };
-        let running_workers = self
-            .state
-            .sessions
-            .iter()
-            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
-            .count();
-        if running_workers >= max_workers {
-            bail!(
-                "Worker capacity reached ({running_workers}/{max_workers} running). Pause or wait for a worker before dispatching {}.",
-                target.key
-            );
+        if self.must_queue_worker() {
+            let position = self.enqueue_worker(&target.id, instructions)?;
+            let worker = self.state.latest_worker_session_for_issue(&target.id);
+            return Ok(serde_json::json!({
+                "ok": true,
+                "issue_key": target.key,
+                "queued": true,
+                "queue_position": position,
+                "session_id": worker.map(|w| w.id.0.as_str()),
+                "note": "All worker slots are busy; kura starts this worker automatically when a slot frees up.",
+            }));
         }
 
         if self.is_demo() {
@@ -2313,6 +2564,7 @@ impl KuraEngine {
         Ok(serde_json::json!({
             "ok": true,
             "issue_key": target.key,
+            "queued": false,
             "session_id": worker.map(|w| w.id.0.as_str()),
             "worktree_path": worker.and_then(|w| w.worktree_path.as_deref()),
         }))
@@ -4161,6 +4413,7 @@ impl KuraEngine {
         } else {
             self.tick_live();
         }
+        self.start_queued_workers();
     }
 
     fn tick_live(&mut self) {
@@ -4565,18 +4818,7 @@ impl KuraEngine {
             );
         }
 
-        // Dispatch requested sub-issues respecting max_concurrent_workers
-        let max_workers = match &self.mode {
-            EngineMode::Live { config, .. } => config.claude.max_concurrent_workers,
-            EngineMode::Demo => 2,
-        };
-        let active_workers = self
-            .state
-            .sessions
-            .iter()
-            .filter(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
-            .count();
-        let mut slots = max_workers.saturating_sub(active_workers);
+        // Dispatch requested sub-issues; over max_concurrent_workers they wait in the worker queue
         let has_sub_issues = self.state.has_sub_issues(parent_id);
         let mut dispatched_any = false;
 
@@ -4585,15 +4827,6 @@ impl KuraEngine {
             if sub_key.is_empty() {
                 continue;
             }
-            if slots == 0 {
-                self.push_event(
-                    Some(repo_id.clone()),
-                    Some(sub_key),
-                    format!("Skipped dispatch: max_concurrent_workers ({max_workers}) reached"),
-                );
-                continue;
-            }
-
             let matched = self
                 .state
                 .issues
@@ -4641,64 +4874,22 @@ impl KuraEngine {
                 continue;
             }
 
-            if let Err(e) = self.launch_live_worker_session(&sid, None) {
-                let err_msg = format!("{e:#}");
-                let failed_sid = SessionId(self.next_id("worker"));
-                let (backend, worker_model) = match &self.mode {
-                    EngineMode::Live { config, .. } => {
-                        let settings = config.agent_settings();
-                        (settings.backend, settings.worker_model)
-                    }
-                    EngineMode::Demo => (AgentBackend::ClaudeCode, "claude-opus-4-6".into()),
-                };
-                self.state.sessions.push(AgentSession {
-                    id: failed_sid.clone(),
-                    issue_id: sid.clone(),
-                    repo_id: sub_repo_id.clone(),
-                    role: SessionRole::SubWorker,
-                    status: SessionStatus::Failed,
-                    backend,
-                    model: worker_model,
-                    external_session_id: None,
-                    worktree_path: None,
-                    progress_pct: 0,
-                    tokens_used: 0,
-                    token_usage: TokenUsage::default(),
-                    started_at: now,
-                    updated_at: now,
-                    logs: vec![LogEntry {
-                        timestamp: now,
-                        level: LogLevel::Warn,
-                        message: format!("Failed to launch worker: {err_msg}"),
-                    }],
-                    final_report: None,
-                });
-                if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == sid) {
-                    issue.status = IssueStatus::WaitingHuman;
+            if self.must_queue_worker() {
+                if let Err(e) = self.enqueue_worker(&sid, None) {
+                    self.push_event(
+                        Some(sub_repo_id),
+                        Some(sub_key),
+                        format!("Failed to queue worker: {e:#}"),
+                    );
+                } else {
+                    dispatched_any = true;
                 }
-                self.push_event(
-                    Some(sub_repo_id.clone()),
-                    Some(sub_key.clone()),
-                    format!("Failed to launch worker: {err_msg}"),
-                );
-                self.raise_attention(
-                    &sid,
-                    &failed_sid,
-                    &sub_repo_id,
-                    SessionRole::SubWorker,
-                    AttentionPayload {
-                        severity: "blocker".into(),
-                        title: format!("Failed to launch worker for {sub_key}"),
-                        question: "Launching the sub-issue worker failed. Resolve the underlying issue and choose how to proceed.".into(),
-                        context: err_msg,
-                        options: vec![
-                            "Retry worker launch".into(),
-                            "Wake parent orchestrator".into(),
-                        ],
-                    },
-                );
+                continue;
+            }
+
+            if let Err(e) = self.launch_live_worker_session(&sid, None) {
+                self.record_worker_launch_failure(&sid, &sub_repo_id, &sub_key, format!("{e:#}"));
             } else {
-                slots -= 1;
                 dispatched_any = true;
             }
         }
@@ -8656,6 +8847,332 @@ linear_team = "ENG"
                 .pending_attention_for_issue(&other_sub_id)
                 .is_none()
         );
+    }
+
+    struct QueueTestRunner {
+        launched: std::sync::Arc<std::sync::Mutex<Vec<AgentLaunchSpec>>>,
+    }
+    impl AgentRunner for QueueTestRunner {
+        fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+            self.launched.lock().unwrap().push(spec.clone());
+            Ok(crate::runner::RunnerHandle {
+                session_id: spec.session_id.clone(),
+                external_session_id: None,
+                pid: None,
+            })
+        }
+        fn stop(&self, _session_id: &SessionId) -> Result<()> {
+            Ok(())
+        }
+        fn drain_events(&self) -> Vec<RunnerEvent> {
+            vec![]
+        }
+    }
+
+    struct QueueFixture {
+        base: PathBuf,
+        cfg: KuraConfig,
+        initial: StateSnapshot,
+    }
+
+    impl Drop for QueueFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// A live config with one repo, `max_concurrent_workers = 1`, and a parent ENG-10
+    /// with Ready sub-issues ENG-11, ENG-12, ENG-13.
+    fn worker_queue_fixture(name: &str) -> QueueFixture {
+        use std::process::Command as ProcessCommand;
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_dir = base.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                ProcessCommand::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let cfg = KuraConfig {
+            codex: Default::default(),
+            grok: Default::default(),
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            harness: Default::default(),
+            claude: crate::config::ClaudeConfig {
+                max_concurrent_workers: 1,
+                ..Default::default()
+            },
+            antigravity: Default::default(),
+            storage: crate::config::StorageConfig {
+                db_path: base.join("kura.db").to_string_lossy().to_string(),
+                worktree_root: base.join("wt").to_string_lossy().to_string(),
+                socket_path: base.join("kura.sock").to_string_lossy().to_string(),
+                daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
+            },
+            review: crate::config::ReviewConfig::default(),
+            sandbox: Default::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "r1".into(),
+                name: "repo".into(),
+                path: repo_dir.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let issue = |id: &str, key: &str, kind: IssueKind, status: IssueStatus| Issue {
+            id: IssueId(id.into()),
+            key: key.into(),
+            title: format!("{key} title"),
+            description: format!("{key} description"),
+            repo_id: RepoId("r1".into()),
+            kind,
+            status,
+            linear_url: format!("https://linear.app/x/{key}"),
+            branch_name: None,
+            pr_url: None,
+            review_summary: None,
+            linear_fields: None,
+        };
+        let sub = || IssueKind::Sub {
+            parent_id: IssueId("p-1".into()),
+        };
+        let initial = StateSnapshot {
+            repos: cfg.repositories(),
+            issues: vec![
+                issue("p-1", "ENG-10", IssueKind::Parent, IssueStatus::InProgress),
+                issue("s-1", "ENG-11", sub(), IssueStatus::Ready),
+                issue("s-2", "ENG-12", sub(), IssueStatus::Ready),
+                issue("s-3", "ENG-13", sub(), IssueStatus::Ready),
+            ],
+            ..Default::default()
+        };
+        QueueFixture { base, cfg, initial }
+    }
+
+    fn queue_test_engine(
+        fx: &QueueFixture,
+        store: Box<dyn StateStore>,
+    ) -> (
+        KuraEngine,
+        std::sync::Arc<std::sync::Mutex<Vec<AgentLaunchSpec>>>,
+    ) {
+        let launched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = KuraEngine::live_with_backends(
+            fx.cfg.clone(),
+            store,
+            Box::new(QueueTestRunner {
+                launched: std::sync::Arc::clone(&launched),
+            }),
+        )
+        .unwrap();
+        (engine, launched)
+    }
+
+    fn worker_status(engine: &KuraEngine, issue_id: &str) -> Option<SessionStatus> {
+        engine
+            .state()
+            .latest_worker_session_for_issue(&IssueId(issue_id.into()))
+            .map(|s| s.status)
+    }
+
+    fn launched_keys(launched: &std::sync::Mutex<Vec<AgentLaunchSpec>>) -> Vec<String> {
+        launched
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|spec| spec.issue_id.0.clone())
+            .collect()
+    }
+
+    #[test]
+    fn mcp_dispatch_over_worker_limit_queues_and_starts_fifo_when_a_slot_frees() {
+        let fx = worker_queue_fixture("worker-queue-mcp");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&fx.initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+        let parent = IssueId("p-1".into());
+
+        let first = engine
+            .handle_mcp_call(
+                &parent,
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-11" }),
+            )
+            .unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["queued"], false);
+
+        let second = engine
+            .handle_mcp_call(
+                &parent,
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-12", "instructions": "Use the v3 API" }),
+            )
+            .unwrap();
+        assert_eq!(second["ok"], true);
+        assert_eq!(second["queued"], true);
+        assert_eq!(second["queue_position"], 1);
+
+        engine
+            .handle_mcp_call(
+                &parent,
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-13" }),
+            )
+            .unwrap();
+        // A repeated dispatch of a queued issue keeps a single queue entry.
+        let repeat = engine
+            .handle_mcp_call(
+                &parent,
+                "kura_dispatch_worker",
+                serde_json::json!({ "issue_key": "ENG-12" }),
+            )
+            .unwrap();
+        assert_eq!(repeat["queued"], true);
+        assert_eq!(repeat["queue_position"], 1);
+        // A message to a queued worker is held and delivered in its first prompt.
+        let msg = engine
+            .handle_mcp_call(
+                &parent,
+                "kura_message_worker",
+                serde_json::json!({ "issue_key": "ENG-12", "message": "Also log metrics" }),
+            )
+            .unwrap();
+        assert_eq!(msg["status"], "Queued");
+
+        let queued_count = engine
+            .state()
+            .sessions
+            .iter()
+            .filter(|s| s.status == SessionStatus::Queued)
+            .count();
+        assert_eq!(queued_count, 2);
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
+        assert_eq!(launched_keys(&launched), vec!["s-1"]);
+
+        // No slot yet: ticking leaves the queue untouched.
+        engine.dispatch(Command::Tick).unwrap();
+        assert_eq!(launched_keys(&launched), vec!["s-1"]);
+
+        // Pausing the running worker frees the slot; the oldest queued dispatch starts.
+        engine
+            .handle_mcp_call(
+                &parent,
+                "kura_pause_worker",
+                serde_json::json!({ "issue_key": "ENG-11" }),
+            )
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        assert_eq!(launched_keys(&launched), vec!["s-1", "s-2"]);
+        assert!(
+            launched.lock().unwrap()[1]
+                .prompt
+                .contains("Use the v3 API")
+        );
+        assert!(
+            launched.lock().unwrap()[1]
+                .prompt
+                .contains("Also log metrics")
+        );
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Running));
+        assert_eq!(worker_status(&engine, "s-3"), Some(SessionStatus::Queued));
+        assert_eq!(
+            engine
+                .state()
+                .issue_by_id(&IssueId("s-2".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+    }
+
+    #[test]
+    fn parent_decision_over_worker_limit_queues_remaining_dispatches() {
+        let mut fx = worker_queue_fixture("worker-queue-parent");
+        for issue in &mut fx.initial.issues {
+            issue.status = IssueStatus::InProgress;
+        }
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&fx.initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        engine.handle_live_parent_finished(
+            &SessionId("parent-run".into()),
+            &IssueId("p-1".into()),
+            &RepoId("r1".into()),
+            true,
+            "",
+            Some(serde_json::json!({
+                "summary": "Dispatching",
+                "plan": [],
+                "decisions_to_record": [],
+                "dispatch_sub_keys": ["ENG-11", "ENG-12", "ENG-13"],
+                "all_done": false,
+                "attention_request": null
+            })),
+            None,
+        );
+
+        assert_eq!(launched_keys(&launched), vec!["s-1"]);
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
+        assert_eq!(worker_status(&engine, "s-3"), Some(SessionStatus::Queued));
+    }
+
+    #[test]
+    fn queued_dispatch_survives_restart_and_starts_when_a_slot_is_free() {
+        let fx = worker_queue_fixture("worker-queue-restart");
+        let db_path = PathBuf::from(&fx.cfg.storage.db_path);
+        {
+            let mut store = SqliteStore::open(&db_path).unwrap();
+            store.save(&fx.initial).unwrap();
+            let (mut engine, _launched) = queue_test_engine(&fx, Box::new(store));
+            for key in ["ENG-11", "ENG-12"] {
+                engine
+                    .handle_mcp_call(
+                        &IssueId("p-1".into()),
+                        "kura_dispatch_worker",
+                        serde_json::json!({ "issue_key": key }),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
+            engine.shutdown_all_running();
+        }
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Queued));
+        engine.dispatch(Command::Tick).unwrap();
+        assert_eq!(launched_keys(&launched), vec!["s-2"]);
+        assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Running));
     }
 
     mod linear_status_auto_start {

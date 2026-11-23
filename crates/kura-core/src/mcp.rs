@@ -55,7 +55,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "kura_dispatch_worker",
-            "description": "Launch a Sub Worker in an isolated git worktree for a sub-issue (or for this parent itself if it has no sub-issues). Respects max_concurrent_workers.",
+            "description": "Launch a Sub Worker in an isolated git worktree for a sub-issue (or for this parent itself if it has no sub-issues). When max_concurrent_workers workers are already running, the dispatch is queued (`queued: true`) and kura starts it automatically, first in first out, when a slot frees up.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
