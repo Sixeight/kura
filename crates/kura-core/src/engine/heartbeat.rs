@@ -187,7 +187,7 @@ impl KuraEngine {
 
         let (settings, model, effort, socket_path, agent_language) = match &self.mode {
             EngineMode::Live { config, .. } => {
-                let settings = config.agent_settings();
+                let settings = config.agent_settings_for_purpose(HarnessPurpose::Heartbeat);
                 let model = config
                     .heartbeat
                     .effective_model(&settings.parent_model)

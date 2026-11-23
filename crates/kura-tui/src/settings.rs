@@ -133,6 +133,7 @@ pub enum SettingsFieldId {
     HarnessesReview,
     HarnessesConflict,
     HarnessesPrDraft,
+    HarnessesHeartbeat,
 
     LinearApiKeyEnv,
     LinearLabel,
@@ -637,6 +638,10 @@ impl SettingsState {
                 self.draft.harnesses.pr_draft =
                     cycle_optional_harness(self.draft.harnesses.pr_draft, forward);
             }
+            SettingsFieldId::HarnessesHeartbeat => {
+                self.draft.harnesses.heartbeat =
+                    cycle_optional_harness(self.draft.harnesses.heartbeat, forward);
+            }
             SettingsFieldId::ReviewMode => {
                 self.draft.review.mode = cycle_review_mode(self.draft.review.mode, forward);
             }
@@ -852,6 +857,17 @@ impl SettingsState {
                         value_display: opt_display(d.harnesses.pr_draft, default_label),
                         edit_seed: opt_seed(d.harnesses.pr_draft),
                         modified: d.harnesses.pr_draft != s.harnesses.pr_draft,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HarnessesHeartbeat,
+                        key: "heartbeat".into(),
+                        group: None,
+                        description: "Harness override for Supervisor heartbeat runs (default inherits top-level harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_display(d.harnesses.heartbeat, default_label),
+                        edit_seed: opt_seed(d.harnesses.heartbeat),
+                        modified: d.harnesses.heartbeat != s.harnesses.heartbeat,
                         restart_required: false,
                     },
                 ]
@@ -2639,6 +2655,7 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         | SettingsFieldId::HarnessesReview
         | SettingsFieldId::HarnessesConflict
         | SettingsFieldId::HarnessesPrDraft
+        | SettingsFieldId::HarnessesHeartbeat
         | SettingsFieldId::AntigravityDangerouslySkipPermissions
         | SettingsFieldId::ReviewMode
         | SettingsFieldId::ReviewPrCreation
@@ -2739,12 +2756,15 @@ mod tests {
         assert_eq!(state.current_section().table_hint(), "[harnesses]");
 
         let fields = state.current_fields();
-        assert_eq!(fields.len(), 6);
+        assert_eq!(fields.len(), 7);
         assert_eq!(fields[0].key, "parent");
         assert_eq!(fields[0].value_display, "default (claude-code)");
         assert_eq!(fields[3].key, "review");
         assert_eq!(fields[4].key, "conflict");
         assert_eq!(fields[5].key, "pr_draft");
+        assert_eq!(fields[6].key, "heartbeat");
+        assert_eq!(fields[6].value_display, "default (claude-code)");
+        assert!(!fields[6].restart_required);
 
         // Cycle `parent`: None -> ClaudeCode -> Antigravity
         state.activate_selected();
@@ -2774,6 +2794,15 @@ mod tests {
             Some(AgentBackend::GrokBuild)
         );
 
+        // Move to `heartbeat` (idx 6) and cycle to Codex (3 steps)
+        state.field_idx = 6;
+        for _ in 0..3 {
+            state.activate_selected();
+        }
+        assert_eq!(state.draft.harnesses.heartbeat, Some(AgentBackend::Codex));
+        assert_eq!(state.current_fields()[6].value_display, "codex");
+        assert!(state.current_fields()[6].modified);
+
         let outcome = state.save_to_disk().unwrap();
         assert!(outcome.persisted_to_disk);
         assert!(outcome.restart_notes.is_empty());
@@ -2783,11 +2812,29 @@ mod tests {
         assert_eq!(reloaded.harnesses.parent, Some(AgentBackend::Antigravity));
         assert_eq!(reloaded.harnesses.review, Some(AgentBackend::Codex));
         assert_eq!(reloaded.harnesses.conflict, Some(AgentBackend::GrokBuild));
+        assert_eq!(reloaded.harnesses.heartbeat, Some(AgentBackend::Codex));
         assert_eq!(reloaded.harnesses.worker, None);
         assert_eq!(reloaded.harnesses.planner, None);
         assert_eq!(reloaded.harnesses.pr_draft, None);
 
+        // Cycle `heartbeat` through GrokBuild back to None (default) and verify save clears it
+        state.activate_selected();
+        assert_eq!(
+            state.draft.harnesses.heartbeat,
+            Some(AgentBackend::GrokBuild)
+        );
+        state.activate_selected();
+        assert_eq!(state.draft.harnesses.heartbeat, None);
+        assert_eq!(
+            state.current_fields()[6].value_display,
+            "default (claude-code)"
+        );
+        state.save_to_disk().unwrap();
+        let reloaded_hb = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded_hb.harnesses.heartbeat, None);
+
         // Cycle `conflict` once more wraps back to None (default)
+        state.field_idx = 4;
         state.activate_selected();
         assert_eq!(state.draft.harnesses.conflict, None);
         state.save_to_disk().unwrap();

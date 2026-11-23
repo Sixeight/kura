@@ -541,6 +541,7 @@ impl KuraConfig {
             set_opt_harness(t, "review", self.harnesses.review);
             set_opt_harness(t, "conflict", self.harnesses.conflict);
             set_opt_harness(t, "pr_draft", self.harnesses.pr_draft);
+            set_opt_harness(t, "heartbeat", self.harnesses.heartbeat);
             if t.is_empty() && self.harnesses == HarnessesConfig::default() {
                 doc.remove("harnesses");
             }
@@ -897,6 +898,7 @@ sync_interval_secs = 60
 # review = "claude-code"
 # conflict = "codex"
 # pr_draft = "claude-code"
+# heartbeat = "claude-code"
 
 [claude]
 binary = "claude"
