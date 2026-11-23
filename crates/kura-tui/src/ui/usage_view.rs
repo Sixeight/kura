@@ -31,6 +31,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_summary_strip(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], area: Rect) {
+    let t = app.t();
     let cards = Layout::default()
         .direction(Direction::Horizontal)
         .spacing(1)
@@ -60,9 +61,9 @@ fn render_summary_strip(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
     }
     let total_sessions = worker_sessions + parent_sessions;
     let scope_label = if app.usage_include_archived {
-        "all issues"
+        t.usage_scope_all_issues()
     } else {
-        "active only"
+        t.usage_scope_active_only()
     };
 
     // Card 1: Total Spend
@@ -86,20 +87,20 @@ fn render_summary_strip(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
             ),
         ]),
         Line::from(vec![
-            Span::raw(format!("{} issues", rows.len())),
+            Span::raw(t.usage_issues_count(rows.len())),
             Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{total_sessions} sessions")),
+            Span::raw(t.usage_sessions_count(total_sessions)),
         ]),
         Line::from(Span::styled(
             if agg_usage.total_tokens() > 0 {
-                format!("cache read {cache_pct}%  ·  {scope_label}")
+                t.usage_cache_read_scope(cache_pct, scope_label)
             } else {
-                format!("legacy totals only  ·  {scope_label}")
+                t.usage_legacy_scope(scope_label)
             },
             Style::default().fg(Color::DarkGray),
         )),
     ])
-    .block(summary_block(" Total Consumption "));
+    .block(summary_block(t.usage_total_consumption()));
     frame.render_widget(card1, cards[0]);
 
     // Card 2: Worker vs Parent Split
@@ -135,24 +136,22 @@ fn render_summary_strip(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
         role_bar,
         Line::from(vec![
             Span::styled("● ", Style::default().fg(Color::Cyan)),
-            Span::raw(format!(
-                "Worker  {:>6} ({:>2}%) · {} runs",
-                format_tokens(worker_tokens),
+            Span::raw(t.usage_worker_line(
+                &format_tokens(worker_tokens),
                 worker_pct,
-                worker_sessions
+                worker_sessions,
             )),
         ]),
         Line::from(vec![
             Span::styled("● ", Style::default().fg(Color::Magenta)),
-            Span::raw(format!(
-                "Parent  {:>6} ({:>2}%) · {} wakes",
-                format_tokens(parent_tokens),
+            Span::raw(t.usage_parent_line(
+                &format_tokens(parent_tokens),
                 parent_pct,
-                parent_sessions
+                parent_sessions,
             )),
         ]),
     ])
-    .block(summary_block(" Worker vs Parent "));
+    .block(summary_block(t.usage_worker_vs_parent()));
     frame.render_widget(card2, cards[1]);
 
     // Card 3: Token Breakdown (cache_read / cache_write / output / input)
@@ -176,31 +175,28 @@ fn render_summary_strip(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
             Span::raw(format_tokens(agg_usage.input_tokens)),
         ]),
     ])
-    .block(summary_block(" Breakdown (cr/cw/out/in) "));
+    .block(summary_block(t.usage_breakdown_title()));
     frame.render_widget(card3, cards[2]);
 }
 
 fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], area: Rect) {
-    let sort_label = match app.usage_sort {
-        UsageSortMode::Tokens => "tokens",
-        UsageSortMode::Cost => "cost",
-        UsageSortMode::Sessions => "sessions",
-    };
+    let t = app.t();
+    let sort_label = t.usage_sort(app.usage_sort);
     let scope = if app.usage_include_archived {
-        "all"
+        t.usage_scope_short_all()
     } else {
-        "active"
+        t.usage_scope_short_active()
     };
 
     let block = Block::default()
         .title(Line::from(vec![
             Span::raw(" "),
             Span::styled(
-                format!("Usage by Issue ({})", rows.len()),
+                t.usage_by_issue(rows.len()),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  ·  sort: {sort_label}  ·  {scope} "),
+                t.usage_sort_and_scope(sort_label, scope),
                 Style::default().fg(Color::DarkGray),
             ),
         ]))
@@ -212,7 +208,7 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "No recorded token usage for the current filter.",
+                t.usage_empty(),
                 Style::default().fg(Color::DarkGray),
             ))
             .block(block),
@@ -310,11 +306,12 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
 }
 
 fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], area: Rect) {
+    let t = app.t();
     let block = Block::default()
         .title(Line::from(vec![
             Span::raw(" "),
             Span::styled(
-                "Issue Breakdown & Sessions",
+                t.usage_detail_title(),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
@@ -330,7 +327,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
     let Some(row) = rows.get(app.usage_idx) else {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "Select an issue on the left to inspect its token breakdown.",
+                t.usage_select_issue_hint(),
                 Style::default().fg(Color::DarkGray),
             )),
             inner,
@@ -358,7 +355,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                row.status.label(),
+                t.issue_status(row.status),
                 Style::default()
                     .fg(status_color(row.status))
                     .add_modifier(Modifier::BOLD),
@@ -372,14 +369,14 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("Total   ", Style::default().fg(Color::DarkGray)),
+            Span::styled(t.usage_total_label(), Style::default().fg(Color::DarkGray)),
             Span::styled(
                 format!("{} tok", format_tokens(row.total_tokens)),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("   Cost ", Style::default().fg(Color::DarkGray)),
+            Span::styled(t.usage_cost_label(), Style::default().fg(Color::DarkGray)),
             Span::styled(
                 format_usd(row.cost_usd),
                 Style::default()
@@ -388,13 +385,12 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
             ),
         ]),
         Line::from(vec![
-            Span::styled("Role    ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(
-                "Worker {} ({} runs)  ·  Parent {} ({} wakes)",
-                format_tokens(row.worker_tokens),
+            Span::styled(t.usage_role_label(), Style::default().fg(Color::DarkGray)),
+            Span::raw(t.usage_role_detail(
+                &format_tokens(row.worker_tokens),
                 row.worker_sessions,
-                format_tokens(row.parent_tokens),
-                row.parent_sessions
+                &format_tokens(row.parent_tokens),
+                row.parent_sessions,
             )),
         ]),
     ];
@@ -421,7 +417,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
         ]));
     } else {
         lines.push(Line::from(Span::styled(
-            "Detailed breakdown recorded on new sessions (legacy total shown above).",
+            t.usage_legacy_detail_note(),
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -449,7 +445,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
     if sess_list.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "No individual session records (parent context aggregate only).",
+                t.usage_no_individual_sessions(),
                 Style::default().fg(Color::DarkGray),
             )),
             chunks[2],
@@ -469,10 +465,10 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
                 effort => format!("{}/{}", s.display_model(), effort),
             };
             Row::new(vec![
-                Cell::from(s.role.label()).style(Style::default().fg(role_color)),
+                Cell::from(t.session_role(s.role)).style(Style::default().fg(role_color)),
                 Cell::from(s.backend.short_label()).style(Style::default().fg(Color::Magenta)),
                 Cell::from(model_cell).style(Style::default().fg(Color::DarkGray)),
-                Cell::from(s.status.label())
+                Cell::from(t.session_status(s.status))
                     .style(Style::default().fg(session_status_color(s.status))),
                 Cell::from(format_tokens(s.effective_total_tokens()))
                     .style(Style::default().add_modifier(Modifier::BOLD)),
@@ -487,7 +483,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
     let table = Table::new(
         table_rows,
         [
-            Constraint::Length(6),
+            Constraint::Length(8),
             Constraint::Length(11),
             Constraint::Fill(1),
             Constraint::Length(10),
@@ -498,11 +494,9 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
     )
     .column_spacing(1)
     .header(
-        Row::new(vec![
-            "Role", "Harness", "Model", "Status", "Tokens", "Cost", "Started",
-        ])
-        .style(Style::default().fg(Color::DarkGray))
-        .bottom_margin(1),
+        Row::new(t.usage_sessions_headers().to_vec())
+            .style(Style::default().fg(Color::DarkGray))
+            .bottom_margin(1),
     );
     frame.render_widget(table, chunks[2]);
 }

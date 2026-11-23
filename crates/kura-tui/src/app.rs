@@ -1,4 +1,5 @@
 use crate::backend::KuraBackend;
+use crate::i18n::Text;
 use crate::mouse::HitMap;
 use crate::notification::{
     Notification, NotificationTracker, expire_notifications, push_notifications,
@@ -6,8 +7,8 @@ use crate::notification::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
     AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
-    ParentState, RepoId, ReviewConfig, ReviewMode, SessionRole, SessionStatus, StateSnapshot,
-    TokenUsage, UiConfig, binary_in_path, collect_issue_diff, detect_github_remote,
+    Language, ParentState, RepoId, ReviewConfig, ReviewMode, SessionRole, SessionStatus,
+    StateSnapshot, TokenUsage, UiConfig, binary_in_path, collect_issue_diff, detect_github_remote,
     detect_merge_conflicts,
 };
 use std::cell::Cell;
@@ -20,17 +21,6 @@ pub enum ViewMode {
     Inbox,
     Board,
     Usage,
-}
-
-impl ViewMode {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Tree => "Tree",
-            Self::Inbox => "Inbox",
-            Self::Board => "Board",
-            Self::Usage => "Usage",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +400,7 @@ pub struct App {
     /// False hides Backlog issues from Tree and Board. A Backlog parent stays while it has a
     /// non-Backlog Sub Issue.
     pub backlog_visible: bool,
+    pub language: Language,
     pub show_help: bool,
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
@@ -473,6 +464,7 @@ impl App {
             search: TextInput::new(),
             search_editing: false,
             backlog_visible: ui_config.show_backlog,
+            language: ui_config.language,
             show_help: false,
             modal: None,
             review_modal: None,
@@ -680,9 +672,10 @@ impl App {
         }
 
         let active_sess = worker_sess.or_else(|| state.latest_session_for_issue(&issue_id));
+        let t = self.t();
         actions.toggle_pause_label = match active_sess.map(|s| s.status) {
-            Some(SessionStatus::Running) => Some("pause"),
-            Some(SessionStatus::Paused) => Some("resume"),
+            Some(SessionStatus::Running) => Some(t.action_pause()),
+            Some(SessionStatus::Paused) => Some(t.action_resume()),
             _ => None,
         };
 
@@ -846,6 +839,10 @@ impl App {
         }
     }
 
+    pub fn t(&self) -> Text {
+        Text::new(self.language)
+    }
+
     pub fn state(&self) -> &StateSnapshot {
         self.backend.state()
     }
@@ -867,7 +864,10 @@ impl App {
         }
         expire_notifications(&mut self.notifications);
         self.backend.poll_tick();
-        let new = self.notification_tracker.observe(self.backend.state());
+        let text = self.t();
+        let new = self
+            .notification_tracker
+            .observe_in(self.backend.state(), text);
         push_notifications(&mut self.notifications, new);
         self.clamp_selections();
     }
@@ -903,23 +903,15 @@ impl App {
             UsageSortMode::Cost => UsageSortMode::Sessions,
             UsageSortMode::Sessions => UsageSortMode::Tokens,
         };
-        let label = match self.usage_sort {
-            UsageSortMode::Tokens => "tokens",
-            UsageSortMode::Cost => "cost",
-            UsageSortMode::Sessions => "sessions",
-        };
-        self.set_toast(format!("Usage sort: {label}"));
+        let msg = self.t().toast_usage_sort(self.usage_sort);
+        self.set_toast(msg);
         self.clamp_selections();
     }
 
     pub fn toggle_usage_archived(&mut self) {
         self.usage_include_archived = !self.usage_include_archived;
-        let label = if self.usage_include_archived {
-            "all issues (incl. archived)"
-        } else {
-            "active issues only"
-        };
-        self.set_toast(format!("Usage scope: {label}"));
+        let msg = self.t().toast_usage_scope(self.usage_include_archived);
+        self.set_toast(msg);
         self.clamp_selections();
     }
 
@@ -1067,13 +1059,14 @@ impl App {
             }
         };
         let label = self.active_repo_filter_label();
-        self.set_toast(format!("Repo filter: {label}"));
+        let msg = self.t().toast_repo_filter(&label);
+        self.set_toast(msg);
         self.clamp_selections();
     }
 
     pub fn active_repo_filter_label(&self) -> String {
         match &self.repo_filter {
-            None => "All Repos".into(),
+            None => self.t().all_repos().into(),
             Some(id) => self
                 .state()
                 .repo_by_id(id)
@@ -1105,15 +1098,17 @@ impl App {
 
     pub fn toggle_backlog_visible(&mut self) {
         self.backlog_visible = !self.backlog_visible;
+        let t = self.t();
         self.set_toast(if self.backlog_visible {
-            "Backlog: shown"
+            t.toast_backlog_shown()
         } else {
-            "Backlog: hidden"
+            t.toast_backlog_hidden()
         });
         self.clamp_selections();
     }
 
     pub fn move_selected_issue_to_todo(&mut self) {
+        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
@@ -1121,13 +1116,13 @@ impl App {
             return;
         };
         if issue.status != IssueStatus::Backlog {
-            self.set_toast("Only Backlog issues can move to Todo");
+            self.set_toast(t.toast_only_backlog_to_todo());
             return;
         }
         let key = issue.key.clone();
         match self.backend.dispatch(Command::MoveIssueToTodo { issue_id }) {
-            Ok(()) => self.set_toast(format!("Moved {key} to Todo")),
-            Err(e) => self.set_toast(format!("Error: {e}")),
+            Ok(()) => self.set_toast(t.toast_moved_to_todo(&key)),
+            Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
 
@@ -1136,12 +1131,13 @@ impl App {
     }
 
     pub fn sync_linear(&mut self) {
+        let t = self.t();
         match self.backend.dispatch(Command::SyncLinear) {
             Ok(()) => {
                 if self.backend.is_demo() {
-                    self.set_toast("Demo mode: Linear sync skipped");
+                    self.set_toast(t.toast_demo_linear_sync_skipped());
                 } else {
-                    self.set_toast("Syncing issues from Linear...");
+                    self.set_toast(t.toast_syncing_linear());
                 }
             }
             Err(e) => self.set_toast(format!("{e}")),
@@ -1552,8 +1548,9 @@ impl App {
     }
 
     pub fn start_selected_parent(&mut self) {
+        let t = self.t();
         let Some(parent_id) = self.selected_parent_id() else {
-            self.set_toast("Select a parent issue to start");
+            self.set_toast(t.toast_select_parent_to_start());
             return;
         };
         let status = self.state().issue_by_id(&parent_id).map(|i| i.status);
@@ -1561,18 +1558,19 @@ impl App {
         let can_start = matches!(status, Some(IssueStatus::Ready | IssueStatus::Backlog))
             || matches!(parent_state, Some(kura_core::ParentState::Idle) | None);
         if !can_start {
-            self.set_toast("Parent issue already started (press [w] to wake parent)");
+            self.set_toast(t.toast_parent_already_started());
             return;
         }
         match self.backend.dispatch(Command::StartParentIssue {
             issue_id: parent_id,
         }) {
-            Ok(()) => self.set_toast("Parent agent woken (one-shot) — dispatching workers soon"),
-            Err(e) => self.set_toast(format!("Error: {e}")),
+            Ok(()) => self.set_toast(t.toast_parent_started()),
+            Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
 
     pub fn wake_selected_parent(&mut self) {
+        let t = self.t();
         let Some(parent_id) = self.selected_parent_id() else {
             return;
         };
@@ -1581,12 +1579,13 @@ impl App {
             reason: "Manual wake requested by operator".into(),
         });
         match res {
-            Ok(()) => self.set_toast("Parent agent woken (one-shot) — will sleep after evaluation"),
-            Err(e) => self.set_toast(format!("Error: {e}")),
+            Ok(()) => self.set_toast(t.toast_parent_woken()),
+            Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
 
     pub fn toggle_pause_selected_session(&mut self) {
+        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
@@ -1597,24 +1596,25 @@ impl App {
             .or_else(|| self.state().latest_session_for_issue(&issue_id))
             .map(|s| (s.id.clone(), s.status));
         let Some((session_id, status)) = sess_info else {
-            self.set_toast("No active session for the selected issue");
+            self.set_toast(t.toast_no_active_session());
             return;
         };
         if !matches!(status, SessionStatus::Running | SessionStatus::Paused) {
-            self.set_toast("Only Running or Paused sessions can be toggled");
+            self.set_toast(t.toast_only_running_or_paused());
             return;
         }
         if let Err(e) = self
             .backend
             .dispatch(Command::TogglePauseSession { session_id })
         {
-            self.set_toast(format!("Error: {e}"));
+            self.set_toast(t.toast_error(e));
         }
     }
 
     /// Opens the selected worker's Claude Code session interactively (`claude --resume`),
     /// pausing the headless worker first if it is running.
     pub fn attach_selected_worker(&mut self) {
+        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
@@ -1626,17 +1626,14 @@ impl App {
             .latest_worker_session_for_issue(&issue_id)
             .cloned()
         else {
-            self.set_toast(format!("{issue_key}: no worker session to attach to"));
+            self.set_toast(t.toast_no_worker_to_attach(&issue_key));
             return;
         };
         if self.backend.is_demo() {
-            self.set_toast(format!(
-                "Demo mode: would attach via `{} --resume` in the worktree",
-                self.claude_binary
-            ));
+            self.set_toast(t.toast_demo_attach(&self.claude_binary));
             return;
         }
-        let plan = match plan_attach(&session, &issue_key, &self.claude_binary) {
+        let plan = match plan_attach_with_text(&session, &issue_key, &self.claude_binary, t) {
             Ok(plan) => plan,
             Err(msg) => {
                 self.set_toast(msg);
@@ -1648,7 +1645,7 @@ impl App {
                 session_id: session.id.clone(),
             })
         {
-            self.set_toast(format!("Error: {e}"));
+            self.set_toast(t.toast_error(e));
             return;
         }
         self.pending_viewer = Some(plan.launch);
@@ -1745,16 +1742,18 @@ impl App {
         }
 
         // Otherwise if there are any pending inbox items, prompt user to check Inbox
+        let t = self.t();
         if !self.inbox_items().is_empty() {
-            self.set_toast("No pending decision on this issue (press [2] for Inbox)");
+            self.set_toast(t.toast_no_pending_decision_check_inbox());
         } else {
-            self.set_toast("No pending human decisions or reviews");
+            self.set_toast(t.toast_no_pending_decisions_or_reviews());
         }
     }
 
     pub fn open_parent_message_modal(&mut self) {
         let Some(parent_id) = self.selected_parent_id() else {
-            self.set_toast("Select an issue to message its parent agent");
+            let msg = self.t().toast_select_issue_to_message_parent();
+            self.set_toast(msg);
             return;
         };
         self.modal = Some(ActiveModal::ParentMessage(ParentMessageModal::new(
@@ -1818,12 +1817,13 @@ impl App {
                     if !answer.is_empty() {
                         let attention_id = modal.attention_id.clone();
                         self.modal = None;
+                        let t = self.t();
                         match self.backend.dispatch(Command::ResolveAttention {
                             attention_id,
                             answer,
                         }) {
-                            Ok(()) => self.set_toast("Decision sent — agent resumed"),
-                            Err(e) => self.set_toast(format!("Error: {e}")),
+                            Ok(()) => self.set_toast(t.toast_decision_sent()),
+                            Err(e) => self.set_toast(t.toast_error(e)),
                         }
                     }
                 }
@@ -1854,12 +1854,13 @@ impl App {
                 if let Some(ans) = options.get(idx).cloned() {
                     let attention_id = modal.attention_id.clone();
                     self.modal = None;
+                    let t = self.t();
                     match self.backend.dispatch(Command::ResolveAttention {
                         attention_id,
                         answer: ans,
                     }) {
-                        Ok(()) => self.set_toast("Decision sent — agent resumed"),
-                        Err(e) => self.set_toast(format!("Error: {e}")),
+                        Ok(()) => self.set_toast(t.toast_decision_sent()),
+                        Err(e) => self.set_toast(t.toast_error(e)),
                     }
                 }
             }
@@ -1867,12 +1868,13 @@ impl App {
                 if let Some(ans) = options.get(modal.selected_option).cloned() {
                     let attention_id = modal.attention_id.clone();
                     self.modal = None;
+                    let t = self.t();
                     match self.backend.dispatch(Command::ResolveAttention {
                         attention_id,
                         answer: ans,
                     }) {
-                        Ok(()) => self.set_toast("Decision sent — agent resumed"),
-                        Err(e) => self.set_toast(format!("Error: {e}")),
+                        Ok(()) => self.set_toast(t.toast_decision_sent()),
+                        Err(e) => self.set_toast(t.toast_error(e)),
                     }
                 }
             }
@@ -1911,6 +1913,7 @@ impl App {
                     .map(|i| i.key.clone())
                     .unwrap_or_else(|| parent_id.0.clone());
 
+                let t = self.t();
                 match self.backend.dispatch(Command::SendParentMessage {
                     issue_id: parent_id,
                     message,
@@ -1921,16 +1924,12 @@ impl App {
                             m.reset_scroll();
                         }
                         if was_awake && !self.backend.is_demo() {
-                            self.set_toast(format!(
-                                "Queued message for {parent_key} (parent is currently awake)"
-                            ));
+                            self.set_toast(t.toast_parent_message_queued(&parent_key));
                         } else {
-                            self.set_toast(format!(
-                                "Message sent to {parent_key} — parent agent woken"
-                            ));
+                            self.set_toast(t.toast_parent_message_sent(&parent_key));
                         }
                     }
-                    Err(e) => self.set_toast(format!("Error: {e}")),
+                    Err(e) => self.set_toast(t.toast_error(e)),
                 }
             }
             KeyCode::Up => modal.scroll_up(1),
@@ -1942,6 +1941,7 @@ impl App {
     }
 
     pub fn open_create_pr_modal(&mut self) {
+        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
@@ -1949,22 +1949,19 @@ impl App {
             return;
         };
         if self.state().has_sub_issues(&issue.id) {
-            self.set_toast("Select a Sub Issue to create a Pull Request");
+            self.set_toast(t.toast_select_sub_for_pr());
             return;
         }
         if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
-            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
+            self.set_toast(t.toast_issue_already_status(&issue.key, issue.status));
             return;
         }
         if issue.status == IssueStatus::InProgress {
-            self.set_toast("Wait for the worker to finish before creating a PR");
+            self.set_toast(t.toast_wait_worker_before_pr());
             return;
         }
         if issue.pr_url.is_some() {
-            self.set_toast(format!(
-                "PR already exists for {} (press [v] to open)",
-                issue.key
-            ));
+            self.set_toast(t.toast_pr_already_exists(&issue.key));
             return;
         }
         let has_branch = issue.branch_name.is_some()
@@ -1974,11 +1971,11 @@ impl App {
                 .and_then(|s| s.worktree_path.as_ref())
                 .is_some();
         if !has_branch {
-            self.set_toast(format!("No worktree branch yet for {}", issue.key));
+            self.set_toast(t.toast_no_worktree_branch_yet(&issue.key));
             return;
         }
         if !self.is_github_pr_available_for_issue(&issue) {
-            self.set_toast(format!("GitHub PR is not configured for {}", issue.key));
+            self.set_toast(t.toast_github_pr_not_configured(&issue.key));
             return;
         }
         self.review_modal = Some(ReviewModal::CreatePr {
@@ -1988,6 +1985,7 @@ impl App {
     }
 
     pub fn open_approve_modal(&mut self) {
+        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
@@ -1995,15 +1993,15 @@ impl App {
             return;
         };
         if self.state().has_sub_issues(&issue.id) {
-            self.set_toast("Select a Sub Issue to approve");
+            self.set_toast(t.toast_select_sub_for_approve());
             return;
         }
         if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
-            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
+            self.set_toast(t.toast_issue_already_status(&issue.key, issue.status));
             return;
         }
         if issue.status == IssueStatus::InProgress {
-            self.set_toast("Wait for the worker to finish before approving");
+            self.set_toast(t.toast_wait_worker_before_approve());
             return;
         }
         let has_work = issue.status == IssueStatus::InReview
@@ -2015,7 +2013,7 @@ impl App {
                 .and_then(|s| s.worktree_path.as_ref())
                 .is_some();
         if !has_work {
-            self.set_toast(format!("No changes to approve yet for {}", issue.key));
+            self.set_toast(t.toast_no_changes_to_approve(&issue.key));
             return;
         }
 
@@ -2029,15 +2027,12 @@ impl App {
                 conflict_files.join(", ")
             } else {
                 format!(
-                    "{} (+{} more)",
+                    "{} {}",
                     conflict_files[..2].join(", "),
-                    conflict_files.len() - 2
+                    t.more_items(conflict_files.len() - 2)
                 )
             };
-            self.set_toast(format!(
-                "Cannot approve {}: merge conflict in {preview} — press [M] to resolve",
-                issue.key
-            ));
+            self.set_toast(t.toast_cannot_approve_conflict(&issue.key, &preview));
             return;
         }
 
@@ -2057,6 +2052,7 @@ impl App {
     }
 
     pub fn open_request_changes_modal(&mut self) {
+        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
@@ -2064,15 +2060,15 @@ impl App {
             return;
         };
         if self.state().has_sub_issues(&issue.id) {
-            self.set_toast("Select a Sub Issue to request changes");
+            self.set_toast(t.toast_select_sub_for_changes());
             return;
         }
         if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
-            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
+            self.set_toast(t.toast_issue_already_status(&issue.key, issue.status));
             return;
         }
         if issue.status == IssueStatus::InProgress {
-            self.set_toast("Worker is already running");
+            self.set_toast(t.toast_worker_already_running());
             return;
         }
         let has_work = issue.status == IssueStatus::InReview
@@ -2084,10 +2080,7 @@ impl App {
                 .latest_worker_session_for_issue(&issue_id)
                 .is_some();
         if !has_work {
-            self.set_toast(format!(
-                "No worker session or changes yet for {}",
-                issue.key
-            ));
+            self.set_toast(t.toast_no_worker_or_changes(&issue.key));
             return;
         }
         self.review_modal = Some(ReviewModal::RequestChanges {
@@ -2097,6 +2090,7 @@ impl App {
     }
 
     pub fn open_resolve_conflicts_modal(&mut self) {
+        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
@@ -2104,15 +2098,15 @@ impl App {
             return;
         };
         if self.state().has_sub_issues(&issue.id) {
-            self.set_toast("Select a Sub Issue to resolve conflicts");
+            self.set_toast(t.toast_select_sub_for_conflicts());
             return;
         }
         if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
-            self.set_toast(format!("{} is already {}", issue.key, issue.status.label()));
+            self.set_toast(t.toast_issue_already_status(&issue.key, issue.status));
             return;
         }
         if issue.status == IssueStatus::InProgress {
-            self.set_toast("Worker is already running");
+            self.set_toast(t.toast_worker_already_running());
             return;
         }
         let has_work = issue.branch_name.is_some()
@@ -2123,7 +2117,7 @@ impl App {
                 .and_then(|s| s.worktree_path.as_ref())
                 .is_some();
         if !has_work {
-            self.set_toast(format!("No branch or worktree yet for {}", issue.key));
+            self.set_toast(t.toast_no_branch_or_worktree(&issue.key));
             return;
         }
         let (base_branch, conflict_files) = self.detect_issue_conflicts(&issue_id);
@@ -2184,6 +2178,7 @@ impl App {
     }
 
     pub fn open_selected_in_linear(&mut self) {
+        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
@@ -2191,18 +2186,15 @@ impl App {
             return;
         };
         if issue.linear_url.trim().is_empty() {
-            self.set_toast(format!("{}: no Linear URL", issue.key));
+            self.set_toast(t.toast_no_linear_url(&issue.key));
             return;
         }
         if self.backend.is_demo() {
-            self.set_toast(format!("Demo mode: would open {}", issue.linear_url));
+            self.set_toast(t.toast_demo_open_url(&issue.linear_url));
             return;
         }
         let Some((program, args)) = browser_open_command(&issue.linear_url) else {
-            self.set_toast(format!(
-                "No browser opener found in PATH ({})",
-                issue.linear_url
-            ));
+            self.set_toast(t.toast_no_browser_opener(&issue.linear_url));
             return;
         };
         self.pending_viewer = Some(ExternalViewerLaunch {
@@ -2217,6 +2209,7 @@ impl App {
     }
 
     pub fn open_external_viewer(&mut self) {
+        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
@@ -2224,7 +2217,7 @@ impl App {
             return;
         };
         if self.state().has_sub_issues(&issue.id) {
-            self.set_toast("Select a Sub Issue to open in review viewer");
+            self.set_toast(t.toast_select_sub_for_viewer());
             return;
         }
 
@@ -2250,14 +2243,14 @@ impl App {
                     .pr_viewer_command
                     .as_deref()
                     .unwrap_or("gh pr view --web");
-                self.set_toast(format!("Demo mode: would open {pr} via `{cmd}`"));
+                self.set_toast(t.toast_demo_open_pr_via(pr, cmd));
             } else {
                 let cmd = self
                     .review_config
                     .viewer_command
                     .as_deref()
                     .unwrap_or("git diff | $PAGER");
-                self.set_toast(format!("Demo mode: would open worktree via `{cmd}`"));
+                self.set_toast(t.toast_demo_open_worktree_via(cmd));
             }
             return;
         }
@@ -2314,18 +2307,13 @@ impl App {
                 });
                 return;
             }
-            self.set_toast(
-                "No browser opener or `gh` found in PATH (set review.pr_viewer_command in config.toml)",
-            );
+            self.set_toast(t.toast_no_browser_or_gh());
             return;
         }
 
         // Case 2: Local review (no PR yet) -> configured viewer_command -> fallback `git diff | $PAGER`
         let Some(working_dir) = wt_path.filter(|p| Path::new(p).exists()) else {
-            self.set_toast(format!(
-                "No active worktree on disk for {} (press [d] to inspect summary)",
-                issue.key
-            ));
+            self.set_toast(t.toast_no_active_worktree_on_disk(&issue.key));
             return;
         };
 
@@ -2461,6 +2449,7 @@ impl App {
                     let trimmed = feedback.trim().to_string();
                     if !trimmed.is_empty() {
                         self.review_modal = None;
+                        let t = self.t();
                         match self.backend.dispatch(Command::RequestChanges {
                             issue_id,
                             feedback: trimmed,
@@ -2468,9 +2457,9 @@ impl App {
                             Ok(()) => {
                                 self.invalidate_diff_cache();
                                 self.clamp_selections();
-                                self.set_toast("Review feedback sent — worker resumed");
+                                self.set_toast(t.toast_review_feedback_sent());
                             }
-                            Err(e) => self.set_toast(format!("Error: {e}")),
+                            Err(e) => self.set_toast(t.toast_error(e)),
                         }
                     }
                 }
@@ -2525,27 +2514,28 @@ impl App {
     }
 
     fn dispatch_create_pr(&mut self, issue_id: IssueId, draft: bool) {
-        let label = if draft { "Draft PR" } else { "PR" };
+        let t = self.t();
         match self
             .backend
             .dispatch(Command::CreatePullRequest { issue_id, draft })
         {
             Ok(()) => {
                 self.invalidate_diff_cache();
-                self.set_toast(format!("Parent agent drafting GitHub {label}..."));
+                self.set_toast(t.toast_drafting_pr(draft));
             }
-            Err(e) => self.set_toast(format!("Error: {e}")),
+            Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
 
     fn dispatch_approve(&mut self, issue_id: IssueId) {
+        let t = self.t();
         match self.backend.dispatch(Command::ApproveIssue {
             issue_id: issue_id.clone(),
         }) {
             Ok(()) => {
                 self.invalidate_diff_cache();
                 self.clamp_selections();
-                self.set_toast("Approved & merged task");
+                self.set_toast(t.toast_approved_merged());
             }
             Err(e) => {
                 let err_str = format!("{e:#}");
@@ -2560,13 +2550,14 @@ impl App {
                         selected_option: 0,
                     });
                 } else {
-                    self.set_toast(format!("Error: {e}"));
+                    self.set_toast(t.toast_error(e));
                 }
             }
         }
     }
 
     fn dispatch_resolve_conflicts(&mut self, issue_id: IssueId) {
+        let t = self.t();
         match self
             .backend
             .dispatch(Command::ResolveConflicts { issue_id })
@@ -2574,9 +2565,9 @@ impl App {
             Ok(()) => {
                 self.invalidate_diff_cache();
                 self.clamp_selections();
-                self.set_toast("Conflict resolution requested — worker resumed");
+                self.set_toast(t.toast_conflict_resolution_requested());
             }
-            Err(e) => self.set_toast(format!("Error: {e}")),
+            Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
 }
@@ -2627,29 +2618,37 @@ pub struct AttachPlan {
     pub launch: ExternalViewerLaunch,
 }
 
+#[cfg(test)]
 pub fn plan_attach(
     session: &AgentSession,
     issue_key: &str,
     claude_binary: &str,
 ) -> Result<AttachPlan, String> {
+    plan_attach_with_text(session, issue_key, claude_binary, Text::new(Language::En))
+}
+
+pub fn plan_attach_with_text(
+    session: &AgentSession,
+    issue_key: &str,
+    claude_binary: &str,
+    t: Text,
+) -> Result<AttachPlan, String> {
     let Some(external_id) = session.external_session_id.clone() else {
-        return Err(format!(
-            "{issue_key}: worker has no Claude Code session to attach to yet"
-        ));
+        return Err(t.toast_no_claude_session_yet(issue_key));
     };
     let Some(working_dir) = session
         .worktree_path
         .clone()
         .filter(|p| Path::new(p).exists())
     else {
-        return Err(format!("{issue_key}: worker worktree is not on disk"));
+        return Err(t.toast_worktree_missing(issue_key));
     };
     let pause_first = session.status == SessionStatus::Running;
     let exit_note = matches!(
         session.status,
         SessionStatus::Running | SessionStatus::Paused
     )
-    .then(|| "worker stays Paused, press p to resume it".to_string());
+    .then(|| t.attach_exit_note_paused().to_string());
     Ok(AttachPlan {
         pause_first,
         launch: ExternalViewerLaunch {
@@ -2764,7 +2763,10 @@ mod tests {
                 KuraBackend::local(kura_core::KuraEngine::with_demo_data()),
                 ReviewConfig::default(),
                 HashMap::new(),
-                kura_core::UiConfig { show_backlog },
+                kura_core::UiConfig {
+                    show_backlog,
+                    ..Default::default()
+                },
             )
         };
 
@@ -2794,5 +2796,26 @@ mod tests {
             let issue = hidden.state().issue_by_id(r.issue_id()).unwrap();
             issue.status == IssueStatus::Backlog && !issue.is_parent()
         }));
+    }
+
+    #[test]
+    fn ui_language_config_sets_app_language_and_localizes_toasts() {
+        let mut app = App::with_backend_and_config(
+            KuraBackend::local(kura_core::KuraEngine::with_demo_data()),
+            ReviewConfig::default(),
+            HashMap::new(),
+            kura_core::UiConfig {
+                show_backlog: true,
+                language: Language::Ja,
+            },
+        );
+        assert_eq!(app.language, Language::Ja);
+        assert_eq!(app.active_repo_filter_label(), "全リポジトリ");
+
+        app.toggle_backlog_visible();
+        assert_eq!(app.toast.as_ref().unwrap().0, "Backlog: 非表示");
+
+        app.cycle_usage_sort();
+        assert_eq!(app.toast.as_ref().unwrap().0, "使用量の並び順: コスト");
     }
 }

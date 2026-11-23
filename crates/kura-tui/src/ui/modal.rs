@@ -16,6 +16,7 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
     frame.render_widget(Clear, area);
 
     let state = app.state();
+    let t = app.t();
     let Some(att) = state.attentions.iter().find(|a| a.id == modal.attention_id) else {
         return;
     };
@@ -31,7 +32,7 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
-                format!("! {}  ", att.severity.label()),
+                format!("! {}  ", t.attention_severity(att.severity)),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -54,7 +55,7 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Options",
+            t.options_plain(),
             Style::default().fg(Color::DarkGray),
         )),
     ];
@@ -88,7 +89,7 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
     }
 
     let outer = Block::default()
-        .title(" Human Decision / Approval ")
+        .title(t.modal_attention_title())
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Yellow))
@@ -113,7 +114,7 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
         );
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "Custom Reply",
+                t.modal_custom_reply(),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -124,11 +125,14 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" send   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_send(), Style::default().fg(Color::DarkGray)),
                 Span::styled("ctrl+u", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" clear   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_clear(), Style::default().fg(Color::DarkGray)),
                 Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" back to options", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    t.hint_back_to_options(),
+                    Style::default().fg(Color::DarkGray),
+                ),
             ])),
             sections[3],
         );
@@ -136,13 +140,13 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+            Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
             Span::styled("1-9 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" submit   ", Style::default().fg(Color::DarkGray)),
+            Span::styled(t.hint_submit(), Style::default().fg(Color::DarkGray)),
             Span::styled("i", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" custom reply   ", Style::default().fg(Color::DarkGray)),
+            Span::styled(t.hint_custom_reply(), Style::default().fg(Color::DarkGray)),
             Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+            Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
         ]));
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
@@ -153,6 +157,7 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
     frame.render_widget(Clear, area);
 
     let state = app.state();
+    let t = app.t();
     let Some(parent) = state.issue_by_id(&modal.parent_id) else {
         return;
     };
@@ -166,7 +171,7 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
     };
 
     let outer = Block::default()
-        .title(format!(" Message Parent Agent — {} ", parent.key))
+        .title(t.modal_parent_message_title(&parent.key))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
@@ -201,7 +206,7 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{state_glyph}{}", parent_state.label()),
+                format!("{state_glyph}{}", t.parent_state(parent_state)),
                 Style::default()
                     .fg(parent_state_color(parent_state))
                     .add_modifier(Modifier::BOLD),
@@ -232,11 +237,11 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
     let messages = ctx.map(|c| c.messages.as_slice()).unwrap_or(&[]);
     if messages.is_empty() && !is_awake {
         history_lines.push(Line::from(Span::styled(
-            "No messages yet.",
+            t.no_messages_yet(),
             Style::default().fg(Color::DarkGray),
         )));
         history_lines.push(Line::from(Span::styled(
-            "Send instructions, priority changes, or questions to the Parent Orchestrator.",
+            t.parent_message_empty_hint(),
             Style::default().fg(Color::DarkGray),
         )));
     } else {
@@ -245,8 +250,8 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
                 history_lines.push(Line::from(""));
             }
             let (label_color, prefix) = match msg.sender {
-                ParentMessageSender::Operator => (Color::Cyan, "You"),
-                ParentMessageSender::Parent => (Color::Magenta, "Parent"),
+                ParentMessageSender::Operator => (Color::Cyan, t.sender_label(msg.sender)),
+                ParentMessageSender::Parent => (Color::Magenta, t.sender_label(msg.sender)),
             };
             let mut meta_spans = vec![
                 Span::styled(
@@ -262,7 +267,7 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
             ];
             if msg.sender == ParentMessageSender::Operator && !msg.delivered {
                 meta_spans.push(Span::styled(
-                    "  (queued)",
+                    t.queued_tag(),
                     Style::default().fg(Color::Yellow),
                 ));
             }
@@ -280,10 +285,7 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
                         .fg(Color::Magenta)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    "Parent orchestrator is evaluating...",
-                    Style::default().fg(Color::Magenta),
-                ),
+                Span::styled(t.parent_evaluating(), Style::default().fg(Color::Magenta)),
             ]));
         }
     }
@@ -340,13 +342,13 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
     // 4) Hints bar
     let hints = Line::from(vec![
         Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" send   ", Style::default().fg(Color::DarkGray)),
+        Span::styled(t.hint_send(), Style::default().fg(Color::DarkGray)),
         Span::styled("↑/↓", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" scroll   ", Style::default().fg(Color::DarkGray)),
+        Span::styled(t.hint_scroll(), Style::default().fg(Color::DarkGray)),
         Span::styled("ctrl+u", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" clear   ", Style::default().fg(Color::DarkGray)),
+        Span::styled(t.hint_clear(), Style::default().fg(Color::DarkGray)),
         Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" close", Style::default().fg(Color::DarkGray)),
+        Span::styled(t.hint_close(), Style::default().fg(Color::DarkGray)),
     ]);
     frame.render_widget(Paragraph::new(hints), sections[3]);
 }
@@ -356,6 +358,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
     frame.render_widget(Clear, area);
 
     let state = app.state();
+    let t = app.t();
     match modal {
         ReviewModal::CreatePr {
             issue_id,
@@ -367,7 +370,10 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             let repo = state.repo_by_id(&issue.repo_id);
             let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
             let base = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
-            let branch = issue.branch_name.as_deref().unwrap_or("(worktree branch)");
+            let branch = issue
+                .branch_name
+                .as_deref()
+                .unwrap_or_else(|| t.worktree_branch_placeholder());
 
             let mut lines = vec![
                 Line::from(vec![
@@ -389,10 +395,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
 
             if let Some(s) = &issue.review_summary {
                 lines.push(Line::from(vec![
-                    Span::raw(format!(
-                        "{} commit(s) · {} file(s)  ",
-                        s.commits_ahead, s.files_changed
-                    )),
+                    Span::raw(t.commits_and_files(s.commits_ahead, s.files_changed)),
                     Span::styled(
                         format!("+{}", s.insertions),
                         Style::default().fg(Color::Green),
@@ -403,12 +406,10 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 lines.push(Line::from(""));
             }
 
-            lines.push(Line::from(
-                "Ask the Parent Agent to draft the PR title & body (following repo conventions), push the branch, and open a GitHub PR?",
-            ));
+            lines.push(Line::from(t.modal_create_pr_prompt()));
             lines.push(Line::from(""));
 
-            let options = ["Create Draft PR (recommended)", "Create Ready PR"];
+            let options = t.modal_create_pr_options();
             for (idx, opt) in options.iter().enumerate() {
                 if *selected_option == idx {
                     lines.push(Line::from(vec![
@@ -439,16 +440,16 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
                 Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
                 Span::styled("1-2 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" confirm   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_confirm(), Style::default().fg(Color::DarkGray)),
                 Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
             ]));
 
             let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
                 Block::default()
-                    .title(" Create GitHub Pull Request ")
+                    .title(t.modal_create_pr_title())
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(Color::Cyan))
@@ -474,20 +475,19 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             let repo = state.repo_by_id(&issue.repo_id);
             let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
             let base = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
-            let branch = issue.branch_name.as_deref().unwrap_or("(branch)");
+            let branch = issue
+                .branch_name
+                .as_deref()
+                .unwrap_or_else(|| t.branch_placeholder());
 
             let action_desc = if let Some(pr) = &issue.pr_url {
-                format!(
-                    "Merge GitHub PR ({pr}) via `gh pr merge` (or finish if already merged), \
-                     clean up worktree, and mark {} Done.",
-                    issue.key
-                )
+                t.modal_approve_pr_desc(pr, &issue.key)
             } else {
-                format!(
-                    "Merge local branch `{branch}` into `{base}` (strategy: {}), \
-                     clean up worktree, and mark {} Done.",
+                t.modal_approve_local_desc(
+                    branch,
+                    base,
                     app.review_config.local_merge_strategy.label(),
-                    issue.key
+                    &issue.key,
                 )
             };
 
@@ -510,7 +510,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 lines.push(Line::from(vec![
                     Span::styled("│ ", Style::default().fg(Color::Yellow)),
                     Span::styled(
-                        "! WARNING: GitHub remote detected, but no PR exists yet.",
+                        t.modal_approve_no_pr_warn_title(),
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
@@ -519,9 +519,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 lines.push(Line::from(vec![
                     Span::styled("│ ", Style::default().fg(Color::Yellow)),
                     Span::styled(
-                        format!(
-                            "Approving now merges directly into local `{base}` without a PR or CI checks."
-                        ),
+                        t.modal_approve_no_pr_warn_body(base),
                         Style::default().fg(Color::Yellow),
                     ),
                 ]));
@@ -531,15 +529,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             lines.push(Line::from(action_desc));
             lines.push(Line::from(""));
 
-            let options: Vec<String> = if *warn_no_pr_on_github {
-                vec![
-                    format!("Merge locally into `{base}` without PR"),
-                    "Create Draft PR instead".into(),
-                    "Cancel".into(),
-                ]
-            } else {
-                vec!["Approve & Merge".into(), "Cancel".into()]
-            };
+            let options = t.modal_approve_options(*warn_no_pr_on_github, base);
 
             for (idx, opt) in options.iter().enumerate() {
                 if *selected_option == idx {
@@ -573,17 +563,17 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
                 Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
                 Span::styled("1-3 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" confirm   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_confirm(), Style::default().fg(Color::DarkGray)),
                 Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
             ]));
 
             let (title, border_color) = if *warn_no_pr_on_github {
-                (" Approve Without PR? ", Color::Yellow)
+                (t.modal_approve_without_pr_title(), Color::Yellow)
             } else {
-                (" Approve & Merge Task ", Color::Green)
+                (t.modal_approve_title(), Color::Green)
             };
 
             let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
@@ -609,9 +599,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                     Span::styled(issue.title.clone(), Style::default().fg(Color::DarkGray)),
                 ]),
                 Line::from(""),
-                Line::from(
-                    "Enter review feedback to send back to the worker (resumes via claude --resume):",
-                ),
+                Line::from(t.modal_request_changes_prompt()),
                 Line::from(""),
                 Line::from(vec![
                     Span::styled("❯ ", Style::default().fg(Color::Yellow)),
@@ -622,17 +610,17 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 Line::from(vec![
                     Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
                     Span::styled(
-                        " send & resume worker   ",
+                        t.hint_send_resume_worker(),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+                    Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
                 ]),
             ];
 
             let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
                 Block::default()
-                    .title(" Request Changes ")
+                    .title(t.modal_request_changes_title())
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(Color::Yellow))
@@ -656,7 +644,10 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             };
             let repo = state.repo_by_id(&issue.repo_id);
             let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
-            let branch = issue.branch_name.as_deref().unwrap_or("(worktree branch)");
+            let branch = issue
+                .branch_name
+                .as_deref()
+                .unwrap_or_else(|| t.worktree_branch_placeholder());
 
             let mut lines = vec![
                 Line::from(vec![
@@ -680,10 +671,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 lines.push(Line::from(vec![
                     Span::styled("│ ", Style::default().fg(Color::Red)),
                     Span::styled(
-                        format!(
-                            "! Merge conflict with `{base_branch}` in {} file(s):",
-                            conflict_files.len()
-                        ),
+                        t.modal_conflict_files_header(base_branch, conflict_files.len()),
                         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                     ),
                 ]));
@@ -697,7 +685,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                     lines.push(Line::from(vec![
                         Span::styled("│ ", Style::default().fg(Color::Red)),
                         Span::styled(
-                            format!("  … (+{} more)", conflict_files.len() - 6),
+                            format!("  … {}", t.more_items(conflict_files.len() - 6)),
                             Style::default().fg(Color::DarkGray),
                         ),
                     ]));
@@ -714,9 +702,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 lines.push(Line::from(""));
             } else {
                 lines.push(Line::from(Span::styled(
-                    format!(
-                        "No local conflict detected against `{base_branch}` right now (useful if the remote PR has conflicts with `origin/{base_branch}`)."
-                    ),
+                    t.modal_no_local_conflict(base_branch),
                     Style::default().fg(Color::DarkGray),
                 )));
                 lines.push(Line::from(""));
@@ -727,15 +713,12 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             } else {
                 base_branch.clone()
             };
-            lines.push(Line::from(format!(
-                "Resume the worker (`claude --resume`) to merge `{target_ref}` into `{branch}`, resolve conflicts cleanly, run tests, and commit?"
-            )));
+            lines.push(Line::from(
+                t.modal_resolve_conflicts_prompt(&target_ref, branch),
+            ));
             lines.push(Line::from(""));
 
-            let options = [
-                format!("Ask worker to resolve conflicts against `{target_ref}`"),
-                "Cancel".into(),
-            ];
+            let options = t.modal_resolve_conflicts_options(&target_ref);
             for (idx, opt) in options.iter().enumerate() {
                 if *selected_option == idx {
                     let color = if idx == 0 { Color::Yellow } else { Color::Cyan };
@@ -763,22 +746,22 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
                 Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
                 Span::styled("1-2 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" confirm   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_confirm(), Style::default().fg(Color::DarkGray)),
                 Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+                Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
             ]));
 
-            let (title, border_color) = if has_conflicts {
-                (" Merge Conflict — Ask Worker to Resolve ", Color::Red)
+            let border_color = if has_conflicts {
+                Color::Red
             } else {
-                (" Sync Base / Resolve Conflicts ", Color::Yellow)
+                Color::Yellow
             };
 
             let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
                 Block::default()
-                    .title(title)
+                    .title(t.modal_conflict_title(has_conflicts))
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(border_color))
@@ -789,51 +772,18 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
     }
 }
 
-pub fn render_help_modal(frame: &mut Frame) {
+pub fn render_help_modal(frame: &mut Frame, app: &App) {
     let area = centered_rect(64, 92, frame.area());
     frame.render_widget(Clear, area);
 
-    let bindings = [
-        (
-            "1-4 / Tab / S-Tab",
-            "Switch view (Tree / Inbox / Board / Usage)",
-        ),
-        ("r / R", "Cycle repo filter / Sync Linear issues"),
-        ("b", "Show / hide Backlog issues"),
-        ("j / k  (↑ / ↓)", "Move selection"),
-        ("gg / G", "Jump to top / bottom"),
-        ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
-        ("{ / }", "Jump to previous / next parent group"),
-        ("Space", "Fold / unfold parent issue group"),
-        ("/  (esc)", "Search tasks by key or title (clear)"),
-        ("h / l  (← / →)", "Switch detail tab / Board column"),
-        ("o / L / m / d", "Jump to Overview / Logs / Memo / Diff"),
-        ("J / K", "Scroll Diff tab down / up"),
-        (
-            "Click / Wheel",
-            "Select row, view, or tab / Move or scroll Diff",
-        ),
-        ("v", "Open external review viewer"),
-        ("O", "Open issue in Linear (browser)"),
-        ("P", "Create GitHub PR for Sub Issue (manual)"),
-        ("C", "Request changes (resume worker with feedback)"),
-        ("M", "Ask worker to resolve merge conflicts"),
-        ("A", "Approve & merge Sub Issue (PR or local)"),
-        ("Enter / a", "Resolve decision (or start Ready parent)"),
-        ("T", "Move Backlog issue to Todo"),
-        ("s", "Start selected Linear parent issue"),
-        ("w", "Wake parent orchestrator (one-shot)"),
-        ("c", "Message parent orchestrator agent"),
-        ("p", "Pause / resume selected worker"),
-        ("t", "Attach to worker's Claude Code session"),
-        ("Q / Ctrl+C", "Quit"),
-    ];
+    let t = app.t();
+    let bindings = t.help_bindings();
 
     let mut lines = vec![
         Line::from(vec![
             Span::styled("◈ ", Style::default().fg(Color::Cyan)),
             Span::styled(
-                "kura — Keybindings",
+                t.modal_help_heading(),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -853,14 +803,17 @@ pub fn render_help_modal(frame: &mut Frame) {
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" or ", Style::default().fg(Color::DarkGray)),
+        Span::styled(t.modal_help_or(), Style::default().fg(Color::DarkGray)),
         Span::styled("?", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(" to close", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            t.modal_help_to_close(),
+            Style::default().fg(Color::DarkGray),
+        ),
     ]));
 
     let p = Paragraph::new(lines).block(
         Block::default()
-            .title(" Help ")
+            .title(t.modal_help_title())
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Cyan))
