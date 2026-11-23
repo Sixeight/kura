@@ -131,6 +131,41 @@ impl SqliteStore {
                 timestamp TEXT NOT NULL,
                 delivered INTEGER NOT NULL DEFAULT 1
             );
+
+            CREATE TABLE IF NOT EXISTS heartbeat_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL,
+                interval_secs INTEGER NOT NULL,
+                state_json TEXT NOT NULL,
+                beat_count INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                last_beat_at TEXT,
+                next_beat_at TEXT,
+                last_summary TEXT,
+                decisions_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS heartbeat_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                trigger_reason TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                actions_taken_json TEXT NOT NULL,
+                tokens_used INTEGER NOT NULL,
+                success INTEGER NOT NULL,
+                error TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS inbox_priorities (
+                target_kind TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                rank INTEGER NOT NULL,
+                level_json TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                PRIMARY KEY (target_kind, target_id)
+            );
             "#,
         )?;
 
@@ -506,6 +541,112 @@ impl StateStore for SqliteStore {
             }
         }
 
+        let mut heartbeat = HeartbeatContext::default();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT enabled, interval_secs, state_json, beat_count, total_tokens,
+                        last_beat_at, next_beat_at, last_summary, decisions_json
+                 FROM heartbeat_state WHERE id = 1",
+            )?;
+            let mut rows = stmt.query([])?;
+            if let Some(row) = rows.next()? {
+                let enabled: i64 = row.get(0)?;
+                let interval_secs: u64 = row.get(1)?;
+                let state_json: String = row.get(2)?;
+                let beat_count: u32 = row.get(3)?;
+                let total_tokens: u64 = row.get(4)?;
+                let last_beat_at: Option<String> = row.get(5)?;
+                let next_beat_at: Option<String> = row.get(6)?;
+                let last_summary: Option<String> = row.get(7)?;
+                let decisions_json: String = row.get(8)?;
+
+                heartbeat = HeartbeatContext {
+                    enabled: enabled != 0,
+                    interval_secs,
+                    state: serde_json::from_str(&state_json)?,
+                    beat_count,
+                    total_tokens,
+                    last_beat_at: last_beat_at.as_deref().map(parse_ts).transpose()?,
+                    next_beat_at: next_beat_at.as_deref().map(parse_ts).transpose()?,
+                    last_summary,
+                    decisions: serde_json::from_str(&decisions_json)?,
+                    recent_reports: Vec::new(),
+                };
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT timestamp, trigger_reason, summary, actions_taken_json,
+                        tokens_used, success, error
+                 FROM heartbeat_reports ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, u64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })?;
+            for r in rows {
+                let (
+                    timestamp,
+                    trigger_reason,
+                    summary,
+                    actions_taken_json,
+                    tokens_used,
+                    success,
+                    error,
+                ) = r?;
+                heartbeat.recent_reports.push(HeartbeatReport {
+                    timestamp: parse_ts(&timestamp)?,
+                    trigger_reason,
+                    summary,
+                    actions_taken: serde_json::from_str(&actions_taken_json)?,
+                    tokens_used,
+                    success: success != 0,
+                    error,
+                });
+            }
+        }
+
+        let mut inbox_priorities = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT target_kind, target_id, rank, level_json, reason, updated_at
+                 FROM inbox_priorities ORDER BY sort_order ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            for r in rows {
+                let (target_kind, target_id, rank, level_json, reason, updated_at) = r?;
+                let target = match target_kind.as_str() {
+                    "attention" => InboxTarget::Attention(AttentionId(target_id)),
+                    "review" => InboxTarget::Review(IssueId(target_id)),
+                    other => anyhow::bail!("Unknown inbox_priorities target_kind: {other}"),
+                };
+                inbox_priorities.push(InboxPriority {
+                    target,
+                    rank,
+                    level: serde_json::from_str(&level_json)?,
+                    reason,
+                    updated_at: parse_ts(&updated_at)?,
+                });
+            }
+        }
+
         Ok(StateSnapshot {
             repos,
             issues,
@@ -515,6 +656,8 @@ impl StateStore for SqliteStore {
             events,
             tick_count: 0,
             worker_settings: Default::default(),
+            heartbeat,
+            inbox_priorities,
         })
     }
 
@@ -710,6 +853,70 @@ impl StateStore for SqliteStore {
             }
         }
 
+        tx.execute("DELETE FROM heartbeat_state", [])?;
+        tx.execute(
+            "INSERT INTO heartbeat_state (
+                id, enabled, interval_secs, state_json, beat_count, total_tokens,
+                last_beat_at, next_beat_at, last_summary, decisions_json
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                i64::from(state.heartbeat.enabled),
+                state.heartbeat.interval_secs as i64,
+                serde_json::to_string(&state.heartbeat.state)?,
+                state.heartbeat.beat_count,
+                state.heartbeat.total_tokens as i64,
+                state.heartbeat.last_beat_at.map(|t| t.to_rfc3339()),
+                state.heartbeat.next_beat_at.map(|t| t.to_rfc3339()),
+                state.heartbeat.last_summary,
+                serde_json::to_string(&state.heartbeat.decisions)?,
+            ],
+        )?;
+
+        tx.execute("DELETE FROM heartbeat_reports", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO heartbeat_reports (
+                    timestamp, trigger_reason, summary, actions_taken_json,
+                    tokens_used, success, error
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for report in &state.heartbeat.recent_reports {
+                stmt.execute(params![
+                    report.timestamp.to_rfc3339(),
+                    report.trigger_reason,
+                    report.summary,
+                    serde_json::to_string(&report.actions_taken)?,
+                    report.tokens_used as i64,
+                    i64::from(report.success),
+                    report.error,
+                ])?;
+            }
+        }
+
+        tx.execute("DELETE FROM inbox_priorities", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO inbox_priorities (
+                    target_kind, target_id, rank, level_json, reason, updated_at, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (idx, priority) in state.inbox_priorities.iter().enumerate() {
+                let (target_kind, target_id) = match &priority.target {
+                    InboxTarget::Attention(id) => ("attention", id.0.as_str()),
+                    InboxTarget::Review(id) => ("review", id.0.as_str()),
+                };
+                stmt.execute(params![
+                    target_kind,
+                    target_id,
+                    priority.rank,
+                    serde_json::to_string(&priority.level)?,
+                    priority.reason,
+                    priority.updated_at.to_rfc3339(),
+                    idx as i64,
+                ])?;
+            }
+        }
+
         tx.commit()?;
         Ok(())
     }
@@ -849,5 +1056,97 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.sessions.len(), 1);
         assert_eq!(loaded.sessions[0].effort, None);
+    }
+
+    #[test]
+    fn sqlite_store_round_trips_heartbeat_and_inbox_priorities() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let t1 = parse_ts("2026-11-23T10:00:00Z").unwrap();
+        let t2 = parse_ts("2026-11-23T10:05:00Z").unwrap();
+        let t3 = parse_ts("2026-11-23T10:10:00Z").unwrap();
+
+        let snapshot = StateSnapshot {
+            heartbeat: HeartbeatContext {
+                enabled: true,
+                interval_secs: 180,
+                state: HeartbeatState::Paused,
+                beat_count: 5,
+                total_tokens: 42_000,
+                last_beat_at: Some(t2),
+                next_beat_at: Some(t3),
+                last_summary: Some("Prioritized release blocker".into()),
+                decisions: vec![
+                    "Promoted ENG-101 to top of worker queue".into(),
+                    "Flagged att-1 as critical".into(),
+                ],
+                recent_reports: vec![
+                    HeartbeatReport {
+                        timestamp: t1,
+                        trigger_reason: "scheduled".into(),
+                        summary: "All workers healthy".into(),
+                        actions_taken: vec!["none".into()],
+                        tokens_used: 1500,
+                        success: true,
+                        error: None,
+                    },
+                    HeartbeatReport {
+                        timestamp: t2,
+                        trigger_reason: "manual".into(),
+                        summary: "Rate limit hit".into(),
+                        actions_taken: vec!["reordered queue".into(), "updated inbox".into()],
+                        tokens_used: 900,
+                        success: false,
+                        error: Some("429 Too Many Requests".into()),
+                    },
+                ],
+            },
+            inbox_priorities: vec![
+                InboxPriority {
+                    target: InboxTarget::Attention(AttentionId("att-1".into())),
+                    rank: 1,
+                    level: InboxPriorityLevel::Critical,
+                    reason: "Blocks deployment".into(),
+                    updated_at: t2,
+                },
+                InboxPriority {
+                    target: InboxTarget::Review(IssueId("iss-2".into())),
+                    rank: 2,
+                    level: InboxPriorityLevel::Medium,
+                    reason: "Routine refactor".into(),
+                    updated_at: t2,
+                },
+            ],
+            ..Default::default()
+        };
+
+        store.save(&snapshot).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert_eq!(loaded.heartbeat, snapshot.heartbeat);
+        assert_eq!(loaded.inbox_priorities, snapshot.inbox_priorities);
+    }
+
+    #[test]
+    fn sqlite_store_opens_legacy_db_without_heartbeat_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE repositories (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                default_branch TEXT NOT NULL,
+                linear_team TEXT NOT NULL,
+                sort_order INTEGER NOT NULL
+            );
+            INSERT INTO repositories VALUES ('r1', 'kura', '/tmp/kura', 'main', 'ENG', 0);",
+        )
+        .unwrap();
+
+        let store = SqliteStore::init(conn).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert_eq!(loaded.repos.len(), 1);
+        assert_eq!(loaded.heartbeat, HeartbeatContext::default());
+        assert!(loaded.inbox_priorities.is_empty());
     }
 }

@@ -433,6 +433,47 @@ impl KuraEngine {
             .map(|i| i + 1)
     }
 
+    /// Reorders queued Sub Worker sessions according to `issue_ids`, preserving the relative order
+    /// of any queued sessions not listed in `issue_ids`.
+    pub(super) fn reorder_worker_queue(&mut self, issue_ids: &[IssueId]) {
+        let queued_indices: Vec<usize> = self
+            .state
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                (s.role == SessionRole::SubWorker && s.status == SessionStatus::Queued)
+                    .then_some(idx)
+            })
+            .collect();
+        if queued_indices.len() <= 1 || issue_ids.is_empty() {
+            return;
+        }
+
+        let mut queued_sessions: Vec<AgentSession> = queued_indices
+            .iter()
+            .map(|&idx| self.state.sessions[idx].clone())
+            .collect();
+        let mut reordered = Vec::with_capacity(queued_sessions.len());
+
+        for target_id in issue_ids {
+            let mut i = 0;
+            while i < queued_sessions.len() {
+                if &queued_sessions[i].issue_id == target_id {
+                    reordered.push(queued_sessions.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        reordered.extend(queued_sessions);
+
+        for (slot, session) in queued_indices.into_iter().zip(reordered) {
+            self.state.sessions[slot] = session;
+        }
+        self.push_event(None, None, "Reordered queued worker sessions".into());
+    }
+
     /// A new dispatch also waits while others are queued, so it cannot overtake them.
     pub(super) fn must_queue_worker(&self) -> bool {
         self.running_worker_count() >= self.max_concurrent_workers()

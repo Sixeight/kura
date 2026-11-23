@@ -295,6 +295,7 @@ pub enum SessionRole {
     ParentOrchestrator,
     SubWorker,
     Reviewer,
+    Supervisor,
 }
 
 impl SessionRole {
@@ -303,6 +304,7 @@ impl SessionRole {
             Self::ParentOrchestrator => "Parent",
             Self::SubWorker => "Worker",
             Self::Reviewer => "Reviewer",
+            Self::Supervisor => "Supervisor",
         }
     }
 }
@@ -642,6 +644,120 @@ impl WorkerSettingsState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeartbeatState {
+    #[default]
+    Idle,
+    Running,
+    Paused,
+    Error,
+}
+
+impl HeartbeatState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Running => "Running",
+            Self::Paused => "Paused",
+            Self::Error => "Error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatReport {
+    pub timestamp: DateTime<Utc>,
+    pub trigger_reason: String,
+    pub summary: String,
+    #[serde(default)]
+    pub actions_taken: Vec<String>,
+    #[serde(default)]
+    pub tokens_used: u64,
+    pub success: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn default_heartbeat_interval_secs() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatContext {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_heartbeat_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub state: HeartbeatState,
+    #[serde(default)]
+    pub beat_count: u32,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub last_beat_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub next_beat_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_summary: Option<String>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub recent_reports: Vec<HeartbeatReport>,
+}
+
+impl Default for HeartbeatContext {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: default_heartbeat_interval_secs(),
+            state: HeartbeatState::Idle,
+            beat_count: 0,
+            total_tokens: 0,
+            last_beat_at: None,
+            next_beat_at: None,
+            last_summary: None,
+            decisions: Vec::new(),
+            recent_reports: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxPriorityLevel {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+impl InboxPriorityLevel {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InboxTarget {
+    Attention(AttentionId),
+    Review(IssueId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxPriority {
+    pub target: InboxTarget,
+    pub rank: u32,
+    pub level: InboxPriorityLevel,
+    pub reason: String,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StateSnapshot {
     pub repos: Vec<Repository>,
@@ -653,6 +769,10 @@ pub struct StateSnapshot {
     pub tick_count: u64,
     #[serde(default)]
     pub worker_settings: WorkerSettingsState,
+    #[serde(default)]
+    pub heartbeat: HeartbeatContext,
+    #[serde(default)]
+    pub inbox_priorities: Vec<InboxPriority>,
 }
 
 impl StateSnapshot {
@@ -827,6 +947,21 @@ impl StateSnapshot {
             .collect()
     }
 
+    pub fn inbox_priority_for_attention(
+        &self,
+        attention_id: &AttentionId,
+    ) -> Option<&InboxPriority> {
+        self.inbox_priorities
+            .iter()
+            .find(|p| matches!(&p.target, InboxTarget::Attention(id) if id == attention_id))
+    }
+
+    pub fn inbox_priority_for_review(&self, issue_id: &IssueId) -> Option<&InboxPriority> {
+        self.inbox_priorities
+            .iter()
+            .find(|p| matches!(&p.target, InboxTarget::Review(id) if id == issue_id))
+    }
+
     pub fn parent_progress(&self, parent_id: &IssueId) -> (usize, usize) {
         let subs: Vec<&Issue> = self
             .issues
@@ -995,5 +1130,53 @@ mod tests {
             .map(|i| i.key.as_str())
             .collect();
         assert_eq!(r2_keys, vec!["ENG-4"]);
+    }
+
+    #[test]
+    fn supervisor_role_and_inbox_priority_helpers() {
+        assert_eq!(SessionRole::Supervisor.label(), "Supervisor");
+        assert_eq!(HeartbeatState::default(), HeartbeatState::Idle);
+        assert_eq!(HeartbeatContext::default().interval_secs, 300);
+
+        let now = Utc::now();
+        let att_id = AttentionId("att-42".into());
+        let review_id = IssueId("iss-99".into());
+        let snapshot = StateSnapshot {
+            inbox_priorities: vec![
+                InboxPriority {
+                    target: InboxTarget::Attention(att_id.clone()),
+                    rank: 1,
+                    level: InboxPriorityLevel::Critical,
+                    reason: "Blocks release".into(),
+                    updated_at: now,
+                },
+                InboxPriority {
+                    target: InboxTarget::Review(review_id.clone()),
+                    rank: 2,
+                    level: InboxPriorityLevel::High,
+                    reason: "Ready to merge".into(),
+                    updated_at: now,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let att_prio = snapshot.inbox_priority_for_attention(&att_id).unwrap();
+        assert_eq!(att_prio.rank, 1);
+        assert_eq!(att_prio.level, InboxPriorityLevel::Critical);
+        assert!(
+            snapshot
+                .inbox_priority_for_attention(&AttentionId("missing".into()))
+                .is_none()
+        );
+
+        let rev_prio = snapshot.inbox_priority_for_review(&review_id).unwrap();
+        assert_eq!(rev_prio.rank, 2);
+        assert_eq!(rev_prio.level, InboxPriorityLevel::High);
+        assert!(
+            snapshot
+                .inbox_priority_for_review(&IssueId("missing".into()))
+                .is_none()
+        );
     }
 }

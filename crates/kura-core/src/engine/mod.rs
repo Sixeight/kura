@@ -502,6 +502,11 @@ impl KuraEngine {
                 ctx.state = ParentState::Sleeping;
             }
         }
+        if state.heartbeat.state == HeartbeatState::Running {
+            state.heartbeat.state = HeartbeatState::Idle;
+        }
+        state.heartbeat.enabled = config.heartbeat.enabled;
+        state.heartbeat.interval_secs = config.heartbeat.interval_secs;
 
         let linear = LinearClients::from_config(&config);
 
@@ -614,6 +619,9 @@ impl KuraEngine {
                 ctx.state = ParentState::Sleeping;
             }
         }
+        if self.state.heartbeat.state == HeartbeatState::Running {
+            self.state.heartbeat.state = HeartbeatState::Idle;
+        }
 
         self.push_event(None, None, "Daemon stopped gracefully".into());
         let _ = self.store.save(&self.state);
@@ -669,6 +677,9 @@ impl KuraEngine {
                 effort,
             } => self.set_worker_config(harness, model, effort)?,
             Command::ResetWorkerConfig => self.reset_worker_config(),
+            Command::TriggerHeartbeat => self.trigger_heartbeat()?,
+            Command::SetHeartbeatEnabled { enabled } => self.set_heartbeat_enabled(enabled),
+            Command::ReorderWorkerQueue { issue_ids } => self.reorder_worker_queue(&issue_ids),
             Command::Tick => self.tick(),
         }
         Ok(())
@@ -756,6 +767,40 @@ impl KuraEngine {
             overridden,
             harness_defaults,
         };
+    }
+
+    pub(super) fn sync_heartbeat_config(&mut self) {
+        if let EngineMode::Live { config, .. } = &self.mode {
+            self.state.heartbeat.enabled = config.heartbeat.enabled;
+            self.state.heartbeat.interval_secs = config.heartbeat.interval_secs;
+            if !config.heartbeat.enabled {
+                self.state.heartbeat.next_beat_at = None;
+            }
+        }
+    }
+
+    fn trigger_heartbeat(&mut self) -> Result<()> {
+        if self.state.heartbeat.state == HeartbeatState::Running {
+            bail!("Heartbeat is already running");
+        }
+        self.push_event(
+            None,
+            None,
+            "Manual heartbeat trigger requested (execution engine not yet wired)".into(),
+        );
+        Ok(())
+    }
+
+    fn set_heartbeat_enabled(&mut self, enabled: bool) {
+        self.state.heartbeat.enabled = enabled;
+        if !enabled {
+            self.state.heartbeat.next_beat_at = None;
+            if self.state.heartbeat.state == HeartbeatState::Paused {
+                self.state.heartbeat.state = HeartbeatState::Idle;
+            }
+        }
+        let status = if enabled { "enabled" } else { "disabled" };
+        self.push_event(None, None, format!("Supervisor heartbeat {status}"));
     }
 
     fn set_worker_config(

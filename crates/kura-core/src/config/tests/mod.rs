@@ -1,4 +1,5 @@
 mod agents;
+mod heartbeat;
 mod linear;
 mod persistence;
 mod review;
