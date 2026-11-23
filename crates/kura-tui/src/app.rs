@@ -2185,6 +2185,7 @@ mod tests {
             started_at: now,
             updated_at: now,
             logs: vec![],
+            final_report: None,
         }
     }
 
