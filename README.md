@@ -122,6 +122,10 @@ cleanup_worktree_on_approve = true
 # viewer_command = "rui --local"       # or "lazygit", etc.
 # pr_viewer_command = "rui {pr_url}"
 
+[ui]
+# Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
+show_backlog = true
+
 [sandbox]
 # "none" (default) | "nono" | "safehouse" (Agent Safehouse, macOS only)
 backend = "nono"
@@ -233,6 +237,12 @@ Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-me
 | `cleanup_worktree_on_approve` | `true` | Remove the Sub Issue's worktree and branch after approving/merging. |
 | `viewer_command` | *(unset)* | Optional external command for local review (default: `git diff {base}...HEAD \| $PAGER`; e.g. `"rui --local"`, `"lazygit"`). Supports `{worktree}`, `{repo}`, `{base}`, `{branch}`, `{issue_key}`. |
 | `pr_viewer_command` | *(unset)* | Optional external command for GitHub PR review (default: `gh pr view --web {pr_url}`; e.g. `"rui {pr_url}"`). |
+
+### `[ui]`
+
+| Key | Default | Description |
+|---|---|---|
+| `show_backlog` | `true` | Initial visibility of `Backlog` issues in Tree and Board on startup. Can still be toggled anytime with `b`. |
 
 ### `[sandbox]`
 

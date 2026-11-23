@@ -28,9 +28,26 @@ pub struct KuraConfig {
     #[serde(default)]
     pub review: ReviewConfig,
     #[serde(default)]
+    pub ui: UiConfig,
+    #[serde(default)]
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub repos: Vec<RepoConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiConfig {
+    /// Show Backlog issues in Tree and Board on startup (toggle anytime with `b`).
+    #[serde(default = "default_show_backlog")]
+    pub show_backlog: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            show_backlog: default_show_backlog(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,6 +597,10 @@ cleanup_worktree_on_approve = true
 # viewer_command = "rui --local"       # or "lazygit", "git diff {{base}}...HEAD | delta"
 # pr_viewer_command = "rui {{pr_url}}"
 
+[ui]
+# Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
+show_backlog = true
+
 [sandbox]
 # Wrap the agent CLI in a sandbox tool: "none" | "nono" | "safehouse" (macOS only)
 backend = "none"
@@ -712,6 +733,10 @@ fn default_branch() -> String {
 }
 
 fn default_cleanup_worktree() -> bool {
+    true
+}
+
+fn default_show_backlog() -> bool {
     true
 }
 
@@ -867,6 +892,7 @@ worker_model = "gpt-6.2-sol"
         assert_eq!(parsed.max_concurrent_workers, Some(3));
         assert_eq!(parsed.claude.max_concurrent_workers, None);
         assert_eq!(parsed.max_concurrent_workers(), 3);
+        assert!(parsed.ui.show_backlog);
     }
 
     #[test]
@@ -951,5 +977,23 @@ permission_mode = "bypassPermissions"
             serde_json::from_str::<AgentBackend>("\"Codex\"").unwrap(),
             AgentBackend::Codex
         );
+    }
+
+    #[test]
+    fn ui_show_backlog_defaults_to_true_and_parses_false() {
+        let default_cfg: KuraConfig = toml::from_str("").unwrap();
+        assert!(default_cfg.ui.show_backlog);
+
+        let empty_section: KuraConfig = toml::from_str("[ui]\n").unwrap();
+        assert!(empty_section.ui.show_backlog);
+
+        let hidden: KuraConfig = toml::from_str(
+            r#"
+[ui]
+show_backlog = false
+"#,
+        )
+        .unwrap();
+        assert!(!hidden.ui.show_backlog);
     }
 }
