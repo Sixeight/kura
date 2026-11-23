@@ -31,6 +31,7 @@ impl Text {
             ViewMode::Inbox => self.pick("Inbox", "受信箱"),
             ViewMode::Board => self.pick("Board", "ボード"),
             ViewMode::Usage => self.pick("Usage", "使用量"),
+            ViewMode::Settings => self.pick("Settings", "設定"),
         }
     }
 
@@ -1312,8 +1313,8 @@ impl Text {
         match self.lang {
             Language::En => [
                 (
-                    "1-4 / Tab / S-Tab",
-                    "Switch view (Tree / Inbox / Board / Usage)",
+                    "1-5 / , / Tab",
+                    "Switch view (Tree / Inbox / Board / Usage / Settings)",
                 ),
                 ("r / R", "Cycle repo filter / Sync Linear issues"),
                 ("b", "Show / hide Backlog issues"),
@@ -1351,8 +1352,8 @@ impl Text {
             ],
             Language::Ja => [
                 (
-                    "1-4 / Tab / S-Tab",
-                    "画面切替 (ツリー / 受信箱 / ボード / 使用量)",
+                    "1-5 / , / Tab",
+                    "画面切替 (ツリー / 受信箱 / ボード / 使用量 / 設定)",
                 ),
                 ("r / R", "リポジトリフィルタ切替 / Linear 同期"),
                 ("b", "Backlog イシューの表示・非表示切替"),

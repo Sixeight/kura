@@ -2,6 +2,7 @@ mod board_view;
 mod inbox_view;
 mod markdown;
 mod modal;
+mod settings_view;
 mod tree_view;
 mod usage_view;
 
@@ -54,6 +55,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         ViewMode::Inbox => inbox_view::render(frame, app, chunks[2]),
         ViewMode::Board => board_view::render(frame, app, chunks[2]),
         ViewMode::Usage => usage_view::render(frame, app, chunks[2]),
+        ViewMode::Settings => settings_view::render(frame, app, chunks[2]),
     }
 
     render_notifications(frame, app, chunks[2]);
@@ -236,6 +238,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         ViewMode::Inbox,
         ViewMode::Board,
         ViewMode::Usage,
+        ViewMode::Settings,
     ]
     .iter()
     .enumerate()
@@ -366,13 +369,13 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     if app.is_searching() {
         pairs.push((search_label.as_str(), "", Some(Color::Cyan)));
         pairs.push(("esc", t.action_clear(), None));
-    } else if app.view != ViewMode::Inbox {
+    } else if matches!(app.view, ViewMode::Tree | ViewMode::Board) {
         pairs.push(("/", t.action_search(), None));
     }
 
     match app.view {
         ViewMode::Tree => {
-            pairs.push(("1-4", t.action_view(), None));
+            pairs.push(("1-5", t.action_view(), None));
             if !app.tree_rows().is_empty() {
                 pairs.push(("j/k", t.action_move(), None));
                 pairs.push(("h/l", t.action_tab(), None));
@@ -443,7 +446,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Inbox => {
-            pairs.push(("1-4", t.action_view(), None));
+            pairs.push(("1-5", t.action_view(), None));
             if !app.inbox_items().is_empty() {
                 pairs.push(("j/k", t.action_select(), None));
             }
@@ -489,7 +492,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Board => {
-            pairs.push(("1-4", t.action_view(), None));
+            pairs.push(("1-5", t.action_view(), None));
             pairs.push(("h/l", t.action_column(), None));
             if app.selected_issue_id().is_some() {
                 pairs.push(("j/k", t.action_card(), None));
@@ -543,13 +546,36 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Usage => {
-            pairs.push(("1-4", t.action_view(), None));
+            pairs.push(("1-5", t.action_view(), None));
             pairs.push(("j/k", t.action_select(), None));
             pairs.push(("s", t.action_sort(), None));
             pairs.push(("a", t.action_archived(), None));
             pairs.push(("r", t.action_repo(), None));
             pairs.push(("?", t.action_help(), None));
-            pairs.push(("q", t.action_quit(), None));
+            pairs.push(("Q", t.action_quit(), None));
+        }
+        ViewMode::Settings => {
+            pairs.push(("1-5", t.action_view(), None));
+            pairs.push(("h/l", "pane", None));
+            pairs.push(("j/k", t.action_select(), None));
+            pairs.push(("⏎/Space", "edit", Some(Color::Cyan)));
+            if app.settings.current_section() == crate::settings::SettingsSection::Repositories {
+                pairs.push(("n", "add repo", Some(Color::Green)));
+                if !app.settings.draft.repos.is_empty() {
+                    pairs.push(("D", "del repo", Some(Color::Red)));
+                }
+            }
+            if app.settings.is_dirty() {
+                pairs.push(("S", "save", Some(Color::Yellow)));
+                pairs.push(("u", "discard", None));
+            } else {
+                pairs.push(("S", "save", None));
+            }
+            if app.settings.config_path.is_some() {
+                pairs.push(("e", "$EDITOR", None));
+            }
+            pairs.push(("?", t.action_help(), None));
+            pairs.push(("Q", t.action_quit(), None));
         }
     }
 
@@ -957,10 +983,19 @@ mod tests {
             ViewMode::Inbox,
             ViewMode::Board,
             ViewMode::Usage,
+            ViewMode::Settings,
         ] {
             app.set_view(view);
             terminal.draw(|f| render(f, &app)).unwrap();
         }
+
+        // Settings view while editing a text field should also render cleanly.
+        app.set_view(ViewMode::Settings);
+        app.move_down();
+        app.settings.activate_selected();
+        assert!(app.settings.is_editing());
+        terminal.draw(|f| render(f, &app)).unwrap();
+        app.settings.cancel_edit();
 
         app.set_view(ViewMode::Tree);
         for tab in [
