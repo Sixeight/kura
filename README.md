@@ -94,11 +94,15 @@ Default location: `~/.config/kura/config.toml`
 # Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
 harness = "claude-code"
 max_concurrent_workers = 3
+# Language for agent messages, reports, and attention requests (defaults to `[ui] language`)
+# agent_language = "ja"
 
 [linear]
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
 label = "kura"
+# Optional: restrict synced parent issues to specific assignee(s): "me", email, display name, or name
+# assignee = "me"
 sync_interval_secs = 60
 
 [claude]
@@ -126,7 +130,7 @@ cleanup_worktree_on_approve = true
 [ui]
 # Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
 show_backlog = true
-# UI display language: "en" (default) | "ja"
+# UI display language: "en" (default) | "ja" (also used as the default for `agent_language`)
 language = "en"
 
 [sandbox]
@@ -159,6 +163,7 @@ linear_label = "repo:web"
 | `api_key_env` | `"LINEAR_API_KEY"` | Environment variable name holding your Linear Personal API Key (recommended). |
 | `api_key` | *(unset)* | Direct API key string (takes precedence over `api_key_env` if set). |
 | `label` | *(unset)* | If set, only syncs Linear parent issues that have this exact label name (e.g. `"kura"`). |
+| `assignee` | *(unset)* | If set, only syncs Linear parent issues assigned to the specified user(s). Accepts a single string or a list of strings: `"me"` (API key owner), email address, display name, or full name. |
 | `sync_interval_secs` | `60` | Background polling interval in seconds. Set to `0` to disable automatic polling (manual `R` still works). |
 
 ### `[claude]`
@@ -175,7 +180,7 @@ linear_label = "repo:web"
 | `parent_max_decisions` | `20` | Maximum number of recent `Recorded Decisions` injected into parent/worker prompts (`0` = unlimited). |
 | `sandbox_profile` | *(unset)* | nono profile used when `harness = "claude-code"`. Overrides `[sandbox] profile`. |
 
-### Top-level (`harness`, `max_concurrent_workers`)
+### Top-level (`harness`, `max_concurrent_workers`, `agent_language`)
 
 Write top-level keys before the first `[section]`; TOML assigns any key written later to that section.
 
@@ -183,6 +188,7 @@ Write top-level keys before the first `[section]`; TOML assigns any key written 
 |---|---|---|
 | `harness` | `"claude-code"` | Agent CLI for parent and worker sessions: `"claude-code"` (uses `[claude]`), `"antigravity"` (uses `[antigravity]`), `"codex"` (uses `[codex]`), or `"grok-build"` (uses `[grok]`). |
 | `max_concurrent_workers` | `3` | Maximum number of Sub Workers running concurrently across all repositories (applies to every harness). Dispatches over the limit wait in a queue and start automatically, first in first out, when a worker finishes or is paused. Legacy `[claude] max_concurrent_workers` is still accepted as a fallback when this key is unset. |
+| `agent_language` | *(`[ui] language`)* | Language for agent messages, reports, and attention requests (e.g. `"ja"`, `"en"`, `"Japanese"`). Defaults to `[ui] language` when unset or blank; set it to override (for example, English UI with Japanese agent messages). |
 
 ### `[antigravity]`
 
@@ -246,7 +252,7 @@ Used when `harness = "grok-build"`. kura runs `grok --output-format streaming-me
 | Key | Default | Description |
 |---|---|---|
 | `show_backlog` | `true` | Initial visibility of `Backlog` issues in Tree and Board on startup. Can still be toggled anytime with `b`. |
-| `language` | `"en"` | UI display language: `"en"` (English) or `"ja"` (Japanese). Can be overridden per launch with `--lang` or `KURA_LANG`. |
+| `language` | `"en"` | UI display language: `"en"` (English) or `"ja"` (Japanese). Can be overridden per launch with `--lang` or `KURA_LANG`. Also serves as the default language for agents when `agent_language` is unset. |
 
 ### `[sandbox]`
 
@@ -318,11 +324,11 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `b` | Show / hide `Backlog` issues in Tree / Board (a `Backlog` parent stays while it has a non-`Backlog` Sub Issue) |
 | `T` | Move the selected `Backlog` issue to `Ready` and its Linear state to Todo |
 | `Enter` / `a` | Open decision modal (or start a `Ready` parent in Tree) |
-| `s` | Start orchestration for the selected Linear Parent Issue |
+| `s` | Start the selected issue (Parent Issue or Sub Issue: moves to In Progress and wakes the parent) |
 | `w` | Manually wake the Parent Orchestrator (one-shot) |
 | `c` | Open message modal to chat with the Parent Orchestrator |
 | `p` | Pause / resume the selected worker session |
-| `t` | Attach to the selected worker's Claude Code session (`claude --resume` in its worktree). Opens in a floating pane when running inside Rex. A running worker is paused first; press `p` after exiting to hand it back |
+| `t` | Attach to the selected worker's interactive agent session (`claude --resume`, `codex resume`, `antigravity --conversation`, or `grok --resume` in its worktree). Opens in a floating pane when running inside Rex. A running worker is paused while attached and automatically resumed when the session/pane closes |
 | `?` | Toggle help overlay |
 | Mouse click | Select a task, Inbox card, or Board card; switch view (header) or detail tab (Tree). Ignored while a modal is open |
 | Mouse wheel | Move selection in the list under the pointer; scroll the Diff tab or the parent message history. In most terminals, hold `Shift` to select text |

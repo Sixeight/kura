@@ -10,8 +10,8 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine,
-    Language, ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
+    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, Language,
+    ParentState, RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus,
     StateSnapshot, UiConfig, diagnose_repo_review, run_daemon_from_config_path, run_mcp_server,
     spawn_detached_daemon,
 };
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 mod app;
 mod backend;
+mod hyperlink;
 mod i18n;
 mod mouse;
 mod notification;
@@ -156,18 +157,19 @@ fn main() -> Result<()> {
         }
     }
 
-    let (backend, review_config, repo_review_modes, mut ui_config, claude_binary) = if cli.demo {
+    let (backend, review_config, repo_review_modes, mut ui_config, agent_binaries) = if cli.demo {
         (
             KuraBackend::local(KuraEngine::with_demo_data()),
             ReviewConfig::default(),
             HashMap::new(),
             UiConfig::default(),
-            "claude".to_string(),
+            app::AgentBinaries::default(),
         )
     } else if config_path.exists() {
         let cfg = KuraConfig::load(&config_path)?;
         let review_cfg = cfg.review.clone();
         let ui_cfg = cfg.ui.clone();
+        let agent_binaries = app::AgentBinaries::from_config(&cfg);
         let repo_modes: HashMap<RepoId, ReviewMode> = cfg
             .repos
             .iter()
@@ -178,13 +180,7 @@ fn main() -> Result<()> {
             review_cfg,
             repo_modes,
             ui_cfg,
-            match cfg.harness {
-                AgentBackend::GrokBuild => cfg.grok.binary.clone(),
-                AgentBackend::ClaudeCode
-                | AgentBackend::Antigravity
-                | AgentBackend::Codex
-                | AgentBackend::Simulated => cfg.claude.binary.clone(),
-            },
+            agent_binaries,
         )
     } else {
         eprintln!(
@@ -195,7 +191,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
     if let Some(lang) = cli.lang {
-        ui_config.language = lang;
+        ui_config.language = lang.code().to_string();
     }
 
     let attached_pid = backend.daemon_pid();
@@ -219,7 +215,7 @@ fn main() -> Result<()> {
 
     let mut app =
         App::with_backend_and_config(backend, review_config, repo_review_modes, ui_config);
-    app.claude_binary = claude_binary;
+    app.agent_binaries = agent_binaries;
     if app.backend.is_outdated_daemon() {
         app.set_toast(app.t().toast_outdated_daemon());
     }
@@ -612,6 +608,13 @@ fn run_doctor(config_path: &Path) -> Result<()> {
             .as_deref()
             .unwrap_or("(none — all parent issues)")
     );
+    println!(
+        "  Configured parent assignee filter: {}",
+        cfg.linear
+            .assignee_filter_display()
+            .as_deref()
+            .unwrap_or("(none — all assignees)")
+    );
 
     println!("\nRepositories & Review Modes:");
     println!(
@@ -701,9 +704,10 @@ fn run_doctor(config_path: &Path) -> Result<()> {
         } else {
             i.labels.join(", ")
         };
+        let assignee = i.assignee.as_deref().unwrap_or("(unassigned)");
         println!(
-            "  - {:<10} [team:{} | {} | {}] labels=[{}] {}",
-            i.identifier, i.team_key, kind, i.state_name, labels, i.title
+            "  - {:<10} [team:{} | {} | {} | assignee:{}] labels=[{}] {}",
+            i.identifier, i.team_key, kind, i.state_name, assignee, labels, i.title
         );
     }
 
@@ -787,6 +791,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     let mut last_tick = Instant::now();
     // Demo data must not reach the terminal's status records (and Rex notifications).
     let mut rex_status = (!app.backend.is_demo()).then(RexStatus::default);
+    let mut hyperlinks = hyperlink::HyperlinkWriter::default();
     // Mouse capture reports every pointer move; those alone do not warrant a redraw.
     let mut needs_draw = true;
 
@@ -794,10 +799,23 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         if needs_draw {
             app.ensure_diff_loaded();
             app.ensure_selected_conflicts_checked();
-            // Wrap draw + hardware cursor placement in synchronized output (DEC mode 2026)
-            // so background spinner redraws never flicker or shift the IME preedit anchor.
+            // Wrap draw + OSC 8 overlay + hardware cursor placement in synchronized output
+            // (DEC mode 2026) so background spinner redraws never flicker or shift the IME
+            // preedit anchor.
             let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
-            let draw_res = terminal.draw(|frame| ui::render(frame, app)).map(|_| ());
+            let draw_res = terminal
+                .draw(|frame| ui::render(frame, app))
+                .map(|completed| {
+                    let spans = app.link_map.spans();
+                    if spans.is_empty() && !hyperlinks.has_prev_spans() {
+                        None
+                    } else {
+                        Some((completed.buffer.clone(), spans))
+                    }
+                });
+            if let Ok(Some((buffer, spans))) = &draw_res {
+                let _ = hyperlinks.apply(terminal.backend_mut(), buffer, spans);
+            }
             let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
             draw_res?;
             needs_draw = false;
@@ -806,8 +824,11 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
         if let Some(launch) = app.pending_viewer.take() {
             let took_terminal = run_external_viewer(terminal, app, launch)?;
             // An interactive viewer (e.g. claude) had the terminal and may have replaced the root record.
-            if took_terminal && let Some(rex) = rex_status.as_mut() {
-                rex.invalidate();
+            if took_terminal {
+                hyperlinks.reset();
+                if let Some(rex) = rex_status.as_mut() {
+                    rex.invalidate();
+                }
             }
             needs_draw = true;
             continue;
@@ -899,13 +920,27 @@ fn run_external_viewer(
     }
 
     if launch.prefer_rex_floating_pane
-        && let Some(session_id) = rex_pane::current_session_id()
-        && rex_pane::open_floating_pane(&session_id, &launch).is_ok()
+        && let Some(rex_session_id) = rex_pane::current_session_id()
+        && let Ok(block_id) = rex_pane::open_floating_pane(&rex_session_id, &launch)
     {
-        let msg = app.t().toast_opened_in_rex(&launch.label);
-        match launch.exit_note {
-            Some(note) => app.set_toast(format!("{msg} — {note}")),
-            None => app.set_toast(msg),
+        let t = app.t();
+        let msg = t.toast_opened_in_rex(&launch.label);
+        if let Some(worker_session_id) = launch.resume_session_on_exit {
+            if let Some(block_id) = block_id {
+                let tx = app.attach_resume_sender();
+                let label = launch.label.clone();
+                rex_pane::spawn_wait_for_block(rex_session_id, block_id, move || {
+                    let _ = tx.send((worker_session_id, label));
+                });
+                app.set_toast(format!("{msg} — {}", t.attach_rex_auto_resume_note()));
+            } else {
+                app.set_toast(format!("{msg} — {}", t.attach_exit_note_paused()));
+            }
+        } else {
+            match launch.exit_note {
+                Some(note) => app.set_toast(format!("{msg} — {note}")),
+                None => app.set_toast(msg),
+            }
         }
         return Ok(false);
     }
@@ -943,7 +978,16 @@ fn run_external_viewer(
         }
         Err(e) => t.toast_failed_to_launch(&launch.label, e),
     };
-    match launch.exit_note {
+    let note = if let Some(worker_session_id) = launch.resume_session_on_exit {
+        match app.resume_session_if_paused(&worker_session_id) {
+            Ok(true) => Some("resumed worker".to_string()),
+            Ok(false) => None,
+            Err(e) => Some(format!("failed to resume worker: {e}")),
+        }
+    } else {
+        launch.exit_note
+    };
+    match note {
         Some(note) => app.set_toast(format!("{msg} — {note}")),
         None => app.set_toast(msg),
     }
@@ -1082,6 +1126,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.open_attention_for_selection();
             }
         }
+        KeyCode::Char('x') => app.dismiss_attention_for_selection(),
         KeyCode::Enter => app.open_attention_for_selection(),
         _ => {}
     }
@@ -1665,5 +1710,30 @@ mod tests {
         assert_eq!(en.lang, Some(Language::En));
 
         assert!(Cli::try_parse_from(["kura", "--lang", "fr"]).is_err());
+    }
+
+    #[test]
+    fn x_dismisses_pending_attention_in_inbox_and_in_attention_modal() {
+        let mut app = App::new(KuraEngine::with_demo_data());
+        app.set_view(app::ViewMode::Inbox);
+        let initial_att_count = app.state().pending_attentions(None).len();
+        assert!(initial_att_count >= 2);
+
+        // Pressing `x` directly in Inbox dismisses the selected pending attention
+        handle_key(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(
+            app.state().pending_attentions(None).len(),
+            initial_att_count - 1
+        );
+
+        // Opening AttentionModal and pressing `x` dismisses it and closes the modal
+        handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(app::ActiveModal::Attention(_))));
+        handle_key(&mut app, press(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert_eq!(
+            app.state().pending_attentions(None).len(),
+            initial_att_count - 2
+        );
     }
 }

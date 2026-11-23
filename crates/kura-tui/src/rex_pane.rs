@@ -41,8 +41,12 @@ pub fn build_new_layer_payload(session_id: &str, launch: &ExternalViewerLaunch) 
     })
 }
 
-/// Opens `launch` in a new Rex floating pane in the active window of `session_id`.
-pub fn open_floating_pane(session_id: &str, launch: &ExternalViewerLaunch) -> Result<(), String> {
+/// Opens `launch` in a new Rex floating pane in the active window of `session_id`,
+/// returning the first created block ID if reported by Rex.
+pub fn open_floating_pane(
+    session_id: &str,
+    launch: &ExternalViewerLaunch,
+) -> Result<Option<String>, String> {
     let payload = build_new_layer_payload(session_id, launch).to_string();
     let output = ProcessCommand::new("rex")
         .args(["api", "call", "--session", session_id, "session.new_layer"])
@@ -54,7 +58,7 @@ pub fn open_floating_pane(session_id: &str, launch: &ExternalViewerLaunch) -> Re
         .map_err(|e| format!("failed to run `rex`: {e}"))?;
 
     if output.status.success() {
-        return Ok(());
+        return Ok(parse_first_block_id(&output.stdout));
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -63,6 +67,38 @@ pub fn open_floating_pane(session_id: &str, launch: &ExternalViewerLaunch) -> Re
     } else {
         Err(stderr)
     }
+}
+
+fn parse_first_block_id(stdout: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(stdout).ok()?;
+    value
+        .get("block_ids")?
+        .as_array()?
+        .first()?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Waits in a background thread for a Rex terminal block's process to exit (or for the block to close),
+/// then invokes `on_exit`. If spawning `rex wait` fails, `on_exit` is not called.
+pub fn spawn_wait_for_block(
+    session_id: String,
+    block_id: String,
+    on_exit: impl FnOnce() + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let status = ProcessCommand::new("rex")
+            .args(["wait", "--session", &session_id, &block_id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.is_ok() {
+            on_exit();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -78,7 +114,21 @@ mod tests {
             interactive: true,
             prefer_rex_floating_pane: true,
             exit_note: Some("worker stays Paused, press p to resume it".into()),
+            resume_session_on_exit: None,
         }
+    }
+
+    #[test]
+    fn parse_first_block_id_extracts_first_non_empty_id() {
+        assert_eq!(
+            parse_first_block_id(
+                br#"{"layer_id":"layer:1","block_ids":["block:abc","block:def"],"revision":3}"#
+            ),
+            Some("block:abc".into())
+        );
+        assert_eq!(parse_first_block_id(br#"{"block_ids":[]}"#), None);
+        assert_eq!(parse_first_block_id(br#"{"block_ids":["  "]}"#), None);
+        assert_eq!(parse_first_block_id(b"not json"), None);
     }
 
     #[test]

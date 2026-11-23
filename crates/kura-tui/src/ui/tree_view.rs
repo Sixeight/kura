@@ -1,4 +1,5 @@
 use crate::app::{App, DetailTab, TreeRow};
+use crate::hyperlink::format_pr_label;
 use crate::i18n::Text;
 use crate::mouse::MouseTarget;
 use crate::ui::markdown::{render_inline, render_markdown, render_markdown_indented};
@@ -7,7 +8,8 @@ use crate::ui::{
     spinner_char, status_color, sticky_scroll,
 };
 use kura_core::{
-    Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState, SessionStatus,
+    Issue, IssueStatus, LinearFields, LogLevel, ParentMessageSender, ParentState, SessionRole,
+    SessionStatus,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -396,6 +398,11 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
+    if let Some(pr) = &issue.pr_url {
+        app.link_map
+            .push_scoped(inner, format_pr_label(pr), pr.clone());
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -520,17 +527,9 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         ));
     }
     if let Some(pr) = &issue.pr_url {
-        let short_pr = pr
-            .rsplit('/')
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("/");
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         meta.push(Span::styled(
-            format!("PR {short_pr}"),
+            format_pr_label(pr),
             Style::default().fg(Color::Cyan),
         ));
     }
@@ -544,6 +543,30 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     {
         lines.push(Line::from(Span::styled(
             t.press_s_to_start_parent(),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if !issue.is_parent()
+        && !issue.is_archived()
+        && matches!(
+            issue.status,
+            IssueStatus::Ready | IssueStatus::Backlog | IssueStatus::InProgress
+        )
+        && !state.sessions.iter().any(|s| {
+            s.issue_id == issue.id
+                && s.role == SessionRole::SubWorker
+                && matches!(
+                    s.status,
+                    SessionStatus::Queued
+                        | SessionStatus::Running
+                        | SessionStatus::WaitingHuman
+                        | SessionStatus::Paused
+                )
+        })
+    {
+        lines.push(Line::from(Span::styled(
+            "→ Press s to start Sub Issue (moves to In Progress & wakes parent)",
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
@@ -1258,9 +1281,11 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if diff.pr_url.is_some() {
+    if let Some(pr) = &diff.pr_url {
+        let pr_label = format_pr_label(pr);
+        app.link_map.push_scoped(area, pr_label.clone(), pr.clone());
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        meta.push(Span::styled("GitHub PR", Style::default().fg(Color::Cyan)));
+        meta.push(Span::styled(pr_label, Style::default().fg(Color::Cyan)));
     } else if diff.github_pr_available {
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         meta.push(Span::styled(

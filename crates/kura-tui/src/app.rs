@@ -1,4 +1,5 @@
 use crate::backend::KuraBackend;
+use crate::hyperlink::LinkMap;
 use crate::i18n::Text;
 use crate::mouse::HitMap;
 use crate::notification::{
@@ -6,14 +7,16 @@ use crate::notification::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kura_core::{
-    AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId, IssueStatus,
-    Language, ParentState, RepoId, ReviewConfig, ReviewMode, SessionRole, SessionStatus,
-    StateSnapshot, TokenUsage, UiConfig, binary_in_path, collect_issue_diff, detect_github_remote,
-    detect_merge_conflicts,
+    AgentBackend, AgentSession, AttentionId, Command, DEFAULT_MAX_DIFF_BYTES, IssueDiff, IssueId,
+    IssueStatus, KuraConfig, Language, ParentState, RepoId, ReviewConfig, ReviewMode, SessionId,
+    SessionRole, SessionStatus, StateSnapshot, TokenUsage, UiConfig, binary_in_path,
+    collect_issue_diff, detect_github_remote, detect_merge_conflicts,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -352,6 +355,9 @@ pub struct ExternalViewerLaunch {
     pub prefer_rex_floating_pane: bool,
     /// Appended to the toast shown when an interactive launch exits (or opens in a floating pane).
     pub exit_note: Option<String>,
+    /// Worker session that was paused for this attach and should be resumed automatically
+    /// once the interactive session / floating pane exits (if still Paused).
+    pub resume_session_on_exit: Option<SessionId>,
 }
 
 /// Contextual actions available for the currently selected view/item.
@@ -412,8 +418,11 @@ pub struct App {
     /// Cached live merge-conflict probe for the currently selected reviewable issue.
     conflict_cache: Option<(IssueId, Vec<String>, u64)>,
     pub pending_viewer: Option<ExternalViewerLaunch>,
-    /// `claude.binary` from config, used to attach to worker sessions interactively.
-    pub claude_binary: String,
+    /// Background notifications from Rex floating panes that exited and should auto-resume a worker.
+    attach_resume_tx: mpsc::Sender<(SessionId, String)>,
+    attach_resume_rx: mpsc::Receiver<(SessionId, String)>,
+    /// Configured CLI binaries per agent backend, used to attach to worker sessions interactively.
+    pub agent_binaries: AgentBinaries,
     pub toast: Option<(String, u8)>,
     pub notifications: Vec<Notification>,
     notification_tracker: NotificationTracker,
@@ -421,6 +430,8 @@ pub struct App {
     pub should_quit: bool,
     /// Click and wheel targets recorded by the last render.
     pub hit_map: HitMap,
+    /// OSC 8 hyperlink spans recorded and resolved by the last render.
+    pub link_map: LinkMap,
     /// First visible item of each list in the last render. Reusing it keeps rows from
     /// shifting under the pointer when a click moves the selection within the viewport.
     pub tree_scroll: Cell<usize>,
@@ -446,6 +457,7 @@ impl App {
         repo_review_modes: HashMap<RepoId, ReviewMode>,
         ui_config: UiConfig,
     ) -> Self {
+        let (attach_resume_tx, attach_resume_rx) = mpsc::channel();
         Self {
             backend,
             review_config,
@@ -464,7 +476,7 @@ impl App {
             search: TextInput::new(),
             search_editing: false,
             backlog_visible: ui_config.show_backlog,
-            language: ui_config.language,
+            language: ui_config.resolved_language(),
             show_help: false,
             modal: None,
             review_modal: None,
@@ -475,13 +487,16 @@ impl App {
             diff_cache_tick: 0,
             conflict_cache: None,
             pending_viewer: None,
-            claude_binary: "claude".into(),
+            attach_resume_tx,
+            attach_resume_rx,
+            agent_binaries: AgentBinaries::default(),
             toast: None,
             notifications: Vec::new(),
             notification_tracker: NotificationTracker::default(),
             pending_g_ttl: 0,
             should_quit: false,
             hit_map: HitMap::default(),
+            link_map: LinkMap::default(),
             tree_scroll: Cell::new(0),
             inbox_scroll: Cell::new(0),
             board_scroll: Cell::new((0, 0)),
@@ -659,12 +674,34 @@ impl App {
             actions.message_parent = true;
             let parent_status = state.issue_by_id(&parent_id).map(|i| i.status);
             let parent_state = state.parent_context(&parent_id).map(|c| c.state);
-            let can_start = matches!(
+            let can_start_parent = matches!(
                 parent_status,
                 Some(IssueStatus::Ready | IssueStatus::Backlog)
             ) || matches!(parent_state, Some(ParentState::Idle) | None);
-            actions.start_parent = can_start;
-            actions.wake_parent = !can_start
+            let has_active_or_queued_worker = state.sessions.iter().any(|s| {
+                s.issue_id == issue_id
+                    && s.role == SessionRole::SubWorker
+                    && matches!(
+                        s.status,
+                        SessionStatus::Queued
+                            | SessionStatus::Running
+                            | SessionStatus::WaitingHuman
+                            | SessionStatus::Paused
+                    )
+            });
+            let can_start_sub = !issue.is_parent()
+                && !issue.is_archived()
+                && !has_active_or_queued_worker
+                && matches!(
+                    issue.status,
+                    IssueStatus::Ready | IssueStatus::Backlog | IssueStatus::InProgress
+                );
+            actions.start_parent = if issue.is_parent() {
+                can_start_parent
+            } else {
+                can_start_sub
+            };
+            actions.wake_parent = !can_start_parent
                 && matches!(
                     parent_state,
                     Some(ParentState::Sleeping | ParentState::WaitingHuman)
@@ -851,6 +888,38 @@ impl App {
         self.toast = Some((msg.into(), 16));
     }
 
+    pub fn attach_resume_sender(&self) -> mpsc::Sender<(SessionId, String)> {
+        self.attach_resume_tx.clone()
+    }
+
+    /// Resumes `session_id` only if it is currently `Paused`, returning `Ok(true)` when resumed.
+    pub fn resume_session_if_paused(&mut self, session_id: &SessionId) -> Result<bool, String> {
+        let is_paused = self
+            .state()
+            .sessions
+            .iter()
+            .any(|s| &s.id == session_id && s.status == SessionStatus::Paused);
+        if !is_paused {
+            return Ok(false);
+        }
+        self.backend
+            .dispatch(Command::TogglePauseSession {
+                session_id: session_id.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    fn drain_attach_resumes(&mut self) {
+        while let Ok((session_id, label)) = self.attach_resume_rx.try_recv() {
+            match self.resume_session_if_paused(&session_id) {
+                Ok(true) => self.set_toast(format!("Closed {label} — resumed worker")),
+                Ok(false) => {}
+                Err(e) => self.set_toast(format!("Failed to resume worker: {e}")),
+            }
+        }
+    }
+
     pub fn on_tick(&mut self) {
         if self.pending_g_ttl > 0 {
             self.pending_g_ttl -= 1;
@@ -864,6 +933,7 @@ impl App {
         }
         expire_notifications(&mut self.notifications);
         self.backend.poll_tick();
+        self.drain_attach_resumes();
         let text = self.t();
         let new = self
             .notification_tracker
@@ -1549,11 +1619,75 @@ impl App {
 
     pub fn start_selected_parent(&mut self) {
         let t = self.t();
-        let Some(parent_id) = self.selected_parent_id() else {
-            self.set_toast(t.toast_select_parent_to_start());
+        let Some(issue_id) = self.selected_issue_id() else {
+            self.set_toast(t.toast_select_issue_to_start());
             return;
         };
-        let status = self.state().issue_by_id(&parent_id).map(|i| i.status);
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            self.set_toast(t.toast_select_issue_to_start());
+            return;
+        };
+
+        if !issue.is_parent() {
+            if issue.is_archived() {
+                self.set_toast(format!("{} is archived", issue.key));
+                return;
+            }
+            let has_active_or_queued_worker = self.state().sessions.iter().any(|s| {
+                s.issue_id == issue_id
+                    && s.role == SessionRole::SubWorker
+                    && matches!(
+                        s.status,
+                        SessionStatus::Queued
+                            | SessionStatus::Running
+                            | SessionStatus::WaitingHuman
+                            | SessionStatus::Paused
+                    )
+            });
+            if has_active_or_queued_worker {
+                self.set_toast(format!(
+                    "{} already has an active or queued worker",
+                    issue.key
+                ));
+                return;
+            }
+            if !matches!(
+                issue.status,
+                IssueStatus::Ready | IssueStatus::Backlog | IssueStatus::InProgress
+            ) {
+                self.set_toast(format!(
+                    "{} is {} and cannot be started",
+                    issue.key,
+                    issue.status.label()
+                ));
+                return;
+            }
+            let parent_awake = issue.parent_id().is_some_and(|pid| {
+                self.state()
+                    .parent_context(pid)
+                    .is_some_and(|c| c.state == ParentState::Awake)
+            });
+            let key = issue.key.clone();
+            let is_demo = self.backend.is_demo();
+            match self.backend.dispatch(Command::StartSubIssue { issue_id }) {
+                Ok(()) => {
+                    if parent_awake && !is_demo {
+                        self.set_toast(format!(
+                            "Started {key} — queued parent wake (currently awake)"
+                        ));
+                    } else {
+                        self.set_toast(format!(
+                            "Started {key} — waking Parent Orchestrator (one-shot)"
+                        ));
+                    }
+                }
+                Err(e) => self.set_toast(format!("Error: {e}")),
+            }
+            return;
+        }
+
+        let parent_id = issue_id;
+        let status = Some(issue.status);
         let parent_state = self.state().parent_context(&parent_id).map(|c| c.state);
         let can_start = matches!(status, Some(IssueStatus::Ready | IssueStatus::Backlog))
             || matches!(parent_state, Some(kura_core::ParentState::Idle) | None);
@@ -1611,7 +1745,7 @@ impl App {
         }
     }
 
-    /// Opens the selected worker's Claude Code session interactively (`claude --resume`),
+    /// Opens the selected worker's agent session interactively,
     /// pausing the headless worker first if it is running.
     pub fn attach_selected_worker(&mut self) {
         let t = self.t();
@@ -1630,10 +1764,20 @@ impl App {
             return;
         };
         if self.backend.is_demo() {
-            self.set_toast(t.toast_demo_attach(&self.claude_binary));
+            let cmd = match session.backend {
+                AgentBackend::Antigravity => {
+                    format!("{} --conversation", self.agent_binaries.antigravity)
+                }
+                AgentBackend::Codex => format!("{} resume", self.agent_binaries.codex),
+                AgentBackend::GrokBuild => format!("{} --resume", self.agent_binaries.grok),
+                AgentBackend::ClaudeCode | AgentBackend::Simulated => {
+                    format!("{} --resume", self.agent_binaries.claude)
+                }
+            };
+            self.set_toast(t.toast_demo_attach_cmd(&cmd));
             return;
         }
-        let plan = match plan_attach_with_text(&session, &issue_key, &self.claude_binary, t) {
+        let plan = match plan_attach_with_text(&session, &issue_key, &self.agent_binaries, t) {
             Ok(plan) => plan,
             Err(msg) => {
                 self.set_toast(msg);
@@ -1750,6 +1894,38 @@ impl App {
         }
     }
 
+    pub fn dismiss_attention_for_selection(&mut self) {
+        let pending_id = match self.view {
+            ViewMode::Inbox => match self.selected_inbox_item() {
+                Some(InboxItem::Attention(att_id)) => Some(att_id),
+                _ => None,
+            },
+            ViewMode::Tree | ViewMode::Board | ViewMode::Usage => {
+                self.selected_issue_id().and_then(|issue_id| {
+                    self.state()
+                        .pending_attention_for_issue(&issue_id)
+                        .map(|a| a.id.clone())
+                })
+            }
+        };
+
+        let Some(attention_id) = pending_id else {
+            self.set_toast("No pending attention notification to dismiss");
+            return;
+        };
+
+        match self
+            .backend
+            .dispatch(Command::DismissAttention { attention_id })
+        {
+            Ok(()) => {
+                self.clamp_selections();
+                self.set_toast("Attention dismissed");
+            }
+            Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
     pub fn open_parent_message_modal(&mut self) {
         let Some(parent_id) = self.selected_parent_id() else {
             let msg = self.t().toast_select_issue_to_message_parent();
@@ -1848,6 +2024,20 @@ impl App {
             }
             KeyCode::Char('i') => {
                 modal.custom_mode = true;
+            }
+            KeyCode::Char('x') => {
+                let attention_id = modal.attention_id.clone();
+                self.modal = None;
+                match self
+                    .backend
+                    .dispatch(Command::DismissAttention { attention_id })
+                {
+                    Ok(()) => {
+                        self.clamp_selections();
+                        self.set_toast("Attention dismissed");
+                    }
+                    Err(e) => self.set_toast(format!("Error: {e}")),
+                }
             }
             KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
                 let idx = (c as usize) - ('1' as usize);
@@ -2177,6 +2367,32 @@ impl App {
         (base_branch, Vec::new())
     }
 
+    pub fn open_url_in_browser(&mut self, url: &str, label: impl Into<String>) {
+        let t = self.t();
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.backend.is_demo() {
+            self.set_toast(t.toast_demo_open_url(trimmed));
+            return;
+        }
+        let Some((program, args)) = browser_open_command(trimmed) else {
+            self.set_toast(t.toast_no_browser_opener(trimmed));
+            return;
+        };
+        self.pending_viewer = Some(ExternalViewerLaunch {
+            working_dir: ".".into(),
+            program,
+            args,
+            label: label.into(),
+            interactive: false,
+            prefer_rex_floating_pane: false,
+            exit_note: None,
+            resume_session_on_exit: None,
+        });
+    }
+
     pub fn open_selected_in_linear(&mut self) {
         let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
@@ -2189,23 +2405,7 @@ impl App {
             self.set_toast(t.toast_no_linear_url(&issue.key));
             return;
         }
-        if self.backend.is_demo() {
-            self.set_toast(t.toast_demo_open_url(&issue.linear_url));
-            return;
-        }
-        let Some((program, args)) = browser_open_command(&issue.linear_url) else {
-            self.set_toast(t.toast_no_browser_opener(&issue.linear_url));
-            return;
-        };
-        self.pending_viewer = Some(ExternalViewerLaunch {
-            working_dir: ".".into(),
-            program,
-            args,
-            label: format!("{} in Linear", issue.key),
-            interactive: false,
-            prefer_rex_floating_pane: false,
-            exit_note: None,
-        });
+        self.open_url_in_browser(&issue.linear_url, format!("{} in Linear", issue.key));
     }
 
     pub fn open_external_viewer(&mut self) {
@@ -2280,6 +2480,7 @@ impl App {
                     interactive: true,
                     prefer_rex_floating_pane: false,
                     exit_note: None,
+                    resume_session_on_exit: None,
                 });
                 return;
             }
@@ -2292,6 +2493,7 @@ impl App {
                     interactive: false,
                     prefer_rex_floating_pane: false,
                     exit_note: None,
+                    resume_session_on_exit: None,
                 });
                 return;
             }
@@ -2304,6 +2506,7 @@ impl App {
                     interactive: false,
                     prefer_rex_floating_pane: false,
                     exit_note: None,
+                    resume_session_on_exit: None,
                 });
                 return;
             }
@@ -2335,6 +2538,7 @@ impl App {
                 interactive: true,
                 prefer_rex_floating_pane: false,
                 exit_note: None,
+                resume_session_on_exit: None,
             });
             return;
         }
@@ -2350,6 +2554,7 @@ impl App {
             interactive: true,
             prefer_rex_floating_pane: false,
             exit_note: None,
+            resume_session_on_exit: None,
         });
     }
 
@@ -2590,16 +2795,58 @@ fn expand_viewer_template(
         .replace("{issue_key}", &shell_quote(issue_key))
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_linux_openvt(path: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n == "openvt"))
+        .unwrap_or(false)
+}
+
 fn browser_open_command(url: &str) -> Option<(String, Vec<String>)> {
+    browser_open_command_in(url, std::env::var_os("PATH").as_deref())
+}
+
+fn browser_open_command_in(url: &str, path_var: Option<&OsStr>) -> Option<(String, Vec<String>)> {
+    let path_var = path_var?;
     #[cfg(target_os = "macos")]
     {
-        if binary_in_path("open") {
+        if std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join("open"))) {
             return Some(("open".into(), vec![url.to_string()]));
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if binary_in_path("xdg-open") {
+        // Prefer a macOS-compatible `open` wrapper (e.g. forwarding from Rex/SSH to macOS)
+        // over `xdg-open`, skipping `kbd`'s `openvt` symlink.
+        if let Some(open_path) = std::env::split_paths(path_var)
+            .map(|dir| dir.join("open"))
+            .find(|p| is_executable_file(p) && !is_linux_openvt(p))
+        {
+            return Some((
+                open_path.to_string_lossy().into_owned(),
+                vec![url.to_string()],
+            ));
+        }
+        if std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join("xdg-open"))) {
             return Some(("xdg-open".into(), vec![url.to_string()]));
         }
     }
@@ -2610,7 +2857,56 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Interactive `claude --resume` launch for a worker session, plus whether the
+/// Configured CLI binary paths for each supported agent backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentBinaries {
+    pub claude: String,
+    pub antigravity: String,
+    pub codex: String,
+    pub grok: String,
+}
+
+impl Default for AgentBinaries {
+    fn default() -> Self {
+        Self {
+            claude: "claude".into(),
+            antigravity: "antigravity".into(),
+            codex: "codex".into(),
+            grok: "grok".into(),
+        }
+    }
+}
+
+impl AgentBinaries {
+    pub fn from_config(cfg: &KuraConfig) -> Self {
+        Self {
+            claude: cfg.claude.binary.clone(),
+            antigravity: cfg.antigravity.binary.clone(),
+            codex: cfg.codex.binary.clone(),
+            grok: cfg.grok.binary.clone(),
+        }
+    }
+
+    pub fn binary_for(&self, backend: AgentBackend) -> &str {
+        match backend {
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude,
+            AgentBackend::Antigravity => &self.antigravity,
+            AgentBackend::Codex => &self.codex,
+            AgentBackend::GrokBuild => &self.grok,
+        }
+    }
+}
+
+fn backend_display_name(backend: AgentBackend) -> &'static str {
+    match backend {
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => "Claude Code",
+        AgentBackend::Antigravity => "Antigravity",
+        AgentBackend::Codex => "Codex",
+        AgentBackend::GrokBuild => "Grok Build",
+    }
+}
+
+/// Interactive agent session launch for a worker session, plus whether the
 /// headless worker must be paused first so two processes never drive one session.
 #[derive(Debug)]
 pub struct AttachPlan {
@@ -2619,22 +2915,27 @@ pub struct AttachPlan {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 pub fn plan_attach(
     session: &AgentSession,
     issue_key: &str,
-    claude_binary: &str,
+    binaries: &AgentBinaries,
 ) -> Result<AttachPlan, String> {
-    plan_attach_with_text(session, issue_key, claude_binary, Text::new(Language::En))
+    plan_attach_with_text(session, issue_key, binaries, Text::new(Language::En))
 }
 
 pub fn plan_attach_with_text(
     session: &AgentSession,
     issue_key: &str,
-    claude_binary: &str,
+    binaries: &AgentBinaries,
     t: Text,
 ) -> Result<AttachPlan, String> {
+    if session.backend == AgentBackend::Simulated {
+        return Err(t.toast_cannot_attach_simulated(issue_key));
+    }
+    let backend_name = backend_display_name(session.backend);
     let Some(external_id) = session.external_session_id.clone() else {
-        return Err(t.toast_no_claude_session_yet(issue_key));
+        return Err(t.toast_no_agent_session_yet(issue_key, backend_name));
     };
     let Some(working_dir) = session
         .worktree_path
@@ -2643,22 +2944,28 @@ pub fn plan_attach_with_text(
     else {
         return Err(t.toast_worktree_missing(issue_key));
     };
+    let program = binaries.binary_for(session.backend).to_string();
+    let args = match session.backend {
+        AgentBackend::ClaudeCode | AgentBackend::GrokBuild => vec!["--resume".into(), external_id],
+        AgentBackend::Antigravity => vec!["--conversation".into(), external_id],
+        AgentBackend::Codex => vec!["resume".into(), external_id],
+        AgentBackend::Simulated => unreachable!("handled above"),
+    };
     let pause_first = session.status == SessionStatus::Running;
-    let exit_note = matches!(
-        session.status,
-        SessionStatus::Running | SessionStatus::Paused
-    )
-    .then(|| t.attach_exit_note_paused().to_string());
+    let resume_session_on_exit = pause_first.then(|| session.id.clone());
+    let exit_note =
+        (session.status == SessionStatus::Paused).then(|| t.attach_exit_note_paused().to_string());
     Ok(AttachPlan {
         pause_first,
         launch: ExternalViewerLaunch {
             working_dir,
-            program: claude_binary.to_string(),
-            args: vec!["--resume".into(), external_id],
-            label: format!("Claude Code session ({issue_key})"),
+            program,
+            args,
+            label: format!("{backend_name} session ({issue_key})"),
             interactive: true,
             prefer_rex_floating_pane: true,
             exit_note,
+            resume_session_on_exit,
         },
     })
 }
@@ -2667,9 +2974,14 @@ pub fn plan_attach_with_text(
 mod tests {
     use super::*;
     use chrono::Utc;
-    use kura_core::{AgentBackend, SessionId, SessionRole};
+    use kura_core::{SessionId, SessionRole};
 
-    fn worker(status: SessionStatus, ext: Option<&str>, wt: Option<String>) -> AgentSession {
+    fn worker_with_backend(
+        backend: AgentBackend,
+        status: SessionStatus,
+        ext: Option<&str>,
+        wt: Option<String>,
+    ) -> AgentSession {
         let now = Utc::now();
         AgentSession {
             id: SessionId("worker-1".into()),
@@ -2677,7 +2989,7 @@ mod tests {
             repo_id: RepoId("repo-1".into()),
             role: SessionRole::SubWorker,
             status,
-            backend: AgentBackend::ClaudeCode,
+            backend,
             model: "opus".into(),
             effort: None,
             external_session_id: ext.map(String::from),
@@ -2689,6 +3001,19 @@ mod tests {
             updated_at: now,
             logs: vec![],
             final_report: None,
+        }
+    }
+
+    fn worker(status: SessionStatus, ext: Option<&str>, wt: Option<String>) -> AgentSession {
+        worker_with_backend(AgentBackend::ClaudeCode, status, ext, wt)
+    }
+
+    fn custom_binaries() -> AgentBinaries {
+        AgentBinaries {
+            claude: "/opt/bin/claude".into(),
+            antigravity: "/opt/bin/antigravity".into(),
+            codex: "/opt/bin/codex".into(),
+            grok: "/opt/bin/grok".into(),
         }
     }
 
@@ -2717,17 +3042,70 @@ mod tests {
     #[test]
     fn attach_to_running_worker_pauses_then_resumes_session_in_worktree() {
         let sess = worker(SessionStatus::Running, Some("ext-123"), existing_dir());
-        let plan = plan_attach(&sess, "ENG-2", "/opt/bin/claude").unwrap();
+        let plan = plan_attach(&sess, "ENG-2", &custom_binaries()).unwrap();
         assert!(plan.pause_first);
+        assert_eq!(plan.launch.resume_session_on_exit, Some(sess.id));
+        assert_eq!(plan.launch.exit_note, None);
         assert_eq!(plan.launch.program, "/opt/bin/claude");
         assert_eq!(plan.launch.args, vec!["--resume", "ext-123"]);
+        assert_eq!(plan.launch.label, "Claude Code session (ENG-2)");
         assert_eq!(Some(plan.launch.working_dir), existing_dir());
         assert!(plan.launch.interactive);
         assert!(plan.launch.prefer_rex_floating_pane);
     }
 
     #[test]
+    fn attach_uses_backend_specific_binary_and_resume_args() {
+        let bins = custom_binaries();
+
+        let codex = worker_with_backend(
+            AgentBackend::Codex,
+            SessionStatus::Running,
+            Some("019c-thread"),
+            existing_dir(),
+        );
+        let plan = plan_attach(&codex, "ENG-3", &bins).unwrap();
+        assert!(plan.pause_first);
+        assert_eq!(plan.launch.program, "/opt/bin/codex");
+        assert_eq!(plan.launch.args, vec!["resume", "019c-thread"]);
+        assert_eq!(plan.launch.label, "Codex session (ENG-3)");
+
+        let agy = worker_with_backend(
+            AgentBackend::Antigravity,
+            SessionStatus::Paused,
+            Some("conv-456"),
+            existing_dir(),
+        );
+        let plan = plan_attach(&agy, "ENG-4", &bins).unwrap();
+        assert!(!plan.pause_first);
+        assert_eq!(plan.launch.program, "/opt/bin/antigravity");
+        assert_eq!(plan.launch.args, vec!["--conversation", "conv-456"]);
+        assert_eq!(plan.launch.label, "Antigravity session (ENG-4)");
+
+        let grok = worker_with_backend(
+            AgentBackend::GrokBuild,
+            SessionStatus::Completed,
+            Some("grok-789"),
+            existing_dir(),
+        );
+        let plan = plan_attach(&grok, "ENG-5", &bins).unwrap();
+        assert!(!plan.pause_first);
+        assert_eq!(plan.launch.program, "/opt/bin/grok");
+        assert_eq!(plan.launch.args, vec!["--resume", "grok-789"]);
+        assert_eq!(plan.launch.label, "Grok Build session (ENG-5)");
+
+        let sim = worker_with_backend(
+            AgentBackend::Simulated,
+            SessionStatus::Running,
+            Some("sim-1"),
+            existing_dir(),
+        );
+        assert!(plan_attach(&sim, "ENG-6", &bins).is_err());
+    }
+
+    #[test]
     fn attach_to_stopped_worker_does_not_pause() {
+        let bins = AgentBinaries::default();
         for status in [
             SessionStatus::Paused,
             SessionStatus::WaitingHuman,
@@ -2735,25 +3113,92 @@ mod tests {
             SessionStatus::Failed,
         ] {
             let sess = worker(status, Some("ext-123"), existing_dir());
-            let plan = plan_attach(&sess, "ENG-2", "claude").unwrap();
+            let plan = plan_attach(&sess, "ENG-2", &bins).unwrap();
             assert!(!plan.pause_first, "{status:?}");
+            assert_eq!(plan.launch.resume_session_on_exit, None, "{status:?}");
+            assert_eq!(
+                plan.launch.exit_note.is_some(),
+                status == SessionStatus::Paused,
+                "{status:?}"
+            );
         }
     }
 
     #[test]
+    fn on_tick_resumes_paused_worker_when_attach_exit_arrives_and_ignores_running() {
+        let mut app = App::new(kura_core::KuraEngine::with_demo_data());
+        let session_id = app
+            .state()
+            .sessions
+            .iter()
+            .find(|s| s.role == SessionRole::SubWorker && s.status == SessionStatus::Running)
+            .expect("demo data has a running worker")
+            .id
+            .clone();
+
+        // Pause the worker as attach_selected_worker would.
+        app.backend
+            .dispatch(Command::TogglePauseSession {
+                session_id: session_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            app.state()
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .unwrap()
+                .status,
+            SessionStatus::Paused
+        );
+
+        let tx = app.attach_resume_sender();
+        tx.send((session_id.clone(), "Codex session (CORE-103)".into()))
+            .unwrap();
+        app.on_tick();
+
+        assert_eq!(
+            app.state()
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .unwrap()
+                .status,
+            SessionStatus::Running
+        );
+        let (toast, _) = app.toast.clone().unwrap();
+        assert!(toast.contains("resumed worker"), "{toast}");
+
+        // A second exit notification when already Running must not toggle it back to Paused.
+        tx.send((session_id.clone(), "Codex session (CORE-103)".into()))
+            .unwrap();
+        app.on_tick();
+        assert_eq!(
+            app.state()
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .unwrap()
+                .status,
+            SessionStatus::Running
+        );
+    }
+
+    #[test]
     fn attach_refuses_without_session_id_or_worktree() {
+        let bins = AgentBinaries::default();
         let no_ext = worker(SessionStatus::Running, None, existing_dir());
-        assert!(plan_attach(&no_ext, "ENG-2", "claude").is_err());
+        assert!(plan_attach(&no_ext, "ENG-2", &bins).is_err());
 
         let no_wt = worker(SessionStatus::Running, Some("ext-123"), None);
-        assert!(plan_attach(&no_wt, "ENG-2", "claude").is_err());
+        assert!(plan_attach(&no_wt, "ENG-2", &bins).is_err());
 
         let missing_wt = worker(
             SessionStatus::Running,
             Some("ext-123"),
             Some("/nonexistent/kura/worktree".into()),
         );
-        assert!(plan_attach(&missing_wt, "ENG-2", "claude").is_err());
+        assert!(plan_attach(&missing_wt, "ENG-2", &bins).is_err());
     }
 
     #[test]
@@ -2765,7 +3210,7 @@ mod tests {
                 HashMap::new(),
                 kura_core::UiConfig {
                     show_backlog,
-                    ..Default::default()
+                    ..UiConfig::default()
                 },
             )
         };
@@ -2806,7 +3251,7 @@ mod tests {
             HashMap::new(),
             kura_core::UiConfig {
                 show_backlog: true,
-                language: Language::Ja,
+                language: "ja".into(),
             },
         );
         assert_eq!(app.language, Language::Ja);
@@ -2817,5 +3262,125 @@ mod tests {
 
         app.cycle_usage_sort();
         assert_eq!(app.toast.as_ref().unwrap().0, "使用量の並び順: コスト");
+    }
+
+    struct TempBinDir(std::path::PathBuf);
+
+    impl TempBinDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kura-browser-open-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn add_file(&self, name: &str, executable: bool) -> std::path::PathBuf {
+            let file = self.0.join(name);
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if executable { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            file
+        }
+    }
+
+    impl Drop for TempBinDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn browser_open_command_prefers_open_over_xdg_open_on_non_macos() {
+        let dir = TempBinDir::new("prefer-open");
+        let open_bin = dir.add_file("open", true);
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, open_bin.to_string_lossy());
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn browser_open_command_skips_openvt_symlink_and_falls_back_to_xdg_open() {
+        let dir = TempBinDir::new("skip-openvt");
+        let openvt = dir.add_file("openvt", true);
+        std::os::unix::fs::symlink(&openvt, dir.0.join("open")).unwrap();
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn browser_open_command_finds_real_open_after_openvt_in_path() {
+        let sys_dir = TempBinDir::new("sys-openvt");
+        let openvt = sys_dir.add_file("openvt", true);
+        std::os::unix::fs::symlink(&openvt, sys_dir.0.join("open")).unwrap();
+        sys_dir.add_file("xdg-open", true);
+
+        let user_dir = TempBinDir::new("user-open");
+        let user_open = user_dir.add_file("open", true);
+
+        let joined = std::env::join_paths([&sys_dir.0, &user_dir.0]).unwrap();
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(joined.as_os_str())).unwrap();
+        assert_eq!(prog, user_open.to_string_lossy());
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn browser_open_command_falls_back_to_xdg_open_when_open_missing() {
+        let dir = TempBinDir::new("only-xdg");
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![url]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn browser_open_command_ignores_non_executable_open() {
+        let dir = TempBinDir::new("non-exec-open");
+        dir.add_file("open", false);
+        dir.add_file("xdg-open", true);
+
+        let url = "https://linear.app/sixeight/issue/SIX-48";
+        let (prog, args) = browser_open_command_in(url, Some(dir.0.as_os_str())).unwrap();
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![url]);
+    }
+
+    #[test]
+    fn browser_open_command_returns_none_when_no_opener_in_path() {
+        let dir = TempBinDir::new("empty");
+        assert_eq!(
+            browser_open_command_in(
+                "https://linear.app/sixeight/issue/SIX-48",
+                Some(dir.0.as_os_str())
+            ),
+            None
+        );
+        assert_eq!(
+            browser_open_command_in("https://linear.app/sixeight/issue/SIX-48", None),
+            None
+        );
     }
 }

@@ -47,6 +47,7 @@ kura/
 - **UI → Core**: `IpcRequest::Dispatch(Command)` over Unix Domain Socket (`~/.local/share/kura/kura.sock`), or direct `KuraEngine::dispatch(Command)` in `--demo` mode:
   - `SyncLinear`
   - `StartParentIssue { issue_id }`
+  - `StartSubIssue { issue_id }`
   - `WakeParent { issue_id, reason }`
   - `SendParentMessage { issue_id, message }`
   - `TogglePauseSession { session_id }`
@@ -71,7 +72,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
 
 1. `kura-core` stays resident in Rust (0 LLM tokens/sec).
 2. A parent agent wakes **only on concrete triggers**:
-   - Operator starts a Parent Issue (`s`)
+   - Operator starts a Parent Issue or Sub Issue (`s`)
    - Linear sync sees a Parent Issue move from Backlog/Todo to In Progress (a `started` state whose name does not contain "review") while its parent is still `Idle` (auto-start), or a Sub Issue make the same move while its parent is `Sleeping` (if the parent is `Awake`, it is woken again right after the current run). Only In Progress Sub Issues are dispatched; Backlog and Todo ones wait. Issues first seen already In Progress, and the sync echo of kura's own In Progress push, do not trigger a start
    - A Sub Worker finishes a task
    - Operator answers an `AttentionRequest` owned by the parent

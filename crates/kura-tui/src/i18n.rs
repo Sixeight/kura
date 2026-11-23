@@ -219,6 +219,10 @@ impl Text {
         self.pick("resolve", "回答")
     }
 
+    pub const fn action_dismiss(self) -> &'static str {
+        self.pick("dismiss", "消去")
+    }
+
     pub const fn action_start(self) -> &'static str {
         self.pick("start", "開始")
     }
@@ -372,8 +376,8 @@ impl Text {
 
     pub const fn press_enter_to_answer(self) -> &'static str {
         self.pick(
-            "Press Enter or a to answer / approve",
-            "Enter または a で回答・承認",
+            "Press Enter or a to answer / approve, or x to dismiss",
+            "Enter または a で回答・承認、x で消去",
         )
     }
 
@@ -782,7 +786,10 @@ impl Text {
     }
 
     pub const fn press_enter_or_a_to_answer(self) -> &'static str {
-        self.pick("(press Enter or a to answer)", "(Enter または a で回答)")
+        self.pick(
+            "(Enter/a: answer · x: dismiss)",
+            "(Enter/a: 回答 · x: 消去)",
+        )
     }
 
     pub const fn decision_details_title(self) -> &'static str {
@@ -1064,6 +1071,10 @@ impl Text {
         self.pick(" custom reply   ", " 自由入力   ")
     }
 
+    pub const fn hint_dismiss(self) -> &'static str {
+        self.pick(" dismiss   ", " 消去   ")
+    }
+
     pub const fn hint_cancel(self) -> &'static str {
         self.pick(" cancel", " キャンセル")
     }
@@ -1292,7 +1303,7 @@ impl Text {
         self.pick(" to close", " で閉じる")
     }
 
-    pub const fn help_bindings(self) -> [(&'static str, &'static str); 28] {
+    pub const fn help_bindings(self) -> [(&'static str, &'static str); 29] {
         match self.lang {
             Language::En => [
                 (
@@ -1321,12 +1332,13 @@ impl Text {
                 ("M", "Ask worker to resolve merge conflicts"),
                 ("A", "Approve & merge Sub Issue (PR or local)"),
                 ("Enter / a", "Resolve decision (or start Ready parent)"),
+                ("x", "Dismiss pending attention notification"),
                 ("T", "Move Backlog issue to Todo"),
-                ("s", "Start selected Linear parent issue"),
+                ("s", "Start selected issue (parent or sub-issue)"),
                 ("w", "Wake parent orchestrator (one-shot)"),
                 ("c", "Message parent orchestrator agent"),
                 ("p", "Pause / resume selected worker"),
-                ("t", "Attach to worker's Claude Code session"),
+                ("t", "Attach to worker's agent session"),
                 ("Q / Ctrl+C", "Quit"),
                 ("?", "Toggle this help"),
             ],
@@ -1357,12 +1369,13 @@ impl Text {
                 ("M", "ワーカーにマージコンフリクト解消を依頼"),
                 ("A", "サブイシューを承認・マージ (PR / ローカル)"),
                 ("Enter / a", "判断に回答 (待機中の親なら開始)"),
+                ("x", "確認待ち通知を消去"),
                 ("T", "Backlog イシューを Todo へ移動"),
-                ("s", "選択中の親イシューを開始"),
+                ("s", "選択中のイシューを開始 (親・サブ)"),
                 ("w", "親オーケストレーターを起動 (ワンショット)"),
                 ("c", "親オーケストレーターへメッセージ送信"),
                 ("p", "選択中のワーカーを一時停止・再開"),
-                ("t", "ワーカーの Claude Code セッションに接続"),
+                ("t", "ワーカーのエージェントセッションに接続"),
                 ("Q / Ctrl+C", "終了"),
                 ("?", "このヘルプを表示・閉じる"),
             ],
@@ -1465,10 +1478,10 @@ impl Text {
         )
     }
 
-    pub const fn toast_select_parent_to_start(self) -> &'static str {
+    pub const fn toast_select_issue_to_start(self) -> &'static str {
         self.pick(
-            "Select a parent issue to start",
-            "開始する親イシューを選択してください",
+            "Select an issue to start",
+            "開始するイシューを選択してください",
         )
     }
 
@@ -1514,20 +1527,29 @@ impl Text {
         }
     }
 
-    pub fn toast_demo_attach(self, bin: &str) -> String {
+    pub fn toast_demo_attach_cmd(self, cmd: &str) -> String {
         match self.lang {
-            Language::En => format!("Demo mode: would attach via `{bin} --resume` in the worktree"),
+            Language::En => format!("Demo mode: would attach via `{cmd}` in the worktree"),
             Language::Ja => {
-                format!("デモモード: ワークツリー内で `{bin} --resume` により接続します")
+                format!("デモモード: ワークツリー内で `{cmd}` により接続します")
             }
         }
     }
 
-    pub fn toast_no_claude_session_yet(self, key: &str) -> String {
+    pub fn toast_cannot_attach_simulated(self, key: &str) -> String {
         match self.lang {
-            Language::En => format!("{key}: worker has no Claude Code session to attach to yet"),
+            Language::En => format!("{key}: cannot attach to a simulated worker session"),
             Language::Ja => {
-                format!("{key}: 接続できる Claude Code セッションがまだありません")
+                format!("{key}: シミュレートされたワーカーセッションには接続できません")
+            }
+        }
+    }
+
+    pub fn toast_no_agent_session_yet(self, key: &str, backend_name: &str) -> String {
+        match self.lang {
+            Language::En => format!("{key}: worker has no {backend_name} session to attach to yet"),
+            Language::Ja => {
+                format!("{key}: 接続できる {backend_name} セッションがまだありません")
             }
         }
     }
@@ -1543,6 +1565,13 @@ impl Text {
         self.pick(
             "worker stays Paused, press p to resume it",
             "ワーカーは一時停止のままです (p で再開)",
+        )
+    }
+
+    pub const fn attach_rex_auto_resume_note(self) -> &'static str {
+        self.pick(
+            "worker will auto-resume when closed",
+            "閉じるとワーカーが自動再開します",
         )
     }
 

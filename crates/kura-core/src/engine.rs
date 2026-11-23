@@ -6,7 +6,7 @@ use crate::claude_runner::{
 };
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
-use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
+use crate::config::{KuraConfig, PrCreationMode, ReviewMode, format_language_for_prompt};
 use crate::linear::{CreateSubIssueInput, LinearClient, UpdateIssueInput};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
@@ -105,9 +105,13 @@ struct ConfigWatcher {
     last_error: Option<String>,
 }
 
-fn parent_system_prompt(backend: AgentBackend) -> String {
+fn parent_system_prompt(backend: AgentBackend, agent_language: &str) -> String {
+    let lang = format_language_for_prompt(agent_language);
+    let lang_rule = format!(
+        "Write all human-facing output (`summary`, `plan`, `decisions_to_record`, `reply`, and `attention_request` fields) in {lang}."
+    );
     match backend {
-        AgentBackend::ClaudeCode | AgentBackend::Simulated => {
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => format!(
             "You are kura's stateless Parent Orchestrator. \
              You have read-only codebase tools (`Read`, `Grep`, `Glob`) across the configured \
              repositories and active worktrees, plus `mcp__kura__*` tools to inspect worker \
@@ -118,11 +122,10 @@ fn parent_system_prompt(backend: AgentBackend) -> String {
              child workers improves accuracy. Workers already dispatched or messaged via MCP \
              tools do not need to be duplicated in `dispatch_sub_keys`. \
              Make concise, concrete decisions, answer operator messages directly in the `reply` \
-             field (matching the operator's language), and raise an `attention_request` only \
-             when human judgment is genuinely required."
-                .into()
-        }
-        AgentBackend::Codex | AgentBackend::Antigravity => {
+             field, and raise an `attention_request` only when human judgment is genuinely \
+             required. {lang_rule}"
+        ),
+        AgentBackend::Codex | AgentBackend::Antigravity => format!(
             "You are kura's stateless Parent Orchestrator. \
              You have read-only codebase access across the configured repositories and active \
              worktrees, plus the `kura` MCP server tools (`kura_get_context`, \
@@ -136,21 +139,35 @@ fn parent_system_prompt(backend: AgentBackend) -> String {
              child workers improves accuracy. Workers already dispatched or messaged via MCP \
              tools do not need to be duplicated in `dispatch_sub_keys`. \
              Make concise, concrete decisions, answer operator messages directly in the `reply` \
-             field (matching the operator's language), and raise an `attention_request` only \
-             when human judgment is genuinely required."
-                .into()
-        }
-        AgentBackend::GrokBuild => {
+             field, and raise an `attention_request` only when human judgment is genuinely \
+             required. {lang_rule}"
+        ),
+        AgentBackend::GrokBuild => format!(
             "You are kura's stateless Parent Orchestrator. \
              You have read-only access to the repository in your working directory and act by \
              returning the structured `ParentDecisionOutput` JSON (`summary`, `plan`, \
              `decisions_to_record`, `dispatch_sub_keys`, `all_done`, `reply`, `attention_request`). \
              Make concise, concrete decisions, answer operator messages directly in the `reply` \
-             field (matching the operator's language), and raise an `attention_request` only \
-             when human judgment is genuinely required."
-                .into()
-        }
+             field, and raise an `attention_request` only when human judgment is genuinely \
+             required. {lang_rule}"
+        ),
     }
+}
+
+fn worker_system_prompt(issue_key: &str, agent_language: &str) -> String {
+    let lang = format_language_for_prompt(agent_language);
+    format!(
+        "You are a kura Sub-Issue Worker operating inside an isolated git worktree for {issue_key}. \
+         Implement the issue cleanly, verify tests, and BEFORE FINISHING commit all your \
+         changes cleanly on your worktree branch with descriptive commit messages. \
+         If you hit an ambiguity, breaking schema change, or product decision requiring human \
+         input, DO NOT guess: output a single JSON object wrapped between \
+         {ATTENTION_START_MARKER} and {ATTENTION_END_MARKER} with fields \
+         severity (\"blocker\"|\"approval\"|\"decision\"), title, question, context, options (string[]), \
+         and stop immediately so the operator can reply via kura. \
+         Write all messages, final reports, and attention request text \
+         (title, question, context, options) in {lang}."
+    )
 }
 
 fn build_runner(config: &KuraConfig) -> Result<Box<dyn AgentRunner>> {
@@ -423,6 +440,7 @@ impl KuraEngine {
                 }
             }
             Command::StartParentIssue { issue_id } => self.start_parent_issue(&issue_id)?,
+            Command::StartSubIssue { issue_id } => self.start_sub_issue(&issue_id)?,
             Command::WakeParent { issue_id, reason } => self.wake_parent(&issue_id, reason)?,
             Command::SendParentMessage { issue_id, message } => {
                 self.send_parent_message(&issue_id, message)?
@@ -435,6 +453,7 @@ impl KuraEngine {
                 attention_id,
                 answer,
             } => self.resolve_attention(&attention_id, answer)?,
+            Command::DismissAttention { attention_id } => self.dismiss_attention(&attention_id)?,
             Command::CreatePullRequest { issue_id, draft } => {
                 self.create_pull_request(&issue_id, draft)?
             }
@@ -823,6 +842,7 @@ impl KuraEngine {
 
             let needs_sync = config.repos != new_config.repos
                 || config.linear.label != new_config.linear.label
+                || config.linear.assignee != new_config.linear.assignee
                 || api_key_changed;
 
             let mut restart_notes = Vec::new();
@@ -959,6 +979,13 @@ impl KuraEngine {
                 }
                 let is_parent = existing.is_parent();
                 let issue_id = existing.id.clone();
+                if incoming_archived {
+                    self.resolve_pending_attentions_for_issue(
+                        &issue_id,
+                        None,
+                        "Issue archived in Linear",
+                    );
+                }
                 if is_parent {
                     if incoming_archived {
                         if let Some(ctx) = self
@@ -1014,13 +1041,18 @@ impl KuraEngine {
         // not fetched endlessly. Any previously synced issue no longer returned by Linear is
         // transitioned to Archived so it drops out of active views.
         let mut archived_parent_ids = Vec::new();
+        let mut archived_issue_ids = Vec::new();
         for existing in &mut self.state.issues {
             if !fetched_ids.contains(&existing.id) && !existing.is_archived() {
                 existing.status = IssueStatus::Archived;
+                archived_issue_ids.push(existing.id.clone());
                 if existing.is_parent() {
                     archived_parent_ids.push(existing.id.clone());
                 }
             }
+        }
+        for issue_id in &archived_issue_ids {
+            self.resolve_pending_attentions_for_issue(issue_id, None, "Issue archived in Linear");
         }
         for parent_id in archived_parent_ids {
             if let Some(ctx) = self
@@ -1041,7 +1073,11 @@ impl KuraEngine {
                     .map(|r| r.linear_team.as_str())
                     .collect();
                 let label = config.linear.label.as_deref().unwrap_or("(none)");
-                format!(" [filter: teams={teams:?}, label={label}]")
+                let assignee = config
+                    .linear
+                    .assignee_filter_display()
+                    .unwrap_or_else(|| "(none)".into());
+                format!(" [filter: teams={teams:?}, label={label}, assignee={assignee}]")
             }
             _ => String::new(),
         };
@@ -1153,6 +1189,107 @@ impl KuraEngine {
             Some(repo_id),
             Some(key.clone()),
             format!("Parent {key} started -> waking Parent Orchestrator (one-shot)"),
+        );
+        Ok(())
+    }
+
+    fn start_sub_issue(&mut self, issue_id: &IssueId) -> Result<()> {
+        let (key, repo_id, parent_id, prev_sub_status, is_archived) =
+            match self.state.issue_by_id(issue_id) {
+                Some(i) => (
+                    i.key.clone(),
+                    i.repo_id.clone(),
+                    i.parent_id().cloned(),
+                    i.status,
+                    i.is_archived(),
+                ),
+                None => bail!("Issue not found"),
+            };
+        let Some(parent_id) = parent_id else {
+            bail!("Issue {key} is not a sub-issue");
+        };
+        if is_archived {
+            bail!("{key} is archived");
+        }
+        let has_active_or_queued_worker = self.state.sessions.iter().any(|s| {
+            &s.issue_id == issue_id
+                && s.role == SessionRole::SubWorker
+                && matches!(
+                    s.status,
+                    SessionStatus::Queued
+                        | SessionStatus::Running
+                        | SessionStatus::WaitingHuman
+                        | SessionStatus::Paused
+                )
+        });
+        if has_active_or_queued_worker {
+            bail!("{key} already has an active or queued worker");
+        }
+        if !matches!(
+            prev_sub_status,
+            IssueStatus::Backlog | IssueStatus::Ready | IssueStatus::InProgress
+        ) {
+            bail!("{key} is {} and cannot be started", prev_sub_status.label());
+        }
+
+        let (parent_key, prev_parent_status, parent_archived) =
+            match self.state.issue_by_id(&parent_id) {
+                Some(p) => (p.key.clone(), p.status, p.is_archived()),
+                None => bail!("Parent issue not found"),
+            };
+        if parent_archived {
+            bail!("Parent issue {parent_key} is archived");
+        }
+
+        if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            issue.status = IssueStatus::InProgress;
+        }
+        let parent_promoted = matches!(
+            prev_parent_status,
+            IssueStatus::Ready | IssueStatus::Backlog
+        );
+        if parent_promoted
+            && let Some(parent) = self.state.issues.iter_mut().find(|i| i.id == parent_id)
+        {
+            parent.status = IssueStatus::InProgress;
+        }
+
+        let parent_awake = self
+            .state
+            .parent_context(&parent_id)
+            .is_some_and(|c| c.state == ParentState::Awake);
+        if parent_awake && !self.is_demo() {
+            if !self.parents_to_rewake.contains(&parent_id) {
+                self.parents_to_rewake.push(parent_id);
+            }
+            self.push_event(
+                Some(repo_id),
+                Some(key.clone()),
+                format!(
+                    "Sub-issue {key} started -> queued parent {parent_key} wake (currently awake)"
+                ),
+            );
+            return Ok(());
+        }
+
+        if let Err(e) = self.wake_parent(&parent_id, format!("Operator started sub-issue {key}")) {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                issue.status = prev_sub_status;
+            }
+            if parent_promoted
+                && let Some(parent) = self.state.issues.iter_mut().find(|i| i.id == parent_id)
+            {
+                parent.status = prev_parent_status;
+            }
+            return Err(e);
+        }
+
+        self.push_event(
+            Some(repo_id),
+            Some(key.clone()),
+            format!(
+                "Sub-issue {key} started -> waking Parent Orchestrator {parent_key} (one-shot)"
+            ),
         );
         Ok(())
     }
@@ -1333,8 +1470,12 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (settings, socket_path) = match &self.mode {
-            EngineMode::Live { config, .. } => (config.agent_settings(), config.socket_path()),
+        let (settings, socket_path, agent_language) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.agent_settings(),
+                config.socket_path(),
+                config.effective_agent_language().to_string(),
+            ),
             EngineMode::Demo => return Ok(()),
         };
         let model = settings.parent_model;
@@ -1377,7 +1518,7 @@ impl KuraEngine {
             repo_dir: working_dir.clone(),
             working_dir,
             prompt,
-            append_system_prompt: Some(parent_system_prompt(settings.backend)),
+            append_system_prompt: Some(parent_system_prompt(settings.backend, &agent_language)),
             model: model.clone(),
             permission_mode,
             one_shot: true,
@@ -1476,15 +1617,17 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, settings, worker_max_budget_usd, max_decisions) = match &self.mode {
-            EngineMode::Live { config, .. } => (
-                config.worktree_root(),
-                config.agent_settings(),
-                config.claude.worker_max_budget_usd,
-                config.claude.parent_max_decisions,
-            ),
-            EngineMode::Demo => return Ok(()),
-        };
+        let (worktree_root, settings, worker_max_budget_usd, max_decisions, agent_language) =
+            match &self.mode {
+                EngineMode::Live { config, .. } => (
+                    config.worktree_root(),
+                    config.agent_settings(),
+                    config.claude.worker_max_budget_usd,
+                    config.claude.parent_max_decisions,
+                    config.effective_agent_language().to_string(),
+                ),
+                EngineMode::Demo => return Ok(()),
+            };
         let backend = settings.backend;
         let model = settings.worker_model;
         let worker_effort = settings.worker_effort;
@@ -1499,17 +1642,7 @@ impl KuraEngine {
         )?;
         let wt_str = wt_path.to_string_lossy().to_string();
 
-        let worker_sys = format!(
-            "You are a kura Sub-Issue Worker operating inside an isolated git worktree for {}. \
-             Implement the issue cleanly, verify tests, and BEFORE FINISHING commit all your \
-             changes cleanly on your worktree branch with descriptive commit messages. \
-             If you hit an ambiguity, breaking schema change, or product decision requiring human \
-             input, DO NOT guess: output a single JSON object wrapped between \
-             {ATTENTION_START_MARKER} and {ATTENTION_END_MARKER} with fields \
-             severity (\"blocker\"|\"approval\"|\"decision\"), title, question, context, options (string[]), \
-             and stop immediately so the operator can reply via kura.",
-            sub.key
-        );
+        let worker_sys = worker_system_prompt(&sub.key, &agent_language);
 
         let now = Utc::now();
         let build_fresh_prompt = |state: &StateSnapshot| {
@@ -1693,6 +1826,11 @@ impl KuraEngine {
         } else if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
             sess.effort = effort;
         }
+        self.resolve_pending_attentions_for_issue(
+            sub_id,
+            Some(SessionRole::SubWorker),
+            "Superseded by worker relaunch",
+        );
 
         self.push_event(
             Some(sub.repo_id),
@@ -2077,14 +2215,11 @@ impl KuraEngine {
         let now = Utc::now();
 
         // If this worker had a pending human attention request, resolve it as answered by Parent.
-        for att in &mut self.state.attentions {
-            if att.is_pending() && &att.issue_id == issue_id && att.role == SessionRole::SubWorker {
-                att.status = AttentionStatus::Resolved {
-                    answer: format!("[Parent] {message}"),
-                    resolved_at: now,
-                };
-            }
-        }
+        self.resolve_pending_attentions_for_issue(
+            issue_id,
+            Some(SessionRole::SubWorker),
+            &format!("[Parent] {message}"),
+        );
 
         let queued_session = self
             .queued_worker_sessions()
@@ -3230,6 +3365,103 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn dismiss_attention(&mut self, attention_id: &AttentionId) -> Result<()> {
+        let now = Utc::now();
+        let (issue_id, session_id, repo_id, role, title) = {
+            let Some(att) = self
+                .state
+                .attentions
+                .iter_mut()
+                .find(|a| &a.id == attention_id)
+            else {
+                bail!("Attention request not found");
+            };
+            if !att.is_pending() {
+                bail!("Attention request is already resolved");
+            }
+            att.status = AttentionStatus::Resolved {
+                answer: "Dismissed by operator".into(),
+                resolved_at: now,
+            };
+            (
+                att.issue_id.clone(),
+                att.session_id.clone(),
+                att.repo_id.clone(),
+                att.role,
+                att.title.clone(),
+            )
+        };
+
+        let issue_key = self
+            .state
+            .issue_by_id(&issue_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| "UNKNOWN".into());
+
+        let has_other_pending = self
+            .state
+            .attentions
+            .iter()
+            .any(|a| a.is_pending() && a.issue_id == issue_id);
+
+        if !has_other_pending {
+            if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                && issue.status == IssueStatus::WaitingHuman
+            {
+                issue.status = IssueStatus::Ready;
+            }
+            if role == SessionRole::ParentOrchestrator
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| c.issue_id == issue_id)
+                && ctx.state == ParentState::WaitingHuman
+            {
+                ctx.state = ParentState::Sleeping;
+            }
+        }
+
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            if sess.status == SessionStatus::WaitingHuman {
+                sess.status = SessionStatus::Completed;
+            }
+            sess.updated_at = now;
+            sess.logs.push(LogEntry {
+                timestamp: now,
+                level: LogLevel::Decision,
+                message: format!("Attention \"{title}\" dismissed by operator"),
+            });
+        }
+
+        self.push_event(
+            Some(repo_id),
+            Some(issue_key),
+            format!("Dismissed \"{title}\""),
+        );
+        Ok(())
+    }
+
+    fn resolve_pending_attentions_for_issue(
+        &mut self,
+        issue_id: &IssueId,
+        role_filter: Option<SessionRole>,
+        answer: &str,
+    ) {
+        let now = Utc::now();
+        for att in &mut self.state.attentions {
+            if att.is_pending()
+                && &att.issue_id == issue_id
+                && role_filter.is_none_or(|role| att.role == role)
+            {
+                att.status = AttentionStatus::Resolved {
+                    answer: answer.to_string(),
+                    resolved_at: now,
+                };
+            }
+        }
+    }
+
     fn create_pull_request(&mut self, issue_id: &IssueId, draft: bool) -> Result<()> {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
@@ -3755,6 +3987,11 @@ impl KuraEngine {
             if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 i.status = IssueStatus::InProgress;
             }
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                Some(SessionRole::SubWorker),
+                "Superseded by review feedback",
+            );
             if let Some(sess) = self
                 .state
                 .sessions
@@ -3877,6 +4114,11 @@ impl KuraEngine {
                     s.conflict_files.clear();
                 }
             }
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                Some(SessionRole::SubWorker),
+                "Superseded by conflict resolution",
+            );
             let detail = if conflict_files.is_empty() {
                 format!("Resolve merge conflicts against `{base_branch}`")
             } else {
@@ -4036,6 +4278,11 @@ impl KuraEngine {
             if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 i.status = IssueStatus::Done;
             }
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                None,
+                "Superseded by issue approval",
+            );
             if let Some(pid) = issue.parent_id() {
                 self.maybe_complete_parent(pid);
             }
@@ -4189,6 +4436,7 @@ impl KuraEngine {
         if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
             i.status = IssueStatus::Done;
         }
+        self.resolve_pending_attentions_for_issue(issue_id, None, "Superseded by issue approval");
         if let Some(sess) = self
             .state
             .sessions
@@ -4269,6 +4517,11 @@ impl KuraEngine {
             i.pr_url = None;
             i.review_summary = None;
         }
+        self.resolve_pending_attentions_for_issue(
+            issue_id,
+            Some(SessionRole::SubWorker),
+            "Superseded by worktree discard",
+        );
         self.push_event(
             Some(issue.repo_id),
             Some(issue.key.clone()),
@@ -4436,6 +4689,11 @@ impl KuraEngine {
                     if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
                         issue.status = IssueStatus::Done;
                     }
+                    self.resolve_pending_attentions_for_issue(
+                        &issue_id,
+                        None,
+                        "Superseded by PR merge",
+                    );
                     if let Some(pid) = parent_id {
                         self.maybe_complete_parent(&pid);
                     }
@@ -4981,7 +5239,7 @@ impl KuraEngine {
         if self.parents_to_rewake.len() != before {
             let _ = self.wake_parent(
                 parent_id,
-                "Sub-issue moved to In Progress in Linear while the parent was awake".into(),
+                "Sub-issue moved to In Progress while the parent was awake".into(),
             );
             return;
         }
@@ -5103,6 +5361,11 @@ impl KuraEngine {
                     issue.review_summary = summary.clone();
                 }
             }
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                Some(SessionRole::SubWorker),
+                "Resolved by worker completion",
+            );
 
             // Handle automatic push (if PR already exists) or automatic PR creation (if configured)
             if let (Some(wt_str), Some(issue), Some(repo)) =
@@ -5440,6 +5703,16 @@ impl KuraEngine {
                         .is_none()
                 })
                 .map(|i| (i.id.clone(), i.key.clone(), i.repo_id.clone()))
+        } else if let Some(in_prog) = self.state.issues.iter().find(|i| {
+            i.parent_id() == Some(parent_id)
+                && i.status == IssueStatus::InProgress
+                && !self.has_active_worker(&i.id)
+        }) {
+            Some((
+                in_prog.id.clone(),
+                in_prog.key.clone(),
+                in_prog.repo_id.clone(),
+            ))
         } else if running_subs < 2 {
             self.state
                 .issues
@@ -5853,10 +6126,12 @@ mod tests {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6083,10 +6358,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6331,10 +6608,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6538,10 +6817,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             codex: Default::default(),
@@ -6857,10 +7138,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -7170,10 +7453,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: crate::config::ClaudeConfig {
                 worker_effort: Some("high".into()),
                 ..Default::default()
@@ -7405,10 +7690,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: crate::config::ClaudeConfig {
                 worker_effort: Some("high".into()),
                 ..Default::default()
@@ -7577,10 +7864,12 @@ linear_team = "ENG"
                     api_key: None,
                     api_key_env: "KURA_TEST_UNSET_KEY".into(),
                     label: None,
+                    assignee: vec![],
                     sync_interval_secs: 0,
                 },
                 harness: Default::default(),
                 max_concurrent_workers: None,
+                agent_language: None,
                 claude: Default::default(),
                 antigravity: Default::default(),
                 review: Default::default(),
@@ -7801,10 +8090,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -7999,10 +8290,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: Default::default(),
@@ -8471,10 +8764,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: crate::config::ClaudeConfig::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -8631,10 +8926,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: crate::config::ClaudeConfig::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -9573,10 +9870,12 @@ linear_team = "ENG"
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: Some(1),
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             storage: crate::config::StorageConfig {
@@ -9822,5 +10121,542 @@ linear_team = "ENG"
         engine.dispatch(Command::Tick).unwrap();
         assert_eq!(launched_keys(&launched), vec!["s-2"]);
         assert_eq!(worker_status(&engine, "s-2"), Some(SessionStatus::Running));
+    }
+
+    #[test]
+    fn start_sub_issue_moves_sub_to_in_progress_and_wakes_sleeping_parent() {
+        let fx = worker_queue_fixture("start-sub-sleeping");
+        let mut initial = fx.initial.clone();
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-1")
+            .unwrap()
+            .status = IssueStatus::Ready;
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-2")
+            .unwrap()
+            .status = IssueStatus::Done;
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        // Done sub-issue cannot be started
+        let err = engine
+            .dispatch(Command::StartSubIssue {
+                issue_id: IssueId("s-2".into()),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot be started"), "err: {err}");
+
+        // Ready sub-issue moves to InProgress and wakes sleeping parent
+        engine
+            .dispatch(Command::StartSubIssue {
+                issue_id: IssueId("s-1".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("s-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+        let ctx = engine.state.parent_context(&IssueId("p-1".into())).unwrap();
+        assert_eq!(ctx.state, ParentState::Awake);
+        assert!(
+            ctx.last_woke_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ENG-11")
+        );
+        assert_eq!(launched_keys(&launched), vec!["p-1"]);
+    }
+
+    #[test]
+    fn start_sub_issue_queues_rewake_when_parent_is_already_awake() {
+        let fx = worker_queue_fixture("start-sub-awake");
+        let mut initial = fx.initial.clone();
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-1")
+            .unwrap()
+            .status = IssueStatus::Backlog;
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+        engine.state.parent_contexts.push(ParentContext {
+            issue_id: IssueId("p-1".into()),
+            state: ParentState::Awake,
+            summary: String::new(),
+            plan: vec![],
+            decisions: vec![],
+            messages: vec![],
+            wake_count: 1,
+            total_tokens: 0,
+            last_woke_reason: None,
+            last_woke_at: None,
+            awake_ticks_remaining: 0,
+        });
+
+        engine
+            .dispatch(Command::StartSubIssue {
+                issue_id: IssueId("s-1".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("s-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+        assert!(launched_keys(&launched).is_empty());
+        assert!(engine.parents_to_rewake.contains(&IssueId("p-1".into())));
+
+        // When the in-flight parent finishes, it immediately re-wakes
+        engine.handle_live_parent_finished(
+            &SessionId("parent-run".into()),
+            &IssueId("p-1".into()),
+            &RepoId("r1".into()),
+            true,
+            "",
+            Some(serde_json::json!({
+                "summary": "Done with first turn",
+                "plan": [],
+                "decisions_to_record": [],
+                "dispatch_sub_keys": [],
+                "all_done": false,
+                "attention_request": null
+            })),
+            None,
+        );
+        assert_eq!(launched_keys(&launched), vec!["p-1"]);
+    }
+
+    #[test]
+    fn start_sub_issue_promotes_ready_parent_to_in_progress() {
+        let fx = worker_queue_fixture("start-sub-promote-parent");
+        let mut initial = fx.initial.clone();
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "p-1")
+            .unwrap()
+            .status = IssueStatus::Ready;
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-1")
+            .unwrap()
+            .status = IssueStatus::Ready;
+        initial.parent_contexts.clear();
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        engine
+            .dispatch(Command::StartSubIssue {
+                issue_id: IssueId("s-1".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("p-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("s-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::InProgress
+        );
+        assert_eq!(launched_keys(&launched), vec!["p-1"]);
+    }
+
+    #[test]
+    fn agent_language_flows_into_parent_and_worker_system_prompts() {
+        for (ui_lang, agent_lang, expected_lang) in [
+            ("ja", None, "Japanese"),
+            ("en", Some("ja"), "Japanese"),
+            ("ja", Some("en"), "English"),
+        ] {
+            let mut fx = worker_queue_fixture(&format!(
+                "agent-lang-{ui_lang}-{}",
+                agent_lang.unwrap_or("follow")
+            ));
+            fx.cfg.ui.language = ui_lang.into();
+            fx.cfg.agent_language = agent_lang.map(str::to_string);
+
+            let mut store = SqliteStore::open_in_memory().unwrap();
+            store.save(&fx.initial).unwrap();
+            let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+            engine
+                .dispatch(Command::WakeParent {
+                    issue_id: IssueId("p-1".into()),
+                    reason: "test language".into(),
+                })
+                .unwrap();
+            engine
+                .launch_live_worker_session(&IssueId("s-1".into()), None)
+                .unwrap();
+
+            let specs = launched.lock().unwrap();
+            assert_eq!(specs.len(), 2);
+            let parent_sys = specs[0].append_system_prompt.as_deref().unwrap();
+            let worker_sys = specs[1].append_system_prompt.as_deref().unwrap();
+            assert!(
+                parent_sys.contains(expected_lang),
+                "parent prompt missing {expected_lang}: {parent_sys}"
+            );
+            assert!(
+                !parent_sys.contains("matching the operator's language"),
+                "parent prompt should use configured language instead of operator's language"
+            );
+            assert!(
+                worker_sys.contains(expected_lang),
+                "worker prompt missing {expected_lang}: {worker_sys}"
+            );
+        }
+
+        for backend in [
+            AgentBackend::ClaudeCode,
+            AgentBackend::Codex,
+            AgentBackend::Antigravity,
+            AgentBackend::GrokBuild,
+        ] {
+            let prompt = parent_system_prompt(backend, "ja");
+            assert!(
+                prompt.contains("Japanese"),
+                "{backend:?} parent prompt missing Japanese: {prompt}"
+            );
+            assert!(!prompt.contains("matching the operator's language"));
+        }
+    }
+
+    #[test]
+    fn empty_linear_sync_event_includes_assignee_filter_hint() {
+        let mut cfg: KuraConfig = toml::from_str(
+            r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+label = "kura"
+assignee = "me"
+sync_interval_secs = 0
+
+[[repos]]
+id = "r1"
+name = "repo-1"
+path = "/tmp/repo-1"
+linear_team = "SIX"
+"#,
+        )
+        .unwrap();
+        cfg.storage.db_path = ":memory:".into();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let runner = ClaudeCodeRunner::new("claude");
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        engine.merge_synced_issues(vec![]);
+
+        let last_event = engine.state.events.last().unwrap();
+        assert!(
+            last_event
+                .message
+                .contains(r#"[filter: teams=["SIX"], label=kura, assignee=me]"#),
+            "unexpected event: {}",
+            last_event.message
+        );
+    }
+
+    #[test]
+    fn reloading_config_with_changed_linear_assignee_marks_sync_needed() {
+        let dir = std::env::temp_dir().join(format!("kura-reload-assignee-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        let base_toml = r#"
+[linear]
+api_key_env = "KURA_TEST_UNSET_KEY"
+sync_interval_secs = 0
+
+[[repos]]
+id = "r1"
+name = "repo-1"
+path = "/tmp/repo-1"
+linear_team = "SIX"
+"#;
+        std::fs::write(&cfg_path, base_toml).unwrap();
+
+        let cfg = KuraConfig::load(&cfg_path).unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let runner = ClaudeCodeRunner::new("claude");
+        let mut engine = KuraEngine::live_with_backends_and_config_path(
+            cfg,
+            Some((cfg_path.clone(), base_toml.to_string())),
+            Box::new(store),
+            Box::new(runner),
+        )
+        .unwrap();
+
+        let updated_toml = base_toml.replace(
+            "sync_interval_secs = 0",
+            "assignee = \"me\"\nsync_interval_secs = 0",
+        );
+        std::fs::write(&cfg_path, updated_toml).unwrap();
+
+        assert!(engine.reload_config_if_changed());
+        let last_event = engine.state.events.last().unwrap();
+        assert!(
+            last_event.message.contains("-> syncing Linear"),
+            "expected sync trigger on assignee change, got: {}",
+            last_event.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismiss_attention_clears_worker_attention_without_launching_worker() {
+        let fx = worker_queue_fixture("dismiss-worker-att");
+        let now = Utc::now();
+        let mut initial = fx.initial.clone();
+        initial
+            .issues
+            .iter_mut()
+            .find(|i| i.id.0 == "s-1")
+            .unwrap()
+            .status = IssueStatus::WaitingHuman;
+        initial.sessions.push(AgentSession {
+            id: SessionId("w-1".into()),
+            issue_id: IssueId("s-1".into()),
+            repo_id: RepoId("r1".into()),
+            role: SessionRole::SubWorker,
+            status: SessionStatus::WaitingHuman,
+            backend: AgentBackend::ClaudeCode,
+            model: "sonnet".into(),
+            effort: None,
+            external_session_id: Some("ext-1".into()),
+            worktree_path: None,
+            progress_pct: 50,
+            tokens_used: 1000,
+            token_usage: TokenUsage::default(),
+            started_at: now,
+            updated_at: now,
+            logs: vec![],
+            final_report: None,
+        });
+        initial.attentions.push(AttentionRequest {
+            id: AttentionId("att-dismiss-1".into()),
+            issue_id: IssueId("s-1".into()),
+            session_id: SessionId("w-1".into()),
+            repo_id: RepoId("r1".into()),
+            role: SessionRole::SubWorker,
+            severity: AttentionSeverity::Blocker,
+            title: "Worker failed on ENG-11".into(),
+            question: "How should we proceed?".into(),
+            context: "exit 1".into(),
+            options: vec!["Resume".into(), "Escalate".into()],
+            created_at: now,
+            status: AttentionStatus::Pending,
+        });
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        engine
+            .dispatch(Command::DismissAttention {
+                attention_id: AttentionId("att-dismiss-1".into()),
+            })
+            .unwrap();
+
+        assert!(launched.lock().unwrap().is_empty());
+        assert!(engine.state.pending_attentions(None).is_empty());
+        assert_eq!(
+            engine
+                .state
+                .issue_by_id(&IssueId("s-1".into()))
+                .unwrap()
+                .status,
+            IssueStatus::Ready
+        );
+        assert_eq!(
+            engine
+                .state
+                .sessions
+                .iter()
+                .find(|s| s.id == SessionId("w-1".into()))
+                .unwrap()
+                .status,
+            SessionStatus::Completed
+        );
+        assert!(!engine.has_active_worker(&IssueId("s-1".into())));
+
+        // Dismissing an already-resolved attention returns an error.
+        assert!(
+            engine
+                .dispatch(Command::DismissAttention {
+                    attention_id: AttentionId("att-dismiss-1".into()),
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dismiss_attention_for_parent_returns_parent_to_sleeping() {
+        let fx = worker_queue_fixture("dismiss-parent-att");
+        let now = Utc::now();
+        let mut initial = fx.initial.clone();
+        if let Some(ctx) = initial
+            .parent_contexts
+            .iter_mut()
+            .find(|c| c.issue_id.0 == "p-1")
+        {
+            ctx.state = ParentState::WaitingHuman;
+        } else {
+            initial.parent_contexts.push(ParentContext {
+                issue_id: IssueId("p-1".into()),
+                state: ParentState::WaitingHuman,
+                summary: String::new(),
+                plan: vec![],
+                decisions: vec![],
+                messages: vec![],
+                wake_count: 1,
+                total_tokens: 0,
+                last_woke_reason: None,
+                last_woke_at: None,
+                awake_ticks_remaining: 0,
+            });
+        }
+        initial.attentions.push(AttentionRequest {
+            id: AttentionId("att-parent-1".into()),
+            issue_id: IssueId("p-1".into()),
+            session_id: SessionId("p-sess-1".into()),
+            repo_id: RepoId("r1".into()),
+            role: SessionRole::ParentOrchestrator,
+            severity: AttentionSeverity::Decision,
+            title: "Parent decision".into(),
+            question: "Proceed?".into(),
+            context: String::new(),
+            options: vec!["Yes".into(), "No".into()],
+            created_at: now,
+            status: AttentionStatus::Pending,
+        });
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.save(&initial).unwrap();
+        let (mut engine, launched) = queue_test_engine(&fx, Box::new(store));
+
+        engine
+            .dispatch(Command::DismissAttention {
+                attention_id: AttentionId("att-parent-1".into()),
+            })
+            .unwrap();
+
+        assert!(launched.lock().unwrap().is_empty());
+        assert!(engine.state.pending_attentions(None).is_empty());
+        assert_eq!(
+            engine
+                .state
+                .parent_context(&IssueId("p-1".into()))
+                .unwrap()
+                .state,
+            ParentState::Sleeping
+        );
+    }
+
+    #[test]
+    fn discard_worktree_and_approve_issue_clear_pending_worker_attentions() {
+        let mut engine = KuraEngine::with_demo_data();
+        let att_issue_id = engine
+            .state
+            .pending_attentions(None)
+            .into_iter()
+            .find(|a| a.role == SessionRole::SubWorker)
+            .map(|a| a.issue_id.clone())
+            .expect("demo data should include a pending SubWorker attention");
+
+        // Mark its worker session Failed so discard_worktree / approve_issue aren't blocked by an active worker
+        if let Some(sess) = engine
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| s.issue_id == att_issue_id && s.role == SessionRole::SubWorker)
+        {
+            sess.status = SessionStatus::Failed;
+        }
+
+        engine
+            .dispatch(Command::DiscardWorktree {
+                issue_id: att_issue_id.clone(),
+            })
+            .unwrap();
+        assert!(
+            engine
+                .state
+                .pending_attention_for_issue(&att_issue_id)
+                .is_none(),
+            "discarding worktree must clear pending SubWorker attention"
+        );
+
+        // Raise another pending attention on the same issue and verify ApproveIssue clears it
+        let sid = engine
+            .state
+            .latest_worker_session_for_issue(&att_issue_id)
+            .unwrap()
+            .id
+            .clone();
+        let repo_id = engine
+            .state
+            .issue_by_id(&att_issue_id)
+            .unwrap()
+            .repo_id
+            .clone();
+        engine.raise_attention(
+            &att_issue_id,
+            &sid,
+            &repo_id,
+            SessionRole::SubWorker,
+            AttentionPayload {
+                severity: "decision".into(),
+                title: "Need check".into(),
+                question: "OK?".into(),
+                context: String::new(),
+                options: vec!["Yes".into()],
+            },
+        );
+        assert!(
+            engine
+                .state
+                .pending_attention_for_issue(&att_issue_id)
+                .is_some()
+        );
+
+        engine
+            .dispatch(Command::ApproveIssue {
+                issue_id: att_issue_id.clone(),
+            })
+            .unwrap();
+        assert!(
+            engine
+                .state
+                .pending_attention_for_issue(&att_issue_id)
+                .is_none(),
+            "approving issue must clear pending attention"
+        );
     }
 }

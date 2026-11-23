@@ -145,6 +145,8 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
             Span::styled(t.hint_submit(), Style::default().fg(Color::DarkGray)),
             Span::styled("i", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(t.hint_custom_reply(), Style::default().fg(Color::DarkGray)),
+            Span::styled("x", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(t.hint_dismiss(), Style::default().fg(Color::DarkGray)),
             Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
         ]));

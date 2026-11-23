@@ -17,6 +17,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 pub fn render(frame: &mut Frame, app: &App) {
     app.hit_map.clear();
+    app.link_map.clear();
 
     // Generous outer breathing room (Claude Code / yazi style)
     let outer = frame.area().inner(Margin {
@@ -80,6 +81,8 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else if let Some(rev_modal) = &app.review_modal {
         modal::render_review_modal(frame, app, rev_modal);
     }
+
+    app.link_map.resolve(frame.buffer_mut(), app.state());
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
@@ -366,6 +369,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.resolve_attention {
                 pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
+                pairs.push(("x", t.action_dismiss(), None));
             }
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
@@ -424,6 +428,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.resolve_attention {
                 pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
+                pairs.push(("x", t.action_dismiss(), None));
             }
             if actions.view_diff {
                 pairs.push(("⏎/d", t.action_diff(), Some(Color::Cyan)));
@@ -467,6 +472,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if actions.resolve_attention {
                 pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
+                pairs.push(("x", t.action_dismiss(), None));
             }
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
@@ -843,10 +849,12 @@ mod tests {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
@@ -1095,6 +1103,34 @@ mod tests {
         let footer = footer_line(&screen);
         assert!(footer.contains("s start"), "footer: {footer}");
         assert!(!footer.contains("approve"), "footer: {footer}");
+
+        // 2b) Ready sub-issue under an already-started parent also shows `s start` and starts it
+        if let Some(ready_sub_id) = app
+            .state()
+            .issues
+            .iter()
+            .find(|i| !i.is_parent() && i.status == IssueStatus::Ready)
+            .map(|i| i.id.clone())
+        {
+            app.tree_idx = app
+                .tree_rows()
+                .iter()
+                .position(|r| r.issue_id() == &ready_sub_id)
+                .unwrap();
+            let sub_actions = app.available_actions();
+            assert!(sub_actions.start_parent);
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let screen = screen_text(&terminal);
+            let footer = footer_line(&screen);
+            assert!(footer.contains("s start"), "footer: {footer}");
+            assert!(screen.contains("Press s to start Sub Issue"));
+
+            app.start_selected_parent();
+            assert_eq!(
+                app.state().issue_by_id(&ready_sub_id).unwrap().status,
+                IssueStatus::InProgress
+            );
+        }
 
         // 3) CORE-101 (InReview, PR exists, no conflicts) -> Approve available, Create PR & Conflicts hidden
         let core101 = issue_id_by_key(&app, "CORE-101");
@@ -1512,10 +1548,12 @@ mod tests {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
@@ -1639,10 +1677,12 @@ mod tests {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
@@ -1988,10 +2028,12 @@ mod tests {
                 api_key: None,
                 api_key_env: "KURA_TEST_UNSET_KEY".into(),
                 label: None,
+                assignee: vec![],
                 sync_interval_secs: 0,
             },
             harness: Default::default(),
             max_concurrent_workers: None,
+            agent_language: None,
             claude: Default::default(),
             antigravity: Default::default(),
             review: Default::default(),
@@ -2108,7 +2150,7 @@ mod tests {
             std::collections::HashMap::new(),
             kura_core::UiConfig {
                 show_backlog: true,
-                language: kura_core::Language::Ja,
+                language: "ja".into(),
             },
         );
         let backend = TestBackend::new(140, 40);

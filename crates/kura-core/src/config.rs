@@ -13,6 +13,10 @@ pub struct KuraConfig {
     /// Takes precedence over the legacy `[claude].max_concurrent_workers` if both are set.
     #[serde(default)]
     pub max_concurrent_workers: Option<usize>,
+    /// Language for agent messages, reports, and attention requests (e.g. `"ja"`, `"en"`, `"Japanese"`).
+    /// Defaults to `[ui] language` when unset or blank.
+    #[serde(default)]
+    pub agent_language: Option<String>,
     #[serde(default)]
     pub linear: LinearConfig,
     #[serde(default)]
@@ -85,17 +89,24 @@ pub struct UiConfig {
     /// Show Backlog issues in Tree and Board on startup (toggle anytime with `b`).
     #[serde(default = "default_show_backlog")]
     pub show_backlog: bool,
-    /// UI display language (`"en"` or `"ja"`, default: `"en"`).
-    #[serde(default)]
-    pub language: Language,
+    /// Display language for the UI (e.g. `"en"`, `"ja"`). Also used as the default for `agent_language`.
+    #[serde(default = "default_ui_language")]
+    pub language: String,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             show_backlog: default_show_backlog(),
-            language: Language::default(),
+            language: default_ui_language(),
         }
+    }
+}
+
+impl UiConfig {
+    /// Resolve the configured UI language string into a supported TUI `Language` (default: `En`).
+    pub fn resolved_language(&self) -> Language {
+        self.language.parse().unwrap_or(Language::En)
     }
 }
 
@@ -221,6 +232,11 @@ pub struct LinearConfig {
     pub api_key_env: String,
     /// Optional Linear label filter (e.g. "kura") to scope synced parent issues
     pub label: Option<String>,
+    /// Optional Linear assignee filter to scope synced parent issues.
+    /// Accepts a single value or a list of values: `"me"` (API key viewer),
+    /// email address, display name, or full name.
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub assignee: Vec<String>,
     /// Auto-sync interval in seconds (0 disables periodic auto-sync)
     #[serde(default = "default_sync_interval")]
     pub sync_interval_secs: u64,
@@ -232,6 +248,7 @@ impl Default for LinearConfig {
             api_key: None,
             api_key_env: default_linear_env(),
             label: None,
+            assignee: Vec::new(),
             sync_interval_secs: default_sync_interval(),
         }
     }
@@ -249,6 +266,66 @@ impl LinearConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
+
+    pub fn normalized_assignees(&self) -> Vec<&str> {
+        self.assignee
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn assignee_filter_display(&self) -> Option<String> {
+        let assignees = self.normalized_assignees();
+        if assignees.is_empty() {
+            None
+        } else {
+            Some(assignees.join(", "))
+        }
+    }
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringOrVec;
+
+    impl<'de> serde::de::Visitor<'de> for StringOrVec {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string or a list of strings")
+        }
+
+        fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(vec![value.to_string()])
+        }
+
+        fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(vec![value])
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut values = Vec::new();
+            while let Some(item) = seq.next_element::<String>()? {
+                values.push(item);
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrVec)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -488,6 +565,21 @@ impl KuraConfig {
             .unwrap_or_else(default_max_workers)
     }
 
+    /// Configured UI language, falling back to `"en"` when blank.
+    pub fn effective_ui_language(&self) -> &str {
+        let trimmed = self.ui.language.trim();
+        if trimmed.is_empty() { "en" } else { trimmed }
+    }
+
+    /// Effective language for agent prompts: `agent_language` when set and non-blank, otherwise `[ui] language`.
+    pub fn effective_agent_language(&self) -> &str {
+        self.agent_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.effective_ui_language())
+    }
+
     pub fn agent_settings(&self) -> AgentSettings {
         match self.harness {
             AgentBackend::Antigravity => AgentSettings {
@@ -587,12 +679,16 @@ impl KuraConfig {
 # harness = "codex"
 # Maximum number of Sub Workers running concurrently across all repositories
 max_concurrent_workers = 3
+# Language for agent messages, reports, and attention requests (defaults to `[ui] language`)
+# agent_language = "ja"
 
 [linear]
 # Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
 api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to those having this label
 # label = "kura"
+# Optional: restrict synced parent issues to specific assignee(s): "me", email, display name, or name
+# assignee = "me"
 sync_interval_secs = 60
 
 [claude]
@@ -649,7 +745,7 @@ cleanup_worktree_on_approve = true
 [ui]
 # Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
 show_backlog = true
-# UI display language: "en" (default) | "ja"
+# UI display language: "en" (default) | "ja" (also used as the default for `agent_language`)
 language = "en"
 
 [sandbox]
@@ -789,6 +885,40 @@ fn default_cleanup_worktree() -> bool {
 
 fn default_show_backlog() -> bool {
     true
+}
+
+fn default_ui_language() -> String {
+    "en".into()
+}
+
+/// Formats a configured language code or name (e.g. `"ja"`, `"zh-TW"`, `"日本語"`)
+/// into a clear label for LLM system prompts.
+pub fn format_language_for_prompt(lang: &str) -> String {
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        return "English".into();
+    }
+    let (base, has_subtag) = match trimmed.split_once(['-', '_']) {
+        Some((b, _)) => (b, true),
+        None => (trimmed, false),
+    };
+    let known_name = match base.to_ascii_lowercase().as_str() {
+        "en" => Some("English"),
+        "ja" => Some("Japanese"),
+        "zh" => Some("Chinese"),
+        "ko" => Some("Korean"),
+        "fr" => Some("French"),
+        "de" => Some("German"),
+        "es" => Some("Spanish"),
+        "pt" => Some("Portuguese"),
+        "it" => Some("Italian"),
+        _ => None,
+    };
+    match (known_name, has_subtag) {
+        (Some(name), false) => name.into(),
+        (Some(name), true) => format!("{name} ({trimmed})"),
+        (None, _) => trimmed.into(),
+    }
 }
 
 #[cfg(test)]
@@ -944,6 +1074,13 @@ worker_model = "gpt-6.2-sol"
         assert_eq!(parsed.claude.max_concurrent_workers, None);
         assert_eq!(parsed.max_concurrent_workers(), 3);
         assert!(parsed.ui.show_backlog);
+        assert_eq!(parsed.ui.language, "en");
+        assert_eq!(parsed.agent_language, None);
+        assert_eq!(parsed.effective_agent_language(), "en");
+        let agent_lang_pos = content.find("# agent_language =").unwrap();
+        assert!(agent_lang_pos < first_section_pos);
+        assert!(content.contains(r#"# assignee = "me""#));
+        assert!(parsed.linear.assignee.is_empty());
     }
 
     #[test]
@@ -1051,32 +1188,148 @@ show_backlog = false
     #[test]
     fn ui_language_defaults_to_en_and_parses_ja_and_aliases() {
         let default_cfg: KuraConfig = toml::from_str("").unwrap();
-        assert_eq!(default_cfg.ui.language, Language::En);
-        assert_eq!(default_cfg.ui.language.code(), "en");
-        assert_eq!(default_cfg.ui.language.display_name(), "English");
+        assert_eq!(default_cfg.ui.resolved_language(), Language::En);
+        assert_eq!(default_cfg.ui.resolved_language().code(), "en");
+        assert_eq!(default_cfg.ui.resolved_language().display_name(), "English");
 
         let empty_section: KuraConfig = toml::from_str("[ui]\n").unwrap();
-        assert_eq!(empty_section.ui.language, Language::En);
+        assert_eq!(empty_section.ui.resolved_language(), Language::En);
 
         for raw in ["ja", "japanese", "jp", "ja-JP", "ja_JP"] {
             let parsed: KuraConfig = toml::from_str(&format!("[ui]\nlanguage = \"{raw}\"\n"))
                 .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
-            assert_eq!(parsed.ui.language, Language::Ja, "raw={raw}");
-            assert_eq!(parsed.ui.language.code(), "ja");
-            assert_eq!(parsed.ui.language.display_name(), "日本語");
+            assert_eq!(parsed.ui.resolved_language(), Language::Ja, "raw={raw}");
+            assert_eq!(parsed.ui.resolved_language().code(), "ja");
+            assert_eq!(parsed.ui.resolved_language().display_name(), "日本語");
         }
 
         for raw in ["en", "english", "en-US", "en_US"] {
             let parsed: KuraConfig = toml::from_str(&format!("[ui]\nlanguage = \"{raw}\"\n"))
                 .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
-            assert_eq!(parsed.ui.language, Language::En, "raw={raw}");
+            assert_eq!(parsed.ui.resolved_language(), Language::En, "raw={raw}");
         }
 
-        assert!(toml::from_str::<KuraConfig>("[ui]\nlanguage = \"fr\"\n").is_err());
+        // Unknown UI language tags gracefully fall back to English for TUI while staying valid for agent_language.
+        let other: KuraConfig = toml::from_str("[ui]\nlanguage = \"fr\"\n").unwrap();
+        assert_eq!(other.ui.resolved_language(), Language::En);
 
         assert_eq!("ja".parse::<Language>().unwrap(), Language::Ja);
         assert_eq!("JA".parse::<Language>().unwrap(), Language::Ja);
         assert_eq!("en".parse::<Language>().unwrap(), Language::En);
         assert!("fr".parse::<Language>().is_err());
+    }
+
+    #[test]
+    fn agent_language_defaults_to_ui_language_and_can_be_overridden() {
+        let default_cfg: KuraConfig = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.ui.language, "en");
+        assert_eq!(default_cfg.agent_language, None);
+        assert_eq!(default_cfg.effective_ui_language(), "en");
+        assert_eq!(default_cfg.effective_agent_language(), "en");
+
+        let follows_ui: KuraConfig = toml::from_str(
+            r#"
+[ui]
+language = "ja"
+"#,
+        )
+        .unwrap();
+        assert_eq!(follows_ui.effective_ui_language(), "ja");
+        assert_eq!(follows_ui.effective_agent_language(), "ja");
+
+        let override_ja: KuraConfig = toml::from_str(
+            r#"
+agent_language = "ja"
+
+[ui]
+language = "en"
+"#,
+        )
+        .unwrap();
+        assert_eq!(override_ja.effective_ui_language(), "en");
+        assert_eq!(override_ja.effective_agent_language(), "ja");
+
+        let override_en: KuraConfig = toml::from_str(
+            r#"
+agent_language = "en"
+
+[ui]
+language = "ja"
+"#,
+        )
+        .unwrap();
+        assert_eq!(override_en.effective_ui_language(), "ja");
+        assert_eq!(override_en.effective_agent_language(), "en");
+
+        let blank_override: KuraConfig = toml::from_str(
+            r#"
+agent_language = "   "
+
+[ui]
+language = "ja"
+"#,
+        )
+        .unwrap();
+        assert_eq!(blank_override.effective_agent_language(), "ja");
+
+        let blank_ui: KuraConfig = toml::from_str(
+            r#"
+[ui]
+language = "   "
+"#,
+        )
+        .unwrap();
+        assert_eq!(blank_ui.effective_ui_language(), "en");
+        assert_eq!(blank_ui.effective_agent_language(), "en");
+    }
+
+    #[test]
+    fn format_language_for_prompt_maps_codes_and_preserves_custom_values() {
+        assert_eq!(format_language_for_prompt("en"), "English");
+        assert_eq!(format_language_for_prompt("ja"), "Japanese");
+        assert_eq!(format_language_for_prompt("JA"), "Japanese");
+        assert_eq!(format_language_for_prompt("ja-JP"), "Japanese (ja-JP)");
+        assert_eq!(format_language_for_prompt("zh-TW"), "Chinese (zh-TW)");
+        assert_eq!(format_language_for_prompt("Japanese"), "Japanese");
+        assert_eq!(format_language_for_prompt("日本語"), "日本語");
+        assert_eq!(format_language_for_prompt("  "), "English");
+    }
+
+    #[test]
+    fn linear_assignee_parses_unset_single_and_list_from_toml() {
+        let unset: KuraConfig = toml::from_str("").unwrap();
+        assert!(unset.linear.assignee.is_empty());
+        assert!(unset.linear.normalized_assignees().is_empty());
+        assert_eq!(unset.linear.assignee_filter_display(), None);
+
+        let single: KuraConfig = toml::from_str(
+            r#"
+[linear]
+assignee = "me"
+"#,
+        )
+        .unwrap();
+        assert_eq!(single.linear.assignee, vec!["me"]);
+        assert_eq!(single.linear.normalized_assignees(), vec!["me"]);
+        assert_eq!(
+            single.linear.assignee_filter_display().as_deref(),
+            Some("me")
+        );
+
+        let list: KuraConfig = toml::from_str(
+            r#"
+[linear]
+assignee = [" me ", "", "alice@example.com", "  "]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            list.linear.normalized_assignees(),
+            vec!["me", "alice@example.com"]
+        );
+        assert_eq!(
+            list.linear.assignee_filter_display().as_deref(),
+            Some("me, alice@example.com")
+        );
     }
 }

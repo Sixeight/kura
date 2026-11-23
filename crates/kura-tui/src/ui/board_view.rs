@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
 use crate::ui::{push_hit, spinner_char, sticky_scroll};
 use kura_core::{IssueStatus, ParentState, SessionStatus};
@@ -141,8 +142,11 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             } else if issue.status == IssueStatus::InReview {
                 if has_conflicts {
                     (t.board_badge_conflict().into(), Color::Red)
-                } else if issue.pr_url.is_some() {
-                    ("  PR".into(), *color)
+                } else if let Some(pr) = &issue.pr_url {
+                    let pr_label = format_pr_label(pr);
+                    app.link_map
+                        .push_scoped(card_area, pr_label.clone(), pr.clone());
+                    (format!("  {pr_label}"), *color)
                 } else if let Some(s) = &issue.review_summary {
                     (format!("  +{} -{}", s.insertions, s.deletions), *color)
                 } else {

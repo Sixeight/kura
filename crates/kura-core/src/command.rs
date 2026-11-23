@@ -9,6 +9,8 @@ pub enum Command {
     SyncLinear,
     /// Linear の親 Issue に対してオーケストレーションを開始する（セッション生成の唯一の入口）
     StartParentIssue { issue_id: IssueId },
+    /// Sub Issue を InProgress にして親エージェントを起動（または再評価キューに追加）する
+    StartSubIssue { issue_id: IssueId },
     /// 親エージェントを明示的に短命起動して進捗確認・次手判断させる
     WakeParent { issue_id: IssueId, reason: String },
     /// 親 Issue の管理エージェントへメッセージを送信し、短命起動して応答・反映させる
@@ -22,6 +24,8 @@ pub enum Command {
         attention_id: AttentionId,
         answer: String,
     },
+    /// 人間の判断待ちリクエストをエージェント再開なしで取り下げる（別手段で解決済みの場合）
+    DismissAttention { attention_id: AttentionId },
     /// 完了した Sub Issue の GitHub PR を作成（または最新コミットを push）する
     CreatePullRequest { issue_id: IssueId, draft: bool },
     /// レビュー中の Sub Issue に修正フィードバックを送り、Worker を再開する
