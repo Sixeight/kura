@@ -1641,6 +1641,25 @@ impl KuraEngine {
                 "Resolved by worker completion",
             );
 
+            let comment_body = format_worker_completed_comment(
+                issue_snapshot
+                    .as_ref()
+                    .and_then(|i| i.branch_name.as_deref()),
+                summary.as_ref(),
+                {
+                    let r = final_text.trim();
+                    (!r.is_empty()).then_some(r)
+                },
+                DEFAULT_MAX_FINAL_REPORT_CHARS,
+            );
+            self.post_linear_lifecycle_comment(
+                issue_id,
+                repo_id,
+                &issue_key,
+                LinearCommentEvent::WorkerCompleted,
+                comment_body,
+            );
+
             // Handle automatic push (if PR already exists) or automatic PR creation (if configured)
             if let (Some(wt_str), Some(issue), Some(repo)) =
                 (worktree_path, issue_snapshot, repo_snapshot)

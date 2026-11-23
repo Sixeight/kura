@@ -49,6 +49,7 @@ fn build_app(snapshot: kura_core::StateSnapshot) -> App {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         repos,
         ..Default::default()

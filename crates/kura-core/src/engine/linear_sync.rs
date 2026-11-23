@@ -102,6 +102,59 @@ impl KuraEngine {
         changed
     }
 
+    /// ライフサイクルイベント完了時のサマリコメントを非同期キューへ投入する。
+    /// Demo モード、設定で無効、または対象リポジトリに Linear クライアントがない場合はスキップする。
+    pub(super) fn post_linear_lifecycle_comment(
+        &self,
+        issue_id: &IssueId,
+        repo_id: &RepoId,
+        issue_key: &str,
+        event: LinearCommentEvent,
+        body: String,
+    ) {
+        let (EngineMode::Live { config, linear, .. }, Some(pusher)) =
+            (&self.mode, &self.linear_comment_pusher)
+        else {
+            return;
+        };
+        if !event.is_enabled(&config.linear.comments) {
+            return;
+        }
+        if body.trim().is_empty() {
+            return;
+        }
+        let Some(client) = linear.for_repo(config, repo_id) else {
+            return;
+        };
+        let _ = pusher.jobs.send(CommentPostJob {
+            client: client.clone(),
+            issue_id: issue_id.0.clone(),
+            issue_key: issue_key.to_string(),
+            event,
+            body,
+        });
+    }
+
+    pub(super) fn drain_linear_comment_results(&mut self) -> bool {
+        let results: Vec<CommentPostResult> = match &self.linear_comment_pusher {
+            Some(pusher) => pusher.results.try_iter().collect(),
+            None => return false,
+        };
+        let mut changed = false;
+        for r in results {
+            if let Err(err) = r.outcome {
+                let message = format!(
+                    "Failed to post Linear {} comment for {}: {err}",
+                    r.event.label(),
+                    r.issue_key
+                );
+                self.push_event(None, Some(r.issue_key), message);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn reload_config_if_changed(&mut self) -> bool {
         let (path, prev_raw, prev_err) = match &self.mode {
             EngineMode::Live {

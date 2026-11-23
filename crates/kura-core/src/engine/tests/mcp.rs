@@ -44,6 +44,7 @@ fn parent_launch_spec_enables_mcp_and_readonly_codebase_tools() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -205,6 +206,7 @@ fn mcp_enforces_scope_and_messages_wakes_child_workers() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,

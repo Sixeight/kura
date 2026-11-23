@@ -94,6 +94,7 @@ fn setup_pr_poll_fixture(
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         storage: crate::config::StorageConfig {
             worktree_root: wt_root.to_string_lossy().to_string(),

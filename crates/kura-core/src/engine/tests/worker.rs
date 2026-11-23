@@ -113,6 +113,7 @@ fn worker_launch_failure_raises_blocker_and_retry_recovers() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -294,6 +295,7 @@ fn send_parent_message_live_queues_when_awake_and_delivers_in_followup_wake() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -498,6 +500,7 @@ fn shutdown_and_resume_worker_uses_claude_resume_and_handles_missing_external_id
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -737,6 +740,7 @@ fn pausing_running_worker_ignores_exit_of_killed_process() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,

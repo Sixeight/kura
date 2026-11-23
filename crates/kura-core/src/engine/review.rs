@@ -1388,6 +1388,21 @@ impl KuraEngine {
                 }
             }
         }
+
+        if let Some(review) = self
+            .state
+            .issue_by_id(issue_id)
+            .and_then(|i| i.agent_review.as_ref())
+        {
+            let comment_body = format_review_completed_comment(review);
+            self.post_linear_lifecycle_comment(
+                issue_id,
+                repo_id,
+                &issue_key,
+                LinearCommentEvent::ReviewCompleted,
+                comment_body,
+            );
+        }
     }
 
     pub(super) fn detect_conflicts_for_issue(
@@ -1852,7 +1867,7 @@ impl KuraEngine {
             self.maybe_complete_parent(pid);
         }
         self.push_event(
-            Some(issue.repo_id),
+            Some(issue.repo_id.clone()),
             Some(issue.key.clone()),
             format!(
                 "Approved {} -> merged into {} ({})",
@@ -1860,6 +1875,20 @@ impl KuraEngine {
                 repo.default_branch,
                 strategy.label()
             ),
+        );
+        let comment_body = format_approved_comment(
+            ApprovalMergeMethod::Local {
+                strategy,
+                target_branch: &repo.default_branch,
+            },
+            Some(branch_name.as_str()),
+        );
+        self.post_linear_lifecycle_comment(
+            issue_id,
+            &issue.repo_id,
+            &issue.key,
+            LinearCommentEvent::Approved,
+            comment_body,
         );
         Ok(())
     }
@@ -1937,17 +1966,24 @@ impl KuraEngine {
                             Some(issue_key.clone()),
                             format!("PR created for {issue_key}: {url}"),
                         );
-                        // Best-effort comment on Linear issue
-                        if let EngineMode::Live { config, linear, .. } = &self.mode
-                            && let Some(client) = linear.for_repo(config, &repo_id)
-                        {
-                            let client = client.clone();
-                            let lin_id = issue_id.0.clone();
-                            let body = format!("Pull request opened by kura: {url}");
-                            thread::spawn(move || {
-                                let _ = client.post_comment(&lin_id, &body);
-                            });
-                        }
+                        // Best-effort comment on Linear issue via shared comment pipeline
+                        let (branch_name, summary) = self
+                            .state
+                            .issue_by_id(&issue_id)
+                            .map(|i| (i.branch_name.clone(), i.review_summary.clone()))
+                            .unwrap_or((None, None));
+                        let comment_body = format_pr_created_comment(
+                            &url,
+                            branch_name.as_deref(),
+                            summary.as_ref(),
+                        );
+                        self.post_linear_lifecycle_comment(
+                            &issue_id,
+                            &repo_id,
+                            &issue_key,
+                            LinearCommentEvent::PrCreated,
+                            comment_body,
+                        );
                         let rui_msg = match crate::rui::parse_pr_number(&url) {
                             Ok(pr_num) => format!("PR #{pr_num} created ({issue_key})"),
                             Err(_) => format!("PR created for {issue_key}: {url}"),
@@ -2071,9 +2107,42 @@ impl KuraEngine {
                             self.maybe_complete_parent(&pid);
                         }
                         self.push_event(
-                            Some(repo_id),
+                            Some(repo_id.clone()),
                             Some(issue_key.clone()),
                             format!("Approved & merged PR for {issue_key} -> Done"),
+                        );
+                        let (pr_url, effective_branch, strategy, target_branch) = {
+                            let issue_ref = self.state.issue_by_id(&issue_id);
+                            let pr_url = issue_ref.and_then(|i| i.pr_url.clone());
+                            let branch = branch_name
+                                .clone()
+                                .or_else(|| issue_ref.and_then(|i| i.branch_name.clone()));
+                            let strategy = match &self.mode {
+                                EngineMode::Live { config, .. } => {
+                                    Some(config.review.local_merge_strategy)
+                                }
+                                EngineMode::Demo => None,
+                            };
+                            let target = self
+                                .state
+                                .repo_by_id(&repo_id)
+                                .map(|r| r.default_branch.clone());
+                            (pr_url, branch, strategy, target)
+                        };
+                        let comment_body = format_approved_comment(
+                            ApprovalMergeMethod::GithubPr {
+                                pr_url: pr_url.as_deref(),
+                                strategy,
+                                target_branch: target_branch.as_deref(),
+                            },
+                            effective_branch.as_deref(),
+                        );
+                        self.post_linear_lifecycle_comment(
+                            &issue_id,
+                            &repo_id,
+                            &issue_key,
+                            LinearCommentEvent::Approved,
+                            comment_body,
                         );
                     }
                     Err(err) => {

@@ -51,6 +51,7 @@ fn build_live_app_from_snapshot(snapshot: kura_core::StateSnapshot) -> App {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         heartbeat: kura_core::HeartbeatConfig {
             enabled: snapshot.heartbeat.enabled,

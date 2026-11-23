@@ -23,6 +23,11 @@ use crate::config::{
     HarnessPurpose, KuraConfig, PrCreationMode, RepoConfig, ReviewMode, format_language_for_prompt,
 };
 use crate::linear::{CreateParentIssueInput, CreateSubIssueInput, LinearClient, UpdateIssueInput};
+use crate::linear_comment::{
+    ApprovalMergeMethod, CommentPostJob, CommentPostResult, CommentPusher,
+    DEFAULT_MAX_FINAL_REPORT_CHARS, LinearCommentEvent, format_approved_comment,
+    format_pr_created_comment, format_review_completed_comment, format_worker_completed_comment,
+};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
 };
@@ -522,6 +527,7 @@ pub struct KuraEngine {
     mode: EngineMode,
     next_seq: u64,
     linear_status: Box<LinearStatusSync>,
+    linear_comment_pusher: Option<CommentPusher>,
     /// Parents that were awake when one of their sub-issues moved to In Progress in Linear;
     /// they are woken again once the current one-shot run finishes.
     parents_to_rewake: Vec<IssueId>,
@@ -551,6 +557,7 @@ impl KuraEngine {
                 baseline: HashMap::new(),
                 pusher: None,
             }),
+            linear_comment_pusher: None,
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
             active_conflict_resolutions: HashMap::new(),
@@ -663,6 +670,7 @@ impl KuraEngine {
                 baseline: linear_status_baseline,
                 pusher: Some(StatusPusher::spawn()),
             }),
+            linear_comment_pusher: Some(CommentPusher::spawn()),
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
             active_conflict_resolutions: HashMap::new(),
