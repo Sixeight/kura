@@ -1321,7 +1321,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
             bail!("Pull requests are created per Sub Issue, not Parent Issue");
         }
         if self.has_active_worker(issue_id) {
@@ -1418,7 +1418,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
             bail!("Request changes applies to a Sub Issue");
         }
         if self.has_active_worker(issue_id) {
@@ -1523,7 +1523,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
             bail!("Approve applies to individual Sub Issues");
         }
         if issue.status == IssueStatus::Done {
@@ -1666,7 +1666,7 @@ impl KuraEngine {
         let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
             bail!("Issue not found");
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state.sub_issues(&issue.id, None).is_empty() {
             bail!("Discard applies to Sub Issues");
         }
         if self.has_active_worker(issue_id) {
@@ -4261,6 +4261,16 @@ mod tests {
                 ParentState::Completed
             );
             assert_eq!(runner.launched.lock().unwrap().len(), 2);
+
+            engine
+                .dispatch(Command::ApproveIssue {
+                    issue_id: parent_id.clone(),
+                })
+                .unwrap();
+            assert_eq!(
+                engine.state().issue_by_id(&parent_id).unwrap().status,
+                IssueStatus::Done
+            );
             let _ = fs::remove_dir_all(&base);
         }
 

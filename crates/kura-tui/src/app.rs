@@ -1138,7 +1138,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id) else {
             return;
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
             self.set_toast("Select a Sub Issue to create a Pull Request");
             return;
         }
@@ -1159,7 +1159,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
             self.set_toast("Select a Sub Issue to approve");
             return;
         }
@@ -1211,7 +1211,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id) else {
             return;
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
             self.set_toast("Select a Sub Issue to request changes");
             return;
         }
@@ -1232,7 +1232,7 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
-        if issue.is_parent() {
+        if issue.is_parent() && !self.state().sub_issues(&issue.id, None).is_empty() {
             self.set_toast("Select a Sub Issue to open in review viewer");
             return;
         }
