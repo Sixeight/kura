@@ -282,6 +282,7 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 | `o` / `L` / `m` / `d` | Jump directly to Overview / Logs / Parent Memo / Diff tab (Tree) |
 | `J` / `K` | Scroll Diff tab down / up |
 | `v` | Open external review viewer (`viewer_command` / `pr_viewer_command`, or default `git diff` / `gh pr view --web`) |
+| `O` | Open the selected issue's Linear URL in the browser (`open` / `xdg-open`) |
 | `P` | Create GitHub PR for selected Sub Issue (Draft or Ready) |
 | `C` | Request changes on selected Sub Issue (resumes worker via `claude --resume`) |
 | `A` | Approve & merge selected Sub Issue (GitHub PR or local branch) + cleanup worktree |

@@ -807,6 +807,7 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("o / L / m / d", "Jump to Overview / Logs / Memo / Diff"),
         ("J / K", "Scroll Diff tab down / up"),
         ("v", "Open external review viewer"),
+        ("O", "Open issue in Linear (browser)"),
         ("P", "Create GitHub PR for Sub Issue (manual)"),
         ("C", "Request changes (resume worker with feedback)"),
         ("M", "Ask worker to resolve merge conflicts"),
