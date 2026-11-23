@@ -8,6 +8,7 @@ pub mod desktop_notification;
 pub mod engine;
 pub mod grok_runner;
 pub mod ipc;
+pub mod knowledge;
 pub mod linear;
 pub mod linear_comment;
 pub mod linear_status;
@@ -28,13 +29,18 @@ pub use claude_runner::ClaudeCodeRunner;
 pub use codex_runner::CodexRunner;
 pub use command::Command;
 pub use config::{
-    HarnessPurpose, HarnessesConfig, HeartbeatConfig, HyperlightConfig, KuraConfig, Language,
-    LinearCommentsConfig, LocalMergeStrategy, PrCreationMode, RepoConfig, ReviewConfig, ReviewMode,
-    SandboxBackendKind, SandboxConfig, UiConfig, normalize_sandbox_profile,
+    HarnessPurpose, HarnessesConfig, HeartbeatConfig, HyperlightConfig, KnowledgeConfig,
+    KuraConfig, Language, LinearCommentsConfig, LocalMergeStrategy, PrCreationMode, RepoConfig,
+    ReviewConfig, ReviewMode, SandboxBackendKind, SandboxConfig, UiConfig,
+    normalize_sandbox_profile,
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::KuraEngine;
 pub use ipc::{DaemonStatus, DaemonStatusPoll, IPC_PROTOCOL_VERSION, IpcClient};
+pub use knowledge::{
+    ConsolidationResult, ConsolidationUpdate, InboxEntry, KnowledgeScope, KnowledgeStore,
+    validate_repo_id,
+};
 pub use linear::LinearClient;
 pub use mcp::{
     build_parent_mcp_config_json, build_supervisor_mcp_config_json, mcp_tool_definitions,
