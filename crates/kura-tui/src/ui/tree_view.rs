@@ -118,6 +118,10 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         }
                     }
 
+                    if let Some(badge) = linear_status_badge(issue) {
+                        spans.push(badge);
+                    }
+
                     let title_style = if !is_selected && issue.status == IssueStatus::Done {
                         Style::default().add_modifier(Modifier::DIM)
                     } else {
@@ -161,7 +165,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         "▾ "
                     };
 
-                    let line = Line::from(vec![
+                    let mut spans = vec![
                         pointer,
                         Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
                         Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
@@ -173,10 +177,16 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                             format!("({done}/{total})  "),
                             Style::default().fg(Color::DarkGray),
                         ),
-                        Span::raw(issue.title.clone()),
-                        Span::styled(format!("  [{repos}]"), Style::default().fg(Color::DarkGray)),
-                    ]);
-                    items.push(ListItem::new(line));
+                    ];
+                    if let Some(badge) = linear_status_badge(issue) {
+                        spans.push(badge);
+                    }
+                    spans.push(Span::raw(issue.title.clone()));
+                    spans.push(Span::styled(
+                        format!("  [{repos}]"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                    items.push(ListItem::new(Line::from(spans)));
                 }
             }
             TreeRow::Sub(id) => {
@@ -255,6 +265,10 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     }
                 }
 
+                if let Some(badge) = linear_status_badge(issue) {
+                    spans.push(badge);
+                }
+
                 let title_style = if !is_selected && issue.status == IssueStatus::Done {
                     Style::default().add_modifier(Modifier::DIM)
                 } else {
@@ -321,6 +335,18 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
             push_hit(app, inner, row, MouseTarget::TreeRow(*idx));
         }
     }
+}
+
+fn linear_status_badge(issue: &Issue) -> Option<Span<'static>> {
+    let state_name = issue
+        .linear_fields
+        .as_ref()
+        .map(|f| f.state_name.trim())
+        .filter(|s| !s.is_empty())?;
+    Some(Span::styled(
+        format!("[{state_name}]  "),
+        Style::default().fg(Color::DarkGray),
+    ))
 }
 
 fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
