@@ -145,7 +145,7 @@ impl Text {
             kura_core::SessionPhase::Starting => self.pick("Starting", "起動中"),
             kura_core::SessionPhase::Exploring => self.pick("Explore", "調査"),
             kura_core::SessionPhase::Implementing => self.pick("Implement", "実装"),
-            kura_core::SessionPhase::Testing => self.pick("Test", "テスト"),
+            kura_core::SessionPhase::Testing => self.pick("Verify", "検査"),
             kura_core::SessionPhase::Reviewing => self.pick("Review", "レビュー"),
             kura_core::SessionPhase::WrappingUp => self.pick("Finish", "仕上げ"),
         }
@@ -153,8 +153,8 @@ impl Text {
 
     pub const fn phase_steps(self) -> [&'static str; 4] {
         match self.lang {
-            Language::En => ["Explore", "Implement", "Test", "Finish"],
-            Language::Ja => ["調査", "実装", "テスト", "完了"],
+            Language::En => ["Explore", "Implement", "Verify", "Finish"],
+            Language::Ja => ["調査", "実装", "検査", "完了"],
         }
     }
 
@@ -221,5 +221,35 @@ impl Text {
 
     pub const fn monitor_no_milestones(self) -> &'static str {
         self.pick("No milestones yet.", "マイルストーンはまだありません。")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kura_core::SessionPhase;
+
+    #[test]
+    fn session_phase_testing_returns_verify_label() {
+        assert_eq!(
+            Text::new(Language::En).session_phase(SessionPhase::Testing),
+            "Verify"
+        );
+        assert_eq!(
+            Text::new(Language::Ja).session_phase(SessionPhase::Testing),
+            "検査"
+        );
+    }
+
+    #[test]
+    fn phase_steps_uses_verify_for_third_step() {
+        assert_eq!(
+            Text::new(Language::En).phase_steps(),
+            ["Explore", "Implement", "Verify", "Finish"]
+        );
+        assert_eq!(
+            Text::new(Language::Ja).phase_steps(),
+            ["調査", "実装", "検査", "完了"]
+        );
     }
 }
