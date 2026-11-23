@@ -47,7 +47,13 @@ impl CodexRunner {
 /// Builds `codex exec` arguments. Codex has no `--append-system-prompt`, so the system prompt is
 /// prepended. `codex exec resume` lacks `--sandbox`, so the sandbox is set with `-c sandbox_mode`.
 /// Parents always run read-only in place of Claude Code's `--restricted`.
-pub fn build_args(spec: &AgentLaunchSpec, schema_path: Option<&Path>) -> Vec<String> {
+/// Inside an outer OS sandbox such as nono, Codex's own sandbox collides with it, so
+/// `outer_sandbox` sets `sandbox_mode="danger-full-access"`.
+pub fn build_args(
+    spec: &AgentLaunchSpec,
+    schema_path: Option<&Path>,
+    outer_sandbox: bool,
+) -> Vec<String> {
     let mut args = vec!["exec".to_string()];
     if spec.resume_session_id.is_some() {
         args.push("resume".into());
@@ -62,7 +68,9 @@ pub fn build_args(spec: &AgentLaunchSpec, schema_path: Option<&Path>) -> Vec<Str
             args.extend(["-c".into(), format!("model_reasoning_effort=\"{trimmed}\"")]);
         }
     }
-    let sandbox = if spec.one_shot {
+    let sandbox = if outer_sandbox {
+        "danger-full-access"
+    } else if spec.one_shot {
         "read-only"
     } else {
         spec.permission_mode.as_str()
@@ -357,44 +365,78 @@ impl StreamState {
     }
 }
 
-fn write_schema_file(spec: &AgentLaunchSpec) -> Result<Option<PathBuf>> {
+struct SchemaFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+fn write_schema_file(spec: &AgentLaunchSpec) -> Result<Option<SchemaFile>> {
     use std::io::Write;
     #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     let Some(schema) = spec.json_schema.as_deref().filter(|_| spec.one_shot) else {
         return Ok(None);
     };
-    let path = std::env::temp_dir().join(format!(
-        "kura-codex-schema-{}-{}.json",
+    let strict = strict_output_schema(schema)?;
+    let dir = std::env::temp_dir().join(format!(
+        "kura-codex-schema-{}-{}",
         std::process::id(),
         spec.session_id.0
     ));
-    let mut options = fs::OpenOptions::new();
-    // `create_new` refuses an existing file or symlink planted at the path.
-    options.write(true).create_new(true);
+    let mut dir_builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(&path)
-        .with_context(|| format!("Failed to create {}", path.display()))?;
-    file.write_all(strict_output_schema(schema)?.as_bytes())
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(Some(path))
+    dir_builder.mode(0o700);
+    dir_builder
+        .create(&dir)
+        .with_context(|| format!("Failed to create {}", dir.display()))?;
+
+    let path = dir.join("schema.json");
+    let write_res = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        // `create_new` refuses an existing file or symlink planted at the path.
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
+            .open(&path)
+            .with_context(|| format!("Failed to create {}", path.display()))?;
+        file.write_all(strict.as_bytes())
+            .with_context(|| format!("Failed to write {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err);
+    }
+    Ok(Some(SchemaFile { dir, path }))
 }
 
 impl AgentRunner for CodexRunner {
     fn launch(&self, spec: &AgentLaunchSpec) -> Result<RunnerHandle> {
-        let schema_path = write_schema_file(spec)?;
-        let mut cmd =
-            self.sandbox
-                .command(&self.binary, build_args(spec, schema_path.as_deref()), spec);
+        let schema_file = write_schema_file(spec)?;
+        let mut launch_spec = spec.clone();
+        if let Some(schema) = &schema_file {
+            let dir = schema.dir.to_string_lossy().into_owned();
+            if !launch_spec.add_dirs.contains(&dir) {
+                launch_spec.add_dirs.push(dir);
+            }
+        }
+        let mut cmd = self.sandbox.command(
+            &self.binary,
+            build_args(
+                &launch_spec,
+                schema_file.as_ref().map(|s| s.path.as_path()),
+                self.sandbox.is_active(),
+            ),
+            &launch_spec,
+        );
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
-                if let Some(path) = &schema_path {
-                    let _ = fs::remove_file(path);
+                if let Some(schema) = &schema_file {
+                    let _ = fs::remove_dir_all(&schema.dir);
                 }
                 return Err(e).with_context(|| {
                     format!(
@@ -476,8 +518,8 @@ impl AgentRunner for CodexRunner {
             if let Some(handle) = stderr_thread {
                 let _ = handle.join();
             }
-            if let Some(path) = schema_path {
-                let _ = fs::remove_file(path);
+            if let Some(schema) = schema_file {
+                let _ = fs::remove_dir_all(&schema.dir);
             }
 
             let (success, structured_output, error) = state.finish(one_shot, exit_ok);
@@ -574,7 +616,7 @@ mod tests {
 
     #[test]
     fn worker_args_use_sandbox_and_prepend_system_prompt() {
-        let args = build_args(&spec(false, None), None);
+        let args = build_args(&spec(false, None), None, false);
         assert_eq!(
             args,
             vec![
@@ -594,7 +636,7 @@ mod tests {
         let mut s = spec(true, None);
         s.model = "gpt-5.5".into();
         s.permission_mode = "danger-full-access".into();
-        let args = build_args(&s, Some(Path::new("/tmp/schema.json")));
+        let args = build_args(&s, Some(Path::new("/tmp/schema.json")), false);
         assert_eq!(&args[..3], ["exec", "--json", "--skip-git-repo-check"]);
         assert!(args.windows(2).any(|w| w == ["-m", "gpt-5.5"]));
         assert!(
@@ -609,10 +651,49 @@ mod tests {
     }
 
     #[test]
+    fn outer_sandbox_disables_codex_inner_sandbox_for_worker_and_one_shot() {
+        let worker = spec(false, None);
+        let worker_args = build_args(&worker, None, true);
+        assert!(
+            worker_args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"danger-full-access\""]),
+            "{worker_args:?}"
+        );
+        assert!(
+            !worker_args.iter().any(|a| a.contains("workspace-write")),
+            "{worker_args:?}"
+        );
+
+        let mut worker_empty_perm = spec(false, None);
+        worker_empty_perm.permission_mode.clear();
+        let worker_empty_args = build_args(&worker_empty_perm, None, true);
+        assert!(
+            worker_empty_args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"danger-full-access\""]),
+            "{worker_empty_args:?}"
+        );
+
+        let parent = spec(true, None);
+        let parent_args = build_args(&parent, Some(Path::new("/tmp/schema.json")), true);
+        assert!(
+            parent_args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"danger-full-access\""]),
+            "{parent_args:?}"
+        );
+        assert!(
+            !parent_args.iter().any(|a| a.contains("read-only")),
+            "{parent_args:?}"
+        );
+    }
+
+    #[test]
     fn effort_sets_model_reasoning_effort_config_override() {
         let mut s = spec(false, None);
         s.effort = Some("high".into());
-        let args = build_args(&s, None);
+        let args = build_args(&s, None, false);
         assert!(
             args.windows(2)
                 .any(|w| w == ["-c", "model_reasoning_effort=\"high\""])
@@ -626,7 +707,7 @@ mod tests {
             r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp","--parent-issue","lin-1"]}}}"#
                 .into(),
         );
-        let args = build_args(&s, None);
+        let args = build_args(&s, None, false);
         assert!(
             args.windows(2)
                 .any(|w| w == ["-c", r#"mcp_servers.kura.command="/usr/bin/kura""#])
@@ -644,7 +725,7 @@ mod tests {
 
     #[test]
     fn resume_args_put_thread_id_before_prompt() {
-        let args = build_args(&spec(false, Some("thread-1")), None);
+        let args = build_args(&spec(false, Some("thread-1")), None, false);
         assert_eq!(&args[..2], ["exec", "resume"]);
         let n = args.len();
         assert_eq!(&args[n - 3..n - 1], ["--", "thread-1"]);
@@ -898,5 +979,156 @@ mod tests {
         );
         assert_eq!(args[sep + 1], "codex");
         assert!(stopped, "grandchild {grandchild} survived stop()");
+    }
+
+    #[test]
+    fn one_shot_in_outer_sandbox_grants_schema_dir_read_and_cleans_up() {
+        use crate::config::{SandboxBackendKind, SandboxConfig};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir =
+            std::env::temp_dir().join(format!("kura-codex-oneshot-sandbox-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fake_nono = dir.join("fake-nono");
+        fs::write(
+            &fake_nono,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > args\n\
+             prev=\"\"\n\
+             schema=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = \"--output-schema\" ]; then\n\
+                 schema=\"$arg\"\n\
+               fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             if [ -n \"$schema\" ] && [ -r \"$schema\" ]; then\n\
+               cp \"$schema\" observed-schema.json\n\
+             fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_nono, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = CodexRunner::new("codex").sandboxed(SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            binary: Some(fake_nono.to_string_lossy().into_owned()),
+            profile: Some("codex".into()),
+            ..SandboxConfig::default()
+        });
+        let mut s = spec(true, None);
+        s.session_id = SessionId("s-oneshot-sandbox".into());
+        s.working_dir = dir.to_string_lossy().into_owned();
+        s.repo_dir = s.working_dir.clone();
+        runner.launch(&s).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished = false;
+        while Instant::now() < deadline {
+            if runner
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, RunnerEvent::Finished { .. }))
+            {
+                finished = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(finished, "one-shot runner did not emit Finished");
+
+        let args: Vec<String> = fs::read_to_string(dir.join("args"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let sep = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("no `--` in sandbox args");
+        let outer_args = &args[..sep];
+        let inner_args = &args[sep + 1..];
+
+        let schema_path_str = inner_args
+            .windows(2)
+            .find_map(|w| (w[0] == "--output-schema").then(|| w[1].clone()))
+            .expect("missing --output-schema in inner args");
+        let schema_path = PathBuf::from(&schema_path_str);
+        let schema_dir = schema_path
+            .parent()
+            .expect("schema path has no parent dir")
+            .to_path_buf();
+        assert_ne!(
+            schema_dir,
+            std::env::temp_dir(),
+            "schema file must live in a dedicated temp directory"
+        );
+        let schema_dir_str = schema_dir.to_string_lossy().into_owned();
+
+        assert!(
+            outer_args
+                .windows(2)
+                .any(|w| w == ["--read", schema_dir_str.as_str()]),
+            "expected `--read {schema_dir_str}` in {outer_args:?}"
+        );
+        assert!(
+            inner_args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_mode=\"danger-full-access\""]),
+            "expected danger-full-access in {inner_args:?}"
+        );
+
+        let observed = fs::read_to_string(dir.join("observed-schema.json"))
+            .expect("schema file was not readable during child execution");
+        let parsed: Value = serde_json::from_str(&observed).unwrap();
+        assert!(parsed.get("properties").is_some());
+        assert!(
+            !schema_dir.exists(),
+            "schema temp dir was not cleaned up: {}",
+            schema_dir.display()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_shot_spawn_failure_cleans_up_schema_dir() {
+        use crate::config::{SandboxBackendKind, SandboxConfig};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kura-codex-oneshot-spawn-fail-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let runner = CodexRunner::new("codex").sandboxed(SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            binary: Some(dir.join("no-such-nono").to_string_lossy().into_owned()),
+            ..SandboxConfig::default()
+        });
+        let mut s = spec(true, None);
+        s.session_id = SessionId("s-oneshot-spawn-fail".into());
+        s.working_dir = dir.to_string_lossy().into_owned();
+        s.repo_dir = s.working_dir.clone();
+
+        let expected_schema_dir = std::env::temp_dir().join(format!(
+            "kura-codex-schema-{}-{}",
+            std::process::id(),
+            s.session_id.0
+        ));
+        let _ = fs::remove_dir_all(&expected_schema_dir);
+
+        let err = runner.launch(&s);
+        assert!(err.is_err(), "expected spawn failure");
+        assert!(
+            !expected_schema_dir.exists(),
+            "schema temp dir leaked on spawn failure: {}",
+            expected_schema_dir.display()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
