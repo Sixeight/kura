@@ -216,12 +216,16 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Stacks recent notifications in the bottom-right corner of the body, where they cover
-/// the least-used part of every view.
+/// Stacks recent notifications in the bottom-right corner of the body, inset so the
+/// underlying pane keeps its border.
 fn render_notifications(frame: &mut Frame, app: &App, area: Rect) {
     if app.notifications.is_empty() {
         return;
     }
+    let area = area.inner(Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
     let lines: Vec<Line> = app
         .notifications
         .iter()
@@ -442,9 +446,10 @@ mod tests {
             .enumerate()
             .find(|(_, r)| r.contains("ENG-42"))
             .expect("notification is drawn");
-        // Below the body: outer margin, footer, gap (3 rows), then the box's bottom border.
-        assert_eq!(y, 40 - 3 - 2, "{row}");
-        assert!(row.find("ENG-42").unwrap() > 70, "{row}");
+        // Below the body: outer margin, footer, gap (3 rows), the inset row, and the box border.
+        assert_eq!(y, 40 - 3 - 1 - 2, "{row}");
+        let col = row[..row.find("ENG-42").unwrap()].chars().count();
+        assert!(col > 70, "{row}");
     }
 
     #[test]

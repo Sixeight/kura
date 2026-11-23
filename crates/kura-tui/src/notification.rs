@@ -34,66 +34,87 @@ pub struct NotificationTracker {
 
 impl NotificationTracker {
     pub fn observe(&mut self, state: &StateSnapshot) -> Vec<Notification> {
-        let mut out = Vec::new();
-        let mut notified_issues: HashSet<&IssueId> = HashSet::new();
-
-        if self.seeded {
-            for att in state.attentions.iter().filter(|a| a.is_pending()) {
-                if self.pending_attentions.contains(&att.id) {
-                    continue;
-                }
-                let key = issue_key(state, &att.issue_id);
-                out.push(notification(
-                    NotificationLevel::Attention,
-                    key,
-                    format!("needs a decision: {}", att.title),
-                ));
-                notified_issues.insert(&att.issue_id);
-            }
-
-            for issue in &state.issues {
-                let Some(prev) = self.issue_status.get(&issue.id) else {
-                    continue;
-                };
-                if *prev == issue.status || notified_issues.contains(&issue.id) {
-                    continue;
-                }
-                let level = match issue.status {
-                    IssueStatus::WaitingHuman => NotificationLevel::Attention,
-                    IssueStatus::InReview => NotificationLevel::Info,
-                    IssueStatus::Done => NotificationLevel::Success,
-                    IssueStatus::Failed => NotificationLevel::Error,
-                    IssueStatus::Backlog | IssueStatus::Ready | IssueStatus::InProgress => {
-                        continue;
-                    }
-                };
-                out.push(notification(
-                    level,
-                    issue.key.clone(),
-                    format!("{}: {}", issue.status.label(), issue.title),
-                ));
-                notified_issues.insert(&issue.id);
-            }
-
-            for sess in &state.sessions {
-                let Some(prev) = self.session_status.get(&sess.id) else {
-                    continue;
-                };
-                if *prev == sess.status
-                    || sess.status != SessionStatus::Failed
-                    || notified_issues.contains(&sess.issue_id)
-                {
-                    continue;
-                }
-                out.push(notification(
-                    NotificationLevel::Error,
-                    issue_key(state, &sess.issue_id),
-                    "agent session failed".into(),
-                ));
-                notified_issues.insert(&sess.issue_id);
-            }
+        if !self.seeded {
+            self.remember(state);
+            return Vec::new();
         }
 
+        let new_attentions: Vec<_> = state
+            .attentions
+            .iter()
+            .filter(|a| a.is_pending() && !self.pending_attentions.contains(&a.id))
+            .collect();
+        let mut notified_issues: HashSet<&IssueId> = HashSet::new();
+
+        // A failed worker also flips its issue to WaitingHuman and raises an attention in the
+        // same tick, so failures are detected first and absorb the other two.
+        let mut failures = Vec::new();
+        for sess in &state.sessions {
+            // Sessions are never created by a Linear sync, so an unknown one that is already
+            // Failed is a worker that failed to launch.
+            let was_failed = self.session_status.get(&sess.id) == Some(&SessionStatus::Failed);
+            if sess.status != SessionStatus::Failed
+                || was_failed
+                || !notified_issues.insert(&sess.issue_id)
+            {
+                continue;
+            }
+            let message = match new_attentions.iter().find(|a| a.issue_id == sess.issue_id) {
+                Some(att) => format!("agent failed: {}", att.title),
+                None => "agent failed".into(),
+            };
+            failures.push(notification(
+                NotificationLevel::Error,
+                issue_key(state, &sess.issue_id),
+                message,
+            ));
+        }
+
+        let mut attentions = Vec::new();
+        for att in &new_attentions {
+            if !notified_issues.insert(&att.issue_id) {
+                continue;
+            }
+            attentions.push(notification(
+                NotificationLevel::Attention,
+                issue_key(state, &att.issue_id),
+                format!("needs a decision: {}", att.title),
+            ));
+        }
+
+        let mut transitions = Vec::new();
+        for issue in &state.issues {
+            let Some(prev) = self.issue_status.get(&issue.id) else {
+                continue;
+            };
+            if *prev == issue.status || notified_issues.contains(&issue.id) {
+                continue;
+            }
+            let level = match issue.status {
+                IssueStatus::WaitingHuman => NotificationLevel::Attention,
+                IssueStatus::InReview => NotificationLevel::Info,
+                IssueStatus::Done => NotificationLevel::Success,
+                IssueStatus::Failed => NotificationLevel::Error,
+                IssueStatus::Backlog | IssueStatus::Ready | IssueStatus::InProgress => continue,
+            };
+            transitions.push(notification(
+                level,
+                issue.key.clone(),
+                format!("{}: {}", issue.status.label(), issue.title),
+            ));
+        }
+
+        self.remember(state);
+        // Newest-last order matters: the visible cap drops from the front, so the items that
+        // need a response go last.
+        transitions
+            .into_iter()
+            .chain(failures)
+            .chain(attentions)
+            .collect()
+    }
+
+    fn remember(&mut self, state: &StateSnapshot) {
         self.seeded = true;
         self.issue_status = state
             .issues
@@ -111,7 +132,6 @@ impl NotificationTracker {
             .filter(|a| a.is_pending())
             .map(|a| a.id.clone())
             .collect();
-        out
     }
 }
 
@@ -294,6 +314,55 @@ mod tests {
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].level, NotificationLevel::Error);
         assert_eq!(n[0].issue_key, "A");
+        assert_eq!(n[0].message, "agent failed");
+    }
+
+    #[test]
+    fn worker_failure_with_attention_notifies_as_error() {
+        // The engine marks the session Failed, the issue WaitingHuman, and raises an attention
+        // in the same tick; the failure is what the user needs to see.
+        let mut t = NotificationTracker::default();
+        let mut s = snapshot(vec![issue("a", IssueStatus::InProgress)]);
+        s.sessions.push(session("s1", "a", SessionStatus::Running));
+        t.observe(&s);
+        s.sessions[0].status = SessionStatus::Failed;
+        s.issues[0].status = IssueStatus::WaitingHuman;
+        s.attentions.push(attention("att", "a"));
+        let n = t.observe(&s);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].level, NotificationLevel::Error);
+        assert!(n[0].message.contains("pick one"), "{}", n[0].message);
+    }
+
+    #[test]
+    fn session_that_appears_already_failed_notifies() {
+        let mut t = NotificationTracker::default();
+        t.observe(&snapshot(vec![issue("a", IssueStatus::Ready)]));
+        let mut s = snapshot(vec![issue("a", IssueStatus::WaitingHuman)]);
+        s.sessions.push(session("s1", "a", SessionStatus::Failed));
+        let n = t.observe(&s);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].level, NotificationLevel::Error);
+    }
+
+    #[test]
+    fn attentions_come_last_so_the_visible_cap_keeps_them() {
+        let mut t = NotificationTracker::default();
+        let ids = ["a", "b", "c", "d"];
+        t.observe(&snapshot(
+            ids.iter()
+                .map(|id| issue(id, IssueStatus::InProgress))
+                .collect(),
+        ));
+        let mut s = snapshot(ids.iter().map(|id| issue(id, IssueStatus::Done)).collect());
+        s.issues[0].status = IssueStatus::WaitingHuman;
+        s.attentions.push(attention("att", "a"));
+        let mut q = Vec::new();
+        push_notifications(&mut q, t.observe(&s));
+        assert_eq!(
+            q.last().map(|n| n.level),
+            Some(NotificationLevel::Attention)
+        );
     }
 
     #[test]

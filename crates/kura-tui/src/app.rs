@@ -1846,6 +1846,24 @@ mod tests {
     }
 
     #[test]
+    fn ticking_shows_a_notification_for_a_status_change_and_expires_it() {
+        let mut app = App::new(kura_core::KuraEngine::with_demo_data());
+        let mut shown = None;
+        for _ in 0..200 {
+            app.on_tick();
+            if let Some(n) = app.notifications.first() {
+                shown = Some(n.issue_key.clone());
+                break;
+            }
+        }
+        let key = shown.expect("demo engine produces a status change within 200 ticks");
+        for _ in 0..crate::notification::NOTIFICATION_TTL {
+            app.on_tick();
+        }
+        assert!(app.notifications.iter().all(|n| n.issue_key != key));
+    }
+
+    #[test]
     fn attach_to_running_worker_pauses_then_resumes_session_in_worktree() {
         let sess = worker(SessionStatus::Running, Some("ext-123"), existing_dir());
         let plan = plan_attach(&sess, "ENG-2", "/opt/bin/claude").unwrap();
