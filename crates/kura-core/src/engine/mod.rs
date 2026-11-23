@@ -914,22 +914,47 @@ impl KuraEngine {
     fn effective_conflict_settings(
         &self,
     ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
-        if let EngineMode::Live { config, .. } = &self.mode
-            && let Some(conflict_harness) = config.harnesses.conflict
-        {
-            let base = config.agent_settings_for(conflict_harness);
-            let budget = (conflict_harness == AgentBackend::ClaudeCode)
-                .then_some(config.claude.worker_max_budget_usd)
-                .flatten();
-            return (
-                conflict_harness,
-                base.worker_model,
-                base.worker_effort,
-                base.permission_mode,
-                budget,
-            );
+        match &self.mode {
+            EngineMode::Live { config, .. } => {
+                let (backend, model_override) = if let Some(h) = config.harnesses.conflict {
+                    (h, None)
+                } else if let Some(ov) = &self.worker_override {
+                    let raw_conflict_model = match ov.harness {
+                        AgentBackend::ClaudeCode | AgentBackend::Simulated => {
+                            &config.claude.conflict_model
+                        }
+                        AgentBackend::Antigravity => &config.antigravity.conflict_model,
+                        AgentBackend::Codex => &config.codex.conflict_model,
+                        AgentBackend::GrokBuild => &config.grok.conflict_model,
+                    };
+                    let has_explicit_conflict_model = raw_conflict_model
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    (
+                        ov.harness,
+                        (!has_explicit_conflict_model).then(|| ov.model.clone()),
+                    )
+                } else {
+                    (config.harness_for(HarnessPurpose::Conflict), None)
+                };
+                let base = config.agent_settings_for(backend);
+                let model = model_override.unwrap_or(base.conflict_model);
+                let budget = (base.backend == AgentBackend::ClaudeCode)
+                    .then_some(config.claude.worker_max_budget_usd)
+                    .flatten();
+                (
+                    base.backend,
+                    model,
+                    base.conflict_effort,
+                    base.permission_mode,
+                    budget,
+                )
+            }
+            EngineMode::Demo => {
+                let (backend, model, _, permission_mode, budget) = self.effective_worker_settings();
+                (backend, model, Some("low".into()), permission_mode, budget)
+            }
         }
-        self.effective_worker_settings()
     }
 
     fn sync_worker_settings_snapshot(&mut self) {

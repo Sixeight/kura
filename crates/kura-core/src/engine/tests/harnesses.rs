@@ -612,3 +612,203 @@ fn hot_reload_updates_harnesses_config_without_restart() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn all_six_purposes_pass_configured_model_and_effort_to_agent_launch_spec() {
+    let (base, repo_dir) = create_temp_git_repo("six-purpose-model-effort");
+    let mut cfg = base_config(
+        &base,
+        &repo_dir,
+        HarnessesConfig {
+            parent: Some(AgentBackend::Codex),
+            planner: Some(AgentBackend::GrokBuild),
+            worker: Some(AgentBackend::Antigravity),
+            review: Some(AgentBackend::Codex),
+            conflict: Some(AgentBackend::GrokBuild),
+            pr_draft: Some(AgentBackend::Antigravity),
+        },
+    );
+    cfg.codex.parent_model = "codex-parent-m".into();
+    cfg.codex.parent_effort = Some("low".into());
+    cfg.codex.review_model = Some("codex-review-m".into());
+    cfg.codex.review_effort = Some("medium".into());
+
+    cfg.grok.planner_model = Some("grok-planner-m".into());
+    cfg.grok.planner_effort = Some("high".into());
+    cfg.grok.conflict_model = Some("grok-conflict-m".into());
+    cfg.grok.conflict_effort = Some("high".into());
+
+    cfg.antigravity.worker_model = "ag-worker-m".into();
+    cfg.antigravity.worker_effort = Some("xhigh".into());
+    cfg.antigravity.pr_draft_model = Some("ag-pr-draft-m".into());
+    cfg.antigravity.pr_draft_effort = Some("medium".into());
+
+    let (wt_path, branch_name) =
+        ensure_worktree(&repo_dir, "main", &cfg.worktree_root(), "repo", "ENG-65").unwrap();
+    fs::write(wt_path.join("change.txt"), "hello\n").unwrap();
+    for args in [
+        &["add", "change.txt"][..],
+        &["commit", "-m", "feat: change"][..],
+    ] {
+        let out = ProcessCommand::new("git")
+            .args(args)
+            .current_dir(&wt_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    let parent_id = IssueId("p-65".into());
+    let sub_id = IssueId("s-65".into());
+    let now = Utc::now();
+    let sub_issue = Issue {
+        id: sub_id.clone(),
+        key: "ENG-65".into(),
+        title: "Sub task".into(),
+        description: "Desc".into(),
+        repo_id: RepoId("r1".into()),
+        kind: IssueKind::Sub {
+            parent_id: parent_id.clone(),
+        },
+        status: IssueStatus::InReview,
+        linear_url: "https://linear.app/test/ENG-65".into(),
+        branch_name: Some(branch_name.clone()),
+        pr_url: None,
+        review_summary: None,
+        agent_review: None,
+        linear_fields: None,
+    };
+
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    store
+        .save(&StateSnapshot {
+            repos: cfg.repositories(),
+            issues: vec![
+                Issue {
+                    id: parent_id.clone(),
+                    key: "ENG-60".into(),
+                    title: "Parent task".into(),
+                    description: "Desc".into(),
+                    repo_id: RepoId("r1".into()),
+                    kind: IssueKind::Parent,
+                    status: IssueStatus::Ready,
+                    linear_url: "https://linear.app/test/ENG-60".into(),
+                    branch_name: None,
+                    pr_url: None,
+                    review_summary: None,
+                    agent_review: None,
+                    linear_fields: None,
+                },
+                sub_issue.clone(),
+            ],
+            sessions: vec![AgentSession {
+                id: SessionId("w-65".into()),
+                issue_id: sub_id.clone(),
+                repo_id: RepoId("r1".into()),
+                role: SessionRole::SubWorker,
+                status: SessionStatus::Completed,
+                backend: AgentBackend::Antigravity,
+                model: "ag-worker-m".into(),
+                effort: Some("xhigh".into()),
+                external_session_id: Some("ag-ext-65".into()),
+                worktree_path: Some(wt_path.to_string_lossy().to_string()),
+                progress_pct: 100,
+                tokens_used: 0,
+                token_usage: TokenUsage::default(),
+                started_at: now,
+                updated_at: now,
+                logs: vec![],
+                final_report: None,
+                progress: SessionProgress::default(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let launched = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = KuraEngine::live_with_backends(
+        cfg.clone(),
+        Box::new(store),
+        Box::new(QueueTestRunner {
+            launched: Arc::clone(&launched),
+        }),
+    )
+    .unwrap();
+
+    // 1. Planner (DecomposeParentIssue) -> grok planner_model / planner_effort
+    engine
+        .dispatch(Command::DecomposeParentIssue {
+            issue_id: parent_id.clone(),
+        })
+        .unwrap();
+    {
+        let specs = launched.lock().unwrap();
+        let spec = specs.last().unwrap();
+        assert_eq!(spec.model, "grok-planner-m");
+        assert_eq!(spec.effort.as_deref(), Some("high"));
+    }
+
+    // 2. Parent (WakeParent) -> codex parent_model / parent_effort
+    engine.state.parent_contexts[0].state = ParentState::Sleeping;
+    engine
+        .dispatch(Command::WakeParent {
+            issue_id: parent_id.clone(),
+            reason: "routine check".into(),
+        })
+        .unwrap();
+    {
+        let specs = launched.lock().unwrap();
+        let spec = specs.last().unwrap();
+        assert_eq!(spec.model, "codex-parent-m");
+        assert_eq!(spec.effort.as_deref(), Some("low"));
+    }
+
+    // 3. Review -> codex review_model / review_effort
+    engine
+        .dispatch(Command::RunReview {
+            issue_id: sub_id.clone(),
+        })
+        .unwrap();
+    {
+        let specs = launched.lock().unwrap();
+        let spec = specs.last().unwrap();
+        assert_eq!(spec.model, "codex-review-m");
+        assert_eq!(spec.effort.as_deref(), Some("medium"));
+    }
+
+    // 4. Conflict -> grok conflict_model / conflict_effort
+    engine
+        .dispatch(Command::ResolveConflicts {
+            issue_id: sub_id.clone(),
+        })
+        .unwrap();
+    {
+        let specs = launched.lock().unwrap();
+        let spec = specs.last().unwrap();
+        assert_eq!(spec.model, "grok-conflict-m");
+        assert_eq!(spec.effort.as_deref(), Some("high"));
+    }
+
+    // 5. PR Draft -> antigravity pr_draft_model / pr_draft_effort
+    let repo = cfg.repositories().into_iter().next().unwrap();
+    engine
+        .launch_parent_pr_draft(&sub_issue, &repo, &wt_path, &branch_name, true)
+        .unwrap();
+    {
+        let specs = launched.lock().unwrap();
+        let spec = specs.last().unwrap();
+        assert_eq!(spec.model, "ag-pr-draft-m");
+        assert_eq!(spec.effort.as_deref(), Some("medium"));
+    }
+
+    // 6. Worker -> antigravity worker_model / worker_effort
+    engine.launch_live_worker_session(&sub_id, None).unwrap();
+    {
+        let specs = launched.lock().unwrap();
+        let spec = specs.last().unwrap();
+        assert_eq!(spec.model, "ag-worker-m");
+        assert_eq!(spec.effort.as_deref(), Some("xhigh"));
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

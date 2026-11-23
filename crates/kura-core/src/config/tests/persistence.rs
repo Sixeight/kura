@@ -124,3 +124,86 @@ fn save_preserving_comments_keeps_file_mode() {
     let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[test]
+fn save_preserving_comments_roundtrips_all_harness_models_and_efforts() {
+    let dir = std::env::temp_dir().join(format!(
+        "kura-save-harness-fields-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+
+    let mut cfg = KuraConfig::default();
+
+    cfg.claude.parent_model = "c-parent".into();
+    cfg.claude.planner_model = Some("c-planner".into());
+    cfg.claude.worker_model = "c-worker".into();
+    cfg.claude.review_model = Some("c-review".into());
+    cfg.claude.conflict_model = Some("c-conflict".into());
+    cfg.claude.pr_draft_model = Some("c-pr-draft".into());
+    cfg.claude.parent_effort = Some("low".into());
+    cfg.claude.planner_effort = Some("max".into());
+    cfg.claude.worker_effort = Some("high".into());
+    cfg.claude.review_effort = Some("medium".into());
+    cfg.claude.conflict_effort = Some("medium".into());
+    cfg.claude.pr_draft_effort = Some("high".into());
+
+    cfg.antigravity.parent_model = "a-parent".into();
+    cfg.antigravity.planner_model = Some("a-planner".into());
+    cfg.antigravity.worker_model = "a-worker".into();
+    cfg.antigravity.review_model = Some("a-review".into());
+    cfg.antigravity.conflict_model = Some("a-conflict".into());
+    cfg.antigravity.pr_draft_model = Some("a-pr-draft".into());
+    cfg.antigravity.parent_effort = Some("low".into());
+    cfg.antigravity.planner_effort = Some("xhigh".into());
+    cfg.antigravity.worker_effort = Some("high".into());
+    cfg.antigravity.review_effort = Some("medium".into());
+    cfg.antigravity.conflict_effort = Some("high".into());
+    cfg.antigravity.pr_draft_effort = Some("low".into());
+
+    cfg.codex.parent_model = "x-parent".into();
+    cfg.codex.planner_model = Some("x-planner".into());
+    cfg.codex.worker_model = "x-worker".into();
+    cfg.codex.review_model = Some("x-review".into());
+    cfg.codex.conflict_model = Some("x-conflict".into());
+    cfg.codex.pr_draft_model = Some("x-pr-draft".into());
+    cfg.codex.parent_effort = Some("low".into());
+    cfg.codex.planner_effort = Some("high".into());
+    cfg.codex.worker_effort = Some("medium".into());
+    cfg.codex.review_effort = Some("high".into());
+    cfg.codex.conflict_effort = Some("medium".into());
+    cfg.codex.pr_draft_effort = Some("low".into());
+
+    cfg.grok.parent_model = "g-parent".into();
+    cfg.grok.planner_model = Some("g-planner".into());
+    cfg.grok.worker_model = "g-worker".into();
+    cfg.grok.review_model = Some("g-review".into());
+    cfg.grok.conflict_model = Some("g-conflict".into());
+    cfg.grok.pr_draft_model = Some("g-pr-draft".into());
+    cfg.grok.parent_effort = Some("low".into());
+    cfg.grok.planner_effort = Some("high".into());
+    cfg.grok.worker_effort = Some("medium".into());
+    cfg.grok.review_effort = Some("high".into());
+    cfg.grok.conflict_effort = Some("medium".into());
+    cfg.grok.pr_draft_effort = Some("low".into());
+
+    cfg.save_preserving_comments(&path).unwrap();
+    let reloaded = KuraConfig::load(&path).unwrap();
+    assert_eq!(reloaded, cfg);
+
+    // Clearing optional fields removes them on save and reloads as None.
+    cfg.claude.conflict_model = None;
+    cfg.claude.pr_draft_effort = None;
+    cfg.antigravity.planner_model = None;
+    cfg.codex.review_effort = None;
+    cfg.grok.conflict_effort = None;
+    cfg.save_preserving_comments(&path).unwrap();
+    let reloaded2 = KuraConfig::load(&path).unwrap();
+    assert_eq!(reloaded2, cfg);
+
+    let _ = fs::remove_dir_all(&dir);
+}

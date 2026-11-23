@@ -340,8 +340,8 @@ impl KuraEngine {
             EngineMode::Demo => return Ok(()),
         };
         let backend = settings.backend;
-        let model = settings.parent_model;
-        let parent_effort = settings.parent_effort;
+        let model = settings.pr_draft_model;
+        let pr_draft_effort = settings.pr_draft_effort;
         let permission_mode = settings.permission_mode;
 
         let spec = AgentLaunchSpec {
@@ -371,7 +371,7 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: Some("none".into()),
-            effort: parent_effort.clone(),
+            effort: pr_draft_effort.clone(),
             max_budget_usd: None,
         };
 
@@ -410,7 +410,7 @@ impl KuraEngine {
             status: SessionStatus::Running,
             backend,
             model,
-            effort: parent_effort,
+            effort: pr_draft_effort,
             external_session_id: None,
             worktree_path: Some(wt_path.to_string_lossy().to_string()),
             progress_pct: 15,

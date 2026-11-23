@@ -191,8 +191,16 @@ impl KuraEngine {
         {
             let orig_settings = config.agent_settings_for(orig.backend);
             backend = orig.backend;
-            model = orig.model.clone();
-            worker_effort = orig.effort.clone();
+            model = if is_conflict_resolution {
+                orig_settings.conflict_model
+            } else {
+                orig.model.clone()
+            };
+            worker_effort = if is_conflict_resolution {
+                orig_settings.conflict_effort
+            } else {
+                orig.effort.clone()
+            };
             permission_mode = orig_settings.permission_mode;
             worker_max_budget_usd = (backend == AgentBackend::ClaudeCode)
                 .then_some(config.claude.worker_max_budget_usd)
@@ -399,11 +407,7 @@ impl KuraEngine {
             }
         };
 
-        let effort = if is_conflict_resolution {
-            Some("low".to_string())
-        } else {
-            effort_override.or(worker_effort)
-        };
+        let effort = effort_override.or(worker_effort);
         let new_session = new_session.map(|mut sess| {
             sess.effort = effort.clone();
             sess
