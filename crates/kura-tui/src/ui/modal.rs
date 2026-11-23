@@ -1,4 +1,4 @@
-use crate::app::{App, AttentionModal, ParentMessageModal, TextInput};
+use crate::app::{App, AttentionModal, ParentMessageModal, ReviewModal, TextInput};
 use crate::ui::{parent_state_color, spinner_char};
 use kura_core::{ParentMessageSender, ParentState};
 use ratatui::Frame;
@@ -314,8 +314,293 @@ pub fn render_parent_message_modal(
     frame.render_widget(Paragraph::new(hints), sections[3]);
 }
 
+pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
+    let area = centered_rect(64, 52, frame.area());
+    frame.render_widget(Clear, area);
+
+    let state = app.state();
+    match modal {
+        ReviewModal::CreatePr {
+            issue_id,
+            selected_option,
+        } => {
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let repo = state.repo_by_id(&issue.repo_id);
+            let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
+            let base = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
+            let branch = issue.branch_name.as_deref().unwrap_or("(worktree branch)");
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{repo_name}  ·  {branch} → {base}"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    issue.title.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+
+            if let Some(s) = &issue.review_summary {
+                lines.push(Line::from(vec![
+                    Span::raw(format!(
+                        "{} commit(s) · {} file(s)  ",
+                        s.commits_ahead, s.files_changed
+                    )),
+                    Span::styled(format!("+{}", s.insertions), Style::default().fg(Color::Green)),
+                    Span::raw(" "),
+                    Span::styled(format!("-{}", s.deletions), Style::default().fg(Color::Red)),
+                ]));
+                lines.push(Line::from(""));
+            }
+
+            lines.push(Line::from(
+                "Push branch to origin and open a GitHub Pull Request for this Sub Issue?",
+            ));
+            lines.push(Line::from(""));
+
+            let options = ["Create Draft PR (recommended)", "Create Ready PR"];
+            for (idx, opt) in options.iter().enumerate() {
+                if *selected_option == idx {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("❯ {}. ", idx + 1),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            *opt,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {}. ", idx + 1),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::raw(*opt),
+                    ]));
+                }
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("1-2 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" confirm   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+            ]));
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(" Create GitHub Pull Request ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .padding(Padding::new(3, 3, 1, 1)),
+            );
+            frame.render_widget(p, area);
+        }
+        ReviewModal::Approve {
+            issue_id,
+            selected_option,
+            warn_no_pr_on_github,
+        } => {
+            let area = centered_rect(66, if *warn_no_pr_on_github { 60 } else { 52 }, frame.area());
+            frame.render_widget(Clear, area);
+
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let repo = state.repo_by_id(&issue.repo_id);
+            let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
+            let base = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
+            let branch = issue.branch_name.as_deref().unwrap_or("(branch)");
+
+            let action_desc = if let Some(pr) = &issue.pr_url {
+                format!(
+                    "Merge GitHub PR ({pr}) via `gh pr merge` (or finish if already merged), \
+                     clean up worktree, and mark {} Done.",
+                    issue.key
+                )
+            } else {
+                format!(
+                    "Merge local branch `{branch}` into `{base}` (strategy: {}), \
+                     clean up worktree, and mark {} Done.",
+                    app.review_config.local_merge_strategy.label(),
+                    issue.key
+                )
+            };
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(repo_name, Style::default().fg(Color::DarkGray)),
+                ]),
+                Line::from(Span::styled(
+                    issue.title.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+
+            if *warn_no_pr_on_github {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        "! WARNING: GitHub remote detected, but no PR exists yet.",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        format!(
+                            "Approving now merges directly into local `{base}` without a PR or CI checks."
+                        ),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+            }
+
+            lines.push(Line::from(action_desc));
+            lines.push(Line::from(""));
+
+            let options: Vec<String> = if *warn_no_pr_on_github {
+                vec![
+                    format!("Merge locally into `{base}` without PR"),
+                    "Create Draft PR instead".into(),
+                    "Cancel".into(),
+                ]
+            } else {
+                vec!["Approve & Merge".into(), "Cancel".into()]
+            };
+
+            for (idx, opt) in options.iter().enumerate() {
+                if *selected_option == idx {
+                    let color = match (*warn_no_pr_on_github, idx) {
+                        (true, 0) => Color::Yellow,
+                        (true, 1) => Color::Cyan,
+                        (false, 0) => Color::Green,
+                        _ => Color::Cyan,
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("❯ {}. ", idx + 1),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            opt.clone(),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {}. ", idx + 1),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::raw(opt.clone()),
+                    ]));
+                }
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("1-3 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" confirm   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+            ]));
+
+            let (title, border_color) = if *warn_no_pr_on_github {
+                (" Approve Without PR? ", Color::Yellow)
+            } else {
+                (" Approve & Merge Task ", Color::Green)
+            };
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(border_color))
+                    .padding(Padding::new(3, 3, 1, 1)),
+            );
+            frame.render_widget(p, area);
+        }
+        ReviewModal::RequestChanges { issue_id, feedback } => {
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", issue.key),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        issue.title.clone(),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(
+                    "Enter review feedback to send back to the worker (resumes via claude --resume):",
+                ),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("❯ ", Style::default().fg(Color::Yellow)),
+                    Span::raw(feedback.clone()),
+                    Span::styled("▍", Style::default().fg(Color::Yellow)),
+                ]),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(" send & resume worker   ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+                ]),
+            ];
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(" Request Changes ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .padding(Padding::new(3, 3, 1, 1)),
+            );
+            frame.render_widget(p, area);
+        }
+    }
+}
+
 pub fn render_help_modal(frame: &mut Frame) {
-    let area = centered_rect(60, 74, frame.area());
+    let area = centered_rect(64, 80, frame.area());
     frame.render_widget(Clear, area);
 
     let bindings = [
@@ -327,7 +612,12 @@ pub fn render_help_modal(frame: &mut Frame) {
         ("{ / }", "Jump to previous / next parent group"),
         ("Space", "Fold / unfold parent issue group"),
         ("h / l  (← / →)", "Switch detail tab / Board column"),
-        ("o / L / m", "Jump to Overview / Logs / Parent Memo"),
+        ("o / L / m / d", "Jump to Overview / Logs / Memo / Diff"),
+        ("J / K", "Scroll Diff tab down / up"),
+        ("v", "Open external review viewer"),
+        ("P", "Create GitHub PR for Sub Issue (manual)"),
+        ("C", "Request changes (resume worker with feedback)"),
+        ("A", "Approve & merge Sub Issue (PR or local)"),
         ("Enter / a", "Resolve decision (or start Ready parent)"),
         ("s", "Start selected Linear parent issue"),
         ("w", "Wake parent orchestrator (one-shot)"),

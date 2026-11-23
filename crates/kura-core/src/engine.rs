@@ -3,16 +3,21 @@ use crate::claude_runner::{
     PARENT_DECISION_SCHEMA, ParentDecisionOutput, extract_attention_payload,
 };
 use crate::command::Command;
-use crate::config::KuraConfig;
+use crate::config::{KuraConfig, PrCreationMode, ReviewMode};
 use crate::linear::LinearClient;
 use crate::model::*;
+use crate::review::{
+    self, DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, collect_issue_diff, collect_review_summary,
+    create_github_pr, detect_github_remote, ensure_worktree_committed, merge_github_pr,
+    merge_local_branch, push_branch, remove_worktree_and_branch, resolve_effective_review_mode,
+};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{InMemoryStore, StateStore};
 use crate::worktree::ensure_worktree;
 use anyhow::{Result, bail};
 use chrono::Utc;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
@@ -27,8 +32,36 @@ enum WorkerResumePrompt {
         external_session_id: String,
         reason: String,
     },
+    ReviewFeedback {
+        session_id: SessionId,
+        external_session_id: String,
+        feedback: String,
+    },
     RestartInWorktree {
         session_id: SessionId,
+    },
+}
+
+enum ReviewJobResult {
+    PrCreated {
+        issue_id: IssueId,
+        repo_id: RepoId,
+        issue_key: String,
+        result: Result<String, String>,
+    },
+    BranchPushed {
+        issue_id: IssueId,
+        repo_id: RepoId,
+        issue_key: String,
+        result: Result<(), String>,
+    },
+    PrMerged {
+        issue_id: IssueId,
+        repo_id: RepoId,
+        issue_key: String,
+        worktree_path: Option<String>,
+        branch_name: Option<String>,
+        result: Result<(), String>,
     },
 }
 
@@ -41,6 +74,8 @@ enum EngineMode {
         sync_rx: mpsc::Receiver<Result<Vec<Issue>, String>>,
         sync_tx: mpsc::Sender<Result<Vec<Issue>, String>>,
         sync_in_flight: bool,
+        review_rx: mpsc::Receiver<ReviewJobResult>,
+        review_tx: mpsc::Sender<ReviewJobResult>,
     },
 }
 
@@ -98,6 +133,7 @@ impl KuraEngine {
             .and_then(|key| LinearClient::new(key).ok());
 
         let (sync_tx, sync_rx) = mpsc::channel();
+        let (review_tx, review_rx) = mpsc::channel();
         store.save(&state)?;
 
         let mut engine = Self {
@@ -110,6 +146,8 @@ impl KuraEngine {
                 sync_rx,
                 sync_tx,
                 sync_in_flight: false,
+                review_rx,
+                review_tx,
             },
             next_seq: Utc::now().timestamp_millis() as u64,
         };
@@ -194,10 +232,205 @@ impl KuraEngine {
                 attention_id,
                 answer,
             } => self.resolve_attention(&attention_id, answer)?,
+            Command::CreatePullRequest { issue_id, draft } => {
+                self.create_pull_request(&issue_id, draft)?
+            }
+            Command::RequestChanges { issue_id, feedback } => {
+                self.request_changes(&issue_id, feedback)?
+            }
+            Command::ApproveIssue { issue_id } => self.approve_issue(&issue_id)?,
+            Command::DiscardWorktree { issue_id } => self.discard_worktree(&issue_id)?,
             Command::Tick => self.tick(),
         }
         self.store.save(&self.state)?;
         Ok(())
+    }
+
+    /// Fetch the full git diff & commit list for an issue on demand (used by the TUI Diff tab).
+    pub fn get_issue_diff(&self, issue_id: &IssueId) -> Result<IssueDiff> {
+        let Some(issue) = self.state.issue_by_id(issue_id) else {
+            bail!("Issue not found");
+        };
+        let repo = self.state.repo_by_id(&issue.repo_id);
+        let default_branch = repo
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+
+        if self.is_demo() {
+            return Ok(self.build_demo_issue_diff(issue, &default_branch));
+        }
+
+        let worktree_path = self.resolve_issue_worktree_path(issue);
+        let Some(wt_path) = worktree_path.filter(|p| p.exists()) else {
+            let commits = issue
+                .review_summary
+                .as_ref()
+                .map(|s| s.commit_subjects.clone())
+                .unwrap_or_default();
+            let github_pr_available = self.repo_github_available(&issue.repo_id);
+            return Ok(IssueDiff {
+                issue_id: issue.id.clone(),
+                base_branch: default_branch,
+                branch_name: issue.branch_name.clone(),
+                worktree_path: None,
+                commits,
+                files: vec![],
+                total_insertions: issue
+                    .review_summary
+                    .as_ref()
+                    .map(|s| s.insertions)
+                    .unwrap_or(0),
+                total_deletions: issue
+                    .review_summary
+                    .as_ref()
+                    .map(|s| s.deletions)
+                    .unwrap_or(0),
+                has_uncommitted_changes: false,
+                unified_diff: String::new(),
+                truncated: false,
+                pr_url: issue.pr_url.clone(),
+                github_pr_available,
+            });
+        };
+
+        let repo_path = repo
+            .map(|r| PathBuf::from(&r.local_path))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let configured_mode = self.configured_review_mode(&issue.repo_id);
+
+        collect_issue_diff(
+            issue,
+            &wt_path,
+            &repo_path,
+            &default_branch,
+            configured_mode,
+            DEFAULT_MAX_DIFF_BYTES,
+        )
+    }
+
+    fn build_demo_issue_diff(&self, issue: &Issue, default_branch: &str) -> IssueDiff {
+        let wt = self
+            .state
+            .latest_session_for_issue(&issue.id)
+            .and_then(|s| s.worktree_path.clone());
+        let Some(summary) = &issue.review_summary else {
+            return IssueDiff {
+                issue_id: issue.id.clone(),
+                base_branch: default_branch.to_string(),
+                branch_name: issue.branch_name.clone(),
+                worktree_path: wt,
+                pr_url: issue.pr_url.clone(),
+                github_pr_available: true,
+                ..Default::default()
+            };
+        };
+
+        let sample_diff = format!(
+            "diff --git a/src/auth/oidc_jwks.rs b/src/auth/oidc_jwks.rs\n\
+             new file mode 100644\n\
+             --- /dev/null\n\
+             +++ b/src/auth/oidc_jwks.rs\n\
+             @@ -0,0 +1,18 @@\n\
+             +use std::time::{{Duration, Instant}};\n\
+             +\n\
+             +pub struct JwksCache {{\n\
+             +    pub ttl: Duration,\n\
+             +    pub fetched_at: Option<Instant>,\n\
+             +}}\n\
+             +\n\
+             +impl JwksCache {{\n\
+             +    pub fn new() -> Self {{\n\
+             +        Self {{\n\
+             +            ttl: Duration::from_secs(15 * 60),\n\
+             +            fetched_at: None,\n\
+             +        }}\n\
+             +    }}\n\
+             +}}\n\
+             diff --git a/src/auth/mod.rs b/src/auth/mod.rs\n\
+             --- a/src/auth/mod.rs\n\
+             +++ b/src/auth/mod.rs\n\
+             @@ -1,4 +1,6 @@\n\
+              pub mod session;\n\
+             +pub mod oidc_jwks;\n\
+             +\n\
+             -pub const LEGACY_SSO: bool = true;\n\
+             +pub const LEGACY_SSO: bool = false;\n\
+             // Demo diff preview for {}\n",
+            issue.key
+        );
+
+        IssueDiff {
+            issue_id: issue.id.clone(),
+            base_branch: summary.base_branch.clone(),
+            branch_name: issue.branch_name.clone(),
+            worktree_path: wt,
+            commits: summary.commit_subjects.clone(),
+            files: vec![
+                DiffFileStat {
+                    status: "A".into(),
+                    path: "src/auth/oidc_jwks.rs".into(),
+                    insertions: 182,
+                    deletions: 0,
+                },
+                DiffFileStat {
+                    status: "M".into(),
+                    path: "src/auth/mod.rs".into(),
+                    insertions: 12,
+                    deletions: 4,
+                },
+                DiffFileStat {
+                    status: "A".into(),
+                    path: "tests/oidc_jwks_test.rs".into(),
+                    insertions: 20,
+                    deletions: 14,
+                },
+            ],
+            total_insertions: summary.insertions,
+            total_deletions: summary.deletions,
+            has_uncommitted_changes: summary.has_uncommitted_changes,
+            unified_diff: sample_diff,
+            truncated: false,
+            pr_url: issue.pr_url.clone(),
+            github_pr_available: true,
+        }
+    }
+
+    fn configured_review_mode(&self, repo_id: &RepoId) -> ReviewMode {
+        match &self.mode {
+            EngineMode::Live { config, .. } => config
+                .repos
+                .iter()
+                .find(|r| r.id == repo_id.0)
+                .map(|r| r.effective_review_mode(config.review.mode))
+                .unwrap_or(config.review.mode),
+            EngineMode::Demo => ReviewMode::Auto,
+        }
+    }
+
+    fn repo_github_available(&self, repo_id: &RepoId) -> bool {
+        let mode = self.configured_review_mode(repo_id);
+        match mode {
+            ReviewMode::Local => false,
+            ReviewMode::GithubPr => true,
+            ReviewMode::Auto => self
+                .state
+                .repo_by_id(repo_id)
+                .is_some_and(|r| detect_github_remote(Path::new(&r.local_path)).is_some()),
+        }
+    }
+
+    fn resolve_issue_worktree_path(&self, issue: &Issue) -> Option<PathBuf> {
+        self.state
+            .sessions
+            .iter()
+            .rev()
+            .find_map(|s| {
+                if s.issue_id == issue.id {
+                    s.worktree_path.as_deref().map(PathBuf::from)
+                } else {
+                    None
+                }
+            })
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -593,6 +826,15 @@ impl KuraEngine {
         sub_id: &IssueId,
         resume: Option<WorkerResumePrompt>,
     ) -> Result<()> {
+        self.launch_live_worker_session_with_note(sub_id, resume, None)
+    }
+
+    fn launch_live_worker_session_with_note(
+        &mut self,
+        sub_id: &IssueId,
+        resume: Option<WorkerResumePrompt>,
+        extra_prompt_note: Option<String>,
+    ) -> Result<()> {
         let sub = self
             .state
             .issue_by_id(sub_id)
@@ -624,9 +866,11 @@ impl KuraEngine {
 
         let worker_sys = format!(
             "You are a kura Sub-Issue Worker operating inside an isolated git worktree for {}. \
-             Implement the issue cleanly and verify tests. If you hit an ambiguity, breaking schema \
-             change, or product decision requiring human input, DO NOT guess: output a single JSON \
-             object wrapped between {ATTENTION_START_MARKER} and {ATTENTION_END_MARKER} with fields \
+             Implement the issue cleanly, verify tests, and BEFORE FINISHING commit all your \
+             changes cleanly on your worktree branch with descriptive commit messages. \
+             If you hit an ambiguity, breaking schema change, or product decision requiring human \
+             input, DO NOT guess: output a single JSON object wrapped between \
+             {ATTENTION_START_MARKER} and {ATTENTION_END_MARKER} with fields \
              severity (\"blocker\"|\"approval\"|\"decision\"), title, question, context, options (string[]), \
              and stop immediately so the operator can reply via kura.",
             sub.key
@@ -649,8 +893,13 @@ impl KuraEngine {
                 })
                 .unwrap_or_default();
 
+            let extra = extra_prompt_note
+                .as_deref()
+                .map(|note| format!("\n\nOperator Review Feedback:\n{note}"))
+                .unwrap_or_default();
+
             format!(
-                "Implement Linear sub-issue {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}",
+                "Implement Linear sub-issue {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}{extra}",
                 sub.key, sub.title, sub.description, sub.linear_url
             )
         };
@@ -675,6 +924,18 @@ impl KuraEngine {
             }) => {
                 let p = format!(
                     "{reason}\n\nPlease continue implementing {} from where you left off in this worktree.",
+                    sub.key
+                );
+                (session_id, p, Some(external_session_id), None)
+            }
+            Some(WorkerResumePrompt::ReviewFeedback {
+                session_id,
+                external_session_id,
+                feedback,
+            }) => {
+                let p = format!(
+                    "The operator reviewed your changes for {} and requested changes:\n\n{feedback}\n\n\
+                     Please address this feedback in the worktree, verify tests, and commit your updates cleanly.",
                     sub.key
                 );
                 (session_id, p, Some(external_session_id), None)
@@ -1038,6 +1299,563 @@ impl KuraEngine {
         Ok(())
     }
 
+    fn create_pull_request(&mut self, issue_id: &IssueId, draft: bool) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if issue.is_parent() {
+            bail!("Pull requests are created per Sub Issue, not Parent Issue");
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Worker for {} is still active; wait for it to finish first", issue.key);
+        }
+
+        if self.is_demo() {
+            let repo_name = self
+                .state
+                .repo_by_id(&issue.repo_id)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "repo".into());
+            let pr_num = 420 + (self.next_seq % 90);
+            self.next_seq += 1;
+            let url = format!("https://github.com/acme/{repo_name}/pull/{pr_num}");
+            let label = if draft { "Draft PR" } else { "PR" };
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.pr_url = Some(url.clone());
+                if i.status == IssueStatus::Ready {
+                    i.status = IssueStatus::InReview;
+                }
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Demo: created {label} for {} -> {url}", issue.key),
+            );
+            return Ok(());
+        }
+
+        let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned() else {
+            bail!("Repository not found for {}", issue.key);
+        };
+        let configured_mode = self.configured_review_mode(&issue.repo_id);
+        if configured_mode == ReviewMode::Local {
+            bail!(
+                "Repository '{}' is configured for local review mode (review_mode = \"local\")",
+                repo.name
+            );
+        }
+        if detect_github_remote(Path::new(&repo.local_path)).is_none() {
+            bail!(
+                "Repository '{}' has no GitHub remote; use local review ([d] Diff / [v] Viewer / [A] Approve)",
+                repo.name
+            );
+        }
+        if !review::is_gh_authenticated() {
+            bail!("GitHub CLI `gh` is not authenticated; run `gh auth login` first");
+        }
+
+        let Some(wt_path) = self.resolve_issue_worktree_path(&issue).filter(|p| p.exists()) else {
+            bail!("No worktree found for {}; run the worker first", issue.key);
+        };
+        let Some(branch_name) = issue.branch_name.clone() else {
+            bail!("No branch recorded for {}", issue.key);
+        };
+
+        let tx = match &self.mode {
+            EngineMode::Live { review_tx, .. } => review_tx.clone(),
+            EngineMode::Demo => return Ok(()),
+        };
+
+        let issue_id_bg = issue.id.clone();
+        let repo_id_bg = issue.repo_id.clone();
+        let issue_key_bg = issue.key.clone();
+        let default_branch = repo.default_branch.clone();
+        let issue_clone = issue.clone();
+
+        thread::spawn(move || {
+            let res = create_github_pr(&wt_path, &default_branch, &branch_name, &issue_clone, draft)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(ReviewJobResult::PrCreated {
+                issue_id: issue_id_bg,
+                repo_id: repo_id_bg,
+                issue_key: issue_key_bg,
+                result: res,
+            });
+        });
+
+        let kind = if draft { "Draft PR" } else { "PR" };
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("Creating GitHub {kind} for {}...", issue.key),
+        );
+        Ok(())
+    }
+
+    fn request_changes(&mut self, issue_id: &IssueId, feedback: String) -> Result<()> {
+        let feedback = feedback.trim().to_string();
+        if feedback.is_empty() {
+            bail!("Review feedback cannot be empty");
+        }
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if issue.is_parent() {
+            bail!("Request changes applies to a Sub Issue");
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Worker for {} is already active", issue.key);
+        }
+
+        let now = Utc::now();
+        let parent_id = issue.parent_id().cloned();
+
+        if self.is_demo() {
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::InProgress;
+            }
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .rev()
+                .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            {
+                sess.status = SessionStatus::Running;
+                sess.progress_pct = 65;
+                sess.updated_at = now;
+                sess.logs.push(LogEntry {
+                    timestamp: now,
+                    level: LogLevel::Decision,
+                    message: format!("Review feedback: {feedback}"),
+                });
+            }
+            if let Some(pid) = parent_id
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| c.issue_id == pid)
+            {
+                ctx.decisions
+                    .push(format!("[{}] Review feedback -> {feedback}", issue.key));
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Requested changes on {} -> worker resumed", issue.key),
+            );
+            return Ok(());
+        }
+
+        let latest_worker = self
+            .state
+            .sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            .map(|s| (s.id.clone(), s.external_session_id.clone()));
+
+        match latest_worker {
+            Some((sid, Some(ext_id))) => {
+                self.launch_live_worker_session(
+                    issue_id,
+                    Some(WorkerResumePrompt::ReviewFeedback {
+                        session_id: sid.clone(),
+                        external_session_id: ext_id,
+                        feedback: feedback.clone(),
+                    }),
+                )?;
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+                    sess.status = SessionStatus::Running;
+                    sess.progress_pct = 60;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Decision,
+                        message: format!("Review feedback: {feedback}"),
+                    });
+                }
+            }
+            _ => {
+                self.launch_live_worker_session_with_note(issue_id, None, Some(feedback.clone()))?;
+            }
+        }
+
+        if let Some(pid) = parent_id
+            && let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| c.issue_id == pid)
+        {
+            ctx.decisions
+                .push(format!("[{}] Review feedback -> {feedback}", issue.key));
+        }
+
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("Requested changes on {} -> worker resumed", issue.key),
+        );
+        Ok(())
+    }
+
+    fn approve_issue(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if issue.is_parent() {
+            bail!("Approve applies to individual Sub Issues");
+        }
+        if issue.status == IssueStatus::Done {
+            bail!("{} is already Done", issue.key);
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Worker for {} is still active", issue.key);
+        }
+
+        if self.is_demo() {
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::Done;
+            }
+            if let Some(pid) = issue.parent_id() {
+                self.maybe_complete_parent(pid);
+            }
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Approved & merged {} -> Done", issue.key),
+            );
+            return Ok(());
+        }
+
+        let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned() else {
+            bail!("Repository not found for {}", issue.key);
+        };
+        let (strategy, cleanup, review_tx) = match &self.mode {
+            EngineMode::Live {
+                config, review_tx, ..
+            } => (
+                config.review.local_merge_strategy,
+                config.review.cleanup_worktree_on_approve,
+                review_tx.clone(),
+            ),
+            EngineMode::Demo => return Ok(()),
+        };
+
+        let wt_path = self.resolve_issue_worktree_path(&issue);
+
+        // GitHub PR path (async merge via gh)
+        if let Some(pr_url) = issue.pr_url.clone() {
+            let work_dir = wt_path
+                .clone()
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from(&repo.local_path));
+            let issue_id_bg = issue.id.clone();
+            let repo_id_bg = issue.repo_id.clone();
+            let issue_key_bg = issue.key.clone();
+            let wt_str = wt_path.map(|p| p.to_string_lossy().to_string());
+            let branch_bg = issue.branch_name.clone();
+
+            thread::spawn(move || {
+                let res =
+                    merge_github_pr(&work_dir, &pr_url, strategy).map_err(|e| format!("{e:#}"));
+                let _ = review_tx.send(ReviewJobResult::PrMerged {
+                    issue_id: issue_id_bg,
+                    repo_id: repo_id_bg,
+                    issue_key: issue_key_bg,
+                    worktree_path: wt_str,
+                    branch_name: branch_bg,
+                    result: res,
+                });
+            });
+
+            self.push_event(
+                Some(issue.repo_id),
+                Some(issue.key.clone()),
+                format!("Approving & merging GitHub PR for {}...", issue.key),
+            );
+            return Ok(());
+        }
+
+        // Local merge path (synchronous so dirty-repo or conflict errors surface immediately)
+        let Some(branch_name) = issue.branch_name.clone() else {
+            bail!("No worktree branch found for {} to merge locally", issue.key);
+        };
+        if let Some(ref wt) = wt_path
+            && wt.exists()
+        {
+            ensure_worktree_committed(wt, &issue.key, &issue.title)?;
+        }
+
+        let commit_msg = format!("{}: {}", issue.key, issue.title);
+        merge_local_branch(
+            Path::new(&repo.local_path),
+            &repo.default_branch,
+            &branch_name,
+            strategy,
+            &commit_msg,
+        )?;
+
+        if cleanup {
+            let _ = remove_worktree_and_branch(
+                Path::new(&repo.local_path),
+                wt_path.as_deref(),
+                Some(&branch_name),
+            );
+        }
+
+        if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            i.status = IssueStatus::Done;
+        }
+        if let Some(sess) = self
+            .state
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+        {
+            sess.updated_at = Utc::now();
+            sess.logs.push(LogEntry {
+                timestamp: Utc::now(),
+                level: LogLevel::Success,
+                message: format!(
+                    "Merged {} into {} ({})",
+                    branch_name,
+                    repo.default_branch,
+                    strategy.label()
+                ),
+            });
+        }
+        if let Some(pid) = issue.parent_id() {
+            self.maybe_complete_parent(pid);
+        }
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!(
+                "Approved {} -> merged into {} ({})",
+                issue.key,
+                repo.default_branch,
+                strategy.label()
+            ),
+        );
+        Ok(())
+    }
+
+    fn discard_worktree(&mut self, issue_id: &IssueId) -> Result<()> {
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+        if issue.is_parent() {
+            bail!("Discard applies to Sub Issues");
+        }
+        if self.has_active_worker(issue_id) {
+            bail!("Pause or stop the active worker for {} first", issue.key);
+        }
+
+        if !self.is_demo()
+            && let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned()
+        {
+            let wt_path = self.resolve_issue_worktree_path(&issue);
+            remove_worktree_and_branch(
+                Path::new(&repo.local_path),
+                wt_path.as_deref(),
+                issue.branch_name.as_deref(),
+            )?;
+        }
+
+        if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            i.status = IssueStatus::Ready;
+            i.branch_name = None;
+            i.pr_url = None;
+            i.review_summary = None;
+        }
+        self.push_event(
+            Some(issue.repo_id),
+            Some(issue.key.clone()),
+            format!("Discarded worktree for {} -> reset to Ready", issue.key),
+        );
+        Ok(())
+    }
+
+    fn maybe_complete_parent(&mut self, parent_id: &IssueId) {
+        let subs: Vec<IssueStatus> = self
+            .state
+            .issues
+            .iter()
+            .filter(|i| i.parent_id() == Some(parent_id))
+            .map(|i| i.status)
+            .collect();
+        if !subs.is_empty() && subs.iter().all(|s| *s == IssueStatus::Done) {
+            if let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id) {
+                parent.status = IssueStatus::Done;
+            }
+            if let Some(ctx) = self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| &c.issue_id == parent_id)
+            {
+                ctx.state = ParentState::Completed;
+            }
+        }
+    }
+
+    fn apply_review_job_result(&mut self, job: ReviewJobResult) {
+        let now = Utc::now();
+        match job {
+            ReviewJobResult::PrCreated {
+                issue_id,
+                repo_id,
+                issue_key,
+                result,
+            } => match result {
+                Ok(url) => {
+                    if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
+                        issue.pr_url = Some(url.clone());
+                    }
+                    if let Some(sess) = self
+                        .state
+                        .sessions
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+                    {
+                        sess.updated_at = now;
+                        sess.logs.push(LogEntry {
+                            timestamp: now,
+                            level: LogLevel::Success,
+                            message: format!("GitHub PR ready: {url}"),
+                        });
+                    }
+                    self.push_event(
+                        Some(repo_id),
+                        Some(issue_key.clone()),
+                        format!("PR created for {issue_key}: {url}"),
+                    );
+                    // Best-effort comment on Linear issue
+                    if let EngineMode::Live {
+                        linear: Some(client),
+                        ..
+                    } = &self.mode
+                    {
+                        let client = client.clone();
+                        let lin_id = issue_id.0.clone();
+                        let body = format!("Pull request opened by kura: {url}");
+                        thread::spawn(move || {
+                            let _ = client.post_comment(&lin_id, &body);
+                        });
+                    }
+                }
+                Err(err) => {
+                    if let Some(sess) = self
+                        .state
+                        .sessions
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+                    {
+                        sess.updated_at = now;
+                        sess.logs.push(LogEntry {
+                            timestamp: now,
+                            level: LogLevel::Warn,
+                            message: format!("PR creation failed: {err}"),
+                        });
+                    }
+                    self.push_event(
+                        Some(repo_id),
+                        Some(issue_key.clone()),
+                        format!("Failed to create PR for {issue_key}: {err}"),
+                    );
+                }
+            },
+            ReviewJobResult::BranchPushed {
+                issue_id,
+                repo_id,
+                issue_key,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if let Some(sess) = self
+                        .state
+                        .sessions
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+                    {
+                        sess.updated_at = now;
+                        sess.logs.push(LogEntry {
+                            timestamp: now,
+                            level: LogLevel::Success,
+                            message: "Pushed updated commits to PR".into(),
+                        });
+                    }
+                    self.push_event(
+                        Some(repo_id),
+                        Some(issue_key.clone()),
+                        format!("Updated PR branch for {issue_key}"),
+                    );
+                }
+                Err(err) => {
+                    self.push_event(
+                        Some(repo_id),
+                        Some(issue_key.clone()),
+                        format!("Failed to push updates for {issue_key}: {err}"),
+                    );
+                }
+            },
+            ReviewJobResult::PrMerged {
+                issue_id,
+                repo_id,
+                issue_key,
+                worktree_path,
+                branch_name,
+                result,
+            } => match result {
+                Ok(()) => {
+                    let cleanup = match &self.mode {
+                        EngineMode::Live { config, .. } => config.review.cleanup_worktree_on_approve,
+                        EngineMode::Demo => false,
+                    };
+                    if cleanup
+                        && let Some(repo) = self.state.repo_by_id(&repo_id).cloned()
+                    {
+                        let wt = worktree_path.as_deref().map(Path::new);
+                        let _ = remove_worktree_and_branch(
+                            Path::new(&repo.local_path),
+                            wt,
+                            branch_name.as_deref(),
+                        );
+                    }
+                    let parent_id = self
+                        .state
+                        .issue_by_id(&issue_id)
+                        .and_then(|i| i.parent_id().cloned());
+                    if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id) {
+                        issue.status = IssueStatus::Done;
+                    }
+                    if let Some(pid) = parent_id {
+                        self.maybe_complete_parent(&pid);
+                    }
+                    self.push_event(
+                        Some(repo_id),
+                        Some(issue_key.clone()),
+                        format!("Approved & merged PR for {issue_key} -> Done"),
+                    );
+                }
+                Err(err) => {
+                    self.push_event(
+                        Some(repo_id),
+                        Some(issue_key.clone()),
+                        format!("Failed to merge PR for {issue_key}: {err}"),
+                    );
+                }
+            },
+        }
+    }
+
     fn tick(&mut self) {
         self.state.tick_count += 1;
         if self.is_demo() {
@@ -1098,6 +1916,21 @@ impl KuraEngine {
 
         for ev in events {
             self.apply_runner_event(ev);
+        }
+
+        // 4) Drain background review/PR jobs
+        let review_jobs = match &self.mode {
+            EngineMode::Live { review_rx, .. } => {
+                let mut jobs = Vec::new();
+                while let Ok(job) = review_rx.try_recv() {
+                    jobs.push(job);
+                }
+                jobs
+            }
+            EngineMode::Demo => Vec::new(),
+        };
+        for job in review_jobs {
+            self.apply_review_job_result(job);
         }
     }
 
@@ -1559,23 +2392,135 @@ impl KuraEngine {
         }
 
         if success {
+            let worktree_path = self
+                .state
+                .sessions
+                .iter()
+                .find(|s| &s.id == session_id)
+                .and_then(|s| s.worktree_path.clone());
+            let issue_snapshot = self.state.issue_by_id(issue_id).cloned();
+            let repo_snapshot = self.state.repo_by_id(repo_id).cloned();
+
+            let mut auto_commit_note: Option<(LogLevel, String)> = None;
+            let mut summary: Option<ReviewSummary> = None;
+
+            if let (Some(wt_str), Some(issue), Some(repo)) =
+                (&worktree_path, &issue_snapshot, &repo_snapshot)
+            {
+                let wt = Path::new(wt_str);
+                if wt.exists() {
+                    match ensure_worktree_committed(wt, &issue.key, &issue.title) {
+                        Ok(true) => {
+                            auto_commit_note = Some((
+                                LogLevel::Info,
+                                "Auto-committed uncommitted worktree changes for review".into(),
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            auto_commit_note = Some((
+                                LogLevel::Warn,
+                                format!("Could not auto-commit worktree changes: {e:#}"),
+                            ));
+                        }
+                    }
+                    if let Ok(s) = collect_review_summary(wt, &repo.default_branch) {
+                        summary = Some(s);
+                    }
+                }
+            }
+
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::Completed;
                 sess.progress_pct = 100;
                 sess.updated_at = now;
+                if let Some((lvl, msg)) = auto_commit_note {
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: lvl,
+                        message: msg,
+                    });
+                }
                 sess.logs.push(LogEntry {
                     timestamp: now,
                     level: LogLevel::Success,
-                    message: "Worker session completed cleanly".into(),
+                    message: "Worker session completed cleanly — ready for review".into(),
                 });
             }
             if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 issue.status = IssueStatus::InReview;
+                if summary.is_some() {
+                    issue.review_summary = summary.clone();
+                }
             }
+
+            // Handle automatic push (if PR already exists) or automatic PR creation (if configured)
+            if let (Some(wt_str), Some(issue), Some(repo)) =
+                (worktree_path, issue_snapshot, repo_snapshot)
+            {
+                let wt_path = PathBuf::from(&wt_str);
+                let configured_mode = self.configured_review_mode(repo_id);
+                let (pr_creation, review_tx) = match &self.mode {
+                    EngineMode::Live {
+                        config, review_tx, ..
+                    } => (config.review.pr_creation, Some(review_tx.clone())),
+                    EngineMode::Demo => (PrCreationMode::Manual, None),
+                };
+
+                if let (Some(tx), Some(branch_name)) = (review_tx, issue.branch_name.clone()) {
+                    if issue.pr_url.is_some() && wt_path.exists() {
+                        let iid = issue.id.clone();
+                        let rid = issue.repo_id.clone();
+                        let key = issue.key.clone();
+                        thread::spawn(move || {
+                            let res =
+                                push_branch(&wt_path, &branch_name).map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(ReviewJobResult::BranchPushed {
+                                issue_id: iid,
+                                repo_id: rid,
+                                issue_key: key,
+                                result: res,
+                            });
+                        });
+                    } else if matches!(
+                        pr_creation,
+                        PrCreationMode::AutoDraft | PrCreationMode::Auto
+                    ) && wt_path.exists()
+                        && summary.as_ref().is_some_and(|s| s.commits_ahead > 0)
+                        && resolve_effective_review_mode(
+                            Path::new(&repo.local_path),
+                            configured_mode,
+                        ) == EffectiveReviewMode::GithubPr
+                    {
+                        let draft = pr_creation == PrCreationMode::AutoDraft;
+                        let iid = issue.id.clone();
+                        let rid = issue.repo_id.clone();
+                        let key = issue.key.clone();
+                        let default_branch = repo.default_branch.clone();
+                        thread::spawn(move || {
+                            let res = create_github_pr(
+                                &wt_path,
+                                &default_branch,
+                                &branch_name,
+                                &issue,
+                                draft,
+                            )
+                            .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(ReviewJobResult::PrCreated {
+                                issue_id: iid,
+                                repo_id: rid,
+                                issue_key: key,
+                                result: res,
+                            });
+                        });
+                    }
+                }
+            }
+
             self.push_event(
                 Some(repo_id.clone()),
                 Some(issue_key.clone()),
-                format!("Worker completed {issue_key} -> waking Parent Orchestrator"),
+                format!("Worker completed {issue_key} (In Review) -> waking Parent Orchestrator"),
             );
             if let Some(pid) = parent_id {
                 let _ = self.wake_parent(
@@ -1767,22 +2712,22 @@ impl KuraEngine {
         }
 
         for (sub_id, repo_id, key, parent_id) in completed_subs {
-            let repo_name = self
-                .state
-                .repo_by_id(&repo_id)
-                .map(|r| r.name.clone())
-                .unwrap_or_else(|| "repo".into());
-            let pr_num = 420 + (self.next_seq % 90);
-            self.next_seq += 1;
-
             if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == sub_id) {
-                issue.status = IssueStatus::Done;
-                issue.pr_url = Some(format!("https://github.com/acme/{repo_name}/pull/{pr_num}"));
+                issue.status = IssueStatus::InReview;
+                issue.review_summary = Some(ReviewSummary {
+                    base_branch: "main".into(),
+                    commits_ahead: 1,
+                    files_changed: 2,
+                    insertions: 84,
+                    deletions: 12,
+                    has_uncommitted_changes: false,
+                    commit_subjects: vec![format!("f1c0a21 {}: {}", issue.key, issue.title)],
+                });
             }
             self.push_event(
                 Some(repo_id),
                 Some(key.clone()),
-                format!("Worker completed {key} (PR #{pr_num})"),
+                format!("Worker completed {key} -> ready for review"),
             );
 
             if let Some(pid) = parent_id {
@@ -2148,6 +3093,7 @@ mod tests {
             },
             claude: Default::default(),
             storage: Default::default(),
+            review: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -2155,6 +3101,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "ENG".into(),
                 linear_label: None,
+                review_mode: None,
             }],
         };
 
@@ -2174,6 +3121,7 @@ mod tests {
                     linear_url: "https://linear.app/test/ENG-1".into(),
                     branch_name: None,
                     pr_url: None,
+                    review_summary: None,
                 }],
                 ..Default::default()
             })
@@ -2273,6 +3221,7 @@ mod tests {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
             },
+            review: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -2280,6 +3229,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "ENG".into(),
                 linear_label: None,
+                review_mode: None,
             }],
         };
 
@@ -2301,6 +3251,7 @@ mod tests {
                         linear_url: "https://linear.app/test/ENG-1".into(),
                         branch_name: None,
                         pr_url: None,
+                        review_summary: None,
                     },
                     Issue {
                         id: sub_id.clone(),
@@ -2315,6 +3266,7 @@ mod tests {
                         linear_url: "https://linear.app/test/ENG-2".into(),
                         branch_name: None,
                         pr_url: None,
+                        review_summary: None,
                     },
                 ],
                 ..Default::default()
@@ -2478,6 +3430,7 @@ mod tests {
             },
             claude: Default::default(),
             storage: Default::default(),
+            review: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -2485,6 +3438,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "ENG".into(),
                 linear_label: None,
+                review_mode: None,
             }],
         };
 
@@ -2504,6 +3458,7 @@ mod tests {
                     linear_url: "https://linear.app/test/ENG-1".into(),
                     branch_name: None,
                     pr_url: None,
+                    review_summary: None,
                 }],
                 ..Default::default()
             })
@@ -2666,6 +3621,7 @@ mod tests {
                 worktree_root: wt_root.to_string_lossy().to_string(),
                 ..Default::default()
             },
+            review: Default::default(),
             repos: vec![crate::config::RepoConfig {
                 id: "repo-1".into(),
                 name: "demo-repo".into(),
@@ -2673,6 +3629,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "ENG".into(),
                 linear_label: None,
+                review_mode: None,
             }],
         };
 
@@ -2699,6 +3656,7 @@ mod tests {
                         linear_url: "https://linear.app/test/ENG-1".into(),
                         branch_name: None,
                         pr_url: None,
+                        review_summary: None,
                     },
                     Issue {
                         id: sub1_id.clone(),
@@ -2713,6 +3671,7 @@ mod tests {
                         linear_url: "https://linear.app/test/ENG-2".into(),
                         branch_name: None,
                         pr_url: None,
+                        review_summary: None,
                     },
                     Issue {
                         id: sub2_id.clone(),
@@ -2727,6 +3686,7 @@ mod tests {
                         linear_url: "https://linear.app/test/ENG-3".into(),
                         branch_name: None,
                         pr_url: None,
+                        review_summary: None,
                     },
                 ],
                 sessions: vec![
@@ -2830,6 +3790,256 @@ mod tests {
                 .iter()
                 .all(|s| s.status == SessionStatus::Running)
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_review_lifecycle_auto_commits_diffs_requests_changes_and_approves_locally() {
+        use std::fs;
+        use std::process::Command as ProcessCommand;
+        use std::sync::Mutex;
+
+        struct ScriptedWorkerRunner {
+            launched: Mutex<Vec<AgentLaunchSpec>>,
+            events: Mutex<Vec<RunnerEvent>>,
+            worker_runs: Mutex<usize>,
+        }
+        impl AgentRunner for ScriptedWorkerRunner {
+            fn launch(&self, spec: &AgentLaunchSpec) -> Result<crate::runner::RunnerHandle> {
+                self.launched.lock().unwrap().push(spec.clone());
+                if spec.one_shot {
+                    let runs = *self.worker_runs.lock().unwrap();
+                    let dispatch = if runs == 0 {
+                        vec!["ENG-2".to_string()]
+                    } else {
+                        vec![]
+                    };
+                    self.events.lock().unwrap().push(RunnerEvent::Finished {
+                        session_id: spec.session_id.clone(),
+                        success: true,
+                        final_text: String::new(),
+                        structured_output: Some(serde_json::json!({
+                            "summary": "Orchestrated ENG-2",
+                            "plan": ["[ ] 1. ENG-2"],
+                            "decisions_to_record": [],
+                            "dispatch_sub_keys": dispatch,
+                            "all_done": runs > 0,
+                            "attention_request": null
+                        })),
+                        error: None,
+                    });
+                } else {
+                    let mut count = self.worker_runs.lock().unwrap();
+                    *count += 1;
+                    let run_no = *count;
+                    // Simulate worker editing a file inside the worktree without committing
+                    let wt = Path::new(&spec.working_dir);
+                    if run_no == 1 {
+                        fs::write(wt.join("hello.rs"), "pub fn hi() -> &'static str { \"hi\" }\n")
+                            .unwrap();
+                    } else {
+                        fs::write(
+                            wt.join("hello.rs"),
+                            "pub fn hi() -> &'static str { \"hello world\" }\n",
+                        )
+                        .unwrap();
+                    }
+                    self.events.lock().unwrap().push(RunnerEvent::SessionBound {
+                        session_id: spec.session_id.clone(),
+                        external_session_id: "claude-ext-1".into(),
+                    });
+                    self.events.lock().unwrap().push(RunnerEvent::Finished {
+                        session_id: spec.session_id.clone(),
+                        success: true,
+                        final_text: "Implemented".into(),
+                        structured_output: None,
+                        error: None,
+                    });
+                }
+                Ok(crate::runner::RunnerHandle {
+                    session_id: spec.session_id.clone(),
+                    external_session_id: spec.resume_session_id.clone(),
+                    pid: None,
+                })
+            }
+            fn stop(&self, _session_id: &SessionId) -> Result<()> {
+                Ok(())
+            }
+            fn drain_events(&self) -> Vec<RunnerEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "kura-engine-review-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@kura.dev"][..],
+            &["config", "user.name", "Kura Test"][..],
+        ] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        fs::write(repo.join("README.md"), "init\n").unwrap();
+        for args in [&["add", "README.md"][..], &["commit", "-m", "Init"][..]] {
+            let out = ProcessCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let cfg = KuraConfig {
+            linear: crate::config::LinearConfig {
+                api_key: None,
+                api_key_env: "KURA_TEST_UNSET_KEY".into(),
+                label: None,
+                sync_interval_secs: 0,
+            },
+            claude: Default::default(),
+            storage: crate::config::StorageConfig {
+                worktree_root: wt_root.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            review: crate::config::ReviewConfig::default(),
+            repos: vec![crate::config::RepoConfig {
+                id: "repo-1".into(),
+                name: "demo-repo".into(),
+                path: repo.to_string_lossy().to_string(),
+                default_branch: "main".into(),
+                linear_team: "ENG".into(),
+                linear_label: None,
+                review_mode: None,
+            }],
+        };
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let parent_id = IssueId("lin-parent-1".into());
+        let sub_id = IssueId("lin-sub-2".into());
+        store
+            .save(&StateSnapshot {
+                repos: cfg.repositories(),
+                issues: vec![
+                    Issue {
+                        id: parent_id.clone(),
+                        key: "ENG-1".into(),
+                        title: "Parent".into(),
+                        description: "Desc".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Parent,
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-1".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                    Issue {
+                        id: sub_id.clone(),
+                        key: "ENG-2".into(),
+                        title: "Add hello helper".into(),
+                        description: "Add hi()".into(),
+                        repo_id: RepoId("repo-1".into()),
+                        kind: IssueKind::Sub {
+                            parent_id: parent_id.clone(),
+                        },
+                        status: IssueStatus::Ready,
+                        linear_url: "https://linear.app/test/ENG-2".into(),
+                        branch_name: None,
+                        pr_url: None,
+                        review_summary: None,
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let runner = ScriptedWorkerRunner {
+            launched: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
+            worker_runs: Mutex::new(0),
+        };
+        let mut engine =
+            KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
+
+        // 1) Start parent -> dispatches ENG-2 -> worker runs & completes cleanly
+        engine
+            .dispatch(Command::StartParentIssue {
+                issue_id: parent_id.clone(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        let sub = engine.state().issue_by_id(&sub_id).unwrap();
+        assert_eq!(sub.status, IssueStatus::InReview);
+        let summary = sub.review_summary.as_ref().expect("review summary populated");
+        assert_eq!(summary.commits_ahead, 1);
+        assert_eq!(summary.files_changed, 1);
+
+        let diff = engine.get_issue_diff(&sub_id).unwrap();
+        assert!(diff.unified_diff.contains("\"hi\""));
+        assert!(!diff.github_pr_available);
+
+        // 2) Creating PR on a repo without GitHub remote returns an actionable error
+        let pr_err = engine
+            .dispatch(Command::CreatePullRequest {
+                issue_id: sub_id.clone(),
+                draft: true,
+            })
+            .unwrap_err();
+        assert!(format!("{pr_err:#}").contains("no GitHub remote"));
+
+        // 3) Request changes -> resumes worker via --resume -> finishes with updated file
+        engine
+            .dispatch(Command::RequestChanges {
+                issue_id: sub_id.clone(),
+                feedback: "Return 'hello world' instead of 'hi'".into(),
+            })
+            .unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+        engine.dispatch(Command::Tick).unwrap();
+
+        let diff2 = engine.get_issue_diff(&sub_id).unwrap();
+        assert!(diff2.unified_diff.contains("\"hello world\""));
+        assert_eq!(diff2.commits.len(), 2);
+
+        // 4) Approve locally -> merges into main, cleans up worktree, marks sub & parent Done
+        let wt_before = diff2.worktree_path.clone().unwrap();
+        engine
+            .dispatch(Command::ApproveIssue {
+                issue_id: sub_id.clone(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine.state().issue_by_id(&sub_id).unwrap().status,
+            IssueStatus::Done
+        );
+        assert_eq!(
+            engine.state().issue_by_id(&parent_id).unwrap().status,
+            IssueStatus::Done
+        );
+        assert!(repo.join("hello.rs").exists());
+        assert!(
+            fs::read_to_string(repo.join("hello.rs"))
+                .unwrap()
+                .contains("hello world")
+        );
+        assert!(!Path::new(&wt_before).exists());
 
         let _ = fs::remove_dir_all(&base);
     }

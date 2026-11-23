@@ -68,6 +68,8 @@ pub fn render(frame: &mut Frame, app: &App) {
                 modal::render_parent_message_modal(frame, app, msg_modal);
             }
         }
+    } else if let Some(rev_modal) = &app.review_modal {
+        modal::render_review_modal(frame, app, rev_modal);
     }
 }
 
@@ -212,14 +214,14 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         ViewMode::Tree => &[
             ("1-3", "view"),
             ("j/k", "move"),
-            ("space", "fold"),
             ("h/l", "tab"),
-            ("r", "repo"),
-            ("R", "sync"),
-            ("⏎", "answer / start"),
-            ("s", "start"),
-            ("w", "wake"),
+            ("d", "diff"),
+            ("v", "viewer"),
+            ("P", "PR"),
+            ("C", "changes"),
+            ("A", "approve"),
             ("c", "msg"),
+            ("s", "start"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -237,11 +239,11 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("1-3", "view"),
             ("h/l", "column"),
             ("j/k", "card"),
-            ("⏎", "resolve"),
+            ("v", "viewer"),
+            ("P", "PR"),
+            ("A", "approve"),
+            ("C", "changes"),
             ("c", "msg"),
-            ("p", "pause"),
-            ("r", "repo"),
-            ("R", "sync"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -349,10 +351,56 @@ mod tests {
         }
 
         app.set_view(ViewMode::Tree);
-        for tab in [DetailTab::Overview, DetailTab::Logs, DetailTab::ParentMemo] {
+        for tab in [
+            DetailTab::Overview,
+            DetailTab::Logs,
+            DetailTab::ParentMemo,
+            DetailTab::Diff,
+        ] {
             app.detail_tab = tab;
+            app.ensure_diff_loaded();
             terminal.draw(|f| render(f, &app)).unwrap();
         }
+
+        // Select CORE-101 (Sub Issue InReview) and test Diff tab & review modals
+        app.move_down();
+        app.detail_tab = DetailTab::Diff;
+        app.ensure_diff_loaded();
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.open_create_pr_modal();
+        assert!(app.review_modal.is_some());
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.open_approve_modal();
+        assert!(matches!(
+            app.review_modal,
+            Some(crate::app::ReviewModal::Approve {
+                warn_no_pr_on_github: false,
+                selected_option: 0,
+                ..
+            })
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        // Select CORE-102 (no PR yet) -> Approve modal warns & defaults safely to Cancel (index 2)
+        app.move_down();
+        app.open_approve_modal();
+        assert!(matches!(
+            app.review_modal,
+            Some(crate::app::ReviewModal::Approve {
+                warn_no_pr_on_github: true,
+                selected_option: 2,
+                ..
+            })
+        ));
+        terminal.draw(|f| render(f, &app)).unwrap();
+        app.move_up();
+
+        app.open_request_changes_modal();
+        assert!(app.review_modal.is_some());
+        terminal.draw(|f| render(f, &app)).unwrap();
+        app.review_modal = None;
 
         app.set_view(ViewMode::Inbox);
         app.open_attention_for_selection();

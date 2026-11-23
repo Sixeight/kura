@@ -13,7 +13,7 @@ pub struct Repository {
     pub linear_team: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IssueId(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +59,45 @@ impl IssueStatus {
     }
 }
 
+/// Compact review metadata persisted on an Issue for fast status/TUI display.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSummary {
+    pub base_branch: String,
+    pub commits_ahead: usize,
+    pub files_changed: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub has_uncommitted_changes: bool,
+    pub commit_subjects: Vec<String>,
+}
+
+/// Per-file diff statistics returned on demand by `GetIssueDiff`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffFileStat {
+    pub status: String,
+    pub path: String,
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
+/// Full diff payload fetched on demand when inspecting an issue's Diff tab.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IssueDiff {
+    pub issue_id: IssueId,
+    pub base_branch: String,
+    pub branch_name: Option<String>,
+    pub worktree_path: Option<String>,
+    pub commits: Vec<String>,
+    pub files: Vec<DiffFileStat>,
+    pub total_insertions: usize,
+    pub total_deletions: usize,
+    pub has_uncommitted_changes: bool,
+    pub unified_diff: String,
+    pub truncated: bool,
+    pub pr_url: Option<String>,
+    pub github_pr_available: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Issue {
     pub id: IssueId,
@@ -71,6 +110,8 @@ pub struct Issue {
     pub linear_url: String,
     pub branch_name: Option<String>,
     pub pr_url: Option<String>,
+    #[serde(default)]
+    pub review_summary: Option<ReviewSummary>,
 }
 
 impl Issue {

@@ -10,14 +10,17 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode,
 };
 use kura_core::{
-    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState,
-    SessionId, SessionRole, SessionStatus, StateSnapshot, run_daemon, spawn_detached_daemon,
+    Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, KuraEngine, ParentState, RepoId,
+    ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
+    diagnose_repo_review, run_daemon, spawn_detached_daemon,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::collections::HashMap;
 use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 mod app;
@@ -121,11 +124,25 @@ fn main() -> Result<()> {
         }
     }
 
-    let backend = if cli.demo {
-        KuraBackend::local(KuraEngine::with_demo_data())
+    let (backend, review_config, repo_review_modes) = if cli.demo {
+        (
+            KuraBackend::local(KuraEngine::with_demo_data()),
+            ReviewConfig::default(),
+            HashMap::new(),
+        )
     } else if config_path.exists() {
         let cfg = KuraConfig::load(&config_path)?;
-        connect_or_spawn_daemon(&config_path, &cfg)?
+        let review_cfg = cfg.review.clone();
+        let repo_modes: HashMap<RepoId, ReviewMode> = cfg
+            .repos
+            .iter()
+            .filter_map(|r| r.review_mode.map(|m| (RepoId(r.id.clone()), m)))
+            .collect();
+        (
+            connect_or_spawn_daemon(&config_path, &cfg)?,
+            review_cfg,
+            repo_modes,
+        )
     } else {
         eprintln!(
             "No config file found at {}.\n\
@@ -149,7 +166,7 @@ fn main() -> Result<()> {
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend)?;
 
-    let mut app = App::with_backend(backend);
+    let mut app = App::with_backend_and_config(backend, review_config, repo_review_modes);
     if app.backend.is_outdated_daemon() {
         app.set_toast(
             "Outdated daemon with active workers — run `kura daemon restart --force` to upgrade & auto-resume",
@@ -530,26 +547,58 @@ fn run_doctor(config_path: &Path) -> Result<()> {
         cfg.linear.label.as_deref().unwrap_or("(none — all parent issues)")
     );
 
-    println!("\nRepositories:");
-    for repo in cfg.repositories() {
+    println!("\nRepositories & Review Modes:");
+    println!(
+        "  Review defaults: mode={}, pr_creation={:?}, local_merge={}, viewer={}, pr_viewer={}",
+        cfg.review.mode.label(),
+        cfg.review.pr_creation,
+        cfg.review.local_merge_strategy.label(),
+        cfg.review
+            .viewer_command
+            .as_deref()
+            .unwrap_or("(default: git diff | $PAGER)"),
+        cfg.review
+            .pr_viewer_command
+            .as_deref()
+            .unwrap_or("(default: gh pr view --web)")
+    );
+    for (repo, repo_cfg) in cfg.repositories().iter().zip(cfg.repos.iter()) {
         let path = Path::new(&repo.local_path);
+        let configured_mode = repo_cfg.effective_review_mode(cfg.review.mode);
         if !path.exists() {
-            println!("  [ERR] {} -> path does not exist: {}", repo.name, repo.local_path);
-        } else if kura_core::git_commit_exists(path, &repo.default_branch) {
             println!(
-                "  [OK]  {} -> {} (branch: {})",
-                repo.name, repo.local_path, repo.default_branch
-            );
-        } else if kura_core::git_commit_exists(path, "HEAD") {
-            println!(
-                "  [OK]  {} -> {} (default_branch '{}' not found, will fall back to HEAD)",
-                repo.name, repo.local_path, repo.default_branch
-            );
-        } else {
-            println!(
-                "  [ERR] {} -> {} has no git commits yet (HEAD is unborn; run `git add -A && git commit -m \"Initial commit\"` so kura can create worktrees)",
+                "  [ERR] {} -> path does not exist: {}",
                 repo.name, repo.local_path
             );
+        } else {
+            let diag = diagnose_repo_review(path, configured_mode);
+            let review_info = match &diag.github_remote {
+                Some(url) => format!(
+                    "review={} (github remote ok, gh_auth={}, remote={url})",
+                    diag.effective.label(),
+                    diag.gh_authenticated
+                ),
+                None => format!(
+                    "review={} (no GitHub remote -> local diff/merge)",
+                    diag.effective.label()
+                ),
+            };
+            if kura_core::git_commit_exists(path, &repo.default_branch) {
+                println!(
+                    "  [OK]  {} -> {} (branch: {}) | {}",
+                    repo.name, repo.local_path, repo.default_branch, review_info
+                );
+            } else if kura_core::git_commit_exists(path, "HEAD") {
+                println!(
+                    "  [OK]  {} -> {} (default_branch '{}' not found, will fall back to HEAD) | {}",
+                    repo.name, repo.local_path, repo.default_branch, review_info
+                );
+            } else {
+                println!(
+                    "  [ERR] {} -> {} has no git commits yet (HEAD is unborn; run `git add -A && git commit -m \"Initial commit\"` so kura can create worktrees)",
+                    repo.name, repo.local_path
+                );
+            }
         }
     }
 
@@ -605,12 +654,18 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     let mut last_tick = Instant::now();
 
     loop {
+        app.ensure_diff_loaded();
         // Wrap draw + hardware cursor placement in synchronized output (DEC mode 2026)
         // so background spinner redraws never flicker or shift the IME preedit anchor.
         let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
         let draw_res = terminal.draw(|frame| ui::render(frame, app)).map(|_| ());
         let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
         draw_res?;
+
+        if let Some(launch) = app.pending_viewer.take() {
+            run_external_viewer(terminal, app, launch)?;
+            continue;
+        }
 
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
@@ -644,6 +699,60 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     }
 }
 
+fn run_external_viewer(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    launch: app::ExternalViewerLaunch,
+) -> Result<()> {
+    if !launch.interactive {
+        let spawn_res = ProcessCommand::new(&launch.program)
+            .args(&launch.args)
+            .current_dir(&launch.working_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawn_res {
+            Ok(_) => app.set_toast(format!("Opened {}", launch.label)),
+            Err(e) => app.set_toast(format!("Failed to open {}: {e}", launch.label)),
+        }
+        return Ok(());
+    }
+
+    restore_terminal()?;
+    terminal.show_cursor()?;
+
+    let status = ProcessCommand::new(&launch.program)
+        .args(&launch.args)
+        .current_dir(&launch.working_dir)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    terminal.clear()?;
+    app.invalidate_diff_cache();
+
+    match status {
+        Ok(s) if s.success() => {
+            app.set_toast(format!("Closed {}", launch.label));
+        }
+        Ok(s) => {
+            app.set_toast(format!(
+                "{} exited with status {}",
+                launch.label,
+                s.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
+            ));
+        }
+        Err(e) => {
+            app.set_toast(format!("Failed to launch {}: {e}", launch.label));
+        }
+    }
+    Ok(())
+}
+
 fn handle_key(app: &mut App, key: KeyEvent) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
@@ -661,6 +770,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     if app.modal.is_some() {
         app.pending_g_ttl = 0;
         app.handle_modal_key(key);
+        return;
+    }
+
+    if app.review_modal.is_some() {
+        app.pending_g_ttl = 0;
+        app.handle_review_modal_key(key);
         return;
     }
 
@@ -709,9 +824,28 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('{') => app.move_prev_parent(),
         KeyCode::Char('h') | KeyCode::Left => app.move_left(),
         KeyCode::Char('l') | KeyCode::Right => app.move_right(),
-        KeyCode::Char('o') => app.detail_tab = app::DetailTab::Overview,
-        KeyCode::Char('L') => app.detail_tab = app::DetailTab::Logs,
-        KeyCode::Char('m') => app.detail_tab = app::DetailTab::ParentMemo,
+        KeyCode::Char('o') => {
+            app.diff_scroll = 0;
+            app.detail_tab = app::DetailTab::Overview;
+        }
+        KeyCode::Char('L') => {
+            app.diff_scroll = 0;
+            app.detail_tab = app::DetailTab::Logs;
+        }
+        KeyCode::Char('m') => {
+            app.diff_scroll = 0;
+            app.detail_tab = app::DetailTab::ParentMemo;
+        }
+        KeyCode::Char('d') => {
+            app.diff_scroll = 0;
+            app.detail_tab = app::DetailTab::Diff;
+        }
+        KeyCode::Char('J') => app.scroll_diff_down(),
+        KeyCode::Char('K') => app.scroll_diff_up(),
+        KeyCode::Char('v') => app.open_external_viewer(),
+        KeyCode::Char('P') => app.open_create_pr_modal(),
+        KeyCode::Char('A') => app.open_approve_modal(),
+        KeyCode::Char('C') => app.open_request_changes_modal(),
         KeyCode::Char('s') => app.start_selected_parent(),
         KeyCode::Char('w') => app.wake_selected_parent(),
         KeyCode::Char('c') => app.open_parent_message_modal(),

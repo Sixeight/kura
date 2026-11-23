@@ -81,6 +81,13 @@ pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Res
                     };
                     let _ = incoming.reply_tx.send(resp);
                 }
+                IpcRequest::GetIssueDiff { issue_id } => {
+                    let resp = match engine.get_issue_diff(&issue_id) {
+                        Ok(diff) => IpcResponse::IssueDiff(Box::new(diff)),
+                        Err(e) => IpcResponse::Error(format!("{e:#}")),
+                    };
+                    let _ = incoming.reply_tx.send(resp);
+                }
                 IpcRequest::Dispatch(cmd) => {
                     let resp = match engine.dispatch(cmd) {
                         Ok(()) => IpcResponse::Ok,

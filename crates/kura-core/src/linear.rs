@@ -452,6 +452,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
             linear_url: parent.url,
             branch_name: parent.branch_name.filter(|s| !s.is_empty()),
             pr_url: None,
+            review_summary: None,
         });
 
         for child in parent.children.nodes {
@@ -478,6 +479,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
                 linear_url: child.url,
                 branch_name: child.branch_name.filter(|s| !s.is_empty()),
                 pr_url: None,
+                review_summary: None,
             });
         }
     }
@@ -540,6 +542,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "CORE".into(),
                 linear_label: Some("repo:api".into()),
+                review_mode: None,
             },
             RepoConfig {
                 id: "web".into(),
@@ -548,6 +551,7 @@ mod tests {
                 default_branch: "main".into(),
                 linear_team: "CORE".into(),
                 linear_label: Some("repo:web".into()),
+                review_mode: None,
             },
         ];
 
