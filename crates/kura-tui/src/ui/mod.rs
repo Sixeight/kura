@@ -2,6 +2,7 @@ mod board_view;
 mod inbox_view;
 mod modal;
 mod tree_view;
+mod usage_view;
 
 use crate::app::{ActiveModal, App, ViewMode};
 use crate::notification::NotificationLevel;
@@ -47,6 +48,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         ViewMode::Tree => tree_view::render(frame, app, chunks[2]),
         ViewMode::Inbox => inbox_view::render(frame, app, chunks[2]),
         ViewMode::Board => board_view::render(frame, app, chunks[2]),
+        ViewMode::Usage => usage_view::render(frame, app, chunks[2]),
     }
 
     render_notifications(frame, app, chunks[2]);
@@ -186,9 +188,14 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw("    "),
     ];
 
-    for (idx, view) in [ViewMode::Tree, ViewMode::Inbox, ViewMode::Board]
-        .iter()
-        .enumerate()
+    for (idx, view) in [
+        ViewMode::Tree,
+        ViewMode::Inbox,
+        ViewMode::Board,
+        ViewMode::Usage,
+    ]
+    .iter()
+    .enumerate()
     {
         if idx > 0 {
             left.push(Span::raw("   "));
@@ -298,7 +305,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 
     match app.view {
         ViewMode::Tree => {
-            pairs.push(("1-3", "view", None));
+            pairs.push(("1-4", "view", None));
             if !app.tree_rows().is_empty() {
                 pairs.push(("j/k", "move", None));
                 pairs.push(("h/l", "tab", None));
@@ -346,7 +353,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("Q", "quit", None));
         }
         ViewMode::Inbox => {
-            pairs.push(("1-3", "view", None));
+            pairs.push(("1-4", "view", None));
             if actions.resolve_attention {
                 pairs.push(("j/k", "select", None));
                 pairs.push(("⏎", "resolve", Some(Color::Yellow)));
@@ -360,7 +367,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("Q", "quit", None));
         }
         ViewMode::Board => {
-            pairs.push(("1-3", "view", None));
+            pairs.push(("1-4", "view", None));
             pairs.push(("h/l", "column", None));
             if app.selected_issue_id().is_some() {
                 pairs.push(("j/k", "card", None));
@@ -397,6 +404,15 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             pairs.push(("?", "help", None));
             pairs.push(("Q", "quit", None));
+        }
+        ViewMode::Usage => {
+            pairs.push(("1-4", "view", None));
+            pairs.push(("j/k", "select", None));
+            pairs.push(("s", "sort", None));
+            pairs.push(("a", "archived", None));
+            pairs.push(("r", "repo", None));
+            pairs.push(("?", "help", None));
+            pairs.push(("q", "quit", None));
         }
     }
 
@@ -521,6 +537,30 @@ pub fn progress_bar(pct: u8, width: usize) -> (String, String) {
     ("━".repeat(filled), "─".repeat(width - filled))
 }
 
+pub fn format_tokens(n: u64) -> String {
+    if n >= 10_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 100_000 {
+        format!("{}k", n / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn format_usd(cost: f64) -> String {
+    if cost <= 0.0 || !cost.is_finite() {
+        "-".into()
+    } else if cost < 0.01 {
+        "<$0.01".into()
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,7 +627,12 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new(KuraEngine::with_demo_data());
 
-        for view in [ViewMode::Tree, ViewMode::Inbox, ViewMode::Board] {
+        for view in [
+            ViewMode::Tree,
+            ViewMode::Inbox,
+            ViewMode::Board,
+            ViewMode::Usage,
+        ] {
             app.set_view(view);
             terminal.draw(|f| render(f, &app)).unwrap();
         }
@@ -687,6 +732,32 @@ mod tests {
 
         app.modal = None;
         app.show_help = true;
+        terminal.draw(|f| render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn usage_view_sorts_and_filters_archived_issues() {
+        let backend = TestBackend::new(130, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(KuraEngine::with_demo_data());
+
+        app.set_view(ViewMode::Usage);
+        let initial_rows = app.usage_rows();
+        assert!(!initial_rows.is_empty());
+        // Sorted by total_tokens descending by default
+        assert!(
+            initial_rows
+                .windows(2)
+                .all(|w| w[0].total_tokens >= w[1].total_tokens)
+        );
+
+        app.cycle_usage_sort();
+        let cost_rows = app.usage_rows();
+        assert!(cost_rows.windows(2).all(|w| w[0].cost_usd >= w[1].cost_usd));
+        terminal.draw(|f| render(f, &app)).unwrap();
+
+        app.toggle_usage_archived();
+        assert!(!app.usage_include_archived);
         terminal.draw(|f| render(f, &app)).unwrap();
     }
 
@@ -1070,7 +1141,12 @@ mod tests {
             let mut terminal = Terminal::new(backend).unwrap();
             let mut app = App::new(KuraEngine::with_demo_data());
 
-            for view in [ViewMode::Tree, ViewMode::Inbox, ViewMode::Board] {
+            for view in [
+                ViewMode::Tree,
+                ViewMode::Inbox,
+                ViewMode::Board,
+                ViewMode::Usage,
+            ] {
                 app.set_view(view);
                 terminal.draw(|f| render(f, &app)).unwrap();
 

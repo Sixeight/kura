@@ -1280,8 +1280,12 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (settings, socket_path) = match &self.mode {
-            EngineMode::Live { config, .. } => (config.agent_settings(), config.socket_path()),
+        let (settings, socket_path, parent_effort) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.agent_settings(),
+                config.socket_path(),
+                config.claude.parent_effort.clone(),
+            ),
             EngineMode::Demo => return Ok(()),
         };
         let model = settings.parent_model;
@@ -1353,6 +1357,8 @@ impl KuraEngine {
             ],
             add_dirs,
             permission_prompts: Some("none".into()),
+            effort: parent_effort,
+            max_budget_usd: None,
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -1384,6 +1390,7 @@ impl KuraEngine {
             worktree_path: None,
             progress_pct: 10,
             tokens_used: 0,
+            token_usage: TokenUsage::default(),
             started_at: now,
             updated_at: now,
             logs: vec![LogEntry {
@@ -1422,10 +1429,17 @@ impl KuraEngine {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Repository not found for sub issue {}", sub.key))?;
 
-        let (worktree_root, settings) = match &self.mode {
-            EngineMode::Live { config, .. } => (config.worktree_root(), config.agent_settings()),
-            EngineMode::Demo => return Ok(()),
-        };
+        let (worktree_root, settings, worker_effort, worker_max_budget_usd, max_decisions) =
+            match &self.mode {
+                EngineMode::Live { config, .. } => (
+                    config.worktree_root(),
+                    config.agent_settings(),
+                    config.claude.worker_effort.clone(),
+                    config.claude.worker_max_budget_usd,
+                    config.claude.parent_max_decisions,
+                ),
+                EngineMode::Demo => return Ok(()),
+            };
         let backend = settings.backend;
         let model = settings.worker_model;
         let permission_mode = settings.permission_mode;
@@ -1456,13 +1470,11 @@ impl KuraEngine {
             let parent_decisions = state
                 .parent_context(sub.parent_id().unwrap_or(&sub.id))
                 .map(|ctx| {
-                    if ctx.decisions.is_empty() {
+                    let recent = slice_recent_decisions(&ctx.decisions, max_decisions);
+                    if recent.is_empty() {
                         String::new()
                     } else {
-                        format!(
-                            "\n\nRecorded Parent Decisions:\n- {}",
-                            ctx.decisions.join("\n- ")
-                        )
+                        format!("\n\nRecorded Parent Decisions:\n- {}", recent.join("\n- "))
                     }
                 })
                 .unwrap_or_default();
@@ -1572,6 +1584,7 @@ impl KuraEngine {
                     worktree_path: Some(wt_str.clone()),
                     progress_pct: 5,
                     tokens_used: 0,
+                    token_usage: TokenUsage::default(),
                     started_at: now,
                     updated_at: now,
                     logs: vec![LogEntry {
@@ -1604,6 +1617,8 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: None,
+            effort: worker_effort,
+            max_budget_usd: worker_max_budget_usd,
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -1662,9 +1677,14 @@ impl KuraEngine {
                     out.push_str(&format!("  {line}\n"));
                 }
             }
-            if !c.decisions.is_empty() {
+            let max_decisions = match &self.mode {
+                EngineMode::Live { config, .. } => config.claude.parent_max_decisions,
+                EngineMode::Demo => 20,
+            };
+            let recent_decisions = slice_recent_decisions(&c.decisions, max_decisions);
+            if !recent_decisions.is_empty() {
                 out.push_str("Recorded Decisions:\n");
-                for d in &c.decisions {
+                for d in recent_decisions {
                     out.push_str(&format!("  - {d}\n"));
                 }
             }
@@ -1793,6 +1813,7 @@ impl KuraEngine {
                     worktree_path: None,
                     progress_pct: 10,
                     tokens_used: 0,
+                    token_usage: TokenUsage::default(),
                     started_at: now,
                     updated_at: now,
                     logs: vec![LogEntry {
@@ -2265,6 +2286,7 @@ impl KuraEngine {
                 worktree_path: None,
                 progress_pct: 5,
                 tokens_used: 0,
+                token_usage: TokenUsage::default(),
                 started_at: now,
                 updated_at: now,
                 logs: vec![LogEntry {
@@ -3021,8 +3043,10 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent-pr"));
         let now = Utc::now();
 
-        let settings = match &self.mode {
-            EngineMode::Live { config, .. } => config.agent_settings(),
+        let (settings, parent_effort) = match &self.mode {
+            EngineMode::Live { config, .. } => {
+                (config.agent_settings(), config.claude.parent_effort.clone())
+            }
             EngineMode::Demo => return Ok(()),
         };
         let backend = settings.backend;
@@ -3056,6 +3080,8 @@ impl KuraEngine {
             allowed_tools: vec![],
             add_dirs: vec![],
             permission_prompts: Some("none".into()),
+            effort: parent_effort,
+            max_budget_usd: None,
         };
 
         if let EngineMode::Live { runner, .. } = &self.mode {
@@ -3094,6 +3120,7 @@ impl KuraEngine {
             worktree_path: Some(wt_path.to_string_lossy().to_string()),
             progress_pct: 15,
             tokens_used: 0,
+            token_usage: TokenUsage::default(),
             started_at: now,
             updated_at: now,
             logs: vec![LogEntry {
@@ -4243,10 +4270,12 @@ impl KuraEngine {
             RunnerEvent::Tokens {
                 session_id,
                 tokens_used,
+                usage,
             } => {
                 let mut parent_update: Option<(IssueId, u64)> = None;
                 if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     sess.tokens_used += tokens_used;
+                    sess.token_usage.add_assign(&usage);
                     sess.updated_at = now;
                     if sess.role == SessionRole::ParentOrchestrator {
                         parent_update = Some((sess.issue_id.clone(), tokens_used));
@@ -4608,6 +4637,7 @@ impl KuraEngine {
                     worktree_path: None,
                     progress_pct: 0,
                     tokens_used: 0,
+                    token_usage: TokenUsage::default(),
                     started_at: now,
                     updated_at: now,
                     logs: vec![LogEntry {
@@ -5017,7 +5047,15 @@ impl KuraEngine {
                 5
             };
             sess.progress_pct = (sess.progress_pct + step).min(100);
-            sess.tokens_used += 1_150 + (idx as u64 * 180);
+            let added = 1_150 + (idx as u64 * 180);
+            sess.tokens_used += added;
+            sess.token_usage.add_assign(&TokenUsage {
+                input_tokens: 20,
+                output_tokens: 180,
+                cache_creation_input_tokens: 150,
+                cache_read_input_tokens: added.saturating_sub(350),
+                cost_usd: 0.0,
+            });
             sess.updated_at = now;
 
             if sess.progress_pct >= 100 {
@@ -5160,6 +5198,13 @@ impl KuraEngine {
                 worktree_path: Some(worktree.clone()),
                 progress_pct: 8,
                 tokens_used: 3_200,
+                token_usage: TokenUsage {
+                    input_tokens: 80,
+                    output_tokens: 320,
+                    cache_creation_input_tokens: 800,
+                    cache_read_input_tokens: 2_000,
+                    cost_usd: 0.0,
+                },
                 started_at: now,
                 updated_at: now,
                 logs: vec![
@@ -5302,6 +5347,14 @@ impl KuraEngine {
 }
 
 const MAX_PARENT_MESSAGES: usize = 50;
+
+fn slice_recent_decisions(decisions: &[String], max_decisions: usize) -> &[String] {
+    if max_decisions == 0 || decisions.len() <= max_decisions {
+        decisions
+    } else {
+        &decisions[decisions.len() - max_decisions..]
+    }
+}
 
 fn status_baseline(state: &StateSnapshot) -> HashMap<IssueId, IssueStatus> {
     state
@@ -5477,6 +5530,13 @@ mod tests {
                     self.events.lock().unwrap().push(RunnerEvent::Tokens {
                         session_id: spec.session_id.clone(),
                         tokens_used: 1_500,
+                        usage: TokenUsage {
+                            input_tokens: 100,
+                            output_tokens: 200,
+                            cache_creation_input_tokens: 400,
+                            cache_read_input_tokens: 800,
+                            cost_usd: 0.01,
+                        },
                     });
                     self.events.lock().unwrap().push(RunnerEvent::Finished {
                         session_id: spec.session_id.clone(),
@@ -5575,6 +5635,21 @@ mod tests {
         assert_eq!(ctx.total_tokens, 1_500);
         assert_eq!(ctx.summary, "Planned sub-issues and sleeping now");
         assert!(ctx.decisions.contains(&"Use SQLite WAL".to_string()));
+        let parent_sess = engine.state().latest_session_for_issue(&parent_id).unwrap();
+        assert_eq!(parent_sess.token_usage.cache_creation_input_tokens, 400);
+        assert_eq!(parent_sess.token_usage.output_tokens, 200);
+    }
+
+    #[test]
+    fn parent_prompt_caps_decisions_and_passes_effort_and_budget_to_specs() {
+        assert_eq!(
+            slice_recent_decisions(&["d1".into(), "d2".into(), "d3".into()], 2),
+            &["d2".to_string(), "d3".to_string()]
+        );
+        assert_eq!(
+            slice_recent_decisions(&["d1".into(), "d2".into(), "d3".into()], 0).len(),
+            3
+        );
     }
 
     #[test]
@@ -6263,6 +6338,7 @@ linear_team = "ENG"
                         worktree_path: None,
                         progress_pct: 40,
                         tokens_used: 1000,
+                        token_usage: TokenUsage::default(),
                         started_at: now,
                         updated_at: now,
                         logs: vec![],
@@ -6280,6 +6356,7 @@ linear_team = "ENG"
                         worktree_path: None,
                         progress_pct: 5,
                         tokens_used: 0,
+                        token_usage: TokenUsage::default(),
                         started_at: now,
                         updated_at: now,
                         logs: vec![],
@@ -7497,6 +7574,7 @@ linear_team = "ENG"
             worktree_path: None,
             progress_pct: 40,
             tokens_used: 0,
+            token_usage: TokenUsage::default(),
             started_at: now,
             updated_at: now,
             logs: vec![],
@@ -8109,6 +8187,7 @@ linear_team = "ENG"
                 worktree_path: None,
                 progress_pct: 50,
                 tokens_used: 1200,
+                token_usage: TokenUsage::default(),
                 started_at: now,
                 updated_at: now,
                 logs: vec![LogEntry {
