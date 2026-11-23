@@ -67,8 +67,13 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     None => ("·", Color::DarkGray),
                 };
 
-                let is_collapsed = app.collapsed_parents.contains(id);
-                let fold_glyph = if is_collapsed { "▸ " } else { "▾ " };
+                let fold_glyph = if total == 0 {
+                    "  "
+                } else if app.collapsed_parents.contains(id) {
+                    "▸ "
+                } else {
+                    "▾ "
+                };
                 let pointer = if is_selected {
                     Span::styled("▎ ", Style::default().fg(Color::Cyan))
                 } else {
@@ -577,12 +582,17 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 lines.push(format_log_line(entry));
             }
         } else {
+            let waiting = if issue.is_parent() {
+                "Not dispatched — the Parent Orchestrator dispatches a worker for this issue."
+            } else {
+                "Queued — waiting for the parent orchestrator to dispatch once dependencies clear."
+            };
             lines.push(Line::from(Span::styled(
                 "Worker Session",
                 Style::default().fg(Color::DarkGray),
             )));
             lines.push(Line::from(Span::styled(
-                "Queued — waiting for the parent orchestrator to dispatch once dependencies clear.",
+                waiting,
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -595,14 +605,21 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     let state = app.state();
     let mut lines: Vec<Line> = Vec::new();
 
-    if issue.is_parent() {
+    let worker_session = state.latest_worker_session_for_issue(&issue.id);
+    let has_sub_issues = state.has_sub_issues(&issue.id);
+    if has_sub_issues || (issue.is_parent() && worker_session.is_none()) {
         let sub_ids: Vec<_> = state
             .sub_issues(&issue.id, None)
             .into_iter()
             .map(|s| s.id.clone())
             .collect();
+        let stream_title = if has_sub_issues {
+            "Related Sub-Issue Event Stream"
+        } else {
+            "Event Stream"
+        };
         lines.push(Line::from(Span::styled(
-            "Related Sub-Issue Event Stream",
+            stream_title,
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(""));
@@ -627,7 +644,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                 ]));
             }
         }
-    } else if let Some(sess) = state.latest_session_for_issue(&issue.id) {
+    } else if let Some(sess) = worker_session {
         lines.push(Line::from(vec![
             Span::styled("Session ", Style::default().fg(Color::DarkGray)),
             Span::styled(

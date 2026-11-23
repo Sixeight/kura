@@ -499,12 +499,25 @@ mod tests {
             .position(|r| r.issue_id() == &childless)
             .unwrap();
         terminal.draw(|f| render(f, &app)).unwrap();
-        assert!(!screen_text(&terminal).contains("(0/0)"));
+        let before_start = screen_text(&terminal);
+        assert!(!before_start.contains("(0/0)"));
+        assert!(!before_start.contains("Queued — waiting"));
+        let childless_row = before_start
+            .lines()
+            .find(|l| l.contains("(Ready)"))
+            .unwrap();
+        assert!(!childless_row.contains("▾"));
 
         app.start_selected_parent();
         wait_for_worker(&mut app, &childless);
         terminal.draw(|f| render(f, &app)).unwrap();
-        assert!(screen_text(&terminal).contains("Worker Session"));
+        assert!(screen_text(&terminal).contains("Recent Logs"));
+
+        app.detail_tab = DetailTab::Logs;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let logs = screen_text(&terminal);
+        assert!(!logs.contains("Sub-Issue Event Stream"));
+        assert!(logs.contains("git worktree add"));
 
         app.detail_tab = DetailTab::Diff;
         app.ensure_diff_loaded();

@@ -856,7 +856,7 @@ impl App {
             .backend
             .dispatch(Command::StartParentIssue { issue_id: parent_id })
         {
-            Ok(()) => self.set_toast("Parent agent woken (one-shot) — dispatching sub-issues soon"),
+            Ok(()) => self.set_toast("Parent agent woken (one-shot) — dispatching workers soon"),
             Err(e) => self.set_toast(format!("Error: {e}")),
         }
     }
@@ -879,9 +879,11 @@ impl App {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
+        // A parent without sub-issues has both an orchestrator and a worker; pause the worker.
         let sess_info = self
             .state()
-            .latest_session_for_issue(&issue_id)
+            .latest_worker_session_for_issue(&issue_id)
+            .or_else(|| self.state().latest_session_for_issue(&issue_id))
             .map(|s| (s.id.clone(), s.status));
         let Some((session_id, status)) = sess_info else {
             self.set_toast("No active session for the selected issue");
