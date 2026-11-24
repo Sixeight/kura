@@ -262,7 +262,8 @@ fn review_menu_dynamically_filters_items_by_issue_state() {
     app.cached_diff.as_mut().unwrap().conflict_files.clear();
 
     // 3) AI review running -> RunReview hidden
-    handle_key(&mut app, press(KeyCode::Char('V'), KeyModifiers::SHIFT));
+    handle_key(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE));
     assert!(app.state().has_running_review(&core101));
     let reviewing_actions = app.review_menu_actions_for_issue(&core101);
     assert!(!reviewing_actions.contains(&ReviewMenuAction::RunReview));
@@ -457,11 +458,11 @@ fn review_menu_and_hints_render_in_english_and_japanese() {
     let ja = crate::i18n::Text::new(Language::Ja).help_bindings();
     assert!(
         en.iter()
-            .any(|(k, d)| *k == "Enter / a" && d.contains("Review menu"))
+            .any(|(k, d)| *k == "Enter" && d.contains("review menu"))
     );
     assert!(
         ja.iter()
-            .any(|(k, d)| *k == "Enter / a" && d.contains("レビュー操作メニュー"))
+            .any(|(k, d)| *k == "Enter" && d.contains("レビューメニュー"))
     );
 }
 
@@ -646,7 +647,10 @@ fn review_menu_accepts_action_shortcut_keys() {
     no_pr_app.set_view(ViewMode::Tree);
     select_tree_key(&mut no_pr_app, "CORE-101");
     handle_key(&mut no_pr_app, press(KeyCode::Enter, KeyModifiers::NONE));
-    handle_key(&mut no_pr_app, press(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    handle_key(
+        &mut no_pr_app,
+        press(KeyCode::Char('P'), KeyModifiers::SHIFT),
+    );
     assert!(matches!(
         &no_pr_app.review_modal,
         Some(ReviewModal::CreatePr { issue_id, .. }) if issue_id == &core101

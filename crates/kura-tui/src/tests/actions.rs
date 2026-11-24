@@ -1,12 +1,13 @@
 use super::*;
 
 #[test]
-fn b_toggles_backlog_issues_in_tree_and_board() {
+fn f_b_toggles_backlog_issues_in_tree_and_board() {
     let mut app = App::new(KuraEngine::with_demo_data());
     assert!(tree_keys(&app).contains(&"CORE-123".to_string()));
     app.set_view(app::ViewMode::Board);
     assert!(board_keys(&app).contains(&"CORE-123".to_string()));
 
+    handle_key(&mut app, press(KeyCode::Char('f'), KeyModifiers::NONE));
     handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
     assert!(!board_keys(&app).contains(&"CORE-123".to_string()));
     app.set_view(app::ViewMode::Tree);
@@ -14,6 +15,7 @@ fn b_toggles_backlog_issues_in_tree_and_board() {
     assert!(!keys.contains(&"CORE-123".to_string()));
     assert!(keys.contains(&"CORE-122".to_string()));
 
+    handle_key(&mut app, press(KeyCode::Char('f'), KeyModifiers::NONE));
     handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
     assert!(tree_keys(&app).contains(&"CORE-123".to_string()));
 }
@@ -21,6 +23,7 @@ fn b_toggles_backlog_issues_in_tree_and_board() {
 #[test]
 fn hidden_backlog_parent_stays_while_it_has_a_non_backlog_sub_issue() {
     let mut app = App::new(KuraEngine::with_demo_data());
+    handle_key(&mut app, press(KeyCode::Char('f'), KeyModifiers::NONE));
     handle_key(&mut app, press(KeyCode::Char('b'), KeyModifiers::NONE));
 
     let keys = tree_keys(&app);
@@ -31,24 +34,26 @@ fn hidden_backlog_parent_stays_while_it_has_a_non_backlog_sub_issue() {
 }
 
 #[test]
-fn shift_t_moves_selected_backlog_issue_to_todo() {
+fn agent_t_moves_selected_backlog_issue_to_todo() {
     let mut app = App::new(KuraEngine::with_demo_data());
     select_tree_key(&mut app, "CLI-60");
     assert!(app.available_actions().move_to_todo);
 
-    handle_key(&mut app, press(KeyCode::Char('T'), KeyModifiers::SHIFT));
+    handle_key(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('t'), KeyModifiers::NONE));
 
     assert_eq!(issue_status(&app, "CLI-60"), kura_core::IssueStatus::Ready);
     assert!(!app.available_actions().move_to_todo);
 }
 
 #[test]
-fn shift_t_ignores_non_backlog_issue() {
+fn agent_t_ignores_non_backlog_issue() {
     let mut app = App::new(KuraEngine::with_demo_data());
     select_tree_key(&mut app, "CLI-50");
     assert!(!app.available_actions().move_to_todo);
 
-    handle_key(&mut app, press(KeyCode::Char('T'), KeyModifiers::SHIFT));
+    handle_key(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('t'), KeyModifiers::NONE));
 
     assert_eq!(issue_status(&app, "CLI-50"), kura_core::IssueStatus::Ready);
 }
@@ -149,7 +154,7 @@ fn t_key_on_running_worker_in_demo_only_explains_attach() {
 }
 
 #[test]
-fn shift_o_opens_selected_issue_in_linear() {
+fn open_l_opens_selected_issue_in_linear() {
     let mut app = App::new(KuraEngine::with_demo_data());
     app.tree_idx = 0;
     let issue_id = app.selected_issue_id().unwrap();
@@ -161,7 +166,8 @@ fn shift_o_opens_selected_issue_in_linear() {
         .clone();
     assert!(!url.is_empty());
 
-    handle_key(&mut app, press(KeyCode::Char('O'), KeyModifiers::SHIFT));
+    handle_key(&mut app, press(KeyCode::Char('o'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('l'), KeyModifiers::NONE));
 
     assert!(app.pending_viewer.is_none());
     let (toast, _) = app.toast.clone().unwrap();
@@ -259,7 +265,7 @@ fn daemon_restart_guards_running_workers_and_force_auto_resumes() {
 }
 
 #[test]
-fn shift_v_runs_demo_review_agent_on_in_review_issue() {
+fn review_r_runs_demo_review_agent_on_in_review_issue() {
     let mut app = App::new(KuraEngine::with_demo_data());
     app.set_view(app::ViewMode::Tree);
     let core101 = app
@@ -277,7 +283,8 @@ fn shift_v_runs_demo_review_agent_on_in_review_issue() {
         .unwrap();
     assert!(app.available_actions().run_review);
 
-    handle_key(&mut app, press(KeyCode::Char('V'), KeyModifiers::SHIFT));
+    handle_key(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE));
     assert!(app.state().has_running_review(&core101));
     assert!(!app.available_actions().run_review);
 
@@ -321,21 +328,22 @@ fn x_dismisses_pending_attention_in_inbox_and_in_attention_modal() {
 }
 
 #[test]
-fn shift_s_decomposes_selected_parent_issue() {
+fn agent_d_decomposes_selected_parent_issue() {
     let mut app = App::new(KuraEngine::with_demo_data());
     let parent_id = app
         .selected_parent_id()
         .expect("demo selects a parent or sub under a parent");
     let subs_before = app.state().sub_issues(&parent_id, None).len();
 
-    handle_key(&mut app, press(KeyCode::Char('S'), KeyModifiers::SHIFT));
+    handle_key(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('d'), KeyModifiers::NONE));
 
     let subs_after = app.state().sub_issues(&parent_id, None).len();
     assert_eq!(subs_after, subs_before + 2);
 }
 
 #[test]
-fn f_key_refines_selected_backlog_or_ready_parent_without_starting_worker() {
+fn agent_r_refines_selected_backlog_or_ready_parent_without_starting_worker() {
     let mut app = App::new(KuraEngine::with_demo_data());
     // Select a Backlog or Ready parent in the tree.
     let target_idx = app
@@ -357,7 +365,8 @@ fn f_key_refines_selected_backlog_or_ready_parent_without_starting_worker() {
 
     assert!(app.available_actions().refine_parent);
 
-    handle_key(&mut app, press(KeyCode::Char('f'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('a'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE));
 
     assert_eq!(
         app.state().issue_by_id(&parent_id).unwrap().status,
@@ -380,6 +389,9 @@ fn f_key_refines_selected_backlog_or_ready_parent_without_starting_worker() {
 fn help_bindings_include_refine_key_in_english_and_japanese() {
     let en = crate::i18n::Text::new(kura_core::Language::En).help_bindings();
     let ja = crate::i18n::Text::new(kura_core::Language::Ja).help_bindings();
-    assert!(en.iter().any(|(k, d)| *k == "f" && d.contains("Refine")));
-    assert!(ja.iter().any(|(k, d)| *k == "f" && d.contains("仕様検討")));
+    assert!(en.iter().any(|(k, d)| *k == "a r" && d.contains("Refine")));
+    assert!(
+        ja.iter()
+            .any(|(k, d)| *k == "a r" && d.contains("仕様検討"))
+    );
 }

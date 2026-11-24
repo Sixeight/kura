@@ -1,5 +1,12 @@
 use super::Text;
+use crate::app::{ActionCategory, KeyPrefix};
 use kura_core::Language;
+
+#[derive(Debug, Clone, Copy)]
+pub struct HelpSection {
+    pub title: &'static str,
+    pub bindings: &'static [(&'static str, &'static str)],
+}
 
 impl Text {
     // ── Modals ────────────────────────────────────────────────────────────
@@ -406,100 +413,393 @@ impl Text {
         self.pick(" to close", " で閉じる")
     }
 
-    pub const fn help_bindings(self) -> [(&'static str, &'static str); 35] {
-        match self.lang {
-            Language::En => [
-                (
-                    "1-5 / , / Tab",
-                    "Switch view (Tree / Inbox / Board / Usage / Settings)",
-                ),
-                ("r / R", "Cycle repo filter / Sync Linear issues"),
-                ("b", "Show / hide Backlog issues"),
-                ("j / k  (↑ / ↓)", "Move selection"),
-                ("gg / G", "Jump to top / bottom"),
-                ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
-                ("{ / }", "Jump to previous / next parent group"),
-                ("Space", "Fold / unfold parent issue group"),
-                ("/  (esc)", "Search tasks by key or title (clear)"),
-                ("h / l  (← / →)", "Switch detail tab / Board column"),
-                ("o / L / m / d", "Jump to Overview / Logs / Memo / Diff"),
-                ("J / K", "Scroll Diff tab down / up"),
-                (
-                    "Click / Wheel",
-                    "Select row, view, or tab / Move or scroll Diff",
-                ),
-                ("v / V", "Open review viewer / Run AI review agent"),
-                ("O", "Open issue in Linear (browser)"),
-                ("P", "Create GitHub PR for Sub Issue (manual)"),
-                ("C", "Request changes (resume worker with feedback)"),
-                ("M", "Ask worker to resolve merge conflicts"),
-                ("A", "Approve & merge Sub Issue (PR or local)"),
-                (
-                    "Enter / a",
-                    "Resolve decision / Review menu / Start Ready parent",
-                ),
-                ("x", "Dismiss pending attention notification"),
-                ("T", "Move Backlog issue to Todo"),
-                ("s", "Start selected issue (parent or sub-issue)"),
-                ("f", "Refine spec for Backlog/Ready parent (no worker)"),
-                ("S", "Split parent issue into Sub Issues & run"),
-                ("w", "Wake parent orchestrator (one-shot)"),
-                ("c", "Message parent orchestrator agent"),
-                ("p", "Pause / resume selected worker"),
-                ("t", "Attach to worker's agent session"),
-                ("W", "Switch worker harness, model, and effort"),
-                ("H", "Supervisor heartbeat status & controls"),
-                ("Ctrl+k / Alt+k", "Consolidate knowledge / Toggle auto"),
-                ("n", "Notification history"),
-                ("Q / Ctrl+C", "Quit"),
-                ("?", "Toggle this help"),
-            ],
-            Language::Ja => [
-                (
-                    "1-5 / , / Tab",
-                    "画面切替 (ツリー / 受信箱 / ボード / 使用量 / 設定)",
-                ),
-                ("r / R", "リポジトリフィルタ切替 / Linear 同期"),
-                ("b", "Backlog イシューの表示・非表示切替"),
-                ("j / k  (↑ / ↓)", "選択を移動"),
-                ("gg / G", "先頭 / 末尾へジャンプ"),
-                ("Ctrl+d / Ctrl+u", "半ページ下 / 上へ移動"),
-                ("{ / }", "前 / 次の親グループへジャンプ"),
-                ("Space", "親イシューグループの開閉"),
-                ("/  (esc)", "キーやタイトルでタスクを検索 (解除)"),
-                ("h / l  (← / →)", "詳細タブ切替 / ボード列移動"),
-                ("o / L / m / d", "概要 / ログ / 親メモ / 差分タブへ移動"),
-                ("J / K", "差分タブを下 / 上へスクロール"),
-                (
-                    "Click / Wheel",
-                    "行・画面・タブを選択 / 移動・差分スクロール",
-                ),
-                ("v / V", "レビュービューアを開く / AI レビュー実行"),
-                ("O", "イシューを Linear で開く (ブラウザ)"),
-                ("P", "サブイシューの GitHub PR を作成 (手動)"),
-                ("C", "修正依頼 (フィードバック付きでワーカー再開)"),
-                ("M", "ワーカーにマージコンフリクト解消を依頼"),
-                ("A", "サブイシューを承認・マージ (PR / ローカル)"),
-                (
-                    "Enter / a",
-                    "判断に回答 / レビュー操作メニュー / 待機中の親を開始",
-                ),
-                ("x", "確認待ち通知を消去"),
-                ("T", "Backlog イシューを Todo へ移動"),
-                ("s", "選択中のイシューを開始 (親・サブ)"),
-                ("f", "Backlog/Ready の親イシューの仕様検討を開始 (実装せず)"),
-                ("S", "親イシューをサブイシューに分割して実行"),
-                ("w", "親オーケストレーターを起動 (ワンショット)"),
-                ("c", "親オーケストレーターへメッセージ送信"),
-                ("p", "選択中のワーカーを一時停止・再開"),
-                ("t", "ワーカーのエージェントセッションに接続"),
-                ("W", "ワーカーのハーネス・モデル・強度を切替"),
-                ("H", "統括ハートビートの状況確認・操作"),
-                ("Ctrl+k / Alt+k", "知見を手動整理 / 定期整理を切替"),
-                ("n", "通知の履歴"),
-                ("Q / Ctrl+C", "終了"),
-                ("?", "このヘルプを表示・閉じる"),
-            ],
+    pub const fn modal_action_menu_title(self) -> &'static str {
+        self.pick(" Actions ", " アクション ")
+    }
+
+    pub const fn modal_action_menu_empty(self) -> &'static str {
+        self.pick(
+            "No actions available for the current selection.",
+            "現在の選択で実行できるアクションはありません。",
+        )
+    }
+
+    pub const fn wk_prefix_title(self, prefix: KeyPrefix) -> &'static str {
+        match prefix {
+            KeyPrefix::Go => self.pick("Go", "移動"),
+            KeyPrefix::Review => self.pick("Review", "レビュー"),
+            KeyPrefix::Agent => self.pick("Agent & Issue", "エージェント・イシュー"),
+            KeyPrefix::Open => self.pick("Open", "開く"),
+            KeyPrefix::Filter => self.pick("Filter", "フィルタ"),
         }
+    }
+
+    pub const fn action_category_title(self, category: ActionCategory) -> &'static str {
+        match category {
+            ActionCategory::Primary => self.pick("Primary", "メイン"),
+            ActionCategory::Review => self.pick("Review", "レビュー"),
+            ActionCategory::Agent => self.pick("Agent & Issue", "エージェント・イシュー"),
+            ActionCategory::Open => self.pick("Open & Tools", "外部・ツール"),
+            ActionCategory::Filter => self.pick("Filter & Sync", "フィルタ・同期"),
+        }
+    }
+
+    pub const fn wk_active_tag(self) -> &'static str {
+        self.pick("current", "現在")
+    }
+
+    pub const fn wk_shown(self) -> &'static str {
+        self.pick("shown", "表示")
+    }
+
+    pub const fn wk_hidden(self) -> &'static str {
+        self.pick("hidden", "非表示")
+    }
+
+    pub const fn wk_jump_top(self) -> &'static str {
+        self.pick("Jump to top", "先頭へ移動")
+    }
+
+    pub const fn wk_tab_overview(self) -> &'static str {
+        self.pick("Overview tab", "概要タブ")
+    }
+
+    pub const fn wk_tab_logs(self) -> &'static str {
+        self.pick("Logs tab", "ログタブ")
+    }
+
+    pub const fn wk_tab_memo(self) -> &'static str {
+        self.pick("Parent Memo tab", "親メモタブ")
+    }
+
+    pub const fn wk_tab_diff(self) -> &'static str {
+        self.pick("Diff tab", "差分タブ")
+    }
+
+    pub const fn wk_inspect_diff(self) -> &'static str {
+        self.pick("Inspect diff", "差分を確認")
+    }
+
+    pub const fn wk_run_ai_review(self) -> &'static str {
+        self.pick("Run AI review", "AI レビュー実行")
+    }
+
+    pub const fn wk_start_issue(self) -> &'static str {
+        self.pick("Start issue", "イシューを開始")
+    }
+
+    pub const fn wk_refine_spec(self) -> &'static str {
+        self.pick("Refine spec (no worker)", "仕様検討を開始 (実装せず)")
+    }
+
+    pub const fn wk_decompose_parent(self) -> &'static str {
+        self.pick("Split parent into Sub Issues", "親をサブイシューに分割")
+    }
+
+    pub const fn wk_wake_parent(self) -> &'static str {
+        self.pick("Wake parent (one-shot)", "親エージェントを起動")
+    }
+
+    pub const fn wk_message_parent(self) -> &'static str {
+        self.pick("Message parent agent", "親エージェントと会話")
+    }
+
+    pub const fn wk_pause_resume(self) -> &'static str {
+        self.pick("Pause / resume worker", "ワーカー一時停止・再開")
+    }
+
+    pub const fn wk_attach_worker(self) -> &'static str {
+        self.pick("Attach worker session", "ワーカーセッションに接続")
+    }
+
+    pub const fn wk_move_to_todo(self) -> &'static str {
+        self.pick("Move Backlog to Todo", "Backlog を Todo へ移動")
+    }
+
+    pub const fn wk_fold_parent(self) -> &'static str {
+        self.pick("Fold / unfold parent", "親グループを開閉")
+    }
+
+    pub const fn wk_resolve_attention(self) -> &'static str {
+        self.pick("Resolve decision / approval", "判断・承認に回答")
+    }
+
+    pub const fn wk_dismiss_attention(self) -> &'static str {
+        self.pick("Dismiss pending attention", "確認待ち通知を消去")
+    }
+
+    pub const fn wk_open_linear(self) -> &'static str {
+        self.pick("Open in Linear", "Linear で開く")
+    }
+
+    pub const fn wk_worker_settings(self) -> &'static str {
+        self.pick("Worker settings", "ワーカー設定")
+    }
+
+    pub const fn wk_heartbeat(self) -> &'static str {
+        self.pick("Supervisor Heartbeat", "統括ハートビート")
+    }
+
+    pub const fn wk_notifications(self) -> &'static str {
+        self.pick("Notification history", "通知履歴")
+    }
+
+    pub const fn wk_open_settings(self) -> &'static str {
+        self.pick("Settings view", "設定画面を開く")
+    }
+
+    pub const fn wk_repo_filter(self) -> &'static str {
+        self.pick("Cycle repo filter", "リポジトリフィルタ切替")
+    }
+
+    pub const fn wk_toggle_backlog(self) -> &'static str {
+        self.pick("Toggle Backlog", "Backlog 表示切替")
+    }
+
+    pub const fn wk_search_tasks(self) -> &'static str {
+        self.pick("Search tasks", "タスクを検索")
+    }
+
+    pub const fn wk_clear_filters(self) -> &'static str {
+        self.pick("Clear filters", "フィルタを解除")
+    }
+
+    pub const fn wk_usage_sort(self) -> &'static str {
+        self.pick("Cycle usage sort", "使用量の並び順切替")
+    }
+
+    pub const fn wk_usage_archived(self) -> &'static str {
+        self.pick("Toggle archived issues", "アーカイブ表示切替")
+    }
+
+    pub const fn wk_sync_linear(self) -> &'static str {
+        self.pick("Sync Linear issues", "Linear イシューを同期")
+    }
+
+    pub fn help_sections(self) -> &'static [HelpSection] {
+        const EN: &[HelpSection] = &[
+            HelpSection {
+                title: "Views & Navigation",
+                bindings: &[
+                    (
+                        "1-6 / ,",
+                        "Switch view (Tree / Inbox / Board / Usage / Settings / Monitor)",
+                    ),
+                    ("Tab / Shift+Tab", "Cycle views forward / backward"),
+                    ("j / k  (↑ / ↓)", "Move selection"),
+                    (
+                        "h / l  (← / →)",
+                        "Detail tab / Board column / Settings pane",
+                    ),
+                    ("gg / G", "Jump to top / bottom"),
+                    ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
+                    ("{ / }", "Previous / next parent group (Tree)"),
+                    ("z", "Fold / unfold parent group (Tree)"),
+                    ("J / K  (PgDn/Up)", "Scroll Diff / Logs tab"),
+                    ("/  (esc)", "Search tasks by key or title (clear)"),
+                    ("Click / Wheel", "Select row, view, or tab / Scroll"),
+                ],
+            },
+            HelpSection {
+                title: "Quick Actions",
+                bindings: &[
+                    ("Space", "Open context action menu (available actions)"),
+                    (
+                        "Enter",
+                        "Primary action (resolve / review menu / start parent / open Tree)",
+                    ),
+                    ("s", "Start issue (Usage: cycle sort)"),
+                    ("c", "Message parent orchestrator agent"),
+                    ("p", "Pause / resume selected worker"),
+                    ("d", "Open Diff tab"),
+                    ("v", "Open PR / external review viewer"),
+                    ("t", "Attach to worker session"),
+                    ("x", "Dismiss pending attention notification"),
+                    ("R", "Sync Linear issues"),
+                ],
+            },
+            HelpSection {
+                title: "r · Review Prefix",
+                bindings: &[
+                    ("r a", "Approve & merge (PR or local)"),
+                    ("r c", "Request changes (resume worker with feedback)"),
+                    ("r p", "Create GitHub PR (manual)"),
+                    ("r r", "Run AI review agent"),
+                    ("r m", "Resolve merge conflicts"),
+                    ("r v", "Open PR / external review viewer"),
+                    ("r d", "Inspect Diff tab"),
+                ],
+            },
+            HelpSection {
+                title: "a · Agent & Issue Prefix",
+                bindings: &[
+                    ("a s", "Start selected issue (parent or sub-issue)"),
+                    ("a r", "Refine spec for Backlog/Ready parent (no worker)"),
+                    ("a d", "Split parent issue into Sub Issues & run"),
+                    ("a w", "Wake parent orchestrator (one-shot)"),
+                    ("a c", "Message parent orchestrator agent"),
+                    ("a p", "Pause / resume selected worker"),
+                    ("a a", "Attach to worker session"),
+                    ("a t", "Move Backlog issue to Todo"),
+                ],
+            },
+            HelpSection {
+                title: "o · Open Prefix",
+                bindings: &[
+                    ("o l", "Open issue in Linear (browser)"),
+                    ("o v", "Open PR / external review viewer"),
+                    ("o t", "Attach to worker session"),
+                    ("o w", "Worker settings (harness, model, effort)"),
+                    ("o h", "Supervisor heartbeat status & controls"),
+                    ("o n", "Notification history"),
+                    ("o s", "Open Settings view"),
+                ],
+            },
+            HelpSection {
+                title: "f · Filter & g · Go Prefix",
+                bindings: &[
+                    ("f r", "Cycle repo filter"),
+                    ("f b", "Show / hide Backlog issues"),
+                    ("f /", "Search tasks"),
+                    ("f s / f a", "Usage: cycle sort / toggle archived"),
+                    ("f c", "Clear search & repo filter"),
+                    ("g g", "Jump to top"),
+                    (
+                        "g o / l / m / d",
+                        "Jump to Overview / Logs / Memo / Diff tab",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Settings & System",
+                bindings: &[
+                    ("Enter / Space", "Edit or toggle field (Settings)"),
+                    ("S / Ctrl+s / u", "Save / discard changes (Settings)"),
+                    ("n / D / e", "Add repo / delete repo / open in $EDITOR"),
+                    ("Ctrl+k / Alt+k", "Consolidate knowledge / Toggle auto"),
+                    ("?", "Toggle this help"),
+                    ("Q / Ctrl+C", "Quit (detaches TUI; daemon keeps running)"),
+                ],
+            },
+        ];
+
+        const JA: &[HelpSection] = &[
+            HelpSection {
+                title: "画面切替・移動",
+                bindings: &[
+                    (
+                        "1-6 / ,",
+                        "画面切替 (ツリー / 受信箱 / ボード / 使用量 / 設定 / モニター)",
+                    ),
+                    ("Tab / Shift+Tab", "画面を次 / 前へ切替"),
+                    ("j / k  (↑ / ↓)", "選択を移動"),
+                    (
+                        "h / l  (← / →)",
+                        "詳細タブ切替 / ボード列移動 / 設定ペイン切替",
+                    ),
+                    ("gg / G", "先頭 / 末尾へジャンプ"),
+                    ("Ctrl+d / Ctrl+u", "半ページ下 / 上へ移動"),
+                    ("{ / }", "前 / 次の親グループへジャンプ (ツリー)"),
+                    ("z", "親イシューグループの開閉 (ツリー)"),
+                    ("J / K  (PgDn/Up)", "差分 / ログタブをスクロール"),
+                    ("/  (esc)", "キーやタイトルでタスクを検索 (解除)"),
+                    ("Click / Wheel", "行・画面・タブを選択 / スクロール"),
+                ],
+            },
+            HelpSection {
+                title: "よく使う 1 キー操作",
+                bindings: &[
+                    ("Space", "コンテキストアクションメニューを開く"),
+                    (
+                        "Enter",
+                        "メイン実行 (判断回答 / レビューメニュー / 親開始 / ツリーで開く)",
+                    ),
+                    ("s", "選択中のイシューを開始 (使用量画面: 並び替え)"),
+                    ("c", "親オーケストレーターへメッセージ送信"),
+                    ("p", "選択中のワーカーを一時停止・再開"),
+                    ("d", "差分タブを開く"),
+                    ("v", "PR / 外部レビュービューアを開く"),
+                    ("t", "ワーカーのエージェントセッションに接続"),
+                    ("x", "確認待ち通知を消去"),
+                    ("R", "Linear イシューを同期"),
+                ],
+            },
+            HelpSection {
+                title: "r · レビュー操作",
+                bindings: &[
+                    ("r a", "承認・マージ (PR / ローカル)"),
+                    ("r c", "修正依頼 (フィードバック付きでワーカー再開)"),
+                    ("r p", "GitHub PR を作成 (手動)"),
+                    ("r r", "AI レビュー実行"),
+                    ("r m", "ワーカーにマージコンフリクト解消を依頼"),
+                    ("r v", "PR / 外部レビュービューアを開く"),
+                    ("r d", "差分タブを確認"),
+                ],
+            },
+            HelpSection {
+                title: "a · エージェント・イシュー操作",
+                bindings: &[
+                    ("a s", "選択中のイシューを開始 (親・サブ)"),
+                    (
+                        "a r",
+                        "Backlog/Ready の親イシューの仕様検討を開始 (実装せず)",
+                    ),
+                    ("a d", "親イシューをサブイシューに分割して実行"),
+                    ("a w", "親オーケストレーターを起動 (ワンショット)"),
+                    ("a c", "親オーケストレーターへメッセージ送信"),
+                    ("a p", "選択中のワーカーを一時停止・再開"),
+                    ("a a", "ワーカーのエージェントセッションに接続"),
+                    ("a t", "Backlog イシューを Todo へ移動"),
+                ],
+            },
+            HelpSection {
+                title: "o · 開く (外部・モーダル)",
+                bindings: &[
+                    ("o l", "イシューを Linear で開く (ブラウザ)"),
+                    ("o v", "PR / 外部レビュービューアを開く"),
+                    ("o t", "ワーカーのエージェントセッションに接続"),
+                    ("o w", "ワーカーのハーネス・モデル・強度を切替"),
+                    ("o h", "統括ハートビートの状況確認・操作"),
+                    ("o n", "通知履歴を表示"),
+                    ("o s", "設定画面を開く"),
+                ],
+            },
+            HelpSection {
+                title: "f · フィルタ / g · 移動",
+                bindings: &[
+                    ("f r", "リポジトリフィルタ切替"),
+                    ("f b", "Backlog イシューの表示・非表示切替"),
+                    ("f /", "タスクを検索"),
+                    ("f s / f a", "使用量: 並び替え / アーカイブ表示切替"),
+                    ("f c", "検索・リポジトリフィルタを解除"),
+                    ("g g", "先頭へジャンプ"),
+                    ("g o / l / m / d", "概要 / ログ / 親メモ / 差分タブへ移動"),
+                ],
+            },
+            HelpSection {
+                title: "設定・システム",
+                bindings: &[
+                    ("Enter / Space", "項目を編集・切替 (設定画面)"),
+                    ("S / Ctrl+s / u", "設定を保存 / 未保存変更を破棄"),
+                    ("n / D / e", "リポジトリ追加 / 削除 / $EDITOR で開く"),
+                    ("Ctrl+k / Alt+k", "知見を手動整理 / 定期整理を切替"),
+                    ("?", "このヘルプを表示・閉じる"),
+                    ("Q / Ctrl+C", "終了 (TUI のみ終了しデーモンは継続)"),
+                ],
+            },
+        ];
+
+        match self.lang {
+            Language::En => EN,
+            Language::Ja => JA,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn help_bindings(self) -> Vec<(&'static str, &'static str)> {
+        self.help_sections()
+            .iter()
+            .flat_map(|s| s.bindings.iter().copied())
+            .collect()
     }
 }

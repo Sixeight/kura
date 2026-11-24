@@ -827,19 +827,19 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
         ));
     }
     if actions.resolve_conflicts {
-        action_items.push(("M", t.btn_resolve_conflicts(), Color::Yellow));
+        action_items.push(("r m", t.btn_resolve_conflicts(), Color::Yellow));
     }
     if actions.create_pr {
-        action_items.push(("P", t.btn_create_pr(), Color::Cyan));
+        action_items.push(("r p", t.btn_create_pr(), Color::Cyan));
     }
     if actions.run_review {
-        action_items.push(("V", "AI Review", Color::Magenta));
+        action_items.push(("r r", "AI Review", Color::Magenta));
     }
     if actions.request_changes {
-        action_items.push(("C", t.btn_request_changes(), Color::Yellow));
+        action_items.push(("r c", t.btn_request_changes(), Color::Yellow));
     }
     if actions.approve {
-        action_items.push(("A", t.btn_approve_merge(), Color::Green));
+        action_items.push(("r a", t.btn_approve_merge(), Color::Green));
     }
 
     if !action_items.is_empty() {

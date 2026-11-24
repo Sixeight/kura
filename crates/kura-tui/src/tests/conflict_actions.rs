@@ -121,11 +121,10 @@ fn conflict_hides_approve_create_pr_and_run_review_across_views_and_review_menu(
 
     terminal.draw(|f| render(f, &app)).unwrap();
     let tree_footer = footer_line(&terminal);
-    assert!(!tree_footer.contains("A approve"), "{tree_footer}");
-    assert!(!tree_footer.contains("P PR"), "{tree_footer}");
-    assert!(!tree_footer.contains("V review"), "{tree_footer}");
-    assert!(tree_footer.contains("M conflicts"), "{tree_footer}");
-    assert!(tree_footer.contains("C changes"), "{tree_footer}");
+    assert!(!tree_footer.contains("r a approve"), "{tree_footer}");
+    assert!(!tree_footer.contains("r p PR"), "{tree_footer}");
+    assert!(tree_footer.contains("r m conflicts"), "{tree_footer}");
+    assert!(tree_footer.contains("r review"), "{tree_footer}");
     assert!(tree_footer.contains("d diff"), "{tree_footer}");
 
     // 2) Board view
@@ -141,11 +140,10 @@ fn conflict_hides_approve_create_pr_and_run_review_across_views_and_review_menu(
     terminal.clear().unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
     let board_footer = footer_line(&terminal);
-    assert!(!board_footer.contains("A approve"), "{board_footer}");
-    assert!(!board_footer.contains("P PR"), "{board_footer}");
-    assert!(!board_footer.contains("V review"), "{board_footer}");
-    assert!(board_footer.contains("M conflicts"), "{board_footer}");
-    assert!(board_footer.contains("C changes"), "{board_footer}");
+    assert!(!board_footer.contains("r a approve"), "{board_footer}");
+    assert!(!board_footer.contains("r p PR"), "{board_footer}");
+    assert!(board_footer.contains("r m conflicts"), "{board_footer}");
+    assert!(board_footer.contains("r review"), "{board_footer}");
 
     // 3) Inbox view
     app.set_view(ViewMode::Inbox);
@@ -165,11 +163,10 @@ fn conflict_hides_approve_create_pr_and_run_review_across_views_and_review_menu(
     terminal.clear().unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
     let inbox_footer = footer_line(&terminal);
-    assert!(!inbox_footer.contains("A approve"), "{inbox_footer}");
-    assert!(!inbox_footer.contains("P PR"), "{inbox_footer}");
-    assert!(!inbox_footer.contains("V review"), "{inbox_footer}");
-    assert!(inbox_footer.contains("M conflicts"), "{inbox_footer}");
-    assert!(inbox_footer.contains("C changes"), "{inbox_footer}");
+    assert!(!inbox_footer.contains("r a approve"), "{inbox_footer}");
+    assert!(!inbox_footer.contains("r p PR"), "{inbox_footer}");
+    assert!(inbox_footer.contains("r m conflicts"), "{inbox_footer}");
+    assert!(inbox_footer.contains("r review"), "{inbox_footer}");
     assert!(inbox_footer.contains("d diff"), "{inbox_footer}");
 
     // 4) Review Menu
@@ -190,21 +187,19 @@ fn direct_keys_a_p_v_block_with_conflict_toast_while_view_and_resolve_keys_work(
     app.set_view(ViewMode::Tree);
     select_tree_key(&mut app, "CORE-101");
 
-    // English toasts for A, P, V
+    // English toasts for r a, r p, r r
     app.language = Language::En;
-    for key_char in ['A', 'P', 'V'] {
+    for key_char in ['a', 'p', 'r'] {
         app.toast = None;
-        handle_key(
-            &mut app,
-            press(KeyCode::Char(key_char), KeyModifiers::SHIFT),
-        );
+        handle_key(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Char(key_char), KeyModifiers::NONE));
         assert!(
             app.review_modal.is_none(),
-            "key {key_char} must not open modal during conflict"
+            "key r {key_char} must not open modal during conflict"
         );
         assert!(
             !app.state().has_running_review(&core101),
-            "key {key_char} must not start AI review during conflict"
+            "key r {key_char} must not start AI review during conflict"
         );
         let toast = app
             .toast
@@ -212,19 +207,17 @@ fn direct_keys_a_p_v_block_with_conflict_toast_while_view_and_resolve_keys_work(
             .map(|(m, _)| m.as_str())
             .expect("conflict toast");
         assert!(
-            toast.contains("src/auth/oidc_jwks.rs") && toast.contains("[M]"),
-            "key {key_char} EN toast: {toast}"
+            toast.contains("src/auth/oidc_jwks.rs") && toast.contains("[r m]"),
+            "key r {key_char} EN toast: {toast}"
         );
     }
 
-    // Japanese toasts for A, P, V
+    // Japanese toasts for r a, r p, r r
     app.language = Language::Ja;
-    for key_char in ['A', 'P', 'V'] {
+    for key_char in ['a', 'p', 'r'] {
         app.toast = None;
-        handle_key(
-            &mut app,
-            press(KeyCode::Char(key_char), KeyModifiers::SHIFT),
-        );
+        handle_key(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE));
+        handle_key(&mut app, press(KeyCode::Char(key_char), KeyModifiers::NONE));
         assert!(app.review_modal.is_none());
         let toast = app
             .toast
@@ -232,20 +225,22 @@ fn direct_keys_a_p_v_block_with_conflict_toast_while_view_and_resolve_keys_work(
             .map(|(m, _)| m.as_str())
             .expect("conflict toast");
         assert!(
-            toast.contains("マージコンフリクト") && toast.contains("[M]"),
-            "key {key_char} JA toast: {toast}"
+            toast.contains("マージコンフリクト") && toast.contains("[r m]"),
+            "key r {key_char} JA toast: {toast}"
         );
     }
 
-    // M (Resolve Conflicts), C (Request Changes), and d (Diff) remain executable
-    handle_key(&mut app, press(KeyCode::Char('M'), KeyModifiers::SHIFT));
+    // r m (Resolve Conflicts), r c (Request Changes), and d (Diff) remain executable
+    handle_key(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('m'), KeyModifiers::NONE));
     assert!(matches!(
         app.review_modal,
         Some(ReviewModal::ResolveConflicts { .. })
     ));
     handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
 
-    handle_key(&mut app, press(KeyCode::Char('C'), KeyModifiers::SHIFT));
+    handle_key(&mut app, press(KeyCode::Char('r'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('c'), KeyModifiers::NONE));
     assert!(matches!(
         app.review_modal,
         Some(ReviewModal::RequestChanges { .. })

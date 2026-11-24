@@ -1,17 +1,21 @@
+mod action_menu;
 mod attention;
 mod heartbeat;
 mod help;
 mod notifications;
 mod parent_message;
 mod review;
+mod which_key;
 mod worker_config;
 
+pub use action_menu::render_action_menu_modal;
 pub use attention::render_attention_modal;
 pub use heartbeat::render_heartbeat_modal;
 pub use help::render_help_modal;
 pub use notifications::render_notifications_modal;
 pub use parent_message::render_parent_message_modal;
 pub use review::render_review_modal;
+pub use which_key::render_which_key_popup;
 pub use worker_config::render_worker_config_modal;
 
 use crate::app::TextInput;

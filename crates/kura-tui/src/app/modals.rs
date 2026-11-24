@@ -35,7 +35,7 @@ impl App {
             .len()
             .saturating_sub(1);
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('H') => self.modal = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.modal = None,
             KeyCode::Char('r') | KeyCode::Enter => self.trigger_heartbeat(),
             KeyCode::Char('e') | KeyCode::Char(' ') => self.toggle_heartbeat_enabled(),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -69,6 +69,7 @@ impl App {
             Some(ActiveModal::WorkerConfig(_)) => self.handle_worker_config_modal_key(key),
             Some(ActiveModal::Notifications(_)) => self.handle_notifications_modal_key(key),
             Some(ActiveModal::Heartbeat(_)) => self.handle_heartbeat_modal_key(key),
+            Some(ActiveModal::ActionMenu(_)) => self.handle_action_menu_key(key),
             None => {}
         }
     }
@@ -140,7 +141,7 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc | KeyCode::Char('q') => {
                 self.modal = None;
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -359,7 +360,7 @@ impl App {
                 actions,
                 selected_option,
             } => match key.code {
-                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Esc | KeyCode::Char('q') => self.review_modal = None,
                 KeyCode::Char('j') | KeyCode::Down => {
                     let max_idx = actions.len().saturating_sub(1);
                     self.review_modal = Some(ReviewModal::Menu {
@@ -404,7 +405,7 @@ impl App {
                 issue_id,
                 selected_option,
             } => match key.code {
-                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Esc | KeyCode::Char('q') => self.review_modal = None,
                 KeyCode::Char('j') | KeyCode::Down => {
                     self.review_modal = Some(ReviewModal::CreatePr {
                         issue_id,
@@ -438,7 +439,7 @@ impl App {
             } => {
                 let max_idx = if warn_no_pr_on_github { 2 } else { 1 };
                 match key.code {
-                    KeyCode::Esc => self.review_modal = None,
+                    KeyCode::Esc | KeyCode::Char('q') => self.review_modal = None,
                     KeyCode::Char('j') | KeyCode::Down => {
                         self.review_modal = Some(ReviewModal::Approve {
                             issue_id,
@@ -517,7 +518,7 @@ impl App {
                 trigger_error,
                 selected_option,
             } => match key.code {
-                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Esc | KeyCode::Char('q') => self.review_modal = None,
                 KeyCode::Char('j') | KeyCode::Down => {
                     self.review_modal = Some(ReviewModal::ResolveConflicts {
                         issue_id,

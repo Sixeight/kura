@@ -126,10 +126,7 @@ impl Text {
     }
 
     pub const fn press_enter_or_a_to_answer(self) -> &'static str {
-        self.pick(
-            "(Enter/a: answer · x: dismiss)",
-            "(Enter/a: 回答 · x: 消去)",
-        )
+        self.pick("(Enter: answer · x: dismiss)", "(Enter: 回答 · x: 消去)")
     }
 
     pub const fn decision_details_title(self) -> &'static str {

@@ -5,6 +5,7 @@ mod keybindings;
 mod knowledge;
 mod review_menu;
 mod search;
+mod shortcuts;
 
 use crate::app::{self, App};
 use crate::cli::*;
@@ -36,11 +37,20 @@ pub(super) fn shortcut_screens() -> Vec<(&'static str, App)> {
         ("board", app::ViewMode::Board),
         ("usage", app::ViewMode::Usage),
         ("settings", app::ViewMode::Settings),
+        ("monitor", app::ViewMode::Monitor),
     ] {
         let mut app = App::new(KuraEngine::with_demo_data());
         app.set_view(view);
         screens.push((name, app));
     }
+
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.pending_prefix = Some(app::KeyPrefix::Review);
+    screens.push(("which-key prefix", app));
+
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.open_action_menu();
+    screens.push(("action menu", app));
 
     let mut app = App::new(KuraEngine::with_demo_data());
     app.show_help = true;

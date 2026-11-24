@@ -42,7 +42,7 @@ fn search_filters_board_cards_by_own_or_parent_match() {
 #[test]
 fn search_shows_matching_sub_issues_of_folded_parent() {
     let mut app = App::new(KuraEngine::with_demo_data());
-    handle_key(&mut app, press(KeyCode::Char(' '), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('z'), KeyModifiers::NONE));
     assert_eq!(
         tree_keys(&app)[..2],
         ["CORE-100".to_string(), "CORE-120".into()]

@@ -406,6 +406,123 @@ pub enum ActiveModal {
     WorkerConfig(WorkerConfigModal),
     Notifications(NotificationsModal),
     Heartbeat(HeartbeatModal),
+    ActionMenu(ActionMenuModal),
+}
+
+/// Active two-stroke shortcut prefix shown in the which-key popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPrefix {
+    Go,
+    Review,
+    Agent,
+    Open,
+    Filter,
+}
+
+impl KeyPrefix {
+    pub const fn key_char(self) -> char {
+        match self {
+            Self::Go => 'g',
+            Self::Review => 'r',
+            Self::Agent => 'a',
+            Self::Open => 'o',
+            Self::Filter => 'f',
+        }
+    }
+}
+
+/// Semantic highlight role for shortcut entries, mapped to terminal colors in UI rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionAccent {
+    Default,
+    Primary,
+    Positive,
+    Warning,
+    Accent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionCategory {
+    Primary,
+    Review,
+    Agent,
+    Open,
+    Filter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    // Primary / Attention
+    ResolveAttention,
+    DismissAttention,
+    OpenMonitorInTree,
+    // Agent & Issue
+    StartIssue,
+    RefineParent,
+    DecomposeParent,
+    WakeParent,
+    MessageParent,
+    TogglePause,
+    AttachWorker,
+    MoveToTodo,
+    FoldParent,
+    // Review
+    ViewDiff,
+    OpenViewer,
+    CreatePr,
+    RunAiReview,
+    RequestChanges,
+    ResolveConflicts,
+    ApproveMerge,
+    // Open / Tools
+    OpenInLinear,
+    OpenWorkerConfig,
+    OpenHeartbeat,
+    OpenNotifications,
+    OpenSettings,
+    // Filter / Sync
+    CycleRepoFilter,
+    ToggleBacklog,
+    StartSearch,
+    ClearFilters,
+    CycleUsageSort,
+    ToggleUsageArchived,
+    SyncLinear,
+    // Navigation
+    JumpTop,
+    TabOverview,
+    TabLogs,
+    TabParentMemo,
+    TabDiff,
+}
+
+/// One entry in a which-key prefix popup (also used directly to dispatch the second key).
+#[derive(Debug, Clone)]
+pub struct WhichKeyEntry {
+    pub key: char,
+    pub label: String,
+    pub detail: Option<String>,
+    pub enabled: bool,
+    pub accent: ActionAccent,
+    pub action: ActionKind,
+}
+
+/// One executable item in the `Space` contextual action menu.
+#[derive(Debug, Clone)]
+pub struct ActionMenuItem {
+    pub category: ActionCategory,
+    pub kind: ActionKind,
+    pub shortcut: &'static str,
+    pub label: String,
+    pub detail: Option<String>,
+    pub accent: ActionAccent,
+}
+
+/// Contextual action palette opened with `Space`.
+#[derive(Debug, Clone, Default)]
+pub struct ActionMenuModal {
+    pub selected: usize,
+    pub scroll: Cell<usize>,
 }
 
 /// Scrollable history of past notifications; `scroll` counts entries skipped from the newest.
@@ -504,6 +621,7 @@ pub struct AvailableActions {
     pub open_review_menu: bool,
     pub start_parent: bool,
     pub refine_parent: bool,
+    pub decompose_parent: bool,
     pub wake_parent: bool,
     pub message_parent: bool,
     /// `Some("pause")` when Running, `Some("resume")` when Paused.
@@ -520,4 +638,5 @@ pub struct AvailableActions {
     pub approve: bool,
     pub move_to_todo: bool,
     pub has_pr: bool,
+    pub has_linear_url: bool,
 }

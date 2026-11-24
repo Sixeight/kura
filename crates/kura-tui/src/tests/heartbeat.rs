@@ -6,8 +6,9 @@ fn heartbeat_modal_keybindings_open_toggle_trigger_and_close() {
     assert!(!app.state().heartbeat.enabled);
     assert_eq!(app.state().heartbeat.beat_count, 0);
 
-    // `H` opens HeartbeatModal.
-    handle_key(&mut app, press(KeyCode::Char('H'), KeyModifiers::SHIFT));
+    // `o h` opens HeartbeatModal.
+    handle_key(&mut app, press(KeyCode::Char('o'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('h'), KeyModifiers::NONE));
     assert!(matches!(app.modal, Some(app::ActiveModal::Heartbeat(_))));
 
     // `e` toggles heartbeat enabled on.
@@ -27,10 +28,11 @@ fn heartbeat_modal_keybindings_open_toggle_trigger_and_close() {
     handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
     assert!(app.modal.is_none());
 
-    // Re-open with `H` and close with `H`.
-    handle_key(&mut app, press(KeyCode::Char('H'), KeyModifiers::SHIFT));
+    // Re-open with `o h` and close with `q`.
+    handle_key(&mut app, press(KeyCode::Char('o'), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('h'), KeyModifiers::NONE));
     assert!(matches!(app.modal, Some(app::ActiveModal::Heartbeat(_))));
-    handle_key(&mut app, press(KeyCode::Char('H'), KeyModifiers::SHIFT));
+    handle_key(&mut app, press(KeyCode::Char('q'), KeyModifiers::NONE));
     assert!(app.modal.is_none());
 }
 

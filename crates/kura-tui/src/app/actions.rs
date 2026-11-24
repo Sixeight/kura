@@ -8,9 +8,16 @@ impl App {
 
         if self.view == ViewMode::Inbox {
             match self.selected_inbox_item() {
-                Some(InboxItem::Attention(_)) => {
+                Some(InboxItem::Attention(att_id)) => {
                     actions.resolve_attention = true;
                     actions.message_parent = self.selected_parent_id().is_some();
+                    actions.decompose_parent = self.selected_parent_id().is_some();
+                    actions.has_linear_url = state
+                        .attentions
+                        .iter()
+                        .find(|a| a.id == att_id)
+                        .and_then(|a| state.issue_by_id(&a.issue_id))
+                        .is_some_and(|i| !i.linear_url.trim().is_empty());
                 }
                 Some(InboxItem::Review(issue_id)) => {
                     if let Some(issue) = state.issue_by_id(&issue_id) {
@@ -25,7 +32,9 @@ impl App {
                         actions.resolve_attention = has_pending_attention;
                         actions.open_review_menu = !has_pending_attention;
                         actions.has_pr = issue.pr_url.is_some();
+                        actions.has_linear_url = !issue.linear_url.trim().is_empty();
                         actions.message_parent = self.selected_parent_id().is_some();
+                        actions.decompose_parent = self.selected_parent_id().is_some();
                         actions.attach_worker = worker_sess.is_some_and(|s| {
                             self.backend.is_demo()
                                 || (s.external_session_id.is_some()
@@ -79,6 +88,7 @@ impl App {
         let has_conflicts = !self.conflicts_for_issue(&issue_id).is_empty();
 
         actions.has_pr = issue.pr_url.is_some();
+        actions.has_linear_url = !issue.linear_url.trim().is_empty();
         actions.move_to_todo = issue.status == IssueStatus::Backlog;
         actions.resolve_attention = state.pending_attention_for_issue(&issue_id).is_some();
         actions.open_review_menu = matches!(self.view, ViewMode::Tree | ViewMode::Board)
@@ -89,6 +99,7 @@ impl App {
 
         if let Some(parent_id) = self.selected_parent_id() {
             actions.message_parent = true;
+            actions.decompose_parent = !matches!(self.view, ViewMode::Usage | ViewMode::Settings);
             let parent_status = state.issue_by_id(&parent_id).map(|i| i.status);
             let parent_state = state.parent_context(&parent_id).map(|c| c.state);
             let can_start_parent = matches!(

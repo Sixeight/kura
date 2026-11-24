@@ -1,68 +1,115 @@
-#![allow(unused_imports)]
-use super::{centered_rect, render_single_line_input};
-use crate::app::{
-    App, AttentionModal, NotificationsModal, ParentMessageModal, ReviewModal, TextInput,
-    WorkerConfigField, WorkerConfigModal,
-};
-use crate::notification::NotificationLevel;
-use crate::ui::markdown::render_markdown_indented;
-use crate::ui::{parent_state_color, spinner_char};
-use kura_core::{AgentBackend, ParentMessageSender, ParentState};
+use super::centered_rect;
+use crate::app::App;
+use crate::i18n::HelpSection;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
-    ScrollbarState, Wrap,
-};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
+
+fn section_lines(sections: &[HelpSection]) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (idx, section) in sections.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("── {} ──", section.title),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for (key, desc) in section.bindings {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{key:<17} "),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(*desc, Style::default().fg(Color::DarkGray)),
+            ]));
+        }
+    }
+    lines
+}
 
 pub fn render_help_modal(frame: &mut Frame, app: &App) {
-    let area = centered_rect(64, 100, frame.area());
+    let area = centered_rect(86, 88, frame.area());
     frame.render_widget(Clear, area);
 
     let t = app.t();
-    let bindings = t.help_bindings();
+    let sections = t.help_sections();
 
-    let mut lines = vec![
-        Line::from(vec![
+    let outer = Block::default()
+        .title(t.modal_help_title())
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .padding(Padding::new(2, 2, 1, 1));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    if inner.height < 5 || inner.width < 20 {
+        return;
+    }
+
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
             Span::styled("◈ ", Style::default().fg(Color::Cyan)),
             Span::styled(
                 t.modal_help_heading(),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-        ]),
-        Line::from(""),
-    ];
+        ])),
+        parts[0],
+    );
 
-    for (key, desc) in bindings {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{key:<18}"),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(desc, Style::default().fg(Color::DarkGray)),
-        ]));
+    let visible_h = usize::from(parts[1].height).max(1);
+
+    if parts[1].width >= 104 && sections.len() >= 4 {
+        // Two balanced columns: left = Navigation + Quick Actions, right = Prefixes + Settings
+        let split_at = 2;
+        let left_lines = section_lines(&sections[..split_at]);
+        let right_lines = section_lines(&sections[split_at..]);
+        let max_len = left_lines.len().max(right_lines.len());
+        let max_scroll = max_len.saturating_sub(visible_h);
+        let scroll = app.help_scroll.min(max_scroll) as u16;
+
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(3)
+            .constraints([Constraint::Fill(1), Constraint::Fill(1)])
+            .split(parts[1]);
+
+        frame.render_widget(Paragraph::new(left_lines).scroll((scroll, 0)), cols[0]);
+        frame.render_widget(Paragraph::new(right_lines).scroll((scroll, 0)), cols[1]);
+    } else {
+        let all_lines = section_lines(sections);
+        let max_scroll = all_lines.len().saturating_sub(visible_h);
+        let scroll = app.help_scroll.min(max_scroll) as u16;
+        frame.render_widget(Paragraph::new(all_lines).scroll((scroll, 0)), parts[1]);
     }
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(t.modal_help_or(), Style::default().fg(Color::DarkGray)),
-        Span::styled("?", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(
-            t.modal_help_to_close(),
-            Style::default().fg(Color::DarkGray),
-        ),
-    ]));
-
-    let p = Paragraph::new(lines).block(
-        Block::default()
-            .title(t.modal_help_title())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan))
-            .padding(Padding::new(3, 3, 0, 0)),
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(t.hint_scroll(), Style::default().fg(Color::DarkGray)),
+            Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(t.modal_help_or(), Style::default().fg(Color::DarkGray)),
+            Span::styled("?", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                t.modal_help_to_close(),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])),
+        parts[2],
     );
-    frame.render_widget(p, area);
 }

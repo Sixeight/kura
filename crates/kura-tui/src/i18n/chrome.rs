@@ -84,10 +84,6 @@ impl Text {
         "HB: OFF"
     }
 
-    pub const fn action_heartbeat(self) -> &'static str {
-        self.pick("heartbeat", "ハートビート")
-    }
-
     pub const fn action_clear(self) -> &'static str {
         self.pick("clear", "解除")
     }
@@ -136,14 +132,6 @@ impl Text {
         self.pick("start", "開始")
     }
 
-    pub const fn action_refine(self) -> &'static str {
-        self.pick("refine", "仕様検討")
-    }
-
-    pub const fn action_todo(self) -> &'static str {
-        self.pick("todo", "Todo化")
-    }
-
     pub const fn action_conflicts(self) -> &'static str {
         self.pick("conflicts", "コンフリクト")
     }
@@ -162,10 +150,6 @@ impl Text {
 
     pub const fn action_viewer(self) -> &'static str {
         self.pick("viewer", "ビューア")
-    }
-
-    pub const fn action_pr(self) -> &'static str {
-        self.pick("PR", "PR")
     }
 
     pub const fn action_create_pr_lower(self) -> &'static str {
@@ -208,10 +192,6 @@ impl Text {
         self.pick("fold", "開閉")
     }
 
-    pub const fn action_repo(self) -> &'static str {
-        self.pick("repo", "リポジトリ")
-    }
-
     pub const fn action_sync(self) -> &'static str {
         self.pick("sync", "同期")
     }
@@ -220,12 +200,24 @@ impl Text {
         self.pick("sort", "並び替え")
     }
 
-    pub const fn action_archived(self) -> &'static str {
-        self.pick("archived", "アーカイブ")
+    pub const fn action_review(self) -> &'static str {
+        self.pick("review", "レビュー")
     }
 
-    pub const fn action_worker(self) -> &'static str {
-        self.pick("worker", "ワーカー")
+    pub const fn action_agent(self) -> &'static str {
+        self.pick("agent", "エージェント")
+    }
+
+    pub const fn action_open(self) -> &'static str {
+        self.pick("open", "開く")
+    }
+
+    pub const fn action_filter(self) -> &'static str {
+        self.pick("filter", "フィルタ")
+    }
+
+    pub const fn action_actions(self) -> &'static str {
+        self.pick("actions", "アクション")
     }
 
     pub const fn action_help(self) -> &'static str {
