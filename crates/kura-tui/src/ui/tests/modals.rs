@@ -2,15 +2,24 @@ use super::*;
 
 #[test]
 fn help_modal_shows_every_binding() {
-    let backend = TestBackend::new(140, 40);
+    let backend = TestBackend::new(150, 44);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = App::new(KuraEngine::with_demo_data());
     app.show_help = true;
     terminal.draw(|f| render(f, &app)).unwrap();
 
     let rows = buffer_rows(&terminal);
+    assert!(rows.iter().any(|r| r.contains("Views & Navigation")));
+    assert!(rows.iter().any(|r| r.contains("Quick Actions")));
+    assert!(rows.iter().any(|r| r.contains("r · Review Prefix")));
     assert!(rows.iter().any(|r| r.contains("Click / Wheel")));
-    assert!(rows.iter().any(|r| r.contains("Q / Ctrl+C")));
+
+    // Scroll to bottom to ensure Settings & System (including Q / Ctrl+C) is reachable.
+    app.help_scroll = usize::MAX / 2;
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let bottom_rows = buffer_rows(&terminal);
+    assert!(bottom_rows.iter().any(|r| r.contains("Q / Ctrl+C")));
 }
 #[test]
 fn notification_renders_in_bottom_right_of_body() {

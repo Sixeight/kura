@@ -8,6 +8,8 @@ mod toasts;
 mod tree;
 mod usage;
 
+pub use modals::HelpSection;
+
 use kura_core::Language;
 
 /// Typed UI string localizer backed by `kura_core::Language`.

@@ -252,7 +252,7 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
             ),
             Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(t.hint_scroll(), Style::default().fg(Color::DarkGray)),
-            Span::styled("esc/H", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled("esc/q", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(t.hint_close(), Style::default().fg(Color::DarkGray)),
         ])),
         parts[1],

@@ -95,7 +95,7 @@ impl App {
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
             && let Some(span) = self.link_map.find(event.column, event.row)
         {
-            self.pending_g_ttl = 0;
+            self.pending_prefix = None;
             self.open_url_in_browser(&span.url, span.url.clone());
             return;
         }
@@ -124,7 +124,7 @@ impl App {
                     self.hit_map
                         .find(event.column, event.row, MouseTarget::is_clickable)
                 {
-                    self.pending_g_ttl = 0;
+                    self.pending_prefix = None;
                     self.click(target);
                 }
             }
@@ -134,7 +134,7 @@ impl App {
                     self.hit_map
                         .find(event.column, event.row, MouseTarget::is_scrollable)
                 {
-                    self.pending_g_ttl = 0;
+                    self.pending_prefix = None;
                     self.scroll(target, down);
                 }
             }
@@ -327,12 +327,12 @@ mod tests {
         let mut app = App::new(KuraEngine::with_demo_data());
         draw(&mut terminal, &app);
 
-        let pos = find_text(&terminal, "d Diff", 60..140).expect("tab title is drawn");
+        let pos = find_text(&terminal, "gd Diff", 60..140).expect("tab title is drawn");
         click(&mut app, pos);
         assert_eq!(app.detail_tab, DetailTab::Diff);
 
         draw(&mut terminal, &app);
-        let pos = find_text(&terminal, "L Logs", 60..140).expect("tab title is drawn");
+        let pos = find_text(&terminal, "gl Logs", 60..140).expect("tab title is drawn");
         click(&mut app, (pos.0 + 5, pos.1));
         assert_eq!(app.detail_tab, DetailTab::Logs);
     }
@@ -358,7 +358,7 @@ mod tests {
         let mut app = App::new(KuraEngine::with_demo_data());
         app.detail_tab = DetailTab::Diff;
         draw(&mut terminal, &app);
-        let pos = find_text(&terminal, "d Diff", 60..140).unwrap();
+        let pos = find_text(&terminal, "gd Diff", 60..140).unwrap();
         let inside_pane = (pos.0, pos.1 + 5);
 
         app.handle_mouse(mouse(MouseEventKind::ScrollDown, inside_pane));

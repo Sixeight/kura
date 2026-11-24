@@ -33,15 +33,15 @@ impl Text {
 
     pub const fn press_s_to_start_parent(self) -> &'static str {
         self.pick(
-            "→ Press s or Enter to start Parent Orchestrator (f to refine spec)",
-            "→ s または Enter で親オーケストレーターを開始 (f で仕様検討)",
+            "→ Press s or Enter to start Parent Orchestrator (a r to refine spec)",
+            "→ s または Enter で親オーケストレーターを開始 (a r で仕様検討)",
         )
     }
 
     pub const fn press_enter_to_answer(self) -> &'static str {
         self.pick(
-            "Press Enter or a to answer / approve, or x to dismiss",
-            "Enter または a で回答・承認、x で消去",
+            "Press Enter to answer / approve, or x to dismiss",
+            "Enter で回答・承認、x で消去",
         )
     }
 
@@ -205,7 +205,7 @@ impl Text {
     }
 
     pub const fn press_l_for_full_stream(self) -> &'static str {
-        self.pick("(press L for full stream)", "(L で全ログを表示)")
+        self.pick("(press g l for full stream)", "(g l で全ログを表示)")
     }
 
     pub const fn waiting_parent_worker(self) -> &'static str {
@@ -343,8 +343,8 @@ impl Text {
 
     pub const fn github_ready_hint(self) -> &'static str {
         self.pick(
-            "GitHub ready (P to create PR)",
-            "GitHub 連携可 (P で PR 作成)",
+            "GitHub ready (r p to create PR)",
+            "GitHub 連携可 (r p で PR 作成)",
         )
     }
 
@@ -361,8 +361,8 @@ impl Text {
 
     pub const fn approve_disabled_conflict_hint(self) -> &'static str {
         self.pick(
-            "Approve is disabled until conflicts are resolved — press [M] to ask worker to resolve.",
-            "コンフリクトが解消されるまで承認できません — [M] でワーカーに解消を依頼してください。",
+            "Approve is disabled until conflicts are resolved — press [r m] to ask worker to resolve.",
+            "コンフリクトが解消されるまで承認できません — [r m] でワーカーに解消を依頼してください。",
         )
     }
 

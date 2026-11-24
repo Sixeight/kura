@@ -154,9 +154,9 @@ fn vim_motions_work_in_tree() {
     handle_key(&mut app, press(KeyCode::Char('u'), KeyModifiers::CONTROL));
     assert_eq!(app.tree_idx, 0);
 
-    handle_key(&mut app, press(KeyCode::Char(' '), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('z'), KeyModifiers::NONE));
     assert!(app.tree_rows().len() < total);
-    handle_key(&mut app, press(KeyCode::Char(' '), KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('z'), KeyModifiers::NONE));
     assert_eq!(app.tree_rows().len(), total);
 }
 

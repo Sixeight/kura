@@ -1,4 +1,4 @@
-use crate::app::{self, App};
+use crate::app::{self, App, KeyPrefix};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
@@ -18,33 +18,30 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     if app.show_help {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => app.show_help = false,
-            _ => {}
-        }
+        handle_help_key(app, key);
         return;
     }
 
     if app.modal.is_some() {
-        app.pending_g_ttl = 0;
+        app.pending_prefix = None;
         app.handle_modal_key(key);
         return;
     }
 
     if app.review_modal.is_some() {
-        app.pending_g_ttl = 0;
+        app.pending_prefix = None;
         app.handle_review_modal_key(key);
         return;
     }
 
     if app.search_editing {
-        app.pending_g_ttl = 0;
+        app.pending_prefix = None;
         app.handle_search_key(key);
         return;
     }
 
     if app.settings.is_editing() {
-        app.pending_g_ttl = 0;
+        app.pending_prefix = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
             app.save_settings();
         } else {
@@ -53,17 +50,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    // Vim `gg` chord (jump to top)
-    if key.code == KeyCode::Char('g') && !key.modifiers.contains(KeyModifiers::CONTROL) {
-        if app.pending_g_ttl > 0 {
-            app.pending_g_ttl = 0;
-            app.move_top();
-        } else {
-            app.pending_g_ttl = 4;
-        }
+    if let Some(prefix) = app.pending_prefix {
+        app.handle_prefix_key(prefix, key);
         return;
     }
-    app.pending_g_ttl = 0;
 
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -84,9 +74,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     match key.code {
-        KeyCode::Char('?') => app.show_help = true,
+        KeyCode::Char('?') => {
+            app.help_scroll = 0;
+            app.show_help = true;
+        }
         KeyCode::Char('/') if matches!(app.view, app::ViewMode::Tree | app::ViewMode::Board) => {
-            app.start_search()
+            app.start_search();
         }
         KeyCode::Esc if app.is_searching() => app.clear_search(),
         KeyCode::Char('1') => app.set_view(app::ViewMode::Tree),
@@ -98,19 +91,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => app.cycle_view_prev(),
         KeyCode::BackTab => app.cycle_view_prev(),
         KeyCode::Tab => app.cycle_view(),
-        KeyCode::Char('r') if app.view != app::ViewMode::Settings => app.cycle_repo_filter(),
         KeyCode::Char('R') => app.sync_linear(),
-        KeyCode::Char('b') if app.view != app::ViewMode::Settings => app.toggle_backlog_visible(),
-        KeyCode::Char('T') if app.view != app::ViewMode::Settings => {
-            app.move_selected_issue_to_todo()
-        }
-        KeyCode::Char(' ') => {
-            if app.view == app::ViewMode::Settings {
-                app.settings.activate_selected();
-            } else {
-                app.toggle_fold_selected_parent();
-            }
-        }
+        KeyCode::Char('g') => app.pending_prefix = Some(KeyPrefix::Go),
         KeyCode::Char('j') | KeyCode::Down => app.move_down(),
         KeyCode::Char('k') | KeyCode::Up => app.move_up(),
         KeyCode::Char('G') => app.move_bottom(),
@@ -118,76 +100,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('{') => app.move_prev_parent(),
         KeyCode::Char('h') | KeyCode::Left => app.move_left(),
         KeyCode::Char('l') | KeyCode::Right => app.move_right(),
-        KeyCode::Char('S') if app.view == app::ViewMode::Settings => app.save_settings(),
-        KeyCode::Char('u') if app.view == app::ViewMode::Settings => app.discard_settings(),
-        KeyCode::Char('e') if app.view == app::ViewMode::Settings => app.open_config_in_editor(),
-        KeyCode::Char('n') if app.view == app::ViewMode::Settings => app.add_settings_repo(),
-        KeyCode::Char('D') if app.view == app::ViewMode::Settings => {
-            app.delete_selected_settings_repo()
-        }
-        KeyCode::Char('o') if app.view != app::ViewMode::Settings => {
-            app.diff_scroll = 0;
-            app.detail_tab = app::DetailTab::Overview;
-        }
-        KeyCode::Char('L') if app.view != app::ViewMode::Settings => {
-            app.diff_scroll = 0;
-            app.detail_tab = app::DetailTab::Logs;
-        }
-        KeyCode::Char('m') if app.view != app::ViewMode::Settings => {
-            app.diff_scroll = 0;
-            app.detail_tab = app::DetailTab::ParentMemo;
-        }
-        KeyCode::Char('d') if app.view != app::ViewMode::Settings => app.open_diff_for_selection(),
-        KeyCode::Char('J') if app.view != app::ViewMode::Settings => app.scroll_diff_down(),
-        KeyCode::Char('K') if app.view != app::ViewMode::Settings => app.scroll_diff_up(),
-        KeyCode::Char('v') if app.view != app::ViewMode::Settings => app.open_external_viewer(),
-        KeyCode::Char('V') if app.view != app::ViewMode::Settings => app.run_review_for_selection(),
-        KeyCode::Char('O') if app.view != app::ViewMode::Settings => app.open_selected_in_linear(),
-        KeyCode::Char('P') if app.view != app::ViewMode::Settings => app.open_create_pr_modal(),
-        KeyCode::Char('A') if app.view != app::ViewMode::Settings => app.open_approve_modal(),
-        KeyCode::Char('C') if app.view != app::ViewMode::Settings => {
-            app.open_request_changes_modal()
-        }
-        KeyCode::Char('M') if app.view != app::ViewMode::Settings => {
-            app.open_resolve_conflicts_modal()
-        }
-        KeyCode::Char('s') if app.view != app::ViewMode::Settings => {
-            if app.view == app::ViewMode::Usage {
-                app.cycle_usage_sort();
+        KeyCode::Char(' ') => {
+            if app.view == app::ViewMode::Settings {
+                app.settings.activate_selected();
             } else {
-                app.start_selected_parent();
+                app.open_action_menu();
             }
-        }
-        KeyCode::Char('S')
-            if !matches!(app.view, app::ViewMode::Usage | app::ViewMode::Settings) =>
-        {
-            app.decompose_selected_parent();
-        }
-        KeyCode::Char('f')
-            if !matches!(app.view, app::ViewMode::Usage | app::ViewMode::Settings) =>
-        {
-            app.refine_selected_parent();
-        }
-        KeyCode::Char('w') if app.view != app::ViewMode::Settings => app.wake_selected_parent(),
-        KeyCode::Char('W') if app.view != app::ViewMode::Settings => app.open_worker_config_modal(),
-        KeyCode::Char('H') if app.view != app::ViewMode::Settings => app.open_heartbeat_modal(),
-        KeyCode::Char('n') if app.view != app::ViewMode::Settings => app.open_notifications_modal(),
-        KeyCode::Char('c') if app.view != app::ViewMode::Settings => {
-            app.open_parent_message_modal()
-        }
-        KeyCode::Char('p') if app.view != app::ViewMode::Settings => {
-            app.toggle_pause_selected_session()
-        }
-        KeyCode::Char('t') if app.view != app::ViewMode::Settings => app.attach_selected_worker(),
-        KeyCode::Char('a') if app.view != app::ViewMode::Settings => {
-            if app.view == app::ViewMode::Usage {
-                app.toggle_usage_archived();
-            } else {
-                app.open_attention_for_selection();
-            }
-        }
-        KeyCode::Char('x') if app.view != app::ViewMode::Settings => {
-            app.dismiss_attention_for_selection()
         }
         KeyCode::Enter => {
             if app.view == app::ViewMode::Settings {
@@ -198,6 +116,78 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
                 app.open_attention_for_selection();
             }
         }
+        // Settings-specific shortcuts
+        KeyCode::Char('S') if app.view == app::ViewMode::Settings => app.save_settings(),
+        KeyCode::Char('u') if app.view == app::ViewMode::Settings => app.discard_settings(),
+        KeyCode::Char('e') if app.view == app::ViewMode::Settings => app.open_config_in_editor(),
+        KeyCode::Char('n') if app.view == app::ViewMode::Settings => app.add_settings_repo(),
+        KeyCode::Char('D') if app.view == app::ViewMode::Settings => {
+            app.delete_selected_settings_repo()
+        }
+        // Two-stroke prefix groups (with which-key popup)
+        KeyCode::Char('r') if app.view != app::ViewMode::Settings => {
+            app.pending_prefix = Some(KeyPrefix::Review);
+        }
+        KeyCode::Char('a') if app.view != app::ViewMode::Settings => {
+            app.pending_prefix = Some(KeyPrefix::Agent);
+        }
+        KeyCode::Char('o') if app.view != app::ViewMode::Settings => {
+            app.pending_prefix = Some(KeyPrefix::Open);
+        }
+        KeyCode::Char('f') if app.view != app::ViewMode::Settings => {
+            app.pending_prefix = Some(KeyPrefix::Filter);
+        }
+        // High-frequency single-key shortcuts
+        KeyCode::Char('z') if app.view == app::ViewMode::Tree => app.toggle_fold_selected_parent(),
+        KeyCode::Char('J') | KeyCode::PageDown if app.view != app::ViewMode::Settings => {
+            app.scroll_diff_down();
+        }
+        KeyCode::Char('K') | KeyCode::PageUp if app.view != app::ViewMode::Settings => {
+            app.scroll_diff_up();
+        }
+        KeyCode::Char('d') if app.view != app::ViewMode::Settings => app.open_diff_for_selection(),
+        KeyCode::Char('v') if app.view != app::ViewMode::Settings => app.open_external_viewer(),
+        KeyCode::Char('s') if app.view != app::ViewMode::Settings => {
+            if app.view == app::ViewMode::Usage {
+                app.cycle_usage_sort();
+            } else {
+                app.start_selected_parent();
+            }
+        }
+        KeyCode::Char('c') if app.view != app::ViewMode::Settings => {
+            app.open_parent_message_modal()
+        }
+        KeyCode::Char('p') if app.view != app::ViewMode::Settings => {
+            app.toggle_pause_selected_session()
+        }
+        KeyCode::Char('t') if app.view != app::ViewMode::Settings => app.attach_selected_worker(),
+        KeyCode::Char('x') if app.view != app::ViewMode::Settings => {
+            app.dismiss_attention_for_selection()
+        }
+        _ => {}
+    }
+}
+
+fn handle_help_key(app: &mut App, key: KeyEvent) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('d') => app.help_scroll = app.help_scroll.saturating_add(6),
+            KeyCode::Char('u') => app.help_scroll = app.help_scroll.saturating_sub(6),
+            _ => {}
+        }
+        return;
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+            app.show_help = false;
+            app.help_scroll = 0;
+        }
+        KeyCode::Char('j') | KeyCode::Down => app.help_scroll = app.help_scroll.saturating_add(1),
+        KeyCode::Char('k') | KeyCode::Up => app.help_scroll = app.help_scroll.saturating_sub(1),
+        KeyCode::PageDown => app.help_scroll = app.help_scroll.saturating_add(8),
+        KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(8),
+        KeyCode::Char('g') | KeyCode::Home => app.help_scroll = 0,
+        KeyCode::Char('G') | KeyCode::End => app.help_scroll = usize::MAX / 2,
         _ => {}
     }
 }

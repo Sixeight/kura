@@ -107,8 +107,8 @@ fn inbox_includes_review_requests_with_details_and_actions() {
         "Review Details should show READY FOR REVIEW:\n{review_screen}"
     );
     assert!(
-        review_screen.contains("A approve"),
-        "Footer should advertise approve action for review item:\n{review_screen}"
+        review_screen.contains("r review"),
+        "Footer should advertise review prefix for review item:\n{review_screen}"
     );
 
     // Pressing Enter on a review item in Inbox jumps to Tree Diff view for that issue,

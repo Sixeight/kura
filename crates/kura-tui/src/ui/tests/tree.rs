@@ -167,7 +167,7 @@ fn overview_shows_completed_worker_report() {
 }
 
 #[test]
-fn header_shows_hidden_backlog_and_footer_offers_todo_on_backlog_issue() {
+fn header_shows_hidden_backlog_and_footer_offers_agent_prefix_on_backlog_issue() {
     let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
     let mut app = App::new(KuraEngine::with_demo_data());
     app.tree_idx = app
@@ -175,13 +175,22 @@ fn header_shows_hidden_backlog_and_footer_offers_todo_on_backlog_issue() {
         .iter()
         .position(|r| app.state().issue_by_id(r.issue_id()).unwrap().key == "CORE-123")
         .unwrap();
+    assert!(app.available_actions().move_to_todo);
     terminal.draw(|f| render(f, &app)).unwrap();
     let rows = buffer_rows(&terminal);
-    assert!(rows[38].contains("T todo"), "{}", rows[38]);
+    assert!(rows[38].contains("a agent"), "{}", rows[38]);
     assert!(!screen_text(&terminal).contains("backlog hidden"));
+
+    // Opening the `a` prefix shows `Move Backlog to Todo` enabled
+    app.pending_prefix = Some(crate::app::KeyPrefix::Agent);
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    assert!(screen_text(&terminal).contains("Move Backlog to Todo"));
+    app.pending_prefix = None;
 
     app.toggle_backlog_visible();
     app.toast = None;
+    terminal.clear().unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
     assert!(screen_text(&terminal).contains("backlog hidden"));
 }

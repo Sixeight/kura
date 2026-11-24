@@ -102,9 +102,14 @@ pub fn render(frame: &mut Frame, app: &App) {
             ActiveModal::Heartbeat(hb_modal) => {
                 modal::render_heartbeat_modal(frame, app, hb_modal);
             }
+            ActiveModal::ActionMenu(menu_modal) => {
+                modal::render_action_menu_modal(frame, app, menu_modal);
+            }
         }
     } else if let Some(rev_modal) = &app.review_modal {
         modal::render_review_modal(frame, app, rev_modal);
+    } else if let Some(prefix) = app.pending_prefix {
+        modal::render_which_key_popup(frame, app, prefix);
     }
 
     app.link_map.resolve(frame.buffer_mut(), app.state());

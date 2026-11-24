@@ -31,9 +31,31 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         pairs.push(("/", t.action_search(), None));
     }
 
+    let open_highlight = match app.state().heartbeat.state {
+        kura_core::HeartbeatState::Running => Some(Color::Magenta),
+        kura_core::HeartbeatState::Error => Some(Color::Red),
+        _ if app.state().worker_settings.overridden => Some(Color::Yellow),
+        _ => None,
+    };
+
+    let has_review_actions = actions.approve
+        || actions.create_pr
+        || actions.run_review
+        || actions.request_changes
+        || actions.resolve_conflicts;
+    let review_highlight = if actions.resolve_conflicts {
+        Some(Color::Yellow)
+    } else if actions.approve {
+        Some(Color::Green)
+    } else if actions.run_review {
+        Some(Color::Magenta)
+    } else {
+        None
+    };
+
     match app.view {
         ViewMode::Tree => {
-            pairs.push(("1-5", t.action_view(), None));
+            pairs.push(("1-6", t.action_view(), None));
             if !app.tree_rows().is_empty() {
                 pairs.push(("j/k", t.action_move(), None));
                 pairs.push(("h/l", t.action_tab(), None));
@@ -45,14 +67,8 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
             }
-            if actions.refine_parent {
-                pairs.push(("f", t.action_refine(), Some(Color::Cyan)));
-            }
-            if actions.move_to_todo {
-                pairs.push(("T", t.action_todo(), None));
-            }
             if actions.resolve_conflicts {
-                pairs.push(("M", t.action_conflicts(), Some(Color::Yellow)));
+                pairs.push(("r m", t.action_conflicts(), Some(Color::Yellow)));
             }
             if actions.view_diff {
                 pairs.push(("d", t.action_diff(), None));
@@ -71,17 +87,8 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                     None,
                 ));
             }
-            if actions.create_pr {
-                pairs.push(("P", t.action_pr(), None));
-            }
-            if actions.run_review {
-                pairs.push(("V", "review", Some(Color::Magenta)));
-            }
-            if actions.request_changes {
-                pairs.push(("C", t.action_changes(), None));
-            }
-            if actions.approve {
-                pairs.push(("A", t.action_approve(), Some(Color::Green)));
+            if has_review_actions {
+                pairs.push(("r", t.action_review(), review_highlight));
             }
             if let Some(pause_label) = actions.toggle_pause_label {
                 pairs.push(("p", pause_label, None));
@@ -93,31 +100,21 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 pairs.push(("c", t.action_msg(), None));
             }
             if actions.fold_parent {
-                pairs.push(("Space", t.action_fold(), None));
+                pairs.push(("z", t.action_fold(), None));
             }
             pairs.push((
-                "W",
-                t.action_worker(),
-                app.state()
-                    .worker_settings
-                    .overridden
-                    .then_some(Color::Yellow),
+                "a",
+                t.action_agent(),
+                (actions.move_to_todo || actions.refine_parent).then_some(Color::Cyan),
             ));
-            pairs.push((
-                "H",
-                t.action_heartbeat(),
-                match app.state().heartbeat.state {
-                    kura_core::HeartbeatState::Running => Some(Color::Magenta),
-                    kura_core::HeartbeatState::Error => Some(Color::Red),
-                    _ if app.state().heartbeat.enabled => Some(Color::Green),
-                    _ => None,
-                },
-            ));
+            pairs.push(("o", t.action_open(), open_highlight));
+            pairs.push(("f", t.action_filter(), None));
+            pairs.push(("Space", t.action_actions(), None));
             pairs.push(("?", t.action_help(), None));
             pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Inbox => {
-            pairs.push(("1-5", t.action_view(), None));
+            pairs.push(("1-6", t.action_view(), None));
             if !app.inbox_items().is_empty() {
                 pairs.push(("j/k", t.action_select(), None));
             }
@@ -140,30 +137,22 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 ));
             }
             if actions.resolve_conflicts {
-                pairs.push(("M", t.action_conflicts(), Some(Color::Yellow)));
+                pairs.push(("r m", t.action_conflicts(), Some(Color::Yellow)));
             }
-            if actions.create_pr {
-                pairs.push(("P", t.action_pr(), None));
-            }
-            if actions.run_review {
-                pairs.push(("V", "review", Some(Color::Magenta)));
-            }
-            if actions.request_changes {
-                pairs.push(("C", t.action_changes(), None));
-            }
-            if actions.approve {
-                pairs.push(("A", t.action_approve(), Some(Color::Green)));
+            if has_review_actions {
+                pairs.push(("r", t.action_review(), review_highlight));
             }
             if actions.message_parent {
                 pairs.push(("c", t.action_msg(), None));
             }
-            pairs.push(("r", t.action_repo(), None));
+            pairs.push(("f", t.action_filter(), None));
             pairs.push(("R", t.action_sync(), None));
+            pairs.push(("Space", t.action_actions(), None));
             pairs.push(("?", t.action_help(), None));
             pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Board => {
-            pairs.push(("1-5", t.action_view(), None));
+            pairs.push(("1-6", t.action_view(), None));
             pairs.push(("h/l", t.action_column(), None));
             if app.selected_issue_id().is_some() {
                 pairs.push(("j/k", t.action_card(), None));
@@ -175,14 +164,8 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
             }
-            if actions.refine_parent {
-                pairs.push(("f", t.action_refine(), Some(Color::Cyan)));
-            }
-            if actions.move_to_todo {
-                pairs.push(("T", t.action_todo(), None));
-            }
             if actions.resolve_conflicts {
-                pairs.push(("M", t.action_conflicts(), Some(Color::Yellow)));
+                pairs.push(("r m", t.action_conflicts(), Some(Color::Yellow)));
             }
             if actions.open_viewer {
                 pairs.push((
@@ -195,17 +178,8 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                     None,
                 ));
             }
-            if actions.create_pr {
-                pairs.push(("P", t.action_pr(), None));
-            }
-            if actions.run_review {
-                pairs.push(("V", "review", Some(Color::Magenta)));
-            }
-            if actions.request_changes {
-                pairs.push(("C", t.action_changes(), None));
-            }
-            if actions.approve {
-                pairs.push(("A", t.action_approve(), Some(Color::Green)));
+            if has_review_actions {
+                pairs.push(("r", t.action_review(), review_highlight));
             }
             if let Some(pause_label) = actions.toggle_pause_label {
                 pairs.push(("p", pause_label, None));
@@ -216,20 +190,29 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.message_parent {
                 pairs.push(("c", t.action_msg(), None));
             }
+            pairs.push((
+                "a",
+                t.action_agent(),
+                (actions.move_to_todo || actions.refine_parent).then_some(Color::Cyan),
+            ));
+            pairs.push(("o", t.action_open(), open_highlight));
+            pairs.push(("f", t.action_filter(), None));
+            pairs.push(("Space", t.action_actions(), None));
             pairs.push(("?", t.action_help(), None));
             pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Usage => {
-            pairs.push(("1-5", t.action_view(), None));
+            pairs.push(("1-6", t.action_view(), None));
             pairs.push(("j/k", t.action_select(), None));
             pairs.push(("s", t.action_sort(), None));
-            pairs.push(("a", t.action_archived(), None));
-            pairs.push(("r", t.action_repo(), None));
+            pairs.push(("f", t.action_filter(), None));
+            pairs.push(("o", t.action_open(), open_highlight));
+            pairs.push(("Space", t.action_actions(), None));
             pairs.push(("?", t.action_help(), None));
             pairs.push(("Q", t.action_quit(), None));
         }
         ViewMode::Settings => {
-            pairs.push(("1-5", t.action_view(), None));
+            pairs.push(("1-6", t.action_view(), None));
             pairs.push(("h/l", "pane", None));
             pairs.push(("j/k", t.action_select(), None));
             pairs.push(("⏎/Space", "edit", Some(Color::Cyan)));
@@ -255,7 +238,9 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("1-6", t.action_view(), None));
             pairs.push(("j/k", t.action_select(), None));
             pairs.push(("⏎", t.monitor_open_hint(), Some(Color::Cyan)));
-            pairs.push(("r", t.action_repo(), None));
+            pairs.push(("f", t.action_filter(), None));
+            pairs.push(("o", t.action_open(), open_highlight));
+            pairs.push(("Space", t.action_actions(), None));
             pairs.push(("?", t.action_help(), None));
             pairs.push(("Q", t.action_quit(), None));
         }
@@ -289,9 +274,9 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         t.mode_live().to_string()
     };
 
-    let right_status = if app.pending_g_ttl > 0 {
+    let right_status = if let Some(prefix) = app.pending_prefix {
         Span::styled(
-            format!("g-  |  {mode_tag}"),
+            format!("{}-  |  {mode_tag}", prefix.key_char()),
             Style::default().fg(Color::Cyan),
         )
     } else {

@@ -115,11 +115,11 @@ fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
     assert!(!clean_actions.resolve_conflicts);
     terminal.draw(|f| render(f, &app)).unwrap();
     let clean_screen = screen_text(&terminal);
-    assert!(clean_screen.contains("A Approve & merge"));
-    assert!(!clean_screen.contains("M Resolve conflicts"));
-    assert!(!clean_screen.contains("P Create PR"));
+    assert!(clean_screen.contains("r a Approve & merge"));
+    assert!(!clean_screen.contains("r m Resolve conflicts"));
+    assert!(!clean_screen.contains("r p Create PR"));
 
-    // 4) Simulate merge conflict on CORE-101 -> Approve is blocked and hidden everywhere; M is shown
+    // 4) Simulate merge conflict on CORE-101 -> Approve is blocked and hidden everywhere; r m is shown
     app.detail_tab = DetailTab::Diff;
     app.ensure_diff_loaded();
     app.cached_diff
@@ -132,7 +132,7 @@ fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
     assert!(!conflict_actions.approve);
     assert!(conflict_actions.resolve_conflicts);
 
-    // Pressing A refuses to open Approve modal and explains why
+    // Pressing r a refuses to open Approve modal and explains why
     app.open_approve_modal();
     assert!(app.review_modal.is_none());
     let toast_msg = app.toast.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
@@ -145,20 +145,26 @@ fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
     app.toast = None;
     terminal.draw(|f| render(f, &app)).unwrap();
     let diff_screen = screen_text(&terminal);
-    assert!(diff_screen.contains("M resolve conflicts"));
+    assert!(diff_screen.contains("r m resolve conflicts"));
     assert!(diff_screen.contains("Approve is disabled until conflicts are resolved"));
-    assert!(!diff_screen.contains("A approve"));
+    assert!(!diff_screen.contains("r a approve"));
     let diff_footer = footer_line(&diff_screen);
-    assert!(diff_footer.contains("M conflicts"), "footer: {diff_footer}");
-    assert!(!diff_footer.contains("A approve"), "footer: {diff_footer}");
+    assert!(
+        diff_footer.contains("r m conflicts"),
+        "footer: {diff_footer}"
+    );
+    assert!(
+        !diff_footer.contains("r a approve"),
+        "footer: {diff_footer}"
+    );
 
-    // Overview tab also hides Approve and shows M Resolve conflicts
+    // Overview tab also hides Approve and shows r m Resolve conflicts
     app.detail_tab = DetailTab::Overview;
     terminal.draw(|f| render(f, &app)).unwrap();
     let overview_screen = screen_text(&terminal);
     assert!(overview_screen.contains("! MERGE CONFLICT"));
-    assert!(overview_screen.contains("M Resolve conflicts"));
-    assert!(!overview_screen.contains("A Approve"));
+    assert!(overview_screen.contains("r m Resolve conflicts"));
+    assert!(!overview_screen.contains("r a Approve"));
 }
 
 #[test]

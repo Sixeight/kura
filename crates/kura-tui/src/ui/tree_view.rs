@@ -467,16 +467,16 @@ fn build_detail_tab_title(active: DetailTab, t: Text) -> (Line<'static>, Vec<Opt
     let tabs = [
         (
             DetailTab::Overview,
-            "o",
+            "go",
             t.detail_tab_label(DetailTab::Overview),
         ),
-        (DetailTab::Logs, "L", t.detail_tab_label(DetailTab::Logs)),
+        (DetailTab::Logs, "gl", t.detail_tab_label(DetailTab::Logs)),
         (
             DetailTab::ParentMemo,
-            "m",
+            "gm",
             t.detail_tab_label(DetailTab::ParentMemo),
         ),
-        (DetailTab::Diff, "d", t.detail_tab_label(DetailTab::Diff)),
+        (DetailTab::Diff, "gd", t.detail_tab_label(DetailTab::Diff)),
     ];
 
     let mut spans = vec![Span::raw(" ")];
@@ -747,20 +747,20 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             ));
         }
         if actions.resolve_conflicts {
-            action_items.push(("M", t.btn_resolve_conflicts(), Color::Yellow));
+            action_items.push(("r m", t.btn_resolve_conflicts(), Color::Yellow));
         }
         if actions.create_pr {
-            action_items.push(("P", t.btn_create_pr(), Color::Cyan));
+            action_items.push(("r p", t.btn_create_pr(), Color::Cyan));
         }
         if actions.run_review {
-            action_items.push(("V", "AI Review", Color::Magenta));
+            action_items.push(("r r", "AI Review", Color::Magenta));
         }
         if actions.request_changes {
-            action_items.push(("C", t.btn_changes(), Color::Cyan));
+            action_items.push(("r c", t.btn_changes(), Color::Cyan));
         }
         if actions.approve {
             action_items.push((
-                "A",
+                "r a",
                 if actions.has_pr {
                     t.btn_approve_merge()
                 } else {
@@ -773,7 +773,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             let mut action_spans = vec![Span::styled("│ ", Style::default().fg(accent))];
             for (idx, (key, label, color)) in action_items.iter().enumerate() {
                 if idx > 0 {
-                    action_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+                    action_spans.push(Span::raw("   "));
                 }
                 action_spans.push(Span::styled(
                     format!("{key} "),
@@ -1880,17 +1880,24 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         ));
     }
     if actions.resolve_conflicts {
-        action_pairs.push(("M", t.action_resolve_conflicts_lower(), Some(Color::Yellow)));
+        action_pairs.push((
+            "r m",
+            t.action_resolve_conflicts_lower(),
+            Some(Color::Yellow),
+        ));
     }
     if actions.create_pr {
-        action_pairs.push(("P", t.action_create_pr_lower(), None));
+        action_pairs.push(("r p", t.action_create_pr_lower(), None));
+    }
+    if actions.run_review {
+        action_pairs.push(("r r", "AI review", Some(Color::Magenta)));
     }
     if actions.request_changes {
-        action_pairs.push(("C", t.action_changes(), None));
+        action_pairs.push(("r c", t.action_changes(), None));
     }
     if actions.approve {
         action_pairs.push((
-            "A",
+            "r a",
             if actions.has_pr {
                 t.action_approve_merge_lower()
             } else {

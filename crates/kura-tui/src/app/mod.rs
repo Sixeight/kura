@@ -4,6 +4,7 @@ mod modals;
 mod navigation;
 mod review;
 mod settings;
+mod shortcuts;
 mod types;
 
 #[cfg(test)]
@@ -13,9 +14,10 @@ mod tests;
 pub use attach::plan_attach;
 pub use attach::{AgentBinaries, plan_attach_with_text};
 pub use types::{
-    ActiveModal, AttentionModal, AvailableActions, DetailTab, ExternalViewerLaunch, HeartbeatModal,
-    InboxItem, IssueUsageRow, NotificationsModal, ParentMessageModal, ReviewModal, TextInput,
-    TreeRow, UsageSortMode, ViewMode, WorkerConfigField, WorkerConfigModal,
+    ActionAccent, ActionCategory, ActionKind, ActionMenuItem, ActionMenuModal, ActiveModal,
+    AttentionModal, AvailableActions, DetailTab, ExternalViewerLaunch, HeartbeatModal, InboxItem,
+    IssueUsageRow, KeyPrefix, NotificationsModal, ParentMessageModal, ReviewModal, TextInput,
+    TreeRow, UsageSortMode, ViewMode, WhichKeyEntry, WorkerConfigField, WorkerConfigModal,
 };
 
 use crate::backend::KuraBackend;
@@ -202,6 +204,7 @@ pub struct App {
     pub backlog_visible: bool,
     pub language: Language,
     pub show_help: bool,
+    pub help_scroll: usize,
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
     pub diff_scroll: u16,
@@ -235,7 +238,7 @@ pub struct App {
     pub notifications: Vec<Notification>,
     pub notification_history: Vec<NotificationRecord>,
     notification_tracker: NotificationTracker,
-    pub pending_g_ttl: u8,
+    pub pending_prefix: Option<KeyPrefix>,
     pub should_quit: bool,
     /// Click and wheel targets recorded by the last render.
     pub hit_map: HitMap,
@@ -291,6 +294,7 @@ impl App {
             backlog_visible: ui_config.show_backlog,
             language: ui_config.resolved_language(),
             show_help: false,
+            help_scroll: 0,
             modal: None,
             review_modal: None,
             diff_scroll: 0,
@@ -314,7 +318,7 @@ impl App {
             notifications: Vec::new(),
             notification_history: Vec::new(),
             notification_tracker: NotificationTracker::default(),
-            pending_g_ttl: 0,
+            pending_prefix: None,
             should_quit: false,
             hit_map: HitMap::default(),
             link_map: LinkMap::default(),
@@ -495,10 +499,6 @@ impl App {
     /// Returns `true` if the frame should be redrawn.
     pub fn on_tick(&mut self) -> bool {
         let mut needs_draw = false;
-        if self.pending_g_ttl > 0 {
-            self.pending_g_ttl -= 1;
-            needs_draw = true;
-        }
         if let Some((_, ttl)) = &mut self.toast {
             if *ttl <= 1 {
                 self.toast = None;

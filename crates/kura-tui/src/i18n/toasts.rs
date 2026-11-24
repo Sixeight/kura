@@ -88,8 +88,8 @@ impl Text {
 
     pub const fn toast_parent_already_started(self) -> &'static str {
         self.pick(
-            "Parent issue already started (press [w] to wake parent)",
-            "親イシューは既に開始済みです ([w] で親を起動できます)",
+            "Parent issue already started (press [a w] to wake parent)",
+            "親イシューは既に開始済みです ([a w] で親を起動できます)",
         )
     }
 
@@ -292,10 +292,12 @@ impl Text {
     pub fn toast_cannot_approve_conflict(self, key: &str, preview: &str) -> String {
         match self.lang {
             Language::En => {
-                format!("Cannot approve {key}: merge conflict in {preview} — press [M] to resolve")
+                format!(
+                    "Cannot approve {key}: merge conflict in {preview} — press [r m] to resolve"
+                )
             }
             Language::Ja => {
-                format!("{key} を承認できません: {preview} でマージコンフリクト — [M] で解消")
+                format!("{key} を承認できません: {preview} でマージコンフリクト — [r m] で解消")
             }
         }
     }
@@ -491,6 +493,20 @@ impl Text {
         self.pick(
             "Supervisor heartbeat disabled",
             "統括ハートビートを無効にしました",
+        )
+    }
+
+    pub const fn toast_filters_cleared(self) -> &'static str {
+        self.pick(
+            "Cleared search and repository filter",
+            "検索とリポジトリフィルタを解除しました",
+        )
+    }
+
+    pub const fn toast_no_active_filters(self) -> &'static str {
+        self.pick(
+            "No active search or repository filter",
+            "適用中の検索・リポジトリフィルタはありません",
         )
     }
 }
