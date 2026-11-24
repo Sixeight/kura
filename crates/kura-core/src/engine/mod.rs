@@ -647,6 +647,9 @@ pub struct KuraEngine {
     worker_override: Option<WorkerOverride>,
     /// Trigger reason recorded when the currently running Supervisor heartbeat session was launched.
     active_heartbeat_reason: Option<String>,
+    /// Issues auto-started during the current Supervisor heartbeat run (used to reserve worker slots
+    /// until their SubWorker sessions are actually spawned/queued).
+    active_heartbeat_auto_started: HashSet<IssueId>,
     /// Inbox scopes snapshotted when the currently running knowledge consolidation session was launched.
     active_knowledge_inboxes: Vec<crate::knowledge::KnowledgeScope>,
 }
@@ -671,6 +674,7 @@ impl KuraEngine {
             active_conflict_resolutions: HashMap::new(),
             worker_override: None,
             active_heartbeat_reason: None,
+            active_heartbeat_auto_started: HashSet::new(),
             active_knowledge_inboxes: Vec::new(),
         };
         engine.sync_worker_settings_snapshot();
@@ -831,6 +835,7 @@ impl KuraEngine {
             active_conflict_resolutions: HashMap::new(),
             worker_override: None,
             active_heartbeat_reason: None,
+            active_heartbeat_auto_started: HashSet::new(),
             active_knowledge_inboxes: Vec::new(),
         };
         engine.sync_worker_settings_snapshot();

@@ -1,6 +1,7 @@
 mod conflict_resolution;
 mod harnesses;
 mod heartbeat;
+mod heartbeat_auto_start;
 mod knowledge;
 mod linear;
 mod linear_comments;
