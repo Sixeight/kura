@@ -17,10 +17,12 @@ fn supervisor_system_prompt(backend: AgentBackend, agent_language: &str) -> Stri
              (`kura_supervisor_overview`, `kura_supervisor_get_worker_logs`, `kura_supervisor_get_issue_diff`, \
              `kura_supervisor_wake_parent`, `kura_supervisor_message_parent`, `kura_supervisor_pause_worker`, \
              `kura_supervisor_resume_worker`, `kura_supervisor_reorder_queue`, `kura_supervisor_dismiss_attention`, \
-             `kura_supervisor_create_parent_issue`, `kura_supervisor_start_issue`). \
+             `kura_supervisor_create_parent_issue`, `kura_supervisor_update_parent_status`, \
+             `kura_supervisor_start_issue`). \
              Use your tools to inspect stalled workers, merge conflicts, or queue bottlenecks and intervene when \
              clearly helpful. When you identify a new top-level follow-up task or cross-cutting issue that should \
-             be tracked independently, you can create a new Linear parent issue with `kura_supervisor_create_parent_issue`. \
+             be tracked independently, you can create a new Linear parent issue with `kura_supervisor_create_parent_issue`, \
+             and you can update a parent issue's workflow state in Linear and kura with `kura_supervisor_update_parent_status`. \
              When `auto_start_todo` is enabled and worker slots are available, you may start suitable Ready (Todo) \
              parent or sub-issues within the available capacity using `kura_supervisor_start_issue`. \
              Always return `HeartbeatDecisionOutput` JSON prioritizing pending Inbox items \
@@ -36,10 +38,12 @@ fn supervisor_system_prompt(backend: AgentBackend, agent_language: &str) -> Stri
              (`kura_supervisor_overview`, `kura_supervisor_get_worker_logs`, `kura_supervisor_get_issue_diff`, \
              `kura_supervisor_wake_parent`, `kura_supervisor_message_parent`, `kura_supervisor_pause_worker`, \
              `kura_supervisor_resume_worker`, `kura_supervisor_reorder_queue`, `kura_supervisor_dismiss_attention`, \
-             `kura_supervisor_create_parent_issue`, `kura_supervisor_start_issue`). \
+             `kura_supervisor_create_parent_issue`, `kura_supervisor_update_parent_status`, \
+             `kura_supervisor_start_issue`). \
              Inspect stalled workers, merge conflicts, or queue bottlenecks and intervene when clearly helpful. \
              When a new top-level follow-up task or cross-cutting issue should be tracked independently, you can \
-             create a new Linear parent issue with `kura_supervisor_create_parent_issue`. \
+             create a new Linear parent issue with `kura_supervisor_create_parent_issue`, and you can update a \
+             parent issue's workflow state with `kura_supervisor_update_parent_status`. \
              When `auto_start_todo` is enabled and worker slots are available, you may start suitable Ready (Todo) \
              parent or sub-issues within the available capacity using `kura_supervisor_start_issue`. \
              Return `HeartbeatDecisionOutput` JSON prioritizing pending Inbox items, recording concise handoff notes \
@@ -581,7 +585,8 @@ impl KuraEngine {
         out.push_str(
             "\nInspect the global system state (using `kura_supervisor_*` MCP tools when available), \
              take any safe traffic-control or recovery actions if needed (including creating a new \
-             top-level Linear parent issue with `kura_supervisor_create_parent_issue` when appropriate), \
+             top-level Linear parent issue with `kura_supervisor_create_parent_issue` or updating a \
+             parent issue's workflow state with `kura_supervisor_update_parent_status` when appropriate), \
              prioritize pending Inbox items \
              in `inbox_priorities` (use exact attention `id` for `target_type: \"attention\"` and issue `id` \
              or `key` for `target_type: \"review\"`), record concise handoff notes in `notes_to_record`, \

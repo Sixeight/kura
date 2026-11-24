@@ -23,7 +23,9 @@ use crate::command::Command;
 use crate::config::{
     HarnessPurpose, KuraConfig, PrCreationMode, RepoConfig, ReviewMode, format_language_for_prompt,
 };
-use crate::linear::{CreateParentIssueInput, CreateSubIssueInput, LinearClient, UpdateIssueInput};
+use crate::linear::{
+    CreateParentIssueInput, CreateSubIssueInput, LinearClient, LinearUpdatedIssue, UpdateIssueInput,
+};
 use crate::linear_comment::{
     ApprovalMergeMethod, CommentPostJob, CommentPostResult, CommentPusher,
     DEFAULT_MAX_FINAL_REPORT_CHARS, LinearCommentEvent, format_approved_comment,

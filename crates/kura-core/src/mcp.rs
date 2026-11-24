@@ -497,6 +497,25 @@ pub fn supervisor_mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "kura_supervisor_update_parent_status",
+            "description": "Update a parent issue's workflow state in Linear and immediately sync kura's internal state. Rejects transitions to completed/canceled states (e.g. Done, Canceled) when the parent or any of its sub-issues has an active worker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issue_key": {
+                        "type": "string",
+                        "description": "Parent issue key (e.g. CORE-100) or issue ID."
+                    },
+                    "state_name": {
+                        "type": "string",
+                        "description": "Workflow state name (e.g. 'Backlog', 'Todo', 'In Progress', 'In Review', 'Done', 'Canceled') or state type."
+                    }
+                },
+                "required": ["issue_key", "state_name"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "kura_supervisor_start_issue",
             "description": "Start a Ready (Todo) parent or sub-issue when `[heartbeat].auto_start_todo` is enabled and a worker slot is available. Enforces engine guardrails (auto_start_todo enabled, available worker slot, non-archived Ready status, and no active or queued worker).",
             "inputSchema": {
@@ -872,7 +891,7 @@ mod tests {
         let list_req = json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" });
         let list_resp = handle_supervisor_jsonrpc_message(&list_req, |_, _| Ok(json!({}))).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         for expected in [
             "kura_supervisor_overview",
             "kura_supervisor_get_worker_logs",
@@ -884,6 +903,7 @@ mod tests {
             "kura_supervisor_reorder_queue",
             "kura_supervisor_dismiss_attention",
             "kura_supervisor_create_parent_issue",
+            "kura_supervisor_update_parent_status",
             "kura_supervisor_start_issue",
         ] {
             assert!(

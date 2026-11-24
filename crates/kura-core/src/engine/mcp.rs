@@ -785,21 +785,28 @@ impl KuraEngine {
                 .unwrap_or_default(),
         };
 
-        let (client, repos) = self.linear_client_and_workspace_repos(&target.repo_id)?;
-        let updated = client.update_issue(&target.id.0, &input, &repos)?;
+        let state_name_trimmed = input
+            .state_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let archive_guard_error =
+            self.check_archive_guard_for_state_name(&target, state_name_trimmed)?;
 
-        if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == target.id) {
-            existing.title = updated.title.clone();
-            existing.description = updated.description.clone();
-            existing.repo_id = updated.repo_id.clone();
-            if !matches!(
-                existing.status,
-                IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
-            ) || input.state_name.is_some()
-            {
-                existing.status = updated.status;
-            }
-        }
+        let (client, repos) = self.linear_client_and_workspace_repos(&target.repo_id)?;
+        let updated = client.update_issue_with_archive_guard(
+            &target.id.0,
+            &input,
+            &repos,
+            archive_guard_error.as_deref(),
+        )?;
+
+        self.apply_linear_issue_update(
+            &target.id,
+            &updated,
+            state_name_trimmed.is_some(),
+            &format!("Issue archived by Parent {}", parent.key),
+        );
 
         self.push_event(
             Some(updated.repo_id.clone()),
