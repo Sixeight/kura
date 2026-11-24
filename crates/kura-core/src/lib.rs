@@ -14,6 +14,7 @@ pub mod linear_comment;
 pub mod linear_status;
 pub mod mcp;
 pub mod model;
+pub mod model_catalog;
 pub mod pr_poll;
 pub mod review;
 pub mod rui;
@@ -50,6 +51,10 @@ pub use mcp::{
     run_mcp_server, run_supervisor_mcp_server, supervisor_mcp_tool_definitions,
 };
 pub use model::*;
+pub use model_catalog::{
+    ModelCatalog, ModelCatalogSource, ModelOption, discover_models_for_backend,
+    discover_models_for_config,
+};
 pub use pr_poll::{
     GhPrFeedbackItem, GhPrFeedbackKind, GhPrSnapshot, GhPrState, PR_FEEDBACK_APPROVE_OPTION,
     PR_FEEDBACK_IGNORE_OPTION, parse_gh_inline_comments_json, parse_gh_pr_view_json,

@@ -1,8 +1,12 @@
 use crate::app::App;
+use crate::model_picker::{ModelPickerItem, ModelPickerState};
 use crate::mouse::MouseTarget;
-use kura_core::{IssueStatus, ParentState, SessionStatus};
+use kura_core::{IssueStatus, ModelCatalog, ParentState, SessionStatus};
+use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 
 /// Records `target` for the part of `area` that lies inside `bounds` (what is actually drawn).
 pub(crate) fn push_hit(app: &App, bounds: Rect, area: Rect, target: MouseTarget) {
@@ -19,6 +23,110 @@ pub(crate) fn sticky_scroll(prev: usize, selected: usize, visible: usize, len: u
     prev.min(len.saturating_sub(visible))
         .min(selected)
         .max((selected + 1).saturating_sub(visible))
+}
+
+/// Renders a scrollable list of selectable model options for a [`ModelPickerState`].
+pub(crate) fn render_model_picker_list(
+    frame: &mut Frame,
+    area: Rect,
+    picker: &ModelPickerState,
+    input_value: &str,
+    catalog: Option<&ModelCatalog>,
+    loading: bool,
+    focused: bool,
+    accent: Color,
+) {
+    if area.height == 0 || area.width < 10 {
+        return;
+    }
+    let items = picker.items(input_value, catalog);
+    if items.is_empty() {
+        let msg = if loading {
+            "  Loading latest models..."
+        } else {
+            "  No matching models (type a custom model ID)"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            area,
+        );
+        return;
+    }
+
+    let visible = usize::from(area.height).max(1);
+    let selected = picker.selected_idx.min(items.len().saturating_sub(1));
+    let first = sticky_scroll(picker.scroll.get(), selected, visible, items.len());
+    picker.scroll.set(first);
+
+    let mut lines = Vec::with_capacity(visible);
+    for (idx, item) in items.iter().enumerate().skip(first).take(visible) {
+        let is_selected = idx == selected;
+        let prefix = if is_selected && focused {
+            "❯ "
+        } else if is_selected {
+            "· "
+        } else {
+            "  "
+        };
+        let primary_style = if is_selected && focused {
+            Style::default().fg(accent).add_modifier(Modifier::BOLD)
+        } else if is_selected {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+
+        let mut spans = vec![Span::styled(
+            prefix,
+            if is_selected && focused {
+                Style::default().fg(accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            },
+        )];
+
+        match item {
+            ModelPickerItem::Default => {
+                spans.push(Span::styled("(default)", primary_style));
+                spans.push(Span::styled(
+                    "  Use harness / role default model",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            ModelPickerItem::Catalog(opt) => {
+                spans.push(Span::styled(opt.id.clone(), primary_style));
+                if let Some(name) = &opt.display_name
+                    && !name.eq_ignore_ascii_case(&opt.id)
+                {
+                    spans.push(Span::styled(
+                        format!("  {name}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                if opt.is_default {
+                    spans.push(Span::styled(
+                        "  [default]",
+                        Style::default().fg(Color::Green),
+                    ));
+                }
+                if let Some(desc) = &opt.description {
+                    spans.push(Span::styled(
+                        format!("  — {desc}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+            }
+            ModelPickerItem::Custom(val) => {
+                spans.push(Span::styled(format!("Use custom: {val}"), primary_style));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 pub fn status_color(status: IssueStatus) -> Color {

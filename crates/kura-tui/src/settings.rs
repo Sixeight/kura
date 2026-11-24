@@ -1,8 +1,9 @@
 use crate::app::TextInput;
+use crate::model_picker::ModelPickerState;
 use anyhow::Result;
 use kura_core::{
     AgentBackend, HarnessPurpose, KuraConfig, LinearWorkspaceConfig, LocalMergeStrategy,
-    PrCreationMode, RepoConfig, ReviewMode, SandboxBackendKind,
+    ModelCatalog, PrCreationMode, RepoConfig, ReviewMode, SandboxBackendKind,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -78,6 +79,7 @@ pub enum SettingsFieldKind {
     Enum,
     Text,
     OptionalText,
+    ModelPicker,
     Usize,
     OptionalUsize,
     U32,
@@ -95,6 +97,7 @@ impl SettingsFieldKind {
             Self::Enum => "Enter / Space to cycle options",
             Self::Text => "Enter to edit text",
             Self::OptionalText => "Enter to edit (empty = default)",
+            Self::ModelPicker => "Enter to pick model or type custom (empty = default)",
             Self::Usize => "Enter to edit integer (>= 0)",
             Self::OptionalUsize => "Enter to edit integer (empty = default)",
             Self::U32 => "Enter to edit integer (>= 0)",
@@ -277,6 +280,7 @@ pub struct SettingsFieldEdit {
     pub key: String,
     pub kind: SettingsFieldKind,
     pub input: TextInput,
+    pub picker: Option<ModelPickerState>,
     pub error: Option<String>,
 }
 
@@ -484,22 +488,57 @@ impl SettingsState {
         self.clamp();
     }
 
+    pub fn model_field_backend(&self, id: SettingsFieldId) -> Option<AgentBackend> {
+        match id {
+            SettingsFieldId::AgentModel(purpose) => Some(self.draft.harness_for(purpose)),
+            SettingsFieldId::KnowledgeModel => Some(self.draft.harness_for(HarnessPurpose::Parent)),
+            _ => None,
+        }
+    }
+
     pub fn activate_selected(&mut self) {
+        self.activate_selected_with_catalog(|_| None);
+    }
+
+    pub fn activate_selected_with_catalog<'a, F>(&mut self, lookup_catalog: F) -> Option<AgentBackend>
+    where
+        F: FnOnce(AgentBackend) -> Option<&'a ModelCatalog>,
+    {
         if self.focus == SettingsPaneFocus::Sections {
             self.focus_fields();
-            return;
+            return None;
         }
         let Some(field) = self.selected_field() else {
-            return;
+            return None;
         };
         match field.kind {
             SettingsFieldKind::Bool => {
                 self.toggle_bool(field.id);
                 self.clamp();
+                None
             }
             SettingsFieldKind::Enum => {
                 self.cycle_enum(field.id, true);
                 self.clamp();
+                None
+            }
+            SettingsFieldKind::ModelPicker => {
+                let backend = self
+                    .model_field_backend(field.id)
+                    .unwrap_or(self.draft.harness);
+                let catalog = lookup_catalog(backend);
+                let mut input = TextInput::new();
+                input.insert_str(&field.edit_seed);
+                let picker = ModelPickerState::new(backend, &field.edit_seed, catalog);
+                self.editing = Some(SettingsFieldEdit {
+                    field_id: field.id,
+                    key: field.key,
+                    kind: field.kind,
+                    input,
+                    picker: Some(picker),
+                    error: None,
+                });
+                Some(backend)
             }
             SettingsFieldKind::Text
             | SettingsFieldKind::OptionalText
@@ -517,8 +556,10 @@ impl SettingsState {
                     key: field.key,
                     kind: field.kind,
                     input,
+                    picker: None,
                     error: None,
                 });
+                None
             }
         }
     }
@@ -533,7 +574,31 @@ impl SettingsState {
         };
         let field_id = edit.field_id;
         let raw = edit.input.value.clone();
-        match apply_text_value(&mut self.draft, field_id, &raw) {
+        self.apply_edit_value(field_id, &raw)
+    }
+
+    pub fn commit_edit_with_catalog<'a, F>(&mut self, lookup_catalog: F) -> bool
+    where
+        F: FnOnce(AgentBackend) -> Option<&'a ModelCatalog>,
+    {
+        let Some(edit) = self.editing.as_mut() else {
+            return false;
+        };
+        let field_id = edit.field_id;
+        let raw = if let Some(picker) = &edit.picker {
+            let catalog = lookup_catalog(picker.backend);
+            picker
+                .selected_item(&edit.input.value, catalog)
+                .map(|item| item.value().to_string())
+                .unwrap_or_else(|| edit.input.value.clone())
+        } else {
+            edit.input.value.clone()
+        };
+        self.apply_edit_value(field_id, &raw)
+    }
+
+    fn apply_edit_value(&mut self, field_id: SettingsFieldId, raw: &str) -> bool {
+        match apply_text_value(&mut self.draft, field_id, raw) {
             Ok(renamed_ws) => {
                 self.editing = None;
                 if let Some(new_name) = renamed_ws
@@ -1067,7 +1132,7 @@ impl SettingsState {
                         key: format!("{role_key}.model"),
                         group: None,
                         description: m_desc,
-                        kind: SettingsFieldKind::OptionalText,
+                        kind: SettingsFieldKind::ModelPicker,
                         value_display: model_display,
                         edit_seed: explicit_model_d.clone().unwrap_or_default(),
                         modified: explicit_model_d != explicit_model_s
@@ -1585,7 +1650,7 @@ impl SettingsState {
                         key: "model".into(),
                         group: None,
                         description: "Optional model override for knowledge consolidation (defaults to Parent model).",
-                        kind: SettingsFieldKind::OptionalText,
+                        kind: SettingsFieldKind::ModelPicker,
                         value_display: model_display,
                         edit_seed: d.knowledge.model.clone().unwrap_or_default(),
                         modified: d.knowledge.model != s.knowledge.model,

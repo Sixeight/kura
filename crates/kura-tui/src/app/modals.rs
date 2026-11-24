@@ -84,11 +84,17 @@ impl App {
             }
             Some(ActiveModal::WorkerConfig(modal)) if modal.field == WorkerConfigField::Model => {
                 modal.model_input.insert_str(text);
+                modal.model_picker.filter_dirty = true;
+                modal.model_picker.selected_idx = 0;
             }
             _ if self.settings.is_editing() => {
                 if let Some(edit) = self.settings.editing.as_mut() {
                     edit.input.insert_str(text);
                     edit.error = None;
+                    if let Some(picker) = edit.picker.as_mut() {
+                        picker.filter_dirty = true;
+                        picker.selected_idx = 0;
+                    }
                 }
             }
             _ if self.search_editing => {
@@ -257,9 +263,11 @@ impl App {
     }
 
     pub(super) fn handle_worker_config_modal_key(&mut self, key: KeyEvent) {
-        let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal else {
+        let Some(ActiveModal::WorkerConfig(modal)) = &self.modal else {
             return;
         };
+        let current_field = modal.field;
+        let current_harness = modal.selected_harness();
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
             self.modal = None;
@@ -273,16 +281,24 @@ impl App {
             return;
         }
 
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
+            self.refresh_models(current_harness);
+            self.set_toast(format!("Refreshing {} models...", current_harness.label()));
+            return;
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.modal = None;
                 return;
             }
             KeyCode::Enter => {
+                let Some(ActiveModal::WorkerConfig(modal)) = self.modal.take() else {
+                    return;
+                };
                 let harness = modal.selected_harness();
                 let model = modal.model_input.value.trim().to_string();
                 let effort = modal.selected_effort();
-                self.modal = None;
                 match self.backend.dispatch(Command::SetWorkerConfig {
                     harness,
                     model,
@@ -302,50 +318,141 @@ impl App {
                 return;
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                modal.field = modal.field.prev();
+                if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+                    modal.field = modal.field.prev();
+                }
                 return;
             }
-            KeyCode::BackTab | KeyCode::Up => {
-                modal.field = modal.field.prev();
+            KeyCode::BackTab => {
+                if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+                    modal.field = modal.field.prev();
+                }
                 return;
             }
-            KeyCode::Tab | KeyCode::Down => {
-                modal.field = modal.field.next();
+            KeyCode::Tab => {
+                if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+                    modal.field = modal.field.next();
+                }
+                return;
+            }
+            KeyCode::Up if current_field != WorkerConfigField::Model => {
+                if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+                    modal.field = modal.field.prev();
+                }
+                return;
+            }
+            KeyCode::Down if current_field != WorkerConfigField::Model => {
+                if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+                    modal.field = modal.field.next();
+                }
                 return;
             }
             _ => {}
         }
 
-        match modal.field {
+        match current_field {
             WorkerConfigField::Harness => match key.code {
                 KeyCode::Left | KeyCode::Char('h') => {
                     let len = AgentBackend::LIVE_HARNESSES.len();
-                    let prev = (modal.harness_idx + len - 1) % len;
-                    modal.select_harness(prev);
+                    let next_idx = match &self.modal {
+                        Some(ActiveModal::WorkerConfig(m)) => (m.harness_idx + len - 1) % len,
+                        _ => return,
+                    };
+                    let next_harness = AgentBackend::LIVE_HARNESSES[next_idx];
+                    self.ensure_models_loaded(next_harness);
+                    let catalog = self.model_catalogs.get(next_harness);
+                    if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+                        modal.select_harness_with_catalog(next_idx, catalog);
+                    }
                 }
                 KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
-                    let next = (modal.harness_idx + 1) % AgentBackend::LIVE_HARNESSES.len();
-                    modal.select_harness(next);
+                    let len = AgentBackend::LIVE_HARNESSES.len();
+                    let next_idx = match &self.modal {
+                        Some(ActiveModal::WorkerConfig(m)) => (m.harness_idx + 1) % len,
+                        _ => return,
+                    };
+                    let next_harness = AgentBackend::LIVE_HARNESSES[next_idx];
+                    self.ensure_models_loaded(next_harness);
+                    let catalog = self.model_catalogs.get(next_harness);
+                    if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+                        modal.select_harness_with_catalog(next_idx, catalog);
+                    }
                 }
-                KeyCode::Char('j') => modal.field = modal.field.next(),
-                KeyCode::Char('k') => modal.field = modal.field.prev(),
+                KeyCode::Char('j') => {
+                    if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+                        modal.field = modal.field.next();
+                    }
+                }
+                KeyCode::Char('k') => {
+                    if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+                        modal.field = modal.field.prev();
+                    }
+                }
                 _ => {}
             },
             WorkerConfigField::Model => {
-                modal.model_input.handle_edit_key(key);
+                let catalog = self.model_catalogs.get(current_harness);
+                let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal else {
+                    return;
+                };
+                match key.code {
+                    KeyCode::Down
+                    | KeyCode::Char('n')
+                        if key.code == KeyCode::Down
+                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        let items = modal.model_picker.items(&modal.model_input.value, catalog);
+                        if modal.model_picker.move_down(items.len()) {
+                            if let Some(item) = items.get(modal.model_picker.selected_idx) {
+                                modal.model_input.clear();
+                                modal.model_input.insert_str(item.value());
+                                modal.model_picker.filter_dirty = false;
+                            }
+                        } else if key.code == KeyCode::Down {
+                            modal.field = modal.field.next();
+                        }
+                    }
+                    KeyCode::Up
+                    | KeyCode::Char('p')
+                        if key.code == KeyCode::Up
+                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        let items = modal.model_picker.items(&modal.model_input.value, catalog);
+                        if modal.model_picker.move_up() {
+                            if let Some(item) = items.get(modal.model_picker.selected_idx) {
+                                modal.model_input.clear();
+                                modal.model_input.insert_str(item.value());
+                                modal.model_picker.filter_dirty = false;
+                            }
+                        } else if key.code == KeyCode::Up {
+                            modal.field = modal.field.prev();
+                        }
+                    }
+                    _ => {
+                        if modal.model_input.handle_edit_key(key) {
+                            modal.model_picker.filter_dirty = true;
+                            modal.model_picker.selected_idx = 0;
+                        }
+                    }
+                }
             }
-            WorkerConfigField::Effort => match key.code {
-                KeyCode::Left | KeyCode::Char('h') => {
-                    let len = modal.effort_options.len();
-                    modal.effort_idx = (modal.effort_idx + len - 1) % len;
+            WorkerConfigField::Effort => {
+                let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal else {
+                    return;
+                };
+                match key.code {
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        let len = modal.effort_options.len();
+                        modal.effort_idx = (modal.effort_idx + len - 1) % len;
+                    }
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                        modal.effort_idx = (modal.effort_idx + 1) % modal.effort_options.len();
+                    }
+                    KeyCode::Char('j') => modal.field = modal.field.next(),
+                    KeyCode::Char('k') => modal.field = modal.field.prev(),
+                    _ => {}
                 }
-                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
-                    modal.effort_idx = (modal.effort_idx + 1) % modal.effort_options.len();
-                }
-                KeyCode::Char('j') => modal.field = modal.field.next(),
-                KeyCode::Char('k') => modal.field = modal.field.prev(),
-                _ => {}
-            },
+            }
         }
     }
 

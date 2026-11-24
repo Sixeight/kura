@@ -4,6 +4,7 @@ mod inbox;
 mod layout;
 mod markdown;
 mod modals;
+mod model_picker;
 mod settings;
 mod shortcuts;
 mod tree;

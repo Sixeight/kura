@@ -323,19 +323,24 @@ pub struct WorkerConfigModal {
     pub field: WorkerConfigField,
     pub harness_idx: usize,
     pub model_input: TextInput,
+    pub model_picker: ModelPickerState,
     pub effort_options: Vec<Option<String>>,
     pub effort_idx: usize,
     pub harness_defaults: Vec<HarnessWorkerDefaults>,
 }
 
 impl WorkerConfigModal {
-    pub fn from_state(settings: &WorkerSettingsState) -> Self {
+    pub fn from_state_with_catalog(
+        settings: &WorkerSettingsState,
+        catalog: Option<&kura_core::ModelCatalog>,
+    ) -> Self {
         let harness_idx = AgentBackend::LIVE_HARNESSES
             .iter()
             .position(|&h| h == settings.harness)
             .unwrap_or(0);
         let mut model_input = TextInput::new();
         model_input.insert_str(&settings.model);
+        let model_picker = ModelPickerState::new(settings.harness, &settings.model, catalog);
 
         let mut effort_options: Vec<Option<String>> = vec![
             None,
@@ -357,6 +362,7 @@ impl WorkerConfigModal {
             field: WorkerConfigField::Harness,
             harness_idx,
             model_input,
+            model_picker,
             effort_options,
             effort_idx,
             harness_defaults: settings.harness_defaults.clone(),
@@ -382,7 +388,11 @@ impl WorkerConfigModal {
         self.effort_options.get(self.effort_idx).cloned().flatten()
     }
 
-    pub fn select_harness(&mut self, idx: usize) {
+    pub fn select_harness_with_catalog(
+        &mut self,
+        idx: usize,
+        catalog: Option<&kura_core::ModelCatalog>,
+    ) {
         let len = AgentBackend::LIVE_HARNESSES.len();
         self.harness_idx = idx % len;
         let harness = self.selected_harness();
@@ -396,6 +406,7 @@ impl WorkerConfigModal {
             self.model_input.insert_str(&defaults.model);
             self.effort_idx = Self::resolve_effort_idx(&mut self.effort_options, &defaults.effort);
         }
+        self.model_picker = ModelPickerState::new(harness, &self.model_input.value, catalog);
     }
 }
 
