@@ -215,6 +215,14 @@ impl KuraEngine {
         }
 
         if self.is_demo() {
+            if let Some(summary) = &issue.review_summary
+                && !summary.conflict_files.is_empty()
+            {
+                bail!(
+                    "Merge conflict in {} — cannot create PR until conflicts are resolved (press [M] to ask worker to resolve)",
+                    summary.conflict_files.join(", ")
+                );
+            }
             let repo_name = self
                 .state
                 .repo_by_id(&issue.repo_id)
@@ -241,6 +249,19 @@ impl KuraEngine {
         let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned() else {
             bail!("Repository not found for {}", issue.key);
         };
+        let (_, conflicts) = self.detect_conflicts_for_issue(&issue, Some(&repo));
+        if !conflicts.is_empty() {
+            let preview = conflicts.join(", ");
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                && let Some(summary) = &mut i.review_summary
+            {
+                summary.conflict_files = conflicts;
+            }
+            let _ = self.persist_state();
+            bail!(
+                "Merge conflict in {preview} — cannot create PR until conflicts are resolved (press [M] to ask worker to resolve)"
+            );
+        }
         let configured_mode = self.configured_review_mode(&issue.repo_id);
         if configured_mode == ReviewMode::Local {
             bail!(
@@ -885,6 +906,23 @@ impl KuraEngine {
             bail!("Review agent is already running for {}", issue.key);
         }
 
+        let repo = self.state.repo_by_id(&issue.repo_id).cloned();
+        let (_, conflicts) = self.detect_conflicts_for_issue(&issue, repo.as_ref());
+        if !conflicts.is_empty() {
+            let preview = conflicts.join(", ");
+            if !self.is_demo() {
+                if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                    && let Some(summary) = &mut i.review_summary
+                {
+                    summary.conflict_files = conflicts;
+                }
+                let _ = self.persist_state();
+            }
+            bail!(
+                "Merge conflict in {preview} — cannot run AI review until conflicts are resolved (press [M] to ask worker to resolve)"
+            );
+        }
+
         // Manual review starts a fresh round counter so auto-fix rounds apply cleanly.
         if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
             i.agent_review = None;
@@ -1420,19 +1458,22 @@ impl KuraEngine {
         repo: Option<&Repository>,
     ) -> (String, Vec<String>) {
         let default_branch = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
-        let wt_path = self.resolve_issue_worktree_path(issue);
-        if let Some(ref wt) = wt_path
-            && wt.exists()
-        {
-            let base_ref = resolve_base_ref(wt, default_branch);
-            let conflicts = detect_merge_conflicts(wt, &base_ref, "HEAD");
-            return (base_ref, conflicts);
-        }
-        if let (Some(repo_ref), Some(branch)) = (repo, issue.branch_name.as_deref()) {
-            let repo_path = Path::new(&repo_ref.local_path);
-            let base_ref = resolve_base_ref(repo_path, default_branch);
-            let conflicts = detect_merge_conflicts(repo_path, &base_ref, branch);
-            return (base_ref, conflicts);
+        if !self.is_demo() {
+            let wt_path = self.resolve_issue_worktree_path(issue);
+            if let Some(ref wt) = wt_path
+                && wt.exists()
+            {
+                let base_ref = resolve_base_ref(wt, default_branch);
+                let conflicts = detect_merge_conflicts_against_base(wt, default_branch, "HEAD");
+                return (base_ref, conflicts);
+            }
+            if let (Some(repo_ref), Some(branch)) = (repo, issue.branch_name.as_deref()) {
+                let repo_path = Path::new(&repo_ref.local_path);
+                let base_ref = resolve_base_ref(repo_path, default_branch);
+                let conflicts =
+                    detect_merge_conflicts_against_base(repo_path, default_branch, branch);
+                return (base_ref, conflicts);
+            }
         }
         let base_ref = issue
             .review_summary
@@ -1727,22 +1768,18 @@ impl KuraEngine {
 
         // GitHub PR path (async merge via gh)
         if let Some(pr_url) = issue.pr_url.clone() {
-            if let Some(ref wt) = wt_path
-                && wt.exists()
-            {
-                let conflicts = detect_merge_conflicts(wt, &repo.default_branch, "HEAD");
-                if !conflicts.is_empty() {
-                    let preview = conflicts.join(", ");
-                    if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
-                        && let Some(summary) = &mut i.review_summary
-                    {
-                        summary.conflict_files = conflicts;
-                    }
-                    let _ = self.persist_state();
-                    bail!(
-                        "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
-                    );
+            let (_, conflicts) = self.detect_conflicts_for_issue(&issue, Some(&repo));
+            if !conflicts.is_empty() {
+                let preview = conflicts.join(", ");
+                if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                    && let Some(summary) = &mut i.review_summary
+                {
+                    summary.conflict_files = conflicts;
                 }
+                let _ = self.persist_state();
+                bail!(
+                    "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
+                );
             }
             let work_dir = wt_path
                 .clone()
@@ -1788,7 +1825,7 @@ impl KuraEngine {
             ensure_worktree_committed(wt, &issue.key, &issue.title)?;
         }
 
-        let precheck_conflicts = detect_merge_conflicts(
+        let precheck_conflicts = detect_merge_conflicts_against_base(
             Path::new(&repo.local_path),
             &repo.default_branch,
             &branch_name,
@@ -1819,7 +1856,7 @@ impl KuraEngine {
             strategy,
             &commit_msg,
         ) {
-            let conflicts = detect_merge_conflicts(
+            let conflicts = detect_merge_conflicts_against_base(
                 Path::new(&repo.local_path),
                 &repo.default_branch,
                 &branch_name,

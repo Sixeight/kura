@@ -33,7 +33,7 @@ use kura_core::{
     HarnessWorkerDefaults, IssueDiff, IssueId, IssueStatus, KuraConfig, Language, ParentState,
     RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
     TokenUsage, UiConfig, WorkerSettingsState, collect_issue_diff, detect_github_remote,
-    detect_merge_conflicts,
+    detect_merge_conflicts_against_base,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -79,13 +79,13 @@ impl ConflictWorker {
                 }
                 let mut conflicts = Vec::new();
                 if let Some(wt) = job.worktree_path.as_deref().filter(|p| p.exists()) {
-                    conflicts = detect_merge_conflicts(wt, &job.base_branch, "HEAD");
+                    conflicts = detect_merge_conflicts_against_base(wt, &job.base_branch, "HEAD");
                 }
                 if conflicts.is_empty()
                     && let (Some(repo), Some(branch)) =
                         (job.repo_path.as_deref(), job.branch_name.as_deref())
                 {
-                    conflicts = detect_merge_conflicts(repo, &job.base_branch, branch);
+                    conflicts = detect_merge_conflicts_against_base(repo, &job.base_branch, branch);
                 }
                 if conflicts.is_empty() && !job.fallback_conflicts.is_empty() {
                     conflicts = job.fallback_conflicts;
@@ -406,8 +406,37 @@ impl App {
             .conflict_cache
             .as_ref()
             .is_none_or(|(id, files, _)| id != &res.issue_id || files != &res.conflicts);
+        let issue_id = res.issue_id.clone();
         self.conflict_cache = Some((res.issue_id, res.conflicts, res.tick));
-        changed
+        let menu_updated = self.refresh_open_review_menu_for_issue(&issue_id);
+        changed || menu_updated
+    }
+
+    pub(super) fn refresh_open_review_menu_for_issue(&mut self, target_issue_id: &IssueId) -> bool {
+        let matches_open_menu = matches!(
+            &self.review_modal,
+            Some(ReviewModal::Menu { issue_id, .. }) if issue_id == target_issue_id
+        );
+        if !matches_open_menu {
+            return false;
+        }
+        let updated_actions = self.review_menu_actions_for_issue(target_issue_id);
+        if let Some(ReviewModal::Menu {
+            actions,
+            selected_option,
+            ..
+        }) = &mut self.review_modal
+        {
+            let changed = *actions != updated_actions;
+            *actions = updated_actions;
+            if actions.is_empty() {
+                *selected_option = 0;
+            } else if *selected_option >= actions.len() {
+                *selected_option = actions.len() - 1;
+            }
+            return changed;
+        }
+        false
     }
 
     fn drain_diff_results(&mut self) -> bool {

@@ -56,7 +56,8 @@ pub use pr_poll::{
 };
 pub use review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, ReviewDiagnosis, binary_in_path,
-    collect_issue_diff, detect_github_remote, detect_merge_conflicts, diagnose_repo_review,
+    collect_issue_diff, detect_github_remote, detect_merge_conflicts,
+    detect_merge_conflicts_against_base, diagnose_repo_review,
 };
 pub use rui::{
     RuiClient, default_rui_socket_path, parse_github_owner_repo, parse_pr_number,
