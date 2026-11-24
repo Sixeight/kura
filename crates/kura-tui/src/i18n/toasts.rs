@@ -300,6 +300,34 @@ impl Text {
         }
     }
 
+    pub fn toast_cannot_create_pr_conflict(self, key: &str, preview: &str) -> String {
+        match self.lang {
+            Language::En => {
+                format!(
+                    "Cannot create PR for {key}: merge conflict in {preview} — press [M] to resolve"
+                )
+            }
+            Language::Ja => {
+                format!("{key} の PR を作成できません: {preview} でマージコンフリクト — [M] で解消")
+            }
+        }
+    }
+
+    pub fn toast_cannot_run_review_conflict(self, key: &str, preview: &str) -> String {
+        match self.lang {
+            Language::En => {
+                format!(
+                    "Cannot run AI review for {key}: merge conflict in {preview} — press [M] to resolve"
+                )
+            }
+            Language::Ja => {
+                format!(
+                    "{key} の AI レビューを実行できません: {preview} でマージコンフリクト — [M] で解消"
+                )
+            }
+        }
+    }
+
     pub const fn toast_select_sub_for_changes(self) -> &'static str {
         self.pick(
             "Select a Sub Issue to request changes",

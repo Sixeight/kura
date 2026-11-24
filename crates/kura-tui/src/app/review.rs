@@ -354,6 +354,12 @@ impl App {
             self.set_toast(t.toast_github_pr_not_configured(&issue.key));
             return;
         }
+        let (_, conflict_files) = self.refresh_conflict_cache_for_issue(&issue_id);
+        if !conflict_files.is_empty() {
+            let preview = self.format_conflict_preview(&conflict_files);
+            self.set_toast(t.toast_cannot_create_pr_conflict(&issue.key, &preview));
+            return;
+        }
         self.review_modal = Some(ReviewModal::CreatePr {
             issue_id,
             selected_option: 0,
@@ -397,21 +403,9 @@ impl App {
             return;
         }
 
-        let (_, conflict_files) = self.detect_issue_conflicts(&issue_id);
-        let tick = self.state().tick_count;
-        if !self.backend.is_demo() {
-            self.conflict_cache = Some((issue_id.clone(), conflict_files.clone(), tick));
-        }
+        let (_, conflict_files) = self.refresh_conflict_cache_for_issue(&issue_id);
         if !conflict_files.is_empty() {
-            let preview = if conflict_files.len() <= 2 {
-                conflict_files.join(", ")
-            } else {
-                format!(
-                    "{} {}",
-                    conflict_files[..2].join(", "),
-                    t.more_items(conflict_files.len() - 2)
-                )
-            };
+            let preview = self.format_conflict_preview(&conflict_files);
             self.set_toast(t.toast_cannot_approve_conflict(&issue.key, &preview));
             return;
         }
@@ -518,6 +512,31 @@ impl App {
         });
     }
 
+    pub(super) fn refresh_conflict_cache_for_issue(
+        &mut self,
+        issue_id: &IssueId,
+    ) -> (String, Vec<String>) {
+        let (base_branch, conflict_files) = self.detect_issue_conflicts(issue_id);
+        let tick = self.state().tick_count;
+        if !self.backend.is_demo() {
+            self.conflict_cache = Some((issue_id.clone(), conflict_files.clone(), tick));
+        }
+        (base_branch, conflict_files)
+    }
+
+    pub(super) fn format_conflict_preview(&self, conflict_files: &[String]) -> String {
+        let t = self.t();
+        if conflict_files.len() <= 2 {
+            conflict_files.join(", ")
+        } else {
+            format!(
+                "{} {}",
+                conflict_files[..2].join(", "),
+                t.more_items(conflict_files.len() - 2)
+            )
+        }
+    }
+
     pub(super) fn detect_issue_conflicts(&self, issue_id: &IssueId) -> (String, Vec<String>) {
         let state = self.state();
         let Some(issue) = state.issue_by_id(issue_id) else {
@@ -534,14 +553,17 @@ impl App {
                 .and_then(|s| s.worktree_path.as_deref())
                 .map(Path::new);
             if let Some(wt) = wt_path.filter(|p| p.exists()) {
-                let detected = detect_merge_conflicts(wt, &base_branch, "HEAD");
+                let detected = detect_merge_conflicts_against_base(wt, &base_branch, "HEAD");
                 if !detected.is_empty() {
                     return (base_branch, detected);
                 }
             }
             if let (Some(r), Some(branch)) = (repo, issue.branch_name.as_deref()) {
-                let detected =
-                    detect_merge_conflicts(Path::new(&r.local_path), &base_branch, branch);
+                let detected = detect_merge_conflicts_against_base(
+                    Path::new(&r.local_path),
+                    &base_branch,
+                    branch,
+                );
                 if !detected.is_empty() {
                     return (base_branch, detected);
                 }

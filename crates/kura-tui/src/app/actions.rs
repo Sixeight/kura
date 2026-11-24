@@ -43,10 +43,12 @@ impl App {
                                     .and_then(|s| s.worktree_path.as_deref())
                                     .is_some_and(|p| Path::new(p).exists())
                             };
-                        actions.create_pr = issue.pr_url.is_none()
+                        actions.create_pr = !has_conflicts
+                            && issue.pr_url.is_none()
                             && has_worktree_or_branch
                             && self.is_github_pr_available_for_issue(issue);
-                        actions.run_review = issue.status == IssueStatus::InReview
+                        actions.run_review = !has_conflicts
+                            && issue.status == IssueStatus::InReview
                             && !state.has_running_review(&issue_id)
                             && (self.backend.is_demo() || has_worktree_or_branch);
                         actions.request_changes = true;
@@ -172,11 +174,13 @@ impl App {
                 };
 
             if !is_terminal && !is_running {
-                actions.create_pr = issue.pr_url.is_none()
+                actions.create_pr = !has_conflicts
+                    && issue.pr_url.is_none()
                     && has_worktree_or_branch
                     && self.is_github_pr_available_for_issue(issue);
 
-                actions.run_review = issue.status == IssueStatus::InReview
+                actions.run_review = !has_conflicts
+                    && issue.status == IssueStatus::InReview
                     && !state.has_running_review(&issue_id)
                     && (self.backend.is_demo() || has_worktree_or_branch);
 
@@ -337,6 +341,15 @@ impl App {
         }
         if self.state().has_running_review(&issue.id) {
             self.set_toast(format!("Review agent is already running for {}", issue.key));
+            return;
+        }
+        let (_, conflict_files) = self.refresh_conflict_cache_for_issue(&issue_id);
+        if !conflict_files.is_empty() {
+            let preview = self.format_conflict_preview(&conflict_files);
+            let msg = self
+                .t()
+                .toast_cannot_run_review_conflict(&issue.key, &preview);
+            self.set_toast(msg);
             return;
         }
         let key = issue.key.clone();
@@ -552,13 +565,16 @@ impl App {
         if has_conflicts {
             menu.push(ReviewMenuAction::ResolveConflicts);
         }
-        if issue.pr_url.is_none()
+        if !has_conflicts
+            && issue.pr_url.is_none()
             && has_worktree_or_branch
             && self.is_github_pr_available_for_issue(issue)
         {
             menu.push(ReviewMenuAction::CreatePr);
         }
-        if !state.has_running_review(issue_id) && (self.backend.is_demo() || has_worktree_or_branch)
+        if !has_conflicts
+            && !state.has_running_review(issue_id)
+            && (self.backend.is_demo() || has_worktree_or_branch)
         {
             menu.push(ReviewMenuAction::RunReview);
         }
@@ -637,6 +653,7 @@ impl App {
         };
 
         if let Some(issue_id) = review_issue_id {
+            let _ = self.refresh_conflict_cache_for_issue(&issue_id);
             let actions = self.review_menu_actions_for_issue(&issue_id);
             if !actions.is_empty() {
                 self.review_modal = Some(ReviewModal::Menu {
