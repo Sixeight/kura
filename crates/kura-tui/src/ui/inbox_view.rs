@@ -6,7 +6,7 @@ use crate::ui::markdown::{
     render_markdown_nonblocking as render_markdown,
     render_markdown_prefixed_nonblocking as render_markdown_prefixed, tint_plain_spans,
 };
-use crate::ui::{push_hit, session_status_color, sticky_scroll};
+use crate::ui::{format_local_hms, push_hit, session_status_color, sticky_scroll};
 use kura_core::{
     AttentionRequest, AttentionSeverity, InboxPriority, InboxPriorityLevel, Issue, ParentState,
     SessionRole, SessionStatus,
@@ -985,7 +985,7 @@ fn render_event_timeline(frame: &mut Frame, app: &App, area: Rect) {
         .map(|e| {
             Line::from(vec![
                 Span::styled(
-                    format!("{}  ", e.timestamp.format("%H:%M:%S")),
+                    format!("{}  ", format_local_hms(e.timestamp)),
                     Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled(

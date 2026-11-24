@@ -119,6 +119,52 @@ pub fn format_activity_age(
     }
 }
 
+fn format_datetime_in_tz<Tz: chrono::TimeZone>(ts: chrono::DateTime<chrono::Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(tz)
+        .format("%Y-%m-%d %H:%M:%S %:z")
+        .to_string()
+}
+
+fn format_hms_in_tz<Tz: chrono::TimeZone>(ts: chrono::DateTime<chrono::Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(tz).format("%H:%M:%S").to_string()
+}
+
+fn format_hm_in_tz<Tz: chrono::TimeZone>(ts: chrono::DateTime<chrono::Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(tz).format("%H:%M").to_string()
+}
+
+fn format_md_hm_in_tz<Tz: chrono::TimeZone>(ts: chrono::DateTime<chrono::Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(tz).format("%m/%d %H:%M").to_string()
+}
+
+pub fn format_local_datetime(ts: chrono::DateTime<chrono::Utc>) -> String {
+    format_datetime_in_tz(ts, &chrono::Local)
+}
+
+pub fn format_local_hms(ts: chrono::DateTime<chrono::Utc>) -> String {
+    format_hms_in_tz(ts, &chrono::Local)
+}
+
+pub fn format_local_hm(ts: chrono::DateTime<chrono::Utc>) -> String {
+    format_hm_in_tz(ts, &chrono::Local)
+}
+
+pub fn format_local_md_hm(ts: chrono::DateTime<chrono::Utc>) -> String {
+    format_md_hm_in_tz(ts, &chrono::Local)
+}
+
 pub fn latest_activity_text(sess: &kura_core::AgentSession) -> Option<&str> {
     sess.logs
         .iter()
@@ -249,4 +295,44 @@ pub fn human_summary_text(sess: &kura_core::AgentSession) -> Option<&str> {
                 && !m.starts_with("Codex thread started")
                 && !m.starts_with("Antigravity session initialized")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{FixedOffset, TimeZone, Utc};
+
+    #[test]
+    fn time_format_helpers_convert_utc_to_positive_offset_crossing_midnight() {
+        let ts = Utc.with_ymd_and_hms(2026, 11, 23, 18, 3, 27).unwrap();
+        let jst = FixedOffset::east_opt(9 * 3600).unwrap();
+
+        assert_eq!(
+            format_datetime_in_tz(ts, &jst),
+            "2026-11-24 03:03:27 +09:00"
+        );
+        assert_eq!(format_hms_in_tz(ts, &jst), "03:03:27");
+        assert_eq!(format_hm_in_tz(ts, &jst), "03:03");
+        assert_eq!(format_md_hm_in_tz(ts, &jst), "11/24 03:03");
+    }
+
+    #[test]
+    fn time_format_helpers_convert_utc_to_negative_and_zero_offsets() {
+        let ts = Utc.with_ymd_and_hms(2026, 11, 24, 0, 3, 27).unwrap();
+        let est = FixedOffset::west_opt(5 * 3600).unwrap();
+        let utc_offset = FixedOffset::east_opt(0).unwrap();
+
+        assert_eq!(
+            format_datetime_in_tz(ts, &est),
+            "2026-11-23 19:03:27 -05:00"
+        );
+        assert_eq!(format_hms_in_tz(ts, &est), "19:03:27");
+        assert_eq!(format_hm_in_tz(ts, &est), "19:03");
+        assert_eq!(format_md_hm_in_tz(ts, &est), "11/23 19:03");
+
+        assert_eq!(
+            format_datetime_in_tz(ts, &utc_offset),
+            "2026-11-24 00:03:27 +00:00"
+        );
+    }
 }

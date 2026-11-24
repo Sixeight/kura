@@ -9,10 +9,10 @@ use crate::ui::markdown::{
     render_markdown_prefixed_nonblocking as render_markdown_prefixed, tint_plain_spans,
 };
 use crate::ui::{
-    format_activity_age, format_elapsed, format_tokens, format_usd, human_summary_text,
-    latest_activity_text, parent_state_color, phase_color, phase_stepper_spans, progress_bar,
-    push_hit, session_status_color, sparkline_str, spinner_char, status_color, sticky_scroll,
-    tool_call_count, truncate_chars,
+    format_activity_age, format_elapsed, format_local_hm, format_local_hms, format_tokens,
+    format_usd, human_summary_text, latest_activity_text, parent_state_color, phase_color,
+    phase_stepper_spans, progress_bar, push_hit, session_status_color, sparkline_str, spinner_char,
+    status_color, sticky_scroll, tool_call_count, truncate_chars,
 };
 use chrono::Utc;
 use kura_core::{
@@ -1032,7 +1032,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("  {}", last_msg.timestamp.format("%H:%M")),
+                    format!("  {}", format_local_hm(last_msg.timestamp)),
                     Style::default().fg(Color::DarkGray),
                 ),
             ]));
@@ -1278,7 +1278,7 @@ fn push_worker_session_section(
                 trail.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
             }
             trail.push(Span::styled(
-                format!("{} ", ms.timestamp.format("%H:%M")),
+                format!("{} ", format_local_hm(ms.timestamp)),
                 Style::default().fg(Color::DarkGray),
             ));
             trail.push(Span::styled(
@@ -1513,7 +1513,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             if match_key {
                 body_lines.push(Line::from(vec![
                     Span::styled(
-                        format!("{}  ", ev.timestamp.format("%H:%M:%S")),
+                        format!("{}  ", format_local_hms(ev.timestamp)),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::styled(
@@ -1545,7 +1545,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             for ev in matching_events.into_iter().rev() {
                 body_lines.push(Line::from(vec![
                     Span::styled(
-                        format!("{}  ", ev.timestamp.format("%H:%M:%S")),
+                        format!("{}  ", format_local_hms(ev.timestamp)),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::raw(ev.message.clone()),
@@ -1741,7 +1741,7 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                 };
                 let mut meta_spans = vec![
                     Span::styled(
-                        format!("  {}  ", msg.timestamp.format("%H:%M")),
+                        format!("  {}  ", format_local_hm(msg.timestamp)),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::styled(
@@ -2079,7 +2079,7 @@ fn format_log_line(entry: &kura_core::LogEntry) -> Line<'static> {
     };
     Line::from(vec![
         Span::styled(
-            format!("{}  ", entry.timestamp.format("%H:%M:%S")),
+            format!("{}  ", format_local_hms(entry.timestamp)),
             Style::default().fg(Color::DarkGray),
         ),
         Span::styled(format!("{tag:<4}  "), Style::default().fg(color)),

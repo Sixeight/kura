@@ -148,6 +148,25 @@ fn cli_knowledge_add_show_and_status_operate_on_store() {
     assert!(status_out.contains("global:"));
     assert!(status_out.contains("kura:"));
 
+    let last_run = chrono::Utc::now();
+    let next_run = last_run + chrono::Duration::seconds(600);
+    let kn_ctx = kura_core::KnowledgeContext {
+        enabled: true,
+        last_consolidated_at: Some(last_run),
+        next_consolidation_at: Some(next_run),
+        ..Default::default()
+    };
+    let status_with_daemon = format_knowledge_status(&cfg, Some(&kn_ctx)).unwrap();
+    assert!(status_with_daemon.contains(&format!(
+        "last run:        {}",
+        crate::ui::format_local_datetime(last_run)
+    )));
+    assert!(status_with_daemon.contains(&format!(
+        "next run:        {}",
+        crate::ui::format_local_datetime(next_run)
+    )));
+    assert!(!status_with_daemon.contains("UTC"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

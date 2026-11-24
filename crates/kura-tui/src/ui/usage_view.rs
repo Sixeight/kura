@@ -1,5 +1,7 @@
 use crate::app::{App, IssueUsageRow, UsageSortMode};
-use crate::ui::{format_tokens, format_usd, session_status_color, status_color};
+use crate::ui::{
+    format_local_md_hm, format_tokens, format_usd, session_status_color, status_color,
+};
 use kura_core::{SessionRole, TokenUsage};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -477,7 +479,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
                     .style(Style::default().add_modifier(Modifier::BOLD)),
                 Cell::from(format_usd(s.effective_cost_usd()))
                     .style(Style::default().fg(Color::Yellow)),
-                Cell::from(s.started_at.format("%m/%d %H:%M").to_string())
+                Cell::from(format_local_md_hm(s.started_at))
                     .style(Style::default().fg(Color::DarkGray)),
             ])
         })

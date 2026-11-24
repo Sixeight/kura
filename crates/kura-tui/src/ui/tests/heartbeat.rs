@@ -272,8 +272,15 @@ fn heartbeat_modal_renders_telemetry_summary_notes_and_history() {
     let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
     let screen = screen_text(&terminal);
+    let expected_last_beat = crate::ui::format_local_datetime(now);
+    let expected_next_beat = crate::ui::format_local_datetime(now + chrono::Duration::seconds(300));
+    let expected_report_time = crate::ui::format_local_hms(now);
     assert!(screen.contains("Supervisor Heartbeat"), "{screen}");
     assert!(screen.contains("300s"), "{screen}");
+    assert!(screen.contains(&expected_last_beat), "{screen}");
+    assert!(screen.contains(&expected_next_beat), "{screen}");
+    assert!(screen.contains(&expected_report_time), "{screen}");
+    assert!(!screen.contains("UTC"), "{screen}");
     assert!(screen.contains("All workers healthy"), "{screen}");
     assert!(screen.contains("Reordered Inbox priorities"), "{screen}");
     assert!(

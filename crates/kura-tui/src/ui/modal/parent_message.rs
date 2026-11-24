@@ -6,7 +6,7 @@ use crate::app::{
 };
 use crate::notification::NotificationLevel;
 use crate::ui::markdown::render_markdown_indented_nonblocking as render_markdown_indented;
-use crate::ui::{parent_state_color, spinner_char};
+use crate::ui::{format_local_hm, parent_state_color, spinner_char};
 use kura_core::{AgentBackend, ParentMessageSender, ParentState};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -128,7 +128,7 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("  {}", msg.timestamp.format("%H:%M")),
+                    format!("  {}", format_local_hm(msg.timestamp)),
                     Style::default().fg(Color::DarkGray),
                 ),
             ];
