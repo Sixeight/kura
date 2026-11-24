@@ -1,10 +1,12 @@
 use crate::backend::KuraBackend;
+use crate::ui::format_local_datetime;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use kura_core::{
-    AgentBackend, Command, IPC_PROTOCOL_VERSION, IpcClient, IssueId, KuraConfig, Language,
-    ParentState, SessionId, SessionRole, SessionStatus, StateSnapshot, run_daemon_from_config_path,
-    spawn_detached_daemon,
+    AgentBackend, Command, IPC_PROTOCOL_VERSION, InboxEntry, IpcClient, IssueId, KnowledgeContext,
+    KnowledgeScope, KnowledgeStore, KuraConfig, Language, ParentState, SessionId, SessionRole,
+    SessionStatus, StateSnapshot, run_daemon_from_config_path, spawn_detached_daemon,
+    validate_repo_id,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -62,6 +64,11 @@ pub(crate) enum CliCommand {
         #[command(subcommand)]
         action: Option<HeartbeatAction>,
     },
+    /// Inspect, add, or consolidate cross-harness shared knowledge
+    Knowledge {
+        #[command(subcommand)]
+        action: Option<KnowledgeAction>,
+    },
     /// Run the stdio MCP server for Parent Orchestrator or global Supervisor tool calls (used internally by kura)
     Mcp {
         /// Linear Parent Issue ID this MCP server is scoped to (mutually exclusive with --supervisor)
@@ -93,6 +100,40 @@ pub(crate) enum HeartbeatAction {
     /// Enable periodic supervisor heartbeats
     Enable,
     /// Disable periodic supervisor heartbeats
+    Disable,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum KnowledgeAction {
+    /// Show knowledge consolidation status, schedule, file sizes, and pending inbox counts
+    Status,
+    /// Display stored shared knowledge documents or pending inbox entries
+    Show {
+        /// Show only global knowledge (or global inbox when combined with --inbox)
+        #[arg(long, conflicts_with = "repo")]
+        global: bool,
+        /// Show only knowledge (or inbox) for a specific repository ID
+        #[arg(long, conflicts_with = "global")]
+        repo: Option<String>,
+        /// Show pending inbox entries instead of consolidated knowledge documents
+        #[arg(long)]
+        inbox: bool,
+    },
+    /// Manually append a knowledge entry to the inbox (defaults to global scope)
+    Add {
+        /// Target repository ID (defaults to global when omitted)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Knowledge text to record
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+    },
+    /// Trigger a knowledge consolidation run immediately (via running daemon)
+    #[command(alias = "run")]
+    Consolidate,
+    /// Enable periodic automatic knowledge consolidation (via running daemon)
+    Enable,
+    /// Disable periodic automatic knowledge consolidation (via running daemon)
     Disable,
 }
 
@@ -279,7 +320,7 @@ pub(crate) fn handle_daemon_command(config_path: &Path, action: DaemonAction) ->
                     let hb = &status.state.heartbeat;
                     let hb_last = hb
                         .last_beat_at
-                        .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                        .map(format_local_datetime)
                         .unwrap_or_else(|| "never".into());
                     println!(
                         "  heartbeat:       {} ({}), beats: {}, last: {}",
@@ -287,6 +328,19 @@ pub(crate) fn handle_daemon_command(config_path: &Path, action: DaemonAction) ->
                         hb.state.label(),
                         hb.beat_count,
                         hb_last
+                    );
+                    let kn = &status.state.knowledge;
+                    let kn_last = kn
+                        .last_consolidated_at
+                        .map(format_local_datetime)
+                        .unwrap_or_else(|| "never".into());
+                    println!(
+                        "  knowledge:       {} ({}), runs: {}, pending: {}, last: {}",
+                        if kn.enabled { "enabled" } else { "disabled" },
+                        kn.state.label(),
+                        kn.consolidation_count,
+                        kn.pending_inbox_count,
+                        kn_last
                     );
                 }
                 Err(_) => {
@@ -326,6 +380,7 @@ impl ActiveSessions {
                         parents.push((sess.issue_id.clone(), key));
                     }
                 }
+                SessionRole::Knowledge => {}
             }
         }
 
@@ -647,11 +702,11 @@ pub(crate) fn handle_heartbeat_command(config_path: &Path, action: HeartbeatActi
             let hb = &status.state.heartbeat;
             let last_beat = hb
                 .last_beat_at
-                .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .map(format_local_datetime)
                 .unwrap_or_else(|| "never".into());
             let next_beat = hb
                 .next_beat_at
-                .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .map(format_local_datetime)
                 .unwrap_or_else(|| "-".into());
             println!(
                 "heartbeat:       {} ({})",
@@ -696,6 +751,272 @@ pub(crate) fn handle_heartbeat_command(config_path: &Path, action: HeartbeatActi
         HeartbeatAction::Disable => {
             client.dispatch(Command::SetHeartbeatEnabled { enabled: false })?;
             println!("Disabled supervisor heartbeat.");
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn format_knowledge_status(
+    cfg: &KuraConfig,
+    daemon_knowledge: Option<&KnowledgeContext>,
+) -> Result<String> {
+    let store = KnowledgeStore::from_config(&cfg.knowledge);
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "knowledge:       {}",
+        if cfg.knowledge.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    ));
+    lines.push(format!("dir:             {}", store.root().display()));
+
+    if let Some(kn) = daemon_knowledge {
+        let last_run = kn
+            .last_consolidated_at
+            .map(format_local_datetime)
+            .unwrap_or_else(|| "never".into());
+        let next_run = kn
+            .next_consolidation_at
+            .map(format_local_datetime)
+            .unwrap_or_else(|| "-".into());
+        lines.push(format!(
+            "consolidation:   {} ({})",
+            if kn.enabled { "enabled" } else { "disabled" },
+            kn.state.label()
+        ));
+        lines.push(format!(
+            "interval:        {}s (min entries: {})",
+            kn.interval_secs, kn.min_entries
+        ));
+        lines.push(format!("runs:            {}", kn.consolidation_count));
+        lines.push(format!("total tokens:    {}", kn.total_tokens));
+        lines.push(format!("last run:        {last_run}"));
+        lines.push(format!("next run:        {next_run}"));
+        if let Some(summary) = kn
+            .latest_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("latest summary:  {summary}"));
+        }
+        if let Some(err) = kn
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("last error:      {err}"));
+        }
+    } else {
+        lines.push(format!(
+            "consolidation:   {} (daemon stopped)",
+            if cfg.knowledge.consolidate_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        ));
+        lines.push(format!(
+            "interval:        {}s (min entries: {})",
+            cfg.knowledge.consolidate_interval_secs, cfg.knowledge.consolidate_min_entries
+        ));
+    }
+
+    let total_pending = store.count_all_inbox_entries()?;
+    lines.push(format!("pending inbox:   {total_pending} entry(ies)"));
+    lines.push("scopes:".into());
+
+    let global_bytes = store.read_scope(&KnowledgeScope::Global)?.len();
+    let global_pending = store.count_inbox_entries(&KnowledgeScope::Global)?;
+    lines.push(format!(
+        "  global: {global_bytes} bytes ({global_pending} pending)"
+    ));
+
+    for repo_id in store.list_repo_ids()? {
+        let scope = KnowledgeScope::Repo(repo_id.clone());
+        let bytes = store.read_scope(&scope)?.len();
+        let pending = store.count_inbox_entries(&scope)?;
+        lines.push(format!("  {repo_id}: {bytes} bytes ({pending} pending)"));
+    }
+
+    Ok(lines.join("\n"))
+}
+
+pub(crate) fn format_knowledge_show(
+    store: &KnowledgeStore,
+    global: bool,
+    repo: Option<&str>,
+    inbox: bool,
+) -> Result<String> {
+    if inbox {
+        if global {
+            let content = store.read_inbox(&KnowledgeScope::Global)?;
+            return Ok(if content.trim().is_empty() {
+                "(no pending global inbox entries)".into()
+            } else {
+                content.trim_end().to_string()
+            });
+        }
+        if let Some(repo_id) = repo {
+            let id = validate_repo_id(repo_id)?;
+            let content = store.read_inbox(&KnowledgeScope::Repo(id.to_string()))?;
+            return Ok(if content.trim().is_empty() {
+                format!("(no pending inbox entries for repo `{id}`)")
+            } else {
+                content.trim_end().to_string()
+            });
+        }
+        let scopes = store.list_inbox_scopes()?;
+        if scopes.is_empty() {
+            return Ok("(no pending inbox entries)".into());
+        }
+        let mut sections = Vec::new();
+        for scope in scopes {
+            let content = store.read_inbox(&scope)?;
+            if !content.trim().is_empty() {
+                sections.push(format!(
+                    "# inbox/{}.md\n\n{}",
+                    scope.label(),
+                    content.trim_end()
+                ));
+            }
+        }
+        return Ok(if sections.is_empty() {
+            "(no pending inbox entries)".into()
+        } else {
+            sections.join("\n\n")
+        });
+    }
+
+    if global {
+        let content = store.read_scope(&KnowledgeScope::Global)?;
+        return Ok(if content.trim().is_empty() {
+            "(no global knowledge recorded yet)".into()
+        } else {
+            content.trim_end().to_string()
+        });
+    }
+    if let Some(repo_id) = repo {
+        let id = validate_repo_id(repo_id)?;
+        let content = store.read_scope(&KnowledgeScope::Repo(id.to_string()))?;
+        return Ok(if content.trim().is_empty() {
+            format!("(no knowledge recorded yet for repo `{id}`)")
+        } else {
+            content.trim_end().to_string()
+        });
+    }
+
+    let mut sections = Vec::new();
+    let global_content = store.read_scope(&KnowledgeScope::Global)?;
+    if !global_content.trim().is_empty() {
+        sections.push(format!("# global.md\n\n{}", global_content.trim_end()));
+    }
+    for repo_id in store.list_repo_ids()? {
+        let content = store.read_scope(&KnowledgeScope::Repo(repo_id.clone()))?;
+        if !content.trim().is_empty() {
+            sections.push(format!("# repos/{repo_id}.md\n\n{}", content.trim_end()));
+        }
+    }
+    Ok(if sections.is_empty() {
+        "(no knowledge recorded yet)".into()
+    } else {
+        sections.join("\n\n")
+    })
+}
+
+pub(crate) fn add_knowledge_entry(
+    store: &KnowledgeStore,
+    repo: Option<&str>,
+    text: &str,
+) -> Result<KnowledgeScope> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Knowledge text cannot be empty");
+    }
+    let scope = match repo {
+        Some(repo_id) => KnowledgeScope::Repo(validate_repo_id(repo_id)?.to_string()),
+        None => KnowledgeScope::Global,
+    };
+    store.append_inbox_entry(&scope, &InboxEntry::new(trimmed))?;
+    Ok(scope)
+}
+
+pub(crate) fn handle_knowledge_command(config_path: &Path, action: KnowledgeAction) -> Result<()> {
+    let cfg = if config_path.exists() {
+        KuraConfig::load(config_path)?
+    } else {
+        KuraConfig::default()
+    };
+
+    match action {
+        KnowledgeAction::Status => {
+            let client = IpcClient::new(cfg.socket_path());
+            let daemon_status = client.fetch_status().ok();
+            let output =
+                format_knowledge_status(&cfg, daemon_status.as_ref().map(|s| &s.state.knowledge))?;
+            println!("{output}");
+            Ok(())
+        }
+        KnowledgeAction::Show {
+            global,
+            repo,
+            inbox,
+        } => {
+            let store = KnowledgeStore::from_config(&cfg.knowledge);
+            let output = format_knowledge_show(&store, global, repo.as_deref(), inbox)?;
+            println!("{output}");
+            Ok(())
+        }
+        KnowledgeAction::Add { repo, text } => {
+            let store = KnowledgeStore::from_config(&cfg.knowledge);
+            let scope = add_knowledge_entry(&store, repo.as_deref(), &text.join(" "))?;
+            println!("Added knowledge entry to inbox/{}.md.", scope.label());
+            Ok(())
+        }
+        KnowledgeAction::Consolidate => {
+            let socket_path = cfg.socket_path();
+            let client = IpcClient::new(&socket_path);
+            let _ = client.fetch_status().with_context(|| {
+                format!(
+                    "kura daemon is not running (socket {}). Start it with `kura` or `kura daemon start`.",
+                    socket_path.display()
+                )
+            })?;
+            client.dispatch(Command::TriggerKnowledgeConsolidation)?;
+            println!("Triggered knowledge consolidation.");
+            Ok(())
+        }
+        KnowledgeAction::Enable => {
+            let socket_path = cfg.socket_path();
+            let client = IpcClient::new(&socket_path);
+            let _ = client.fetch_status().with_context(|| {
+                format!(
+                    "kura daemon is not running (socket {}). Start it with `kura` or `kura daemon start`.",
+                    socket_path.display()
+                )
+            })?;
+            client.dispatch(Command::SetKnowledgeConsolidationEnabled { enabled: true })?;
+            let updated = client.fetch_status()?;
+            println!(
+                "Enabled periodic knowledge consolidation (interval: {}s).",
+                updated.state.knowledge.interval_secs
+            );
+            Ok(())
+        }
+        KnowledgeAction::Disable => {
+            let socket_path = cfg.socket_path();
+            let client = IpcClient::new(&socket_path);
+            let _ = client.fetch_status().with_context(|| {
+                format!(
+                    "kura daemon is not running (socket {}). Start it with `kura` or `kura daemon start`.",
+                    socket_path.display()
+                )
+            })?;
+            client.dispatch(Command::SetKnowledgeConsolidationEnabled { enabled: false })?;
+            println!("Disabled periodic knowledge consolidation.");
             Ok(())
         }
     }

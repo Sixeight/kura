@@ -2,6 +2,7 @@
 mod heartbeat;
 mod inbox;
 mod layout;
+mod markdown;
 mod modals;
 mod shortcuts;
 mod tree;

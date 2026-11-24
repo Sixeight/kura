@@ -117,3 +117,135 @@ fn starter_config_documents_hyperlight_backend() {
     assert_eq!(parsed.sandbox.backend, SandboxBackendKind::None);
     assert_eq!(parsed.sandbox.hyperlight, HyperlightConfig::default());
 }
+
+#[test]
+fn sandbox_profile_normalizes_blank_falls_back_and_expands_tilde() {
+    let cfg: KuraConfig = toml::from_str(
+        r#"
+[sandbox]
+backend = "nono"
+profile = "  ~/profiles/shared.json  "
+
+[claude]
+sandbox_profile = ""
+
+[antigravity]
+sandbox_profile = "   "
+
+[codex]
+sandbox_profile = "  ~/profiles/codex.json  "
+
+[grok]
+sandbox_profile = "  grok-custom  "
+"#,
+    )
+    .unwrap();
+
+    let shared_expanded = expand_tilde("~/profiles/shared.json")
+        .to_string_lossy()
+        .into_owned();
+    let codex_expanded = expand_tilde("~/profiles/codex.json")
+        .to_string_lossy()
+        .into_owned();
+
+    // Blank harness overrides fall back to normalized/expanded `[sandbox].profile`.
+    assert_eq!(
+        cfg.harness_sandbox_for(AgentBackend::ClaudeCode)
+            .profile
+            .as_deref(),
+        Some(shared_expanded.as_str())
+    );
+    assert_eq!(
+        cfg.harness_sandbox_for(AgentBackend::Antigravity)
+            .profile
+            .as_deref(),
+        Some(shared_expanded.as_str())
+    );
+    // Path-style harness override is tilde-expanded.
+    assert_eq!(
+        cfg.harness_sandbox_for(AgentBackend::Codex)
+            .profile
+            .as_deref(),
+        Some(codex_expanded.as_str())
+    );
+    // Plain profile name stays unchanged (trimmed).
+    assert_eq!(
+        cfg.harness_sandbox_for(AgentBackend::GrokBuild)
+            .profile
+            .as_deref(),
+        Some("grok-custom")
+    );
+}
+
+#[test]
+fn sandbox_profile_treats_blank_global_and_harness_as_none() {
+    let cfg: KuraConfig = toml::from_str(
+        r#"
+[sandbox]
+backend = "nono"
+profile = "   "
+
+[claude]
+sandbox_profile = ""
+
+[antigravity]
+sandbox_profile = " \t "
+
+[codex]
+sandbox_profile = ""
+
+[grok]
+sandbox_profile = "  "
+"#,
+    )
+    .unwrap();
+
+    for harness in [
+        AgentBackend::ClaudeCode,
+        AgentBackend::Antigravity,
+        AgentBackend::Codex,
+        AgentBackend::GrokBuild,
+    ] {
+        assert_eq!(
+            cfg.harness_sandbox_for(harness).profile,
+            None,
+            "{harness:?} should resolve blank profile to None"
+        );
+        assert_eq!(cfg.effective_sandbox_profile_for(harness), None);
+    }
+}
+
+#[test]
+fn normalize_sandbox_profile_handles_blank_names_and_paths() {
+    assert_eq!(normalize_sandbox_profile(None), None);
+    assert_eq!(normalize_sandbox_profile(Some("")), None);
+    assert_eq!(normalize_sandbox_profile(Some("   \t\n ")), None);
+    assert_eq!(
+        normalize_sandbox_profile(Some("  claude-code  ")).as_deref(),
+        Some("claude-code")
+    );
+    assert_eq!(
+        normalize_sandbox_profile(Some("/etc/nono/claude.json")).as_deref(),
+        Some("/etc/nono/claude.json")
+    );
+    assert_eq!(
+        normalize_sandbox_profile(Some("./profiles/agent.json")).as_deref(),
+        Some("./profiles/agent.json")
+    );
+    let expected_tilde = expand_tilde("~/profiles/agent.json")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        normalize_sandbox_profile(Some("  ~/profiles/agent.json  ")).as_deref(),
+        Some(expected_tilde.as_str())
+    );
+
+    let cfg = SandboxConfig {
+        profile: Some("  ~/profiles/agent.json  ".into()),
+        ..SandboxConfig::default()
+    };
+    assert_eq!(
+        cfg.normalized_profile().as_deref(),
+        Some(expected_tilde.as_str())
+    );
+}

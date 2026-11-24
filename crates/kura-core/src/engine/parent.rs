@@ -503,7 +503,7 @@ impl KuraEngine {
 
         let (settings, socket_path, agent_language) = match &self.mode {
             EngineMode::Live { config, .. } => (
-                config.agent_settings_for_purpose(mode.harness_purpose()),
+                config.agent_settings_for_repo_purpose(&parent.repo_id, mode.harness_purpose()),
                 config.socket_path(),
                 config.effective_agent_language().to_string(),
             ),
@@ -640,7 +640,11 @@ impl KuraEngine {
         let subs = self.state.sub_issues(parent_id, None);
         let has_mcp = match &self.mode {
             EngineMode::Live { config, .. } => {
-                config.harness_for(mode.harness_purpose()) != AgentBackend::GrokBuild
+                let harness = match parent {
+                    Some(p) => config.harness_for_repo(&p.repo_id, mode.harness_purpose()),
+                    None => config.harness_for(mode.harness_purpose()),
+                };
+                harness != AgentBackend::GrokBuild
             }
             EngineMode::Demo => true,
         };
@@ -706,6 +710,11 @@ impl KuraEngine {
                 }
             }
             out.push('\n');
+        }
+        let repo_id = parent.map(|p| p.repo_id.0.as_str());
+        if let Some(knowledge) = self.format_shared_knowledge_prompt_section(repo_id) {
+            out.push_str(&knowledge);
+            out.push_str("\n\n");
         }
         out.push_str("Sub-Issues:\n");
         if subs.is_empty()

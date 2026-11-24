@@ -54,6 +54,7 @@ fn base_config(base: &Path, repo_dir: &Path, harnesses: HarnessesConfig) -> Kura
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     }
@@ -626,6 +627,7 @@ fn all_six_purposes_pass_configured_model_and_effort_to_agent_launch_spec() {
             review: Some(AgentBackend::Codex),
             conflict: Some(AgentBackend::GrokBuild),
             pr_draft: Some(AgentBackend::Antigravity),
+            ..Default::default()
         },
     );
     cfg.codex.parent_model = "codex-parent-m".into();
@@ -809,6 +811,140 @@ fn all_six_purposes_pass_configured_model_and_effort_to_agent_launch_spec() {
         assert_eq!(spec.model, "ag-worker-m");
         assert_eq!(spec.effort.as_deref(), Some("xhigh"));
     }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn heartbeat_uses_harnesses_heartbeat_and_falls_back_to_top_level_harness() {
+    let (base, repo_dir) = create_temp_git_repo("heartbeat-harness");
+
+    // 1. `[harnesses].heartbeat = "codex"` with unset `[heartbeat].model` / `effort`
+    //    resolves Codex backend, Codex `parent_model` / `parent_effort`, and Codex system prompt.
+    let mut cfg = base_config(
+        &base,
+        &repo_dir,
+        HarnessesConfig {
+            heartbeat: Some(AgentBackend::Codex),
+            ..Default::default()
+        },
+    );
+    cfg.codex.parent_model = "codex-hb-parent".into();
+    cfg.codex.parent_effort = Some("medium".into());
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let launched = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = KuraEngine::live_with_backends(
+        cfg.clone(),
+        Box::new(store),
+        Box::new(QueueTestRunner {
+            launched: Arc::clone(&launched),
+        }),
+    )
+    .unwrap();
+
+    engine.dispatch(Command::TriggerHeartbeat).unwrap();
+    {
+        let specs = launched.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].role, SessionRole::Supervisor);
+        assert_eq!(specs[0].model, "codex-hb-parent");
+        assert_eq!(specs[0].effort.as_deref(), Some("medium"));
+        assert_eq!(specs[0].permission_mode, cfg.codex.sandbox);
+        assert!(
+            specs[0]
+                .append_system_prompt
+                .as_deref()
+                .unwrap()
+                .contains("global `kura` MCP server tools")
+        );
+    }
+    let hb_sess = engine
+        .state()
+        .sessions
+        .iter()
+        .find(|s| s.role == SessionRole::Supervisor)
+        .unwrap();
+    assert_eq!(hb_sess.backend, AgentBackend::Codex);
+    assert_eq!(hb_sess.model, "codex-hb-parent");
+    assert_eq!(hb_sess.effort.as_deref(), Some("medium"));
+
+    // 2. Explicit `[heartbeat].model` / `effort` override the resolved heartbeat harness defaults.
+    let mut cfg_override = base_config(
+        &base,
+        &repo_dir,
+        HarnessesConfig {
+            heartbeat: Some(AgentBackend::GrokBuild),
+            ..Default::default()
+        },
+    );
+    cfg_override.heartbeat.model = Some("grok-custom-hb".into());
+    cfg_override.heartbeat.effort = Some("high".into());
+
+    let store2 = SqliteStore::open_in_memory().unwrap();
+    let launched2 = Arc::new(Mutex::new(Vec::new()));
+    let mut engine2 = KuraEngine::live_with_backends(
+        cfg_override,
+        Box::new(store2),
+        Box::new(QueueTestRunner {
+            launched: Arc::clone(&launched2),
+        }),
+    )
+    .unwrap();
+
+    engine2.dispatch(Command::TriggerHeartbeat).unwrap();
+    {
+        let specs = launched2.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].model, "grok-custom-hb");
+        assert_eq!(specs[0].effort.as_deref(), Some("high"));
+        assert!(
+            !specs[0]
+                .append_system_prompt
+                .as_deref()
+                .unwrap()
+                .contains("mcp__kura__*")
+        );
+    }
+    let hb_sess2 = engine2
+        .state()
+        .sessions
+        .iter()
+        .find(|s| s.role == SessionRole::Supervisor)
+        .unwrap();
+    assert_eq!(hb_sess2.backend, AgentBackend::GrokBuild);
+
+    // 3. Unset `[harnesses].heartbeat` falls back to top-level `harness`.
+    let mut cfg_fallback = base_config(&base, &repo_dir, HarnessesConfig::default());
+    cfg_fallback.harness = AgentBackend::Antigravity;
+    cfg_fallback.antigravity.parent_model = "ag-parent-fallback".into();
+    cfg_fallback.antigravity.parent_effort = Some("low".into());
+
+    let store3 = SqliteStore::open_in_memory().unwrap();
+    let launched3 = Arc::new(Mutex::new(Vec::new()));
+    let mut engine3 = KuraEngine::live_with_backends(
+        cfg_fallback,
+        Box::new(store3),
+        Box::new(QueueTestRunner {
+            launched: Arc::clone(&launched3),
+        }),
+    )
+    .unwrap();
+
+    engine3.dispatch(Command::TriggerHeartbeat).unwrap();
+    {
+        let specs = launched3.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].model, "ag-parent-fallback");
+        assert_eq!(specs[0].effort.as_deref(), Some("low"));
+    }
+    let hb_sess3 = engine3
+        .state()
+        .sessions
+        .iter()
+        .find(|s| s.role == SessionRole::Supervisor)
+        .unwrap();
+    assert_eq!(hb_sess3.backend, AgentBackend::Antigravity);
 
     let _ = fs::remove_dir_all(&base);
 }

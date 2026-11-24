@@ -43,6 +43,10 @@ impl Text {
         self.pick(" confirm   ", " 確定   ")
     }
 
+    pub const fn hint_run(self) -> &'static str {
+        self.pick(" run   ", " 実行   ")
+    }
+
     pub const fn hint_custom_reply(self) -> &'static str {
         self.pick(" custom reply   ", " 自由入力   ")
     }
@@ -94,6 +98,46 @@ impl Text {
 
     pub const fn branch_placeholder(self) -> &'static str {
         self.pick("(branch)", "(ブランチ)")
+    }
+
+    pub const fn modal_review_menu_title(self) -> &'static str {
+        self.pick(" Review Actions ", " レビュー操作 ")
+    }
+
+    pub const fn modal_review_menu_prompt(self) -> &'static str {
+        self.pick("Choose an action:", "実行する操作を選択:")
+    }
+
+    pub const fn review_menu_view_diff(self) -> &'static str {
+        self.pick("View diff", "Diff を表示")
+    }
+
+    pub const fn review_menu_open_pr(self) -> &'static str {
+        self.pick("Open PR", "PR を開く")
+    }
+
+    pub const fn review_menu_open_viewer(self) -> &'static str {
+        self.pick("Open external viewer", "外部ビューアを開く")
+    }
+
+    pub const fn review_menu_resolve_conflicts(self) -> &'static str {
+        self.pick("Ask worker to resolve conflicts", "コンフリクト解消を依頼")
+    }
+
+    pub const fn review_menu_create_pr(self) -> &'static str {
+        self.pick("Create GitHub PR", "GitHub PR を作成")
+    }
+
+    pub const fn review_menu_run_review(self) -> &'static str {
+        self.pick("Run AI review", "AI レビューを実行")
+    }
+
+    pub const fn review_menu_request_changes(self) -> &'static str {
+        self.pick("Request changes", "修正を依頼")
+    }
+
+    pub const fn review_menu_approve(self) -> &'static str {
+        self.pick("Approve & merge", "承認してマージ")
     }
 
     pub const fn modal_create_pr_title(self) -> &'static str {
@@ -380,10 +424,6 @@ impl Text {
         )
     }
 
-    pub const fn hint_run(self) -> &'static str {
-        self.pick(" run   ", " 実行   ")
-    }
-
     pub const fn wk_prefix_title(self, prefix: KeyPrefix) -> &'static str {
         match prefix {
             KeyPrefix::Go => self.pick("Go", "移動"),
@@ -566,7 +606,7 @@ impl Text {
                     ("Space", "Open context action menu (available actions)"),
                     (
                         "Enter",
-                        "Primary action (resolve / open diff / start parent / open Tree)",
+                        "Primary action (resolve / review menu / start parent / open Tree)",
                     ),
                     ("s", "Start issue (Usage: cycle sort)"),
                     ("c", "Message parent orchestrator agent"),
@@ -636,6 +676,7 @@ impl Text {
                     ("Enter / Space", "Edit or toggle field (Settings)"),
                     ("S / Ctrl+s / u", "Save / discard changes (Settings)"),
                     ("n / D / e", "Add repo / delete repo / open in $EDITOR"),
+                    ("Ctrl+k / Alt+k", "Consolidate knowledge / Toggle auto"),
                     ("?", "Toggle this help"),
                     ("Q / Ctrl+C", "Quit (detaches TUI; daemon keeps running)"),
                 ],
@@ -671,7 +712,7 @@ impl Text {
                     ("Space", "コンテキストアクションメニューを開く"),
                     (
                         "Enter",
-                        "メイン実行 (判断回答 / 差分を開く / 親開始 / ツリーで開く)",
+                        "メイン実行 (判断回答 / レビューメニュー / 親開始 / ツリーで開く)",
                     ),
                     ("s", "選択中のイシューを開始 (使用量画面: 並び替え)"),
                     ("c", "親オーケストレーターへメッセージ送信"),
@@ -741,6 +782,7 @@ impl Text {
                     ("Enter / Space", "項目を編集・切替 (設定画面)"),
                     ("S / Ctrl+s / u", "設定を保存 / 未保存変更を破棄"),
                     ("n / D / e", "リポジトリ追加 / 削除 / $EDITOR で開く"),
+                    ("Ctrl+k / Alt+k", "知見を手動整理 / 定期整理を切替"),
                     ("?", "このヘルプを表示・閉じる"),
                     ("Q / Ctrl+C", "終了 (TUI のみ終了しデーモンは継続)"),
                 ],

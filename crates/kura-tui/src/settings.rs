@@ -1,8 +1,8 @@
 use crate::app::TextInput;
 use anyhow::Result;
 use kura_core::{
-    AgentBackend, KuraConfig, LocalMergeStrategy, PrCreationMode, RepoConfig, ReviewMode,
-    SandboxBackendKind,
+    AgentBackend, HarnessPurpose, KuraConfig, LocalMergeStrategy, PrCreationMode, RepoConfig,
+    RepoHarnessesConfig, ReviewMode, SandboxBackendKind,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -19,12 +19,13 @@ pub enum SettingsSection {
     Review,
     Ui,
     Sandbox,
+    Heartbeat,
     Repositories,
     Storage,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::General,
         Self::Harnesses,
         Self::Linear,
@@ -35,6 +36,7 @@ impl SettingsSection {
         Self::Review,
         Self::Ui,
         Self::Sandbox,
+        Self::Heartbeat,
         Self::Repositories,
         Self::Storage,
     ];
@@ -51,6 +53,7 @@ impl SettingsSection {
             Self::Review => "Review",
             Self::Ui => "UI",
             Self::Sandbox => "Sandbox",
+            Self::Heartbeat => "Heartbeat",
             Self::Repositories => "Repositories",
             Self::Storage => "Storage",
         }
@@ -68,6 +71,7 @@ impl SettingsSection {
             Self::Review => "[review]",
             Self::Ui => "[ui]",
             Self::Sandbox => "[sandbox]",
+            Self::Heartbeat => "[heartbeat]",
             Self::Repositories => "[[repos]]",
             Self::Storage => "[storage]",
         }
@@ -133,6 +137,7 @@ pub enum SettingsFieldId {
     HarnessesReview,
     HarnessesConflict,
     HarnessesPrDraft,
+    HarnessesHeartbeat,
 
     LinearApiKeyEnv,
     LinearLabel,
@@ -230,6 +235,14 @@ pub enum SettingsFieldId {
     SandboxHyperlightGuestWorkdir,
     SandboxHyperlightEnvPassthrough,
 
+    HeartbeatEnabled,
+    HeartbeatIntervalSecs,
+    HeartbeatModel,
+    HeartbeatEffort,
+    HeartbeatSkipWhenIdle,
+    HeartbeatAutoStartTodo,
+    HeartbeatMaxHistory,
+
     RepoId(usize),
     RepoName(usize),
     RepoPath(usize),
@@ -238,6 +251,13 @@ pub enum SettingsFieldId {
     RepoLinearTeam(usize),
     RepoLinearLabel(usize),
     RepoReviewMode(usize),
+    RepoHarness(usize),
+    RepoHarnessesParent(usize),
+    RepoHarnessesPlanner(usize),
+    RepoHarnessesWorker(usize),
+    RepoHarnessesReview(usize),
+    RepoHarnessesConflict(usize),
+    RepoHarnessesPrDraft(usize),
 
     StorageDbPath,
     StorageWorktreeRoot,
@@ -255,11 +275,20 @@ impl SettingsFieldId {
             | Self::RepoLinearWorkspace(i)
             | Self::RepoLinearTeam(i)
             | Self::RepoLinearLabel(i)
-            | Self::RepoReviewMode(i) => Some(i),
+            | Self::RepoReviewMode(i)
+            | Self::RepoHarness(i)
+            | Self::RepoHarnessesParent(i)
+            | Self::RepoHarnessesPlanner(i)
+            | Self::RepoHarnessesWorker(i)
+            | Self::RepoHarnessesReview(i)
+            | Self::RepoHarnessesConflict(i)
+            | Self::RepoHarnessesPrDraft(i) => Some(i),
             _ => None,
         }
     }
 }
+
+const REPO_FIELDS_COUNT: usize = 15;
 
 #[derive(Debug, Clone)]
 pub struct SettingsField {
@@ -345,6 +374,7 @@ impl SettingsState {
             SettingsSection::Review => self.draft.review != self.saved.review,
             SettingsSection::Ui => self.draft.ui != self.saved.ui,
             SettingsSection::Sandbox => self.draft.sandbox != self.saved.sandbox,
+            SettingsSection::Heartbeat => self.draft.heartbeat != self.saved.heartbeat,
             SettingsSection::Repositories => self.draft.repos != self.saved.repos,
             SettingsSection::Storage => self.draft.storage != self.saved.storage,
         }
@@ -514,6 +544,8 @@ impl SettingsState {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            harness: None,
+            harnesses: RepoHarnessesConfig::default(),
         });
         let repo_section_idx = SettingsSection::ALL
             .iter()
@@ -521,8 +553,8 @@ impl SettingsState {
             .unwrap_or(0);
         self.section_idx = repo_section_idx;
         self.focus = SettingsPaneFocus::Fields;
-        // Jump to the first field of the newly added repository (8 fields per repo).
-        self.field_idx = (self.draft.repos.len() - 1) * 8;
+        // Jump to the first field of the newly added repository.
+        self.field_idx = (self.draft.repos.len() - 1) * REPO_FIELDS_COUNT;
         self.clamp();
     }
 
@@ -589,6 +621,15 @@ impl SettingsState {
             SettingsFieldId::SandboxHyperlightNetwork => {
                 self.draft.sandbox.hyperlight.network = !self.draft.sandbox.hyperlight.network;
             }
+            SettingsFieldId::HeartbeatEnabled => {
+                self.draft.heartbeat.enabled = !self.draft.heartbeat.enabled;
+            }
+            SettingsFieldId::HeartbeatSkipWhenIdle => {
+                self.draft.heartbeat.skip_when_idle = !self.draft.heartbeat.skip_when_idle;
+            }
+            SettingsFieldId::HeartbeatAutoStartTodo => {
+                self.draft.heartbeat.auto_start_todo = !self.draft.heartbeat.auto_start_todo;
+            }
             _ => {}
         }
     }
@@ -636,6 +677,10 @@ impl SettingsState {
             SettingsFieldId::HarnessesPrDraft => {
                 self.draft.harnesses.pr_draft =
                     cycle_optional_harness(self.draft.harnesses.pr_draft, forward);
+            }
+            SettingsFieldId::HarnessesHeartbeat => {
+                self.draft.harnesses.heartbeat =
+                    cycle_optional_harness(self.draft.harnesses.heartbeat, forward);
             }
             SettingsFieldId::ReviewMode => {
                 self.draft.review.mode = cycle_review_mode(self.draft.review.mode, forward);
@@ -721,6 +766,44 @@ impl SettingsState {
                         (idx + OPTIONS.len() - 1) % OPTIONS.len()
                     };
                     repo.review_mode = OPTIONS[next];
+                }
+            }
+            SettingsFieldId::RepoHarness(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harness = cycle_optional_harness(repo.harness, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesParent(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.parent = cycle_optional_harness(repo.harnesses.parent, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesPlanner(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.planner =
+                        cycle_optional_harness(repo.harnesses.planner, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesWorker(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.worker = cycle_optional_harness(repo.harnesses.worker, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesReview(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.review = cycle_optional_harness(repo.harnesses.review, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesConflict(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.conflict =
+                        cycle_optional_harness(repo.harnesses.conflict, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesPrDraft(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.pr_draft =
+                        cycle_optional_harness(repo.harnesses.pr_draft, forward);
                 }
             }
             _ => {}
@@ -852,6 +935,17 @@ impl SettingsState {
                         value_display: opt_display(d.harnesses.pr_draft, default_label),
                         edit_seed: opt_seed(d.harnesses.pr_draft),
                         modified: d.harnesses.pr_draft != s.harnesses.pr_draft,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HarnessesHeartbeat,
+                        key: "heartbeat".into(),
+                        group: None,
+                        description: "Harness override for Supervisor heartbeat runs (default inherits top-level harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_display(d.harnesses.heartbeat, default_label),
+                        edit_seed: opt_seed(d.harnesses.heartbeat),
+                        modified: d.harnesses.heartbeat != s.harnesses.heartbeat,
                         restart_required: false,
                     },
                 ]
@@ -2009,11 +2103,113 @@ impl SettingsState {
                     restart_required: false,
                 },
             ],
+            SettingsSection::Heartbeat => {
+                let resolved = d.agent_settings_for_purpose(HarnessPurpose::Heartbeat);
+                vec![
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatEnabled,
+                        key: "enabled".into(),
+                        group: None,
+                        description: "Enable periodic automatic Supervisor heartbeat runs across all repositories.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.heartbeat.enabled),
+                        edit_seed: String::new(),
+                        modified: d.heartbeat.enabled != s.heartbeat.enabled,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatIntervalSecs,
+                        key: "interval_secs".into(),
+                        group: None,
+                        description: "Interval in seconds between automatic heartbeat runs (0 = periodic runs disabled).",
+                        kind: SettingsFieldKind::U64,
+                        value_display: if d.heartbeat.interval_secs == 0 {
+                            "0 (disabled)".into()
+                        } else {
+                            format!("{}s", d.heartbeat.interval_secs)
+                        },
+                        edit_seed: d.heartbeat.interval_secs.to_string(),
+                        modified: d.heartbeat.interval_secs != s.heartbeat.interval_secs,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatModel,
+                        key: "model".into(),
+                        group: None,
+                        description: "Optional model override for Supervisor heartbeat (defaults to active heartbeat harness's parent_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.heartbeat.model,
+                            "parent_model",
+                            &resolved.parent_model,
+                        ),
+                        edit_seed: d.heartbeat.model.clone().unwrap_or_default(),
+                        modified: d.heartbeat.model != s.heartbeat.model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatEffort,
+                        key: "effort".into(),
+                        group: None,
+                        description: "Optional effort override for Supervisor heartbeat (defaults to active heartbeat harness's parent_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.heartbeat.effort,
+                            "parent_effort",
+                            &resolved.parent_effort,
+                        ),
+                        edit_seed: d.heartbeat.effort.clone().unwrap_or_default(),
+                        modified: d.heartbeat.effort != s.heartbeat.effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatSkipWhenIdle,
+                        key: "skip_when_idle".into(),
+                        group: None,
+                        description: "Skip automatic heartbeat runs when no parent, worker, or inbox item is active.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.heartbeat.skip_when_idle),
+                        edit_seed: String::new(),
+                        modified: d.heartbeat.skip_when_idle != s.heartbeat.skip_when_idle,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatAutoStartTodo,
+                        key: "auto_start_todo".into(),
+                        group: None,
+                        description: "Allow Supervisor heartbeat to auto-start Ready (Todo) issues when worker slots are available.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.heartbeat.auto_start_todo),
+                        edit_seed: String::new(),
+                        modified: d.heartbeat.auto_start_todo != s.heartbeat.auto_start_todo,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatMaxHistory,
+                        key: "max_history".into(),
+                        group: None,
+                        description: "Maximum number of recent heartbeat reports retained in state.",
+                        kind: SettingsFieldKind::Usize,
+                        value_display: d.heartbeat.max_history.to_string(),
+                        edit_seed: d.heartbeat.max_history.to_string(),
+                        modified: d.heartbeat.max_history != s.heartbeat.max_history,
+                        restart_required: false,
+                    },
+                ]
+            }
             SettingsSection::Repositories => {
-                let mut fields = Vec::with_capacity(d.repos.len() * 7);
+                let mut fields = Vec::with_capacity(d.repos.len() * REPO_FIELDS_COUNT);
                 for (i, repo) in d.repos.iter().enumerate() {
                     let saved_repo = s.repos.get(i);
                     let group_label = format!("repo #{} — {}", i + 1, repo.name);
+                    let opt_harness_display =
+                        |opt: Option<AgentBackend>, purpose: HarnessPurpose| match opt {
+                            Some(b) => b.label().to_string(),
+                            None => format!("inherit ({})", repo.harness_for(purpose, d).label()),
+                        };
+                    let opt_harness_seed = |opt: Option<AgentBackend>| {
+                        opt.map(|b| b.label().to_string()).unwrap_or_default()
+                    };
                     fields.push(SettingsField {
                         id: SettingsFieldId::RepoId(i),
                         key: "id".into(),
@@ -2108,6 +2304,110 @@ impl SettingsState {
                             .map(|m| m.label().to_string())
                             .unwrap_or_default(),
                         modified: saved_repo.is_none_or(|sr| sr.review_mode != repo.review_mode),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarness(i),
+                        key: "harness".into(),
+                        group: None,
+                        description: "Per-repository default harness override (inherit uses global harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: repo
+                            .harness
+                            .map(|b| b.label().to_string())
+                            .unwrap_or_else(|| format!("inherit ({})", d.harness.label())),
+                        edit_seed: opt_harness_seed(repo.harness),
+                        modified: saved_repo.is_none_or(|sr| sr.harness != repo.harness),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesParent(i),
+                        key: "harnesses.parent".into(),
+                        group: None,
+                        description: "Per-repository harness override for Parent Orchestrator standard wakes.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.parent,
+                            HarnessPurpose::Parent,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.parent),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.parent != repo.harnesses.parent),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesPlanner(i),
+                        key: "harnesses.planner".into(),
+                        group: None,
+                        description: "Per-repository harness override for task decomposition / planning wakes.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.planner,
+                            HarnessPurpose::Planner,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.planner),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.planner != repo.harnesses.planner),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesWorker(i),
+                        key: "harnesses.worker".into(),
+                        group: None,
+                        description: "Per-repository harness override for Sub Workers.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.worker,
+                            HarnessPurpose::Worker,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.worker),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.worker != repo.harnesses.worker),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesReview(i),
+                        key: "harnesses.review".into(),
+                        group: None,
+                        description: "Per-repository harness override for automated Review Agent runs.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.review,
+                            HarnessPurpose::Review,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.review),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.review != repo.harnesses.review),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesConflict(i),
+                        key: "harnesses.conflict".into(),
+                        group: None,
+                        description: "Per-repository harness override for merge conflict resolution (inherits repo worker/default then global).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.conflict,
+                            HarnessPurpose::Conflict,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.conflict),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.conflict != repo.harnesses.conflict),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesPrDraft(i),
+                        key: "harnesses.pr_draft".into(),
+                        group: None,
+                        description: "Per-repository harness override for PR title/description drafting.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.pr_draft,
+                            HarnessPurpose::PrDraft,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.pr_draft),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.pr_draft != repo.harnesses.pr_draft),
                         restart_required: false,
                     });
                 }
@@ -2558,6 +2858,24 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         SettingsFieldId::SandboxHyperlightEnvPassthrough => {
             cfg.sandbox.hyperlight.env_passthrough = parse_string_list(raw);
         }
+        SettingsFieldId::HeartbeatIntervalSecs => {
+            let secs: u64 = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer in seconds (e.g. 300)".to_string())?;
+            cfg.heartbeat.interval_secs = secs;
+        }
+        SettingsFieldId::HeartbeatModel => {
+            cfg.heartbeat.model = parse_optional_string(raw);
+        }
+        SettingsFieldId::HeartbeatEffort => {
+            cfg.heartbeat.effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::HeartbeatMaxHistory => {
+            let n: usize = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer (e.g. 20)".to_string())?;
+            cfg.heartbeat.max_history = n;
+        }
         SettingsFieldId::RepoId(idx) => {
             if trimmed.is_empty() {
                 return Err("Repository id cannot be empty".to_string());
@@ -2639,6 +2957,7 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         | SettingsFieldId::HarnessesReview
         | SettingsFieldId::HarnessesConflict
         | SettingsFieldId::HarnessesPrDraft
+        | SettingsFieldId::HarnessesHeartbeat
         | SettingsFieldId::AntigravityDangerouslySkipPermissions
         | SettingsFieldId::ReviewMode
         | SettingsFieldId::ReviewPrCreation
@@ -2648,7 +2967,17 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         | SettingsFieldId::UiLanguage
         | SettingsFieldId::SandboxBackend
         | SettingsFieldId::SandboxHyperlightNetwork
-        | SettingsFieldId::RepoReviewMode(_) => {}
+        | SettingsFieldId::HeartbeatEnabled
+        | SettingsFieldId::HeartbeatSkipWhenIdle
+        | SettingsFieldId::HeartbeatAutoStartTodo
+        | SettingsFieldId::RepoReviewMode(_)
+        | SettingsFieldId::RepoHarness(_)
+        | SettingsFieldId::RepoHarnessesParent(_)
+        | SettingsFieldId::RepoHarnessesPlanner(_)
+        | SettingsFieldId::RepoHarnessesWorker(_)
+        | SettingsFieldId::RepoHarnessesReview(_)
+        | SettingsFieldId::RepoHarnessesConflict(_)
+        | SettingsFieldId::RepoHarnessesPrDraft(_) => {}
     }
     Ok(())
 }
@@ -2739,12 +3068,15 @@ mod tests {
         assert_eq!(state.current_section().table_hint(), "[harnesses]");
 
         let fields = state.current_fields();
-        assert_eq!(fields.len(), 6);
+        assert_eq!(fields.len(), 7);
         assert_eq!(fields[0].key, "parent");
         assert_eq!(fields[0].value_display, "default (claude-code)");
         assert_eq!(fields[3].key, "review");
         assert_eq!(fields[4].key, "conflict");
         assert_eq!(fields[5].key, "pr_draft");
+        assert_eq!(fields[6].key, "heartbeat");
+        assert_eq!(fields[6].value_display, "default (claude-code)");
+        assert!(!fields[6].restart_required);
 
         // Cycle `parent`: None -> ClaudeCode -> Antigravity
         state.activate_selected();
@@ -2774,6 +3106,15 @@ mod tests {
             Some(AgentBackend::GrokBuild)
         );
 
+        // Move to `heartbeat` (idx 6) and cycle to Codex (3 steps)
+        state.field_idx = 6;
+        for _ in 0..3 {
+            state.activate_selected();
+        }
+        assert_eq!(state.draft.harnesses.heartbeat, Some(AgentBackend::Codex));
+        assert_eq!(state.current_fields()[6].value_display, "codex");
+        assert!(state.current_fields()[6].modified);
+
         let outcome = state.save_to_disk().unwrap();
         assert!(outcome.persisted_to_disk);
         assert!(outcome.restart_notes.is_empty());
@@ -2783,11 +3124,29 @@ mod tests {
         assert_eq!(reloaded.harnesses.parent, Some(AgentBackend::Antigravity));
         assert_eq!(reloaded.harnesses.review, Some(AgentBackend::Codex));
         assert_eq!(reloaded.harnesses.conflict, Some(AgentBackend::GrokBuild));
+        assert_eq!(reloaded.harnesses.heartbeat, Some(AgentBackend::Codex));
         assert_eq!(reloaded.harnesses.worker, None);
         assert_eq!(reloaded.harnesses.planner, None);
         assert_eq!(reloaded.harnesses.pr_draft, None);
 
+        // Cycle `heartbeat` through GrokBuild back to None (default) and verify save clears it
+        state.activate_selected();
+        assert_eq!(
+            state.draft.harnesses.heartbeat,
+            Some(AgentBackend::GrokBuild)
+        );
+        state.activate_selected();
+        assert_eq!(state.draft.harnesses.heartbeat, None);
+        assert_eq!(
+            state.current_fields()[6].value_display,
+            "default (claude-code)"
+        );
+        state.save_to_disk().unwrap();
+        let reloaded_hb = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded_hb.harnesses.heartbeat, None);
+
         // Cycle `conflict` once more wraps back to None (default)
+        state.field_idx = 4;
         state.activate_selected();
         assert_eq!(state.draft.harnesses.conflict, None);
         state.save_to_disk().unwrap();
@@ -2982,6 +3341,342 @@ mod tests {
                 Some(format!("{prefix}-pr_draft_effort").as_str())
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repositories_section_edits_displays_inheritance_and_saves_repo_harnesses() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-settings-repo-harnesses-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+        let mut initial = KuraConfig::load(&cfg_path).unwrap();
+        initial.harness = AgentBackend::ClaudeCode;
+        initial.harnesses.review = Some(AgentBackend::GrokBuild);
+        initial.save_preserving_comments(&cfg_path).unwrap();
+
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+        let repo_section_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Repositories)
+            .unwrap();
+        state.select_section(repo_section_idx);
+
+        let fields = state.current_fields();
+        assert_eq!(fields.len(), REPO_FIELDS_COUNT);
+        let find_display = |fs: &[SettingsField], key: &str| -> String {
+            fs.iter()
+                .find(|f| f.key == key)
+                .unwrap_or_else(|| panic!("missing field {key}"))
+                .value_display
+                .clone()
+        };
+
+        // Initial inherited display reflects global harness and [harnesses].review.
+        assert_eq!(find_display(&fields, "harness"), "inherit (claude-code)");
+        assert_eq!(
+            find_display(&fields, "harnesses.parent"),
+            "inherit (claude-code)"
+        );
+        assert_eq!(
+            find_display(&fields, "harnesses.review"),
+            "inherit (grok-build)"
+        );
+        assert_eq!(
+            find_display(&fields, "harnesses.conflict"),
+            "inherit (claude-code)"
+        );
+
+        // Cycle repo.harness: None -> ClaudeCode -> Antigravity -> Codex
+        let harness_idx = fields.iter().position(|f| f.key == "harness").unwrap();
+        state.field_idx = harness_idx;
+        for _ in 0..3 {
+            state.activate_selected();
+        }
+        assert_eq!(state.draft.repos[0].harness, Some(AgentBackend::Codex));
+
+        // Unset repo.harnesses.* now inherit from repo.harness (codex), overriding global [harnesses].review.
+        let fields_after = state.current_fields();
+        assert_eq!(find_display(&fields_after, "harness"), "codex");
+        assert_eq!(
+            find_display(&fields_after, "harnesses.review"),
+            "inherit (codex)"
+        );
+        assert_eq!(
+            find_display(&fields_after, "harnesses.conflict"),
+            "inherit (codex)"
+        );
+
+        // Cycle repo.harnesses.worker: None -> ClaudeCode -> Antigravity
+        let worker_idx = fields_after
+            .iter()
+            .position(|f| f.key == "harnesses.worker")
+            .unwrap();
+        state.field_idx = worker_idx;
+        state.activate_selected();
+        state.activate_selected();
+        assert_eq!(
+            state.draft.repos[0].harnesses.worker,
+            Some(AgentBackend::Antigravity)
+        );
+        // Unset harnesses.conflict inherits from repo.harnesses.worker.
+        let fields_worker = state.current_fields();
+        assert_eq!(
+            find_display(&fields_worker, "harnesses.conflict"),
+            "inherit (antigravity)"
+        );
+
+        // Cycle repo.harnesses.pr_draft: None -> ClaudeCode
+        let pr_draft_idx = fields_worker
+            .iter()
+            .position(|f| f.key == "harnesses.pr_draft")
+            .unwrap();
+        state.field_idx = pr_draft_idx;
+        state.activate_selected();
+        assert_eq!(
+            state.draft.repos[0].harnesses.pr_draft,
+            Some(AgentBackend::ClaudeCode)
+        );
+
+        // Save to disk (no daemon restart required) and verify roundtrip.
+        let outcome = state.save_to_disk().unwrap();
+        assert!(outcome.persisted_to_disk);
+        assert!(outcome.restart_notes.is_empty());
+        assert!(!state.is_dirty());
+
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.repos[0].harness, Some(AgentBackend::Codex));
+        assert_eq!(
+            reloaded.repos[0].harnesses.worker,
+            Some(AgentBackend::Antigravity)
+        );
+        assert_eq!(
+            reloaded.repos[0].harnesses.pr_draft,
+            Some(AgentBackend::ClaudeCode)
+        );
+
+        // add_repo jumps to the first field (RepoId(1)) of the newly added repository.
+        state.add_repo();
+        assert_eq!(state.draft.repos.len(), 2);
+        assert_eq!(
+            state.selected_field().unwrap().id,
+            SettingsFieldId::RepoId(1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heartbeat_section_displays_fallbacks_validates_edits_and_persists_preserving_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-settings-heartbeat-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+        let starter = std::fs::read_to_string(&cfg_path).unwrap();
+        let with_comment = starter.replacen(
+            "[heartbeat]\n",
+            "[heartbeat]\n# Keep custom heartbeat comment\n",
+            1,
+        );
+        std::fs::write(&cfg_path, &with_comment).unwrap();
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        // Verify section placement (after Sandbox, before Repositories) and metadata.
+        let sandbox_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Sandbox)
+            .unwrap();
+        let heartbeat_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Heartbeat)
+            .unwrap();
+        let repos_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Repositories)
+            .unwrap();
+        assert_eq!(heartbeat_idx, sandbox_idx + 1);
+        assert_eq!(repos_idx, heartbeat_idx + 1);
+
+        state.select_section(heartbeat_idx);
+        assert_eq!(state.current_section(), SettingsSection::Heartbeat);
+        assert_eq!(state.current_section().title(), "Heartbeat");
+        assert_eq!(state.current_section().table_hint(), "[heartbeat]");
+
+        let fields = state.current_fields();
+        let keys: Vec<&str> = fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "enabled",
+                "interval_secs",
+                "model",
+                "effort",
+                "skip_when_idle",
+                "auto_start_todo",
+                "max_history",
+            ]
+        );
+        assert!(fields.iter().all(|f| !f.restart_required));
+
+        // Verify default values and fallback display for model / effort.
+        let default_settings = state
+            .draft
+            .agent_settings_for_purpose(HarnessPurpose::Heartbeat);
+        assert_eq!(fields[0].value_display, "false");
+        assert_eq!(fields[1].value_display, "300s");
+        assert_eq!(
+            fields[2].value_display,
+            format!("default ({})", default_settings.parent_model)
+        );
+        assert_eq!(
+            fields[3].value_display,
+            match default_settings.parent_effort.as_deref() {
+                Some(effort) => format!("default ({effort})"),
+                None => "inherit (parent_effort)".to_string(),
+            }
+        );
+        assert_eq!(fields[4].value_display, "true");
+        assert_eq!(fields[5].value_display, "false");
+        assert_eq!(fields[6].value_display, "20");
+
+        // When active heartbeat harness has no parent_effort, effort displays inherit hint.
+        state.draft.claude.parent_effort = None;
+        assert_eq!(
+            state.current_fields()[3].value_display,
+            "inherit (parent_effort)"
+        );
+
+        // Fallback follows active heartbeat harness's parent_model / parent_effort.
+        state.draft.harnesses.heartbeat = Some(AgentBackend::Codex);
+        state.draft.codex.parent_model = "gpt-5.4".into();
+        state.draft.codex.parent_effort = Some("high".into());
+        let fields_codex = state.current_fields();
+        assert_eq!(fields_codex[2].value_display, "default (gpt-5.4)");
+        assert_eq!(fields_codex[3].value_display, "default (high)");
+
+        // Toggle bool fields: enabled (0), skip_when_idle (4), auto_start_todo (5).
+        state.field_idx = 0;
+        state.activate_selected();
+        assert!(state.draft.heartbeat.enabled);
+
+        state.field_idx = 4;
+        state.activate_selected();
+        assert!(!state.draft.heartbeat.skip_when_idle);
+
+        state.field_idx = 5;
+        state.activate_selected();
+        assert!(state.draft.heartbeat.auto_start_todo);
+
+        // Edit interval_secs (1): reject invalid, accept 0 ("0 (disabled)"), then set 600 ("600s").
+        state.field_idx = 1;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("-10");
+        assert!(!state.commit_edit());
+        assert!(state.editing.as_ref().unwrap().error.is_some());
+
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("0");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.interval_secs, 0);
+        assert_eq!(state.current_fields()[1].value_display, "0 (disabled)");
+
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("600");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.interval_secs, 600);
+        assert_eq!(state.current_fields()[1].value_display, "600s");
+
+        // Edit model (2) and effort (3).
+        state.field_idx = 2;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("o3-mini");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.model.as_deref(), Some("o3-mini"));
+        assert_eq!(state.current_fields()[2].value_display, "o3-mini");
+
+        state.field_idx = 3;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("low");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.effort.as_deref(), Some("low"));
+        assert_eq!(state.current_fields()[3].value_display, "low");
+
+        // Edit max_history (6): reject invalid, accept 50.
+        state.field_idx = 6;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("abc");
+        assert!(!state.commit_edit());
+        assert!(state.editing.as_ref().unwrap().error.is_some());
+
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("50");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.max_history, 50);
+        assert_eq!(state.current_fields()[6].value_display, "50");
+
+        assert!(state.section_is_dirty(SettingsSection::Heartbeat));
+        assert!(state.restart_required_changes().is_empty());
+
+        // Save to disk preserving comments and verify reload matches.
+        let outcome = state.save_to_disk().unwrap();
+        assert!(outcome.persisted_to_disk);
+        assert!(outcome.restart_notes.is_empty());
+        assert!(!state.is_dirty());
+
+        let written = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(written.contains("# Keep custom heartbeat comment"));
+
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert!(reloaded.heartbeat.enabled);
+        assert_eq!(reloaded.heartbeat.interval_secs, 600);
+        assert_eq!(reloaded.heartbeat.model.as_deref(), Some("o3-mini"));
+        assert_eq!(reloaded.heartbeat.effort.as_deref(), Some("low"));
+        assert!(!reloaded.heartbeat.skip_when_idle);
+        assert!(reloaded.heartbeat.auto_start_todo);
+        assert_eq!(reloaded.heartbeat.max_history, 50);
+
+        // Clearing model and effort with empty string removes overrides and restores fallbacks.
+        state.field_idx = 2;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.model, None);
+        assert_eq!(state.current_fields()[2].value_display, "default (gpt-5.4)");
+
+        state.field_idx = 3;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.effort, None);
+        assert_eq!(state.current_fields()[3].value_display, "default (high)");
+
+        let outcome2 = state.save_to_disk().unwrap();
+        assert!(outcome2.persisted_to_disk);
+        assert!(outcome2.restart_notes.is_empty());
+
+        let reloaded2 = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded2.heartbeat.model, None);
+        assert_eq!(reloaded2.heartbeat.effort, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

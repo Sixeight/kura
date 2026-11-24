@@ -1,4 +1,5 @@
 mod heartbeat;
+mod knowledge;
 mod linear_sync;
 mod mcp;
 mod parent;
@@ -22,7 +23,14 @@ use crate::command::Command;
 use crate::config::{
     HarnessPurpose, KuraConfig, PrCreationMode, RepoConfig, ReviewMode, format_language_for_prompt,
 };
-use crate::linear::{CreateParentIssueInput, CreateSubIssueInput, LinearClient, UpdateIssueInput};
+use crate::linear::{
+    CreateParentIssueInput, CreateSubIssueInput, LinearClient, LinearUpdatedIssue, UpdateIssueInput,
+};
+use crate::linear_comment::{
+    ApprovalMergeMethod, CommentPostJob, CommentPostResult, CommentPusher,
+    DEFAULT_MAX_FINAL_REPORT_CHARS, LinearCommentEvent, format_approved_comment,
+    format_pr_created_comment, format_review_completed_comment, format_worker_completed_comment,
+};
 use crate::linear_status::{
     StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
 };
@@ -38,7 +46,7 @@ use crate::pr_poll::{
 use crate::review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
     collect_pr_draft_context, collect_review_summary, create_github_pr_with_content,
-    detect_github_remote, detect_merge_conflicts, ensure_linear_url_in_body,
+    detect_github_remote, detect_merge_conflicts_against_base, ensure_linear_url_in_body,
     ensure_worktree_committed, merge_github_pr, merge_local_branch, push_branch,
     remove_worktree_and_branch, resolve_base_ref, resolve_effective_review_mode,
 };
@@ -53,6 +61,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
+
+pub use knowledge::{
+    KNOWLEDGE_CONSOLIDATION_SCHEMA, KnowledgeConsolidationOutput, RepoKnowledgeOutput,
+};
 
 enum WorkerResumePrompt {
     AttentionAnswer {
@@ -280,6 +292,25 @@ fn build_runner_for_backend(
     })
 }
 
+fn runner_config_changed(old: &KuraConfig, new: &KuraConfig, backend: AgentBackend) -> bool {
+    if old.harness_sandbox_for(backend) != new.harness_sandbox_for(backend) {
+        return true;
+    }
+    match backend {
+        AgentBackend::ClaudeCode => old.claude.binary != new.claude.binary,
+        AgentBackend::Antigravity => {
+            old.antigravity.binary != new.antigravity.binary
+                || old.antigravity.dangerously_skip_permissions
+                    != new.antigravity.dangerously_skip_permissions
+        }
+        AgentBackend::Codex => old.codex.binary != new.codex.binary,
+        AgentBackend::GrokBuild => old.grok.binary != new.grok.binary,
+        AgentBackend::Simulated => false,
+    }
+}
+
+type RunnerFactory = Box<dyn Fn(&KuraConfig, AgentBackend) -> Result<Box<dyn AgentRunner>> + Send>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkerOverride {
     harness: AgentBackend,
@@ -290,10 +321,18 @@ struct WorkerOverride {
 enum EngineRunners {
     /// Production live mode: lazily instantiates one real runner per `AgentBackend`
     /// using the current `KuraConfig` (binary, sandbox profile, etc.), and tracks
-    /// which backend owns each active `SessionId`.
+    /// which runner instance owns each active `SessionId`.
+    ///
+    /// When config hot-reloads change a backend's runner settings, its entry is
+    /// detached from `active` so future launches build a fresh runner while any
+    /// in-flight sessions keep draining events and receiving `stop()` on their
+    /// original runner until they finish.
     Dynamic {
-        runners: HashMap<AgentBackend, Box<dyn AgentRunner>>,
-        session_backends: HashMap<SessionId, AgentBackend>,
+        active: HashMap<AgentBackend, u64>,
+        runners: HashMap<u64, Box<dyn AgentRunner>>,
+        session_runners: HashMap<SessionId, u64>,
+        next_runner_id: u64,
+        builder: RunnerFactory,
     },
     /// Test mode (`live_with_backends`): routes every launch/stop/drain through the injected mock.
     Fixed(Box<dyn AgentRunner>),
@@ -301,12 +340,60 @@ enum EngineRunners {
 
 impl EngineRunners {
     fn dynamic(initial_backend: AgentBackend, initial_runner: Box<dyn AgentRunner>) -> Self {
+        Self::dynamic_with_builder(
+            initial_backend,
+            initial_runner,
+            Box::new(build_runner_for_backend),
+        )
+    }
+
+    fn dynamic_with_builder(
+        initial_backend: AgentBackend,
+        initial_runner: Box<dyn AgentRunner>,
+        builder: RunnerFactory,
+    ) -> Self {
+        let mut active = HashMap::new();
+        active.insert(initial_backend, 1);
         let mut runners = HashMap::new();
-        runners.insert(initial_backend, initial_runner);
+        runners.insert(1, initial_runner);
         Self::Dynamic {
+            active,
             runners,
-            session_backends: HashMap::new(),
+            session_runners: HashMap::new(),
+            next_runner_id: 2,
+            builder,
         }
+    }
+
+    fn reload_config(&mut self, old: &KuraConfig, new: &KuraConfig) {
+        let Self::Dynamic {
+            active,
+            runners,
+            session_runners,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let mut invalidated = false;
+        for backend in AgentBackend::LIVE_HARNESSES {
+            if runner_config_changed(old, new, backend) && active.remove(&backend).is_some() {
+                invalidated = true;
+            }
+        }
+        if invalidated {
+            Self::prune_retired_runners(active, runners, session_runners);
+        }
+    }
+
+    fn prune_retired_runners(
+        active: &HashMap<AgentBackend, u64>,
+        runners: &mut HashMap<u64, Box<dyn AgentRunner>>,
+        session_runners: &HashMap<SessionId, u64>,
+    ) {
+        let active_ids: HashSet<u64> = active.values().copied().collect();
+        let busy_ids: HashSet<u64> = session_runners.values().copied().collect();
+        runners.retain(|id, _| active_ids.contains(id) || busy_ids.contains(id));
     }
 
     fn launch(
@@ -321,16 +408,26 @@ impl EngineRunners {
                 Ok(())
             }
             Self::Dynamic {
+                active,
                 runners,
-                session_backends,
+                session_runners,
+                next_runner_id,
+                builder,
             } => {
-                if let std::collections::hash_map::Entry::Vacant(entry) = runners.entry(backend) {
-                    let built = build_runner_for_backend(config, backend)?;
-                    entry.insert(built);
-                }
-                let runner = runners.get(&backend).expect("runner inserted above");
+                let runner_id = match active.get(&backend).copied() {
+                    Some(id) => id,
+                    None => {
+                        let built = builder(config, backend)?;
+                        let id = *next_runner_id;
+                        *next_runner_id = next_runner_id.saturating_add(1);
+                        runners.insert(id, built);
+                        active.insert(backend, id);
+                        id
+                    }
+                };
+                let runner = runners.get(&runner_id).expect("runner inserted above");
                 runner.launch(spec)?;
-                session_backends.insert(spec.session_id.clone(), backend);
+                session_runners.insert(spec.session_id.clone(), runner_id);
                 Ok(())
             }
         }
@@ -343,10 +440,11 @@ impl EngineRunners {
             }
             Self::Dynamic {
                 runners,
-                session_backends,
+                session_runners,
+                ..
             } => {
-                if let Some(backend) = session_backends.get(session_id)
-                    && let Some(runner) = runners.get(backend)
+                if let Some(runner_id) = session_runners.get(session_id)
+                    && let Some(runner) = runners.get(runner_id)
                 {
                     let _ = runner.stop(session_id);
                     return;
@@ -358,14 +456,29 @@ impl EngineRunners {
         }
     }
 
-    fn drain_events(&self) -> Vec<RunnerEvent> {
+    fn drain_events(&mut self) -> Vec<RunnerEvent> {
         match self {
             Self::Fixed(runner) => runner.drain_events(),
-            Self::Dynamic { runners, .. } => {
+            Self::Dynamic {
+                active,
+                runners,
+                session_runners,
+                ..
+            } => {
+                let mut ids: Vec<u64> = runners.keys().copied().collect();
+                ids.sort_unstable();
                 let mut events = Vec::new();
-                for runner in runners.values() {
-                    events.extend(runner.drain_events());
+                for id in ids {
+                    if let Some(runner) = runners.get(&id) {
+                        events.extend(runner.drain_events());
+                    }
                 }
+                for ev in &events {
+                    if let RunnerEvent::Finished { session_id, .. } = ev {
+                        session_runners.remove(session_id);
+                    }
+                }
+                Self::prune_retired_runners(active, runners, session_runners);
                 events
             }
         }
@@ -522,6 +635,7 @@ pub struct KuraEngine {
     mode: EngineMode,
     next_seq: u64,
     linear_status: Box<LinearStatusSync>,
+    linear_comment_pusher: Option<CommentPusher>,
     /// Parents that were awake when one of their sub-issues moved to In Progress in Linear;
     /// they are woken again once the current one-shot run finishes.
     parents_to_rewake: Vec<IssueId>,
@@ -535,6 +649,11 @@ pub struct KuraEngine {
     worker_override: Option<WorkerOverride>,
     /// Trigger reason recorded when the currently running Supervisor heartbeat session was launched.
     active_heartbeat_reason: Option<String>,
+    /// Issues auto-started during the current Supervisor heartbeat run (used to reserve worker slots
+    /// until their SubWorker sessions are actually spawned/queued).
+    active_heartbeat_auto_started: HashSet<IssueId>,
+    /// Inbox scopes snapshotted when the currently running knowledge consolidation session was launched.
+    active_knowledge_inboxes: Vec<crate::knowledge::KnowledgeScope>,
 }
 
 impl KuraEngine {
@@ -551,11 +670,14 @@ impl KuraEngine {
                 baseline: HashMap::new(),
                 pusher: None,
             }),
+            linear_comment_pusher: None,
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
             active_conflict_resolutions: HashMap::new(),
             worker_override: None,
             active_heartbeat_reason: None,
+            active_heartbeat_auto_started: HashSet::new(),
+            active_knowledge_inboxes: Vec::new(),
         };
         engine.sync_worker_settings_snapshot();
         engine
@@ -599,6 +721,29 @@ impl KuraEngine {
         Self::live_with_runners(config, config_source, store, EngineRunners::Fixed(runner))
     }
 
+    #[cfg(test)]
+    pub(super) fn live_with_dynamic_runner_builder(
+        config: KuraConfig,
+        config_source: Option<(PathBuf, String)>,
+        store: Box<dyn StateStore>,
+        builder: RunnerFactory,
+    ) -> Result<Self> {
+        let initial_runner = builder(&config, config.harness)?;
+        let runners = EngineRunners::dynamic_with_builder(config.harness, initial_runner, builder);
+        Self::live_with_runners(config, config_source, store, runners)
+    }
+
+    #[cfg(test)]
+    pub(super) fn dynamic_runner_count(&self) -> usize {
+        match &self.mode {
+            EngineMode::Live { runners, .. } => match runners.as_ref() {
+                EngineRunners::Dynamic { runners, .. } => runners.len(),
+                EngineRunners::Fixed(_) => 1,
+            },
+            EngineMode::Demo => 0,
+        }
+    }
+
     fn live_with_runners(
         config: KuraConfig,
         config_source: Option<(PathBuf, String)>,
@@ -624,6 +769,29 @@ impl KuraEngine {
         }
         state.heartbeat.enabled = config.heartbeat.enabled;
         state.heartbeat.interval_secs = config.heartbeat.interval_secs;
+        if state.knowledge.state == KnowledgeState::Running {
+            state.knowledge.state = KnowledgeState::Idle;
+        }
+        state.knowledge.enabled = config.knowledge.enabled && config.knowledge.consolidate_enabled;
+        state.knowledge.interval_secs = config.knowledge.consolidate_interval_secs;
+        state.knowledge.min_entries = config.knowledge.consolidate_min_entries;
+        if !state.knowledge.enabled {
+            state.knowledge.next_consolidation_at = None;
+        } else if state.knowledge.interval_secs > 0
+            && state.knowledge.next_consolidation_at.is_none()
+        {
+            let base = state
+                .knowledge
+                .last_consolidated_at
+                .unwrap_or_else(Utc::now);
+            state.knowledge.next_consolidation_at =
+                Some(base + chrono::Duration::seconds(state.knowledge.interval_secs as i64));
+        }
+        if let Ok(count) = crate::knowledge::KnowledgeStore::from_config(&config.knowledge)
+            .count_all_inbox_entries()
+        {
+            state.knowledge.pending_inbox_count = count;
+        }
 
         let linear = LinearClients::from_config(&config);
 
@@ -663,11 +831,14 @@ impl KuraEngine {
                 baseline: linear_status_baseline,
                 pusher: Some(StatusPusher::spawn()),
             }),
+            linear_comment_pusher: Some(CommentPusher::spawn()),
             parents_to_rewake: Vec::new(),
             queued_worker_notes: HashMap::new(),
             active_conflict_resolutions: HashMap::new(),
             worker_override: None,
             active_heartbeat_reason: None,
+            active_heartbeat_auto_started: HashSet::new(),
+            active_knowledge_inboxes: Vec::new(),
         };
         engine.sync_worker_settings_snapshot();
 
@@ -751,6 +922,9 @@ impl KuraEngine {
         }
         if self.state.heartbeat.state == HeartbeatState::Running {
             self.state.heartbeat.state = HeartbeatState::Idle;
+        }
+        if self.state.knowledge.state == KnowledgeState::Running {
+            self.state.knowledge.state = KnowledgeState::Idle;
         }
 
         self.push_event(None, None, "Daemon stopped gracefully".into());
@@ -868,6 +1042,14 @@ impl KuraEngine {
                 self.set_heartbeat_enabled(enabled);
                 Ok(true)
             }
+            Command::TriggerKnowledgeConsolidation => {
+                self.trigger_knowledge_consolidation()?;
+                Ok(true)
+            }
+            Command::SetKnowledgeConsolidationEnabled { enabled } => {
+                self.set_knowledge_consolidation_enabled(enabled);
+                Ok(true)
+            }
             Command::ReorderWorkerQueue { issue_ids } => {
                 self.reorder_worker_queue(&issue_ids);
                 Ok(true)
@@ -878,6 +1060,7 @@ impl KuraEngine {
 
     fn effective_worker_settings(
         &self,
+        repo_id: &RepoId,
     ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
         match &self.mode {
             EngineMode::Live { config, .. } => {
@@ -894,7 +1077,8 @@ impl KuraEngine {
                         budget,
                     )
                 } else {
-                    let base = config.agent_settings_for_purpose(HarnessPurpose::Worker);
+                    let base =
+                        config.agent_settings_for_repo_purpose(repo_id, HarnessPurpose::Worker);
                     let budget = (base.backend == AgentBackend::ClaudeCode)
                         .then_some(config.claude.worker_max_budget_usd)
                         .flatten();
@@ -931,10 +1115,19 @@ impl KuraEngine {
 
     fn effective_conflict_settings(
         &self,
+        repo_id: &RepoId,
     ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
         match &self.mode {
             EngineMode::Live { config, .. } => {
-                let (backend, model_override) = if let Some(h) = config.harnesses.conflict {
+                let repo = config.repos.iter().find(|r| r.id == repo_id.0);
+                let explicit_conflict = repo.and_then(|r| r.harnesses.conflict).or_else(|| {
+                    let has_repo_worker_or_default =
+                        repo.is_some_and(|r| r.harnesses.worker.is_some() || r.harness.is_some());
+                    (!has_repo_worker_or_default)
+                        .then_some(config.harnesses.conflict)
+                        .flatten()
+                });
+                let (backend, model_override) = if let Some(h) = explicit_conflict {
                     (h, None)
                 } else if let Some(ov) = &self.worker_override {
                     let raw_conflict_model = match ov.harness {
@@ -953,7 +1146,10 @@ impl KuraEngine {
                         (!has_explicit_conflict_model).then(|| ov.model.clone()),
                     )
                 } else {
-                    (config.harness_for(HarnessPurpose::Conflict), None)
+                    (
+                        config.harness_for_repo(repo_id, HarnessPurpose::Conflict),
+                        None,
+                    )
                 };
                 let base = config.agent_settings_for(backend);
                 let model = model_override.unwrap_or(base.conflict_model);
@@ -969,7 +1165,8 @@ impl KuraEngine {
                 )
             }
             EngineMode::Demo => {
-                let (backend, model, _, permission_mode, budget) = self.effective_worker_settings();
+                let (backend, model, _, permission_mode, budget) =
+                    self.effective_worker_settings(repo_id);
                 (backend, model, Some("low".into()), permission_mode, budget)
             }
         }

@@ -63,6 +63,8 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.resolve_attention {
                 pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
                 pairs.push(("x", t.action_dismiss(), None));
+            } else if actions.open_review_menu {
+                pairs.push(("⏎", t.action_review_menu(), Some(Color::Cyan)));
             }
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
@@ -121,9 +123,11 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.resolve_attention {
                 pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
                 pairs.push(("x", t.action_dismiss(), None));
+            } else if actions.open_review_menu {
+                pairs.push(("⏎", t.action_review_menu(), Some(Color::Cyan)));
             }
             if actions.view_diff {
-                pairs.push(("⏎/d", t.action_diff(), Some(Color::Cyan)));
+                pairs.push(("d", t.action_diff(), None));
             }
             if actions.open_viewer {
                 pairs.push((
@@ -160,6 +164,8 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if actions.resolve_attention {
                 pairs.push(("⏎", t.action_resolve(), Some(Color::Yellow)));
                 pairs.push(("x", t.action_dismiss(), None));
+            } else if actions.open_review_menu {
+                pairs.push(("⏎", t.action_review_menu(), Some(Color::Cyan)));
             }
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
@@ -249,7 +255,7 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
     for (idx, (k, label, highlight)) in pairs.iter().enumerate() {
         if idx > 0 {
-            spans.push(Span::raw("   "));
+            spans.push(Span::raw("  "));
         }
         let key_style = match highlight {
             Some(c) => Style::default().fg(*c).add_modifier(Modifier::BOLD),

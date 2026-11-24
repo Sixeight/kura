@@ -1,5 +1,6 @@
 mod agents;
 mod heartbeat;
+mod knowledge;
 mod linear;
 mod review;
 mod sandbox;
@@ -10,10 +11,13 @@ mod tests;
 
 pub use agents::{
     AgentSettings, AntigravityConfig, ClaudeConfig, CodexConfig, GrokConfig, HarnessPurpose,
-    HarnessesConfig,
+    HarnessesConfig, RepoHarnessesConfig,
 };
 pub use heartbeat::HeartbeatConfig;
-pub use linear::{LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace};
+pub use knowledge::KnowledgeConfig;
+pub use linear::{
+    LinearCommentsConfig, LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace,
+};
 pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
 pub use sandbox::{HyperlightConfig, SandboxBackendKind, SandboxConfig};
 pub use ui::{Language, UiConfig, format_language_for_prompt};
@@ -64,6 +68,8 @@ pub struct KuraConfig {
     #[serde(default)]
     pub heartbeat: HeartbeatConfig,
     #[serde(default)]
+    pub knowledge: KnowledgeConfig,
+    #[serde(default)]
     pub repos: Vec<RepoConfig>,
 }
 
@@ -107,11 +113,52 @@ pub struct RepoConfig {
     /// Optional per-repository review mode override ("auto" | "github_pr" | "local")
     #[serde(default)]
     pub review_mode: Option<ReviewMode>,
+    /// Optional per-repository default harness override.
+    #[serde(default)]
+    pub harness: Option<AgentBackend>,
+    /// Optional per-repository per-purpose harness overrides (`[repos.harnesses]`).
+    #[serde(default)]
+    pub harnesses: RepoHarnessesConfig,
+}
+
+impl Default for RepoConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            path: String::new(),
+            default_branch: default_branch(),
+            linear_workspace: None,
+            linear_team: String::new(),
+            linear_label: None,
+            review_mode: None,
+            harness: None,
+            harnesses: RepoHarnessesConfig::default(),
+        }
+    }
 }
 
 impl RepoConfig {
     pub fn effective_review_mode(&self, global: ReviewMode) -> ReviewMode {
         self.review_mode.unwrap_or(global)
+    }
+
+    /// Effective harness for `purpose` in this repository, falling back to `global`.
+    pub fn harness_for(&self, purpose: HarnessPurpose, global: &KuraConfig) -> AgentBackend {
+        match purpose {
+            HarnessPurpose::Heartbeat => global.harness_for(HarnessPurpose::Heartbeat),
+            HarnessPurpose::Conflict => self
+                .harnesses
+                .conflict
+                .or(self.harnesses.worker)
+                .or(self.harness)
+                .unwrap_or_else(|| global.harness_for(HarnessPurpose::Conflict)),
+            _ => self
+                .harnesses
+                .get(purpose)
+                .or(self.harness)
+                .unwrap_or_else(|| global.harness_for(purpose)),
+        }
     }
 
     pub fn normalized_linear_workspace(&self) -> Option<&str> {
@@ -192,6 +239,27 @@ impl KuraConfig {
     /// Launch settings for the harness resolved for `purpose`.
     pub fn agent_settings_for_purpose(&self, purpose: HarnessPurpose) -> AgentSettings {
         self.agent_settings_for(self.harness_for(purpose))
+    }
+
+    /// Effective harness for `purpose` in `repo_id`.
+    /// `Heartbeat` always uses the global Supervisor harness.
+    pub fn harness_for_repo(&self, repo_id: &RepoId, purpose: HarnessPurpose) -> AgentBackend {
+        if purpose == HarnessPurpose::Heartbeat {
+            return self.harness_for(HarnessPurpose::Heartbeat);
+        }
+        let Some(repo) = self.repos.iter().find(|r| r.id == repo_id.0) else {
+            return self.harness_for(purpose);
+        };
+        repo.harness_for(purpose, self)
+    }
+
+    /// Launch settings for the harness resolved for `repo_id` and `purpose`.
+    pub fn agent_settings_for_repo_purpose(
+        &self,
+        repo_id: &RepoId,
+        purpose: HarnessPurpose,
+    ) -> AgentSettings {
+        self.agent_settings_for(self.harness_for_repo(repo_id, purpose))
     }
 
     pub fn agent_settings_for(&self, harness: AgentBackend) -> AgentSettings {
@@ -331,23 +399,32 @@ impl KuraConfig {
             .collect()
     }
 
-    /// `[sandbox]` with the current harness's `sandbox_profile`, if set, as the profile.
+    /// `[sandbox]` with the current harness's effective `sandbox_profile` (normalized, with
+    /// fallback to `[sandbox].profile` and `~/` expansion).
     pub fn harness_sandbox(&self) -> SandboxConfig {
         self.harness_sandbox_for(self.harness)
     }
 
-    /// `[sandbox]` with `harness`'s `sandbox_profile`, if set, as the profile.
-    pub fn harness_sandbox_for(&self, harness: AgentBackend) -> SandboxConfig {
+    /// Resolves the effective sandbox profile for `harness`:
+    /// uses the harness-specific `sandbox_profile` when non-blank, otherwise falls back to
+    /// `[sandbox].profile`. Trims whitespace, treats blank values as `None`, and expands `~/`
+    /// for path-like profiles while keeping simple profile names unchanged.
+    pub fn effective_sandbox_profile_for(&self, harness: AgentBackend) -> Option<String> {
         let harness_profile = match harness {
             AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.sandbox_profile,
             AgentBackend::Antigravity => &self.antigravity.sandbox_profile,
             AgentBackend::Codex => &self.codex.sandbox_profile,
             AgentBackend::GrokBuild => &self.grok.sandbox_profile,
         };
+        normalize_sandbox_profile(harness_profile.as_deref())
+            .or_else(|| normalize_sandbox_profile(self.sandbox.profile.as_deref()))
+    }
+
+    /// `[sandbox]` with `harness`'s effective `sandbox_profile` (normalized, with fallback to
+    /// `[sandbox].profile` and `~/` expansion).
+    pub fn harness_sandbox_for(&self, harness: AgentBackend) -> SandboxConfig {
         let mut sandbox = self.sandbox.clone();
-        if let Some(profile) = harness_profile {
-            sandbox.profile = Some(profile.clone());
-        }
+        sandbox.profile = self.effective_sandbox_profile_for(harness);
         sandbox
     }
 
@@ -371,6 +448,10 @@ impl KuraConfig {
         expand_tilde(&self.storage.daemon_log_path)
     }
 
+    pub fn knowledge_dir(&self) -> PathBuf {
+        self.knowledge.resolved_dir()
+    }
+
     pub fn repositories(&self) -> Vec<Repository> {
         self.repos.iter().map(RepoConfig::to_repository).collect()
     }
@@ -384,20 +465,8 @@ impl KuraConfig {
         if self.storage.socket_path != new_config.storage.socket_path {
             restart_notes.push("storage.socket_path");
         }
-        if self.claude.binary != new_config.claude.binary {
-            restart_notes.push("claude.binary");
-        }
-        if self.antigravity.binary != new_config.antigravity.binary
-            || self.antigravity.dangerously_skip_permissions
-                != new_config.antigravity.dangerously_skip_permissions
-        {
-            restart_notes.push("antigravity");
-        }
-        if self.codex.binary != new_config.codex.binary {
-            restart_notes.push("codex.binary");
-        }
-        if self.grok.binary != new_config.grok.binary {
-            restart_notes.push("grok.binary");
+        if self.storage.daemon_log_path != new_config.storage.daemon_log_path {
+            restart_notes.push("storage.daemon_log_path");
         }
         restart_notes
     }
@@ -483,6 +552,17 @@ impl KuraConfig {
             }
         }
 
+        fn set_opt_harness(table: &mut Table, key: &str, val: Option<AgentBackend>) {
+            match val {
+                Some(b) => {
+                    table[key] = value(b.label());
+                }
+                None => {
+                    table.remove(key);
+                }
+            }
+        }
+
         fn set_string_vec(table: &mut Table, key: &str, vals: &[String], remove_if_empty: bool) {
             if vals.is_empty() && remove_if_empty {
                 table.remove(key);
@@ -524,21 +604,13 @@ impl KuraConfig {
         // [harnesses]
         if doc.contains_key("harnesses") || self.harnesses != HarnessesConfig::default() {
             let t = ensure_table(doc, "harnesses");
-            let set_opt_harness =
-                |table: &mut Table, key: &str, val: Option<AgentBackend>| match val {
-                    Some(b) => {
-                        table[key] = value(b.label());
-                    }
-                    None => {
-                        table.remove(key);
-                    }
-                };
             set_opt_harness(t, "parent", self.harnesses.parent);
             set_opt_harness(t, "planner", self.harnesses.planner);
             set_opt_harness(t, "worker", self.harnesses.worker);
             set_opt_harness(t, "review", self.harnesses.review);
             set_opt_harness(t, "conflict", self.harnesses.conflict);
             set_opt_harness(t, "pr_draft", self.harnesses.pr_draft);
+            set_opt_harness(t, "heartbeat", self.harnesses.heartbeat);
             if t.is_empty() && self.harnesses == HarnessesConfig::default() {
                 doc.remove("harnesses");
             }
@@ -560,6 +632,22 @@ impl KuraConfig {
                 set_string_vec(t, "assignee", &owned, true);
             }
             t["sync_interval_secs"] = value(self.linear.sync_interval_secs as i64);
+
+            let comments = &self.linear.comments;
+            if t.contains_key("comments") || *comments != LinearCommentsConfig::default() {
+                if !t.get("comments").is_some_and(Item::is_table) {
+                    let mut sub = Table::new();
+                    sub.set_implicit(false);
+                    t["comments"] = Item::Table(sub);
+                }
+                if let Some(sub) = t["comments"].as_table_mut() {
+                    sub["enabled"] = value(comments.enabled);
+                    sub["on_worker_completed"] = value(comments.on_worker_completed);
+                    sub["on_pr_created"] = value(comments.on_pr_created);
+                    sub["on_review_completed"] = value(comments.on_review_completed);
+                    sub["on_approved"] = value(comments.on_approved);
+                }
+            }
         }
 
         // [claude]
@@ -741,7 +829,22 @@ impl KuraConfig {
             set_opt_string(t, "model", &self.heartbeat.model);
             set_opt_string(t, "effort", &self.heartbeat.effort);
             t["skip_when_idle"] = value(self.heartbeat.skip_when_idle);
+            t["auto_start_todo"] = value(self.heartbeat.auto_start_todo);
             t["max_history"] = value(self.heartbeat.max_history as i64);
+        }
+
+        // [knowledge]
+        if doc.contains_key("knowledge") || self.knowledge != KnowledgeConfig::default() {
+            let t = ensure_table(doc, "knowledge");
+            t["enabled"] = value(self.knowledge.enabled);
+            t["dir"] = value(self.knowledge.dir.as_str());
+            t["inject_max_chars"] = value(self.knowledge.inject_max_chars as i64);
+            t["auto_extract"] = value(self.knowledge.auto_extract);
+            t["consolidate_enabled"] = value(self.knowledge.consolidate_enabled);
+            t["consolidate_interval_secs"] = value(self.knowledge.consolidate_interval_secs as i64);
+            t["consolidate_min_entries"] = value(self.knowledge.consolidate_min_entries as i64);
+            set_opt_string(t, "model", &self.knowledge.model);
+            set_opt_string(t, "effort", &self.knowledge.effort);
         }
 
         // [[repos]]
@@ -767,6 +870,18 @@ impl KuraConfig {
                         None => {
                             t.remove("review_mode");
                         }
+                    }
+                    set_opt_harness(&mut t, "harness", repo.harness);
+                    if !repo.harnesses.is_empty() {
+                        let mut sub = Table::new();
+                        sub.set_implicit(false);
+                        set_opt_harness(&mut sub, "parent", repo.harnesses.parent);
+                        set_opt_harness(&mut sub, "planner", repo.harnesses.planner);
+                        set_opt_harness(&mut sub, "worker", repo.harnesses.worker);
+                        set_opt_harness(&mut sub, "review", repo.harnesses.review);
+                        set_opt_harness(&mut sub, "conflict", repo.harnesses.conflict);
+                        set_opt_harness(&mut sub, "pr_draft", repo.harnesses.pr_draft);
+                        t["harnesses"] = Item::Table(sub);
                     }
                     arr.push(t);
                 }
@@ -857,6 +972,14 @@ api_key_env = "LINEAR_API_KEY"
 # assignee = "me"
 sync_interval_secs = 60
 
+# Optional: control automatic lifecycle summary comments posted to Linear issues
+# [linear.comments]
+# enabled = true
+# on_worker_completed = true
+# on_pr_created = true
+# on_review_completed = true
+# on_approved = true
+
 # Optional: define additional Linear workspaces (referenced by `[[repos]] linear_workspace`)
 # [linear.workspaces.work]
 # api_key_env = "LINEAR_WORK_API_KEY"
@@ -871,6 +994,7 @@ sync_interval_secs = 60
 # review = "claude-code"
 # conflict = "codex"
 # pr_draft = "claude-code"
+# heartbeat = "claude-code"
 
 [claude]
 binary = "claude"
@@ -1003,7 +1127,21 @@ interval_secs = 300
 # effort = "low"              # optional override (defaults to the active harness's parent_effort)
 # Skip automatic heartbeat when no parent, worker, or inbox item is active
 skip_when_idle = true
+# Allow Supervisor heartbeat to auto-start Ready (Todo) issues when worker slots are available
+auto_start_todo = false
 max_history = 20
+
+[knowledge]
+# Enable cross-harness shared knowledge injection and extraction
+enabled = true
+dir = "~/.local/share/kura/knowledge"
+inject_max_chars = 8000
+auto_extract = true
+consolidate_enabled = true
+consolidate_interval_secs = 86400
+consolidate_min_entries = 3
+# model = "sonnet"            # optional override (defaults to the active harness's parent_model)
+# effort = "low"              # optional override (defaults to the active harness's parent_effort)
 
 # Add one [[repos]] block per local repository managed by kura.
 # Sub-issues are routed by `linear_label` first, then `linear_team`.
@@ -1016,6 +1154,10 @@ default_branch = "main"
 linear_team = "ENG"
 # linear_label = "repo:{detected_id}"
 # review_mode = "auto"
+# harness = "codex"
+# [repos.harnesses]
+# review = "claude-code"
+# pr_draft = "claude-code"
 "#
         );
 
@@ -1032,6 +1174,18 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(path)
+}
+
+/// Normalizes an optional sandbox profile string:
+/// trims whitespace, treats blank values as `None`, and expands a leading `~/`
+/// for path-like profiles while keeping simple profile names unchanged.
+pub fn normalize_sandbox_profile(profile: Option<&str>) -> Option<String> {
+    let trimmed = profile.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        Some(expand_tilde(trimmed).to_string_lossy().into_owned())
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 pub(super) fn default_linear_env() -> String {
@@ -1168,6 +1322,34 @@ pub(super) fn default_heartbeat_skip_when_idle() -> bool {
 
 pub(super) fn default_heartbeat_max_history() -> usize {
     20
+}
+
+pub(super) fn default_knowledge_enabled() -> bool {
+    true
+}
+
+pub(super) fn default_knowledge_dir() -> String {
+    "~/.local/share/kura/knowledge".into()
+}
+
+pub(super) fn default_knowledge_inject_max_chars() -> usize {
+    8000
+}
+
+pub(super) fn default_knowledge_auto_extract() -> bool {
+    true
+}
+
+pub(super) fn default_knowledge_consolidate_enabled() -> bool {
+    true
+}
+
+pub(super) fn default_knowledge_consolidate_interval_secs() -> u64 {
+    86400
+}
+
+pub(super) fn default_knowledge_consolidate_min_entries() -> usize {
+    3
 }
 
 /// Create `path` exclusively (never following a pre-existing file or symlink) with mode 0600,

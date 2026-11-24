@@ -215,6 +215,14 @@ impl KuraEngine {
         }
 
         if self.is_demo() {
+            if let Some(summary) = &issue.review_summary
+                && !summary.conflict_files.is_empty()
+            {
+                bail!(
+                    "Merge conflict in {} — cannot create PR until conflicts are resolved (press [M] to ask worker to resolve)",
+                    summary.conflict_files.join(", ")
+                );
+            }
             let repo_name = self
                 .state
                 .repo_by_id(&issue.repo_id)
@@ -241,6 +249,19 @@ impl KuraEngine {
         let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned() else {
             bail!("Repository not found for {}", issue.key);
         };
+        let (_, conflicts) = self.detect_conflicts_for_issue(&issue, Some(&repo));
+        if !conflicts.is_empty() {
+            let preview = conflicts.join(", ");
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                && let Some(summary) = &mut i.review_summary
+            {
+                summary.conflict_files = conflicts;
+            }
+            let _ = self.persist_state();
+            bail!(
+                "Merge conflict in {preview} — cannot create PR until conflicts are resolved (press [M] to ask worker to resolve)"
+            );
+        }
         let configured_mode = self.configured_review_mode(&issue.repo_id);
         if configured_mode == ReviewMode::Local {
             bail!(
@@ -335,7 +356,7 @@ impl KuraEngine {
 
         let settings = match &self.mode {
             EngineMode::Live { config, .. } => {
-                config.agent_settings_for_purpose(HarnessPurpose::PrDraft)
+                config.agent_settings_for_repo_purpose(&issue.repo_id, HarnessPurpose::PrDraft)
             }
             EngineMode::Demo => return Ok(()),
         };
@@ -885,6 +906,23 @@ impl KuraEngine {
             bail!("Review agent is already running for {}", issue.key);
         }
 
+        let repo = self.state.repo_by_id(&issue.repo_id).cloned();
+        let (_, conflicts) = self.detect_conflicts_for_issue(&issue, repo.as_ref());
+        if !conflicts.is_empty() {
+            let preview = conflicts.join(", ");
+            if !self.is_demo() {
+                if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                    && let Some(summary) = &mut i.review_summary
+                {
+                    summary.conflict_files = conflicts;
+                }
+                let _ = self.persist_state();
+            }
+            bail!(
+                "Merge conflict in {preview} — cannot run AI review until conflicts are resolved (press [M] to ask worker to resolve)"
+            );
+        }
+
         // Manual review starts a fresh round counter so auto-fix rounds apply cleanly.
         if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
             i.agent_review = None;
@@ -975,7 +1013,7 @@ impl KuraEngine {
 
         let settings = match &self.mode {
             EngineMode::Live { config, .. } => {
-                config.agent_settings_for_purpose(HarnessPurpose::Review)
+                config.agent_settings_for_repo_purpose(&issue.repo_id, HarnessPurpose::Review)
             }
             EngineMode::Demo => return Ok(()),
         };
@@ -1105,6 +1143,11 @@ impl KuraEngine {
                     }
                 }
             }
+        }
+
+        if let Some(knowledge) = self.format_shared_knowledge_prompt_section(Some(&issue.repo_id.0))
+        {
+            out.push_str(&format!("\n{knowledge}\n"));
         }
 
         if let Some(report) = self
@@ -1289,6 +1332,10 @@ impl KuraEngine {
             });
         }
 
+        self.extract_knowledge_from_review_completion(
+            session_id, issue_id, repo_id, &issue_key, &output, verdict, round,
+        );
+
         // Only act on the verdict if the issue is still InReview (human hasn't already acted).
         let still_in_review = self
             .state
@@ -1388,6 +1435,21 @@ impl KuraEngine {
                 }
             }
         }
+
+        if let Some(review) = self
+            .state
+            .issue_by_id(issue_id)
+            .and_then(|i| i.agent_review.as_ref())
+        {
+            let comment_body = format_review_completed_comment(review);
+            self.post_linear_lifecycle_comment(
+                issue_id,
+                repo_id,
+                &issue_key,
+                LinearCommentEvent::ReviewCompleted,
+                comment_body,
+            );
+        }
     }
 
     pub(super) fn detect_conflicts_for_issue(
@@ -1396,19 +1458,22 @@ impl KuraEngine {
         repo: Option<&Repository>,
     ) -> (String, Vec<String>) {
         let default_branch = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
-        let wt_path = self.resolve_issue_worktree_path(issue);
-        if let Some(ref wt) = wt_path
-            && wt.exists()
-        {
-            let base_ref = resolve_base_ref(wt, default_branch);
-            let conflicts = detect_merge_conflicts(wt, &base_ref, "HEAD");
-            return (base_ref, conflicts);
-        }
-        if let (Some(repo_ref), Some(branch)) = (repo, issue.branch_name.as_deref()) {
-            let repo_path = Path::new(&repo_ref.local_path);
-            let base_ref = resolve_base_ref(repo_path, default_branch);
-            let conflicts = detect_merge_conflicts(repo_path, &base_ref, branch);
-            return (base_ref, conflicts);
+        if !self.is_demo() {
+            let wt_path = self.resolve_issue_worktree_path(issue);
+            if let Some(ref wt) = wt_path
+                && wt.exists()
+            {
+                let base_ref = resolve_base_ref(wt, default_branch);
+                let conflicts = detect_merge_conflicts_against_base(wt, default_branch, "HEAD");
+                return (base_ref, conflicts);
+            }
+            if let (Some(repo_ref), Some(branch)) = (repo, issue.branch_name.as_deref()) {
+                let repo_path = Path::new(&repo_ref.local_path);
+                let base_ref = resolve_base_ref(repo_path, default_branch);
+                let conflicts =
+                    detect_merge_conflicts_against_base(repo_path, default_branch, branch);
+                return (base_ref, conflicts);
+            }
         }
         let base_ref = issue
             .review_summary
@@ -1520,7 +1585,7 @@ impl KuraEngine {
             )
         };
 
-        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings();
+        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings(&issue.repo_id);
         let latest_worker = self
             .state
             .sessions
@@ -1703,22 +1768,18 @@ impl KuraEngine {
 
         // GitHub PR path (async merge via gh)
         if let Some(pr_url) = issue.pr_url.clone() {
-            if let Some(ref wt) = wt_path
-                && wt.exists()
-            {
-                let conflicts = detect_merge_conflicts(wt, &repo.default_branch, "HEAD");
-                if !conflicts.is_empty() {
-                    let preview = conflicts.join(", ");
-                    if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
-                        && let Some(summary) = &mut i.review_summary
-                    {
-                        summary.conflict_files = conflicts;
-                    }
-                    let _ = self.persist_state();
-                    bail!(
-                        "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
-                    );
+            let (_, conflicts) = self.detect_conflicts_for_issue(&issue, Some(&repo));
+            if !conflicts.is_empty() {
+                let preview = conflicts.join(", ");
+                if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
+                    && let Some(summary) = &mut i.review_summary
+                {
+                    summary.conflict_files = conflicts;
                 }
+                let _ = self.persist_state();
+                bail!(
+                    "Merge conflict in {preview} — cannot approve until conflicts are resolved (press [M] to ask worker to resolve)"
+                );
             }
             let work_dir = wt_path
                 .clone()
@@ -1764,7 +1825,7 @@ impl KuraEngine {
             ensure_worktree_committed(wt, &issue.key, &issue.title)?;
         }
 
-        let precheck_conflicts = detect_merge_conflicts(
+        let precheck_conflicts = detect_merge_conflicts_against_base(
             Path::new(&repo.local_path),
             &repo.default_branch,
             &branch_name,
@@ -1795,7 +1856,7 @@ impl KuraEngine {
             strategy,
             &commit_msg,
         ) {
-            let conflicts = detect_merge_conflicts(
+            let conflicts = detect_merge_conflicts_against_base(
                 Path::new(&repo.local_path),
                 &repo.default_branch,
                 &branch_name,
@@ -1852,7 +1913,7 @@ impl KuraEngine {
             self.maybe_complete_parent(pid);
         }
         self.push_event(
-            Some(issue.repo_id),
+            Some(issue.repo_id.clone()),
             Some(issue.key.clone()),
             format!(
                 "Approved {} -> merged into {} ({})",
@@ -1860,6 +1921,20 @@ impl KuraEngine {
                 repo.default_branch,
                 strategy.label()
             ),
+        );
+        let comment_body = format_approved_comment(
+            ApprovalMergeMethod::Local {
+                strategy,
+                target_branch: &repo.default_branch,
+            },
+            Some(branch_name.as_str()),
+        );
+        self.post_linear_lifecycle_comment(
+            issue_id,
+            &issue.repo_id,
+            &issue.key,
+            LinearCommentEvent::Approved,
+            comment_body,
         );
         Ok(())
     }
@@ -1937,17 +2012,24 @@ impl KuraEngine {
                             Some(issue_key.clone()),
                             format!("PR created for {issue_key}: {url}"),
                         );
-                        // Best-effort comment on Linear issue
-                        if let EngineMode::Live { config, linear, .. } = &self.mode
-                            && let Some(client) = linear.for_repo(config, &repo_id)
-                        {
-                            let client = client.clone();
-                            let lin_id = issue_id.0.clone();
-                            let body = format!("Pull request opened by kura: {url}");
-                            thread::spawn(move || {
-                                let _ = client.post_comment(&lin_id, &body);
-                            });
-                        }
+                        // Best-effort comment on Linear issue via shared comment pipeline
+                        let (branch_name, summary) = self
+                            .state
+                            .issue_by_id(&issue_id)
+                            .map(|i| (i.branch_name.clone(), i.review_summary.clone()))
+                            .unwrap_or((None, None));
+                        let comment_body = format_pr_created_comment(
+                            &url,
+                            branch_name.as_deref(),
+                            summary.as_ref(),
+                        );
+                        self.post_linear_lifecycle_comment(
+                            &issue_id,
+                            &repo_id,
+                            &issue_key,
+                            LinearCommentEvent::PrCreated,
+                            comment_body,
+                        );
                         let rui_msg = match crate::rui::parse_pr_number(&url) {
                             Ok(pr_num) => format!("PR #{pr_num} created ({issue_key})"),
                             Err(_) => format!("PR created for {issue_key}: {url}"),
@@ -2071,9 +2153,42 @@ impl KuraEngine {
                             self.maybe_complete_parent(&pid);
                         }
                         self.push_event(
-                            Some(repo_id),
+                            Some(repo_id.clone()),
                             Some(issue_key.clone()),
                             format!("Approved & merged PR for {issue_key} -> Done"),
+                        );
+                        let (pr_url, effective_branch, strategy, target_branch) = {
+                            let issue_ref = self.state.issue_by_id(&issue_id);
+                            let pr_url = issue_ref.and_then(|i| i.pr_url.clone());
+                            let branch = branch_name
+                                .clone()
+                                .or_else(|| issue_ref.and_then(|i| i.branch_name.clone()));
+                            let strategy = match &self.mode {
+                                EngineMode::Live { config, .. } => {
+                                    Some(config.review.local_merge_strategy)
+                                }
+                                EngineMode::Demo => None,
+                            };
+                            let target = self
+                                .state
+                                .repo_by_id(&repo_id)
+                                .map(|r| r.default_branch.clone());
+                            (pr_url, branch, strategy, target)
+                        };
+                        let comment_body = format_approved_comment(
+                            ApprovalMergeMethod::GithubPr {
+                                pr_url: pr_url.as_deref(),
+                                strategy,
+                                target_branch: target_branch.as_deref(),
+                            },
+                            effective_branch.as_deref(),
+                        );
+                        self.post_linear_lifecycle_comment(
+                            &issue_id,
+                            &repo_id,
+                            &issue_key,
+                            LinearCommentEvent::Approved,
+                            comment_body,
                         );
                     }
                     Err(err) => {

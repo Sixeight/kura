@@ -8,6 +8,7 @@ fn heartbeat_config_defaults_and_fallbacks() {
     assert_eq!(default_cfg.heartbeat.model, None);
     assert_eq!(default_cfg.heartbeat.effort, None);
     assert!(default_cfg.heartbeat.skip_when_idle);
+    assert!(!default_cfg.heartbeat.auto_start_todo);
     assert_eq!(default_cfg.heartbeat.max_history, 20);
 
     let settings = default_cfg.agent_settings();
@@ -33,6 +34,7 @@ interval_secs = 600
 model = "opus"
 effort = "high"
 skip_when_idle = false
+auto_start_todo = true
 max_history = 50
 "#,
     )
@@ -42,6 +44,7 @@ max_history = 50
     assert_eq!(custom.heartbeat.model.as_deref(), Some("opus"));
     assert_eq!(custom.heartbeat.effort.as_deref(), Some("high"));
     assert!(!custom.heartbeat.skip_when_idle);
+    assert!(custom.heartbeat.auto_start_todo);
     assert_eq!(custom.heartbeat.max_history, 50);
     assert_eq!(
         custom.heartbeat.effective_model(&settings.parent_model),
@@ -104,6 +107,7 @@ max_history = 20
         model: Some("opus".into()),
         effort: Some("medium".into()),
         skip_when_idle: false,
+        auto_start_todo: true,
         max_history: 30,
     };
     cfg.save_preserving_comments(&path).unwrap();
@@ -112,6 +116,7 @@ max_history = 20
     assert!(written.contains("# User top-level comment"));
     assert!(written.contains("# Keep heartbeat comment"));
     assert!(written.contains("[heartbeat]"));
+    assert!(written.contains("auto_start_todo = true"));
 
     let reloaded = KuraConfig::load(&path).unwrap();
     assert_eq!(reloaded, cfg);

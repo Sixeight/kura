@@ -154,7 +154,7 @@ impl App {
                 if self.tree_idx != idx {
                     self.diff_scroll = 0;
                     self.logs_scroll_from_bottom.set(0);
-                    self.tree_idx = idx;
+                    self.set_tree_idx(idx);
                 }
             }
             MouseTarget::MonitorCard(idx) => {

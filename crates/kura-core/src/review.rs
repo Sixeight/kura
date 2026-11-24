@@ -250,7 +250,7 @@ pub fn collect_review_summary(worktree_path: &Path, default_branch: &str) -> Res
     let files = collect_file_stats(worktree_path, &base_ref, dirty);
     let insertions = files.iter().map(|f| f.insertions).sum();
     let deletions = files.iter().map(|f| f.deletions).sum();
-    let conflict_files = detect_merge_conflicts(worktree_path, &base_ref, "HEAD");
+    let conflict_files = detect_merge_conflicts_against_base(worktree_path, default_branch, "HEAD");
 
     Ok(ReviewSummary {
         base_branch: base_ref,
@@ -330,7 +330,7 @@ pub fn collect_issue_diff(
         ReviewMode::GithubPr => true,
         ReviewMode::Auto => detect_github_remote(repo_path).is_some(),
     };
-    let conflict_files = detect_merge_conflicts(worktree_path, &base_ref, "HEAD");
+    let conflict_files = detect_merge_conflicts_against_base(worktree_path, default_branch, "HEAD");
 
     Ok(IssueDiff {
         issue_id: issue.id.clone(),
@@ -968,6 +968,60 @@ pub fn merge_local_branch(
     Ok(())
 }
 
+fn resolve_commit_oid(repo_or_worktree: &Path, rev: &str) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_or_worktree)
+        .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if oid.is_empty() { None } else { Some(oid) }
+}
+
+/// Non-destructively detect files that would conflict if `head_ref` were merged into
+/// either local `<default_branch>` or `origin/<default_branch>`.
+/// Skips duplicate `git merge-tree` invocations when both refs point to the same commit,
+/// and deduplicates conflicting file paths while preserving discovery order.
+pub fn detect_merge_conflicts_against_base(
+    repo_or_worktree: &Path,
+    default_branch: &str,
+    head_ref: &str,
+) -> Vec<String> {
+    if !repo_or_worktree.exists() {
+        return Vec::new();
+    }
+    let local_ref = default_branch
+        .strip_prefix("origin/")
+        .unwrap_or(default_branch);
+    let origin_ref = format!("origin/{local_ref}");
+    let candidates = [local_ref, origin_ref.as_str()];
+
+    let mut seen_oids: Vec<String> = Vec::new();
+    let mut merged_conflicts: Vec<String> = Vec::new();
+
+    for candidate in candidates {
+        let Some(oid) = resolve_commit_oid(repo_or_worktree, candidate) else {
+            continue;
+        };
+        if seen_oids.contains(&oid) {
+            continue;
+        }
+        seen_oids.push(oid);
+
+        for file in detect_merge_conflicts(repo_or_worktree, candidate, head_ref) {
+            if !merged_conflicts.contains(&file) {
+                merged_conflicts.push(file);
+            }
+        }
+    }
+
+    merged_conflicts
+}
+
 /// Non-destructively detect files that would conflict if `head_ref` were merged into `base_ref`,
 /// using `git merge-tree --write-tree` (does not modify the index or working tree).
 /// Returns an empty vector if there are no conflicts or if `git merge-tree --write-tree` is unavailable.
@@ -1402,5 +1456,131 @@ mod tests {
         assert!(prs[0].1.ends_with("...(truncated)"));
 
         assert!(parse_recent_prs("not json").is_empty());
+    }
+
+    #[test]
+    fn detects_conflicts_against_origin_base_when_local_base_is_stale_and_deduplicates() {
+        let base = std::env::temp_dir().join(format!(
+            "kura-origin-conflict-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bare = base.join("origin.git");
+        let repo = base.join("repo");
+        let other = base.join("other");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@kura.dev"]);
+        run_git(&repo, &["config", "user.name", "Kura Test"]);
+        fs::write(repo.join("README.md"), "base readme\n").unwrap();
+        fs::write(repo.join("shared.txt"), "base shared\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "Initial commit"]);
+        run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+
+        // Create feature worktree from initial main
+        let (wt, branch) = ensure_worktree(&repo, "main", &wt_root, "kura", "SIX-88").unwrap();
+        fs::write(wt.join("README.md"), "branch readme\n").unwrap();
+        fs::write(wt.join("shared.txt"), "branch shared\n").unwrap();
+        ensure_worktree_committed(&wt, "SIX-88", "Update README and shared").unwrap();
+
+        // Advance origin/main via a second clone so local `main` remains stale
+        run_git(
+            &base,
+            &["clone", bare.to_str().unwrap(), other.to_str().unwrap()],
+        );
+        run_git(&other, &["config", "user.email", "other@kura.dev"]);
+        run_git(&other, &["config", "user.name", "Other"]);
+        fs::write(other.join("README.md"), "origin readme\n").unwrap();
+        fs::write(other.join("shared.txt"), "origin shared\n").unwrap();
+        run_git(&other, &["add", "."]);
+        run_git(&other, &["commit", "-m", "Advance origin/main"]);
+        run_git(&other, &["push", "origin", "main"]);
+
+        // Fetch origin so origin/main moves ahead while local main stays at initial commit
+        run_git(&repo, &["fetch", "origin"]);
+
+        // Local main alone does not conflict with branch
+        assert!(detect_merge_conflicts(&wt, "main", "HEAD").is_empty());
+        // Helper detects origin/main conflicts even though local main is stale
+        let mut origin_conflicts = detect_merge_conflicts_against_base(&wt, "main", "HEAD");
+        origin_conflicts.sort();
+        assert_eq!(
+            origin_conflicts,
+            vec!["README.md".to_string(), "shared.txt".to_string()]
+        );
+
+        let summary = collect_review_summary(&wt, "main").unwrap();
+        let mut summary_conflicts = summary.conflict_files.clone();
+        summary_conflicts.sort();
+        assert_eq!(
+            summary_conflicts,
+            vec!["README.md".to_string(), "shared.txt".to_string()]
+        );
+
+        let dummy_issue = Issue {
+            id: crate::model::IssueId("id-88".into()),
+            key: "SIX-88".into(),
+            title: "Conflict check".into(),
+            description: String::new(),
+            repo_id: crate::model::RepoId("kura".into()),
+            kind: crate::model::IssueKind::Parent,
+            status: crate::model::IssueStatus::InReview,
+            linear_url: String::new(),
+            branch_name: Some(branch),
+            pr_url: None,
+            review_summary: None,
+            agent_review: None,
+            linear_fields: None,
+        };
+        let diff = collect_issue_diff(
+            &dummy_issue,
+            &wt,
+            &repo,
+            "main",
+            ReviewMode::Auto,
+            DEFAULT_MAX_DIFF_BYTES,
+        )
+        .unwrap();
+        let mut diff_conflicts = diff.conflict_files;
+        diff_conflicts.sort();
+        assert_eq!(
+            diff_conflicts,
+            vec!["README.md".to_string(), "shared.txt".to_string()]
+        );
+
+        // Also advance local main with a conflicting README.md edit and verify deduplication
+        fs::write(repo.join("README.md"), "local main readme\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "Local main README conflict"]);
+
+        let merged = detect_merge_conflicts_against_base(&wt, "main", "HEAD");
+        assert_eq!(merged.len(), 2, "got: {merged:?}");
+        assert!(merged.contains(&"README.md".to_string()));
+        assert!(merged.contains(&"shared.txt".to_string()));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -16,8 +16,9 @@ pub use attach::{AgentBinaries, plan_attach_with_text};
 pub use types::{
     ActionAccent, ActionCategory, ActionKind, ActionMenuItem, ActionMenuModal, ActiveModal,
     AttentionModal, AvailableActions, DetailTab, ExternalViewerLaunch, HeartbeatModal, InboxItem,
-    IssueUsageRow, KeyPrefix, NotificationsModal, ParentMessageModal, ReviewModal, TextInput,
-    TreeRow, UsageSortMode, ViewMode, WhichKeyEntry, WorkerConfigField, WorkerConfigModal,
+    IssueUsageRow, KeyPrefix, NotificationsModal, ParentMessageModal, ReviewMenuAction,
+    ReviewModal, TextInput, TreeRow, UsageSortMode, ViewMode, WhichKeyEntry, WorkerConfigField,
+    WorkerConfigModal,
 };
 
 use crate::backend::KuraBackend;
@@ -35,7 +36,7 @@ use kura_core::{
     HarnessWorkerDefaults, IssueDiff, IssueId, IssueStatus, KuraConfig, Language, ParentState,
     RepoId, ReviewConfig, ReviewMode, SessionId, SessionRole, SessionStatus, StateSnapshot,
     TokenUsage, UiConfig, WorkerSettingsState, collect_issue_diff, detect_github_remote,
-    detect_merge_conflicts,
+    detect_merge_conflicts_against_base,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -81,13 +82,13 @@ impl ConflictWorker {
                 }
                 let mut conflicts = Vec::new();
                 if let Some(wt) = job.worktree_path.as_deref().filter(|p| p.exists()) {
-                    conflicts = detect_merge_conflicts(wt, &job.base_branch, "HEAD");
+                    conflicts = detect_merge_conflicts_against_base(wt, &job.base_branch, "HEAD");
                 }
                 if conflicts.is_empty()
                     && let (Some(repo), Some(branch)) =
                         (job.repo_path.as_deref(), job.branch_name.as_deref())
                 {
-                    conflicts = detect_merge_conflicts(repo, &job.base_branch, branch);
+                    conflicts = detect_merge_conflicts_against_base(repo, &job.base_branch, branch);
                 }
                 if conflicts.is_empty() && !job.fallback_conflicts.is_empty() {
                     conflicts = job.fallback_conflicts;
@@ -187,6 +188,8 @@ pub struct App {
     pub detail_tab: DetailTab,
     pub repo_filter: Option<RepoId>,
     pub tree_idx: usize,
+    selected_tree_issue_id: Option<IssueId>,
+    synced_tree_idx: usize,
     pub inbox_idx: usize,
     pub board_col: usize,
     pub board_row: usize,
@@ -273,7 +276,7 @@ impl App {
         let (attach_resume_tx, attach_resume_rx) = mpsc::channel();
         let diff_worker = backend.ipc_client().map(DiffWorker::spawn);
         let conflict_worker = (!backend.is_demo()).then(ConflictWorker::spawn);
-        Self {
+        let mut app = Self {
             backend,
             review_config,
             repo_review_modes,
@@ -281,6 +284,8 @@ impl App {
             detail_tab: DetailTab::Overview,
             repo_filter: None,
             tree_idx: 0,
+            selected_tree_issue_id: None,
+            synced_tree_idx: 0,
             inbox_idx: 0,
             board_col: 0,
             board_row: 0,
@@ -326,7 +331,16 @@ impl App {
             monitor_scroll: Cell::new(0),
             inbox_scroll: Cell::new(0),
             board_scroll: Cell::new((0, 0)),
-        }
+        };
+        app.sync_selected_tree_issue();
+        app
+    }
+
+    pub(super) fn dispatch_command(&mut self, cmd: Command) -> anyhow::Result<()> {
+        self.sync_selected_tree_issue_if_diverged();
+        self.backend.dispatch(cmd)?;
+        self.clamp_selections();
+        Ok(())
     }
 
     pub fn t(&self) -> Text {
@@ -397,8 +411,37 @@ impl App {
             .conflict_cache
             .as_ref()
             .is_none_or(|(id, files, _)| id != &res.issue_id || files != &res.conflicts);
+        let issue_id = res.issue_id.clone();
         self.conflict_cache = Some((res.issue_id, res.conflicts, res.tick));
-        changed
+        let menu_updated = self.refresh_open_review_menu_for_issue(&issue_id);
+        changed || menu_updated
+    }
+
+    pub(super) fn refresh_open_review_menu_for_issue(&mut self, target_issue_id: &IssueId) -> bool {
+        let matches_open_menu = matches!(
+            &self.review_modal,
+            Some(ReviewModal::Menu { issue_id, .. }) if issue_id == target_issue_id
+        );
+        if !matches_open_menu {
+            return false;
+        }
+        let updated_actions = self.review_menu_actions_for_issue(target_issue_id);
+        if let Some(ReviewModal::Menu {
+            actions,
+            selected_option,
+            ..
+        }) = &mut self.review_modal
+        {
+            let changed = *actions != updated_actions;
+            *actions = updated_actions;
+            if actions.is_empty() {
+                *selected_option = 0;
+            } else if *selected_option >= actions.len() {
+                *selected_option = actions.len() - 1;
+            }
+            return changed;
+        }
+        false
     }
 
     fn drain_diff_results(&mut self) -> bool {
@@ -447,6 +490,7 @@ impl App {
     /// Drains completed background daemon polls, conflict probes, diff fetches, and Rex attach
     /// resumes without blocking the UI thread. Returns `true` if a redraw is warranted.
     pub fn drain_async_updates(&mut self) -> bool {
+        self.sync_selected_tree_issue_if_diverged();
         let state_changed = self.backend.drain_poll_results();
         let attach_changed = self.drain_attach_resumes();
         let conflict_changed = self.drain_conflict_results();
@@ -513,6 +557,7 @@ impl App {
             needs_draw = true;
         }
 
+        self.sync_selected_tree_issue_if_diverged();
         let state_changed = self.backend.poll_tick();
         let attach_changed = self.drain_attach_resumes();
         let conflict_changed = self.drain_conflict_results();

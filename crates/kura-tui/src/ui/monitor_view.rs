@@ -1,9 +1,9 @@
 use crate::app::App;
 use crate::mouse::MouseTarget;
 use crate::ui::{
-    format_elapsed, format_tokens, human_summary_text, phase_color, phase_stepper_spans,
-    progress_bar, push_hit, session_status_color, sparkline_str, spinner_char, sticky_scroll,
-    truncate_chars,
+    format_elapsed, format_local_hms, format_tokens, human_summary_text, phase_color,
+    phase_stepper_spans, progress_bar, push_hit, session_status_color, sparkline_str, spinner_char,
+    sticky_scroll, truncate_chars,
 };
 use chrono::Utc;
 use kura_core::{SessionStatus, TodoStatus};
@@ -457,7 +457,7 @@ fn render_right_panel(frame: &mut Frame, app: &App, area: Rect) {
             .map(|(ts, key, phase, _label)| {
                 Line::from(vec![
                     Span::styled(
-                        format!("{}  ", ts.format("%H:%M:%S")),
+                        format!("{}  ", format_local_hms(ts)),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::styled(

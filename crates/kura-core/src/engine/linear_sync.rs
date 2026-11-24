@@ -102,6 +102,59 @@ impl KuraEngine {
         changed
     }
 
+    /// ライフサイクルイベント完了時のサマリコメントを非同期キューへ投入する。
+    /// Demo モード、設定で無効、または対象リポジトリに Linear クライアントがない場合はスキップする。
+    pub(super) fn post_linear_lifecycle_comment(
+        &self,
+        issue_id: &IssueId,
+        repo_id: &RepoId,
+        issue_key: &str,
+        event: LinearCommentEvent,
+        body: String,
+    ) {
+        let (EngineMode::Live { config, linear, .. }, Some(pusher)) =
+            (&self.mode, &self.linear_comment_pusher)
+        else {
+            return;
+        };
+        if !event.is_enabled(&config.linear.comments) {
+            return;
+        }
+        if body.trim().is_empty() {
+            return;
+        }
+        let Some(client) = linear.for_repo(config, repo_id) else {
+            return;
+        };
+        let _ = pusher.jobs.send(CommentPostJob {
+            client: client.clone(),
+            issue_id: issue_id.0.clone(),
+            issue_key: issue_key.to_string(),
+            event,
+            body,
+        });
+    }
+
+    pub(super) fn drain_linear_comment_results(&mut self) -> bool {
+        let results: Vec<CommentPostResult> = match &self.linear_comment_pusher {
+            Some(pusher) => pusher.results.try_iter().collect(),
+            None => return false,
+        };
+        let mut changed = false;
+        for r in results {
+            if let Err(err) = r.outcome {
+                let message = format!(
+                    "Failed to post Linear {} comment for {}: {err}",
+                    r.event.label(),
+                    r.issue_key
+                );
+                self.push_event(None, Some(r.issue_key), message);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn reload_config_if_changed(&mut self) -> bool {
         let (path, prev_raw, prev_err) = match &self.mode {
             EngineMode::Live {
@@ -155,6 +208,7 @@ impl KuraEngine {
             let EngineMode::Live {
                 config,
                 config_watcher: Some(w),
+                runners,
                 linear,
                 sync_in_flight,
                 sync_pending_after_inflight,
@@ -193,6 +247,7 @@ impl KuraEngine {
                 || api_keys_changed;
 
             let restart_notes = config.restart_required_changes(&new_config);
+            runners.reload_config(config, &new_config);
 
             **config = new_config.clone();
 
@@ -213,6 +268,7 @@ impl KuraEngine {
         self.state.repos = new_config.repositories();
         self.sync_worker_settings_snapshot();
         self.sync_heartbeat_config();
+        self.sync_knowledge_config();
         let note = if restart_notes.is_empty() {
             String::new()
         } else {
@@ -585,5 +641,175 @@ impl KuraEngine {
             Some(key),
             format!("Failed to auto-start after Linear moved it to In Progress: {err:#}"),
         );
+    }
+
+    /// 対象 Issue（親 Issue の場合は配下の Sub Issue も含む）にアクティブな Worker
+    /// （`Queued` / `Running` / `Paused` / `WaitingHuman`）が存在すれば `(issue_key, status)` を返す。
+    pub(super) fn active_workers_blocking_archive(
+        &self,
+        target: &Issue,
+    ) -> Vec<(String, SessionStatus)> {
+        let mut watched_ids = HashSet::new();
+        watched_ids.insert(target.id.clone());
+        if target.is_parent() {
+            for sub in self
+                .state
+                .issues
+                .iter()
+                .filter(|i| i.parent_id() == Some(&target.id))
+            {
+                watched_ids.insert(sub.id.clone());
+            }
+        }
+        self.state
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.role == SessionRole::SubWorker
+                    && watched_ids.contains(&s.issue_id)
+                    && matches!(
+                        s.status,
+                        SessionStatus::Queued
+                            | SessionStatus::Running
+                            | SessionStatus::Paused
+                            | SessionStatus::WaitingHuman
+                    )
+            })
+            .map(|s| {
+                let key = self
+                    .state
+                    .issue_by_id(&s.issue_id)
+                    .map(|i| i.key.clone())
+                    .unwrap_or_else(|| s.issue_id.0.clone());
+                (key, s.status)
+            })
+            .collect()
+    }
+
+    /// ステータス変更前にアクティブ Worker ガードを検証する。
+    /// 既知の終了状態名（`Done` / `Canceled` 等）なら Linear API 呼び出し前に即拒否し、
+    /// カスタム状態名（`Released` 等）向けには `issueUpdate` 前の検証用エラーメッセージを返す。
+    pub(super) fn check_archive_guard_for_state_name(
+        &self,
+        target: &Issue,
+        state_name: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(state_name) = state_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let blockers = self.active_workers_blocking_archive(target);
+        if blockers.is_empty() {
+            return Ok(None);
+        }
+        let details = blockers
+            .iter()
+            .map(|(key, status)| format!("{key} ({})", status.label()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let err_msg = format!(
+            "Cannot move {} to a completed/canceled state while active worker(s) exist: {details}",
+            target.key
+        );
+        if crate::linear::is_known_terminal_linear_state_name(state_name) {
+            bail!("{err_msg}");
+        }
+        Ok(Some(err_msg))
+    }
+
+    /// Linear の `issueUpdate` 結果を kura の内部状態へ整合的に反映する。
+    /// `Issue.status`・`Issue.linear_fields`・`linear_status.baseline`・`ParentContext`・未解決 Attention を同期する。
+    pub(super) fn apply_linear_issue_update(
+        &mut self,
+        target_id: &IssueId,
+        updated: &LinearUpdatedIssue,
+        state_updated: bool,
+        resolve_reason: &str,
+    ) {
+        let Some((is_parent, effective_status, status_synced)) = self
+            .state
+            .issues
+            .iter_mut()
+            .find(|i| &i.id == target_id)
+            .map(|existing| {
+                existing.title = updated.title.clone();
+                existing.description = updated.description.clone();
+                existing.repo_id = updated.repo_id.clone();
+                match existing.linear_fields.as_mut() {
+                    Some(fields) => {
+                        fields.state_name = updated.state_name.clone();
+                        fields.priority = updated.priority;
+                        fields.labels = updated.labels.clone();
+                    }
+                    None => {
+                        existing.linear_fields = Some(LinearFields {
+                            state_name: updated.state_name.clone(),
+                            priority: updated.priority,
+                            assignee: None,
+                            labels: updated.labels.clone(),
+                        });
+                    }
+                }
+                let should_update_status = state_updated
+                    || updated.status.is_archived()
+                    || !matches!(
+                        existing.status,
+                        IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
+                    );
+                if should_update_status {
+                    existing.status = updated.status;
+                }
+                (existing.is_parent(), existing.status, should_update_status)
+            })
+        else {
+            return;
+        };
+
+        if status_synced {
+            self.linear_status
+                .baseline
+                .insert(target_id.clone(), effective_status);
+        }
+
+        if effective_status.is_archived() {
+            self.resolve_pending_attentions_for_issue(target_id, None, resolve_reason);
+            if is_parent
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| &c.issue_id == target_id)
+            {
+                ctx.state = ParentState::Completed;
+            }
+        } else if is_parent {
+            match self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| &c.issue_id == target_id)
+            {
+                Some(ctx) => {
+                    if ctx.state == ParentState::Completed {
+                        ctx.state = ParentState::Idle;
+                    }
+                }
+                None => {
+                    self.state.parent_contexts.push(ParentContext {
+                        issue_id: target_id.clone(),
+                        state: ParentState::Idle,
+                        summary: "Synced from Linear. Press [s] to wake Parent Orchestrator."
+                            .into(),
+                        plan: vec![],
+                        decisions: vec![],
+                        messages: vec![],
+                        wake_count: 0,
+                        total_tokens: 0,
+                        last_woke_reason: None,
+                        last_woke_at: None,
+                        awake_ticks_remaining: 0,
+                    });
+                }
+            }
+        }
     }
 }

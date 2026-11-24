@@ -69,8 +69,20 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
                 app.save_settings();
                 return;
             }
+            KeyCode::Char('k') if app.view != app::ViewMode::Settings => {
+                app.trigger_knowledge_consolidation();
+                return;
+            }
             _ => {}
         }
+    }
+
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && key.code == KeyCode::Char('k')
+        && app.view != app::ViewMode::Settings
+    {
+        app.toggle_knowledge_consolidation_enabled();
+        return;
     }
 
     match key.code {

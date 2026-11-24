@@ -537,8 +537,38 @@ pub struct HeartbeatModal {
     pub scroll: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewMenuAction {
+    ViewDiff,
+    OpenViewer,
+    ResolveConflicts,
+    CreatePr,
+    RunReview,
+    RequestChanges,
+    Approve,
+}
+
+impl ReviewMenuAction {
+    pub const fn shortcut_key(self) -> char {
+        match self {
+            Self::ViewDiff => 'd',
+            Self::OpenViewer => 'v',
+            Self::ResolveConflicts => 'M',
+            Self::CreatePr => 'P',
+            Self::RunReview => 'V',
+            Self::RequestChanges => 'C',
+            Self::Approve => 'A',
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ReviewModal {
+    Menu {
+        issue_id: IssueId,
+        actions: Vec<ReviewMenuAction>,
+        selected_option: usize,
+    },
     CreatePr {
         issue_id: IssueId,
         selected_option: usize, // 0 = Draft PR, 1 = Ready PR
@@ -588,6 +618,7 @@ pub struct ExternalViewerLaunch {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AvailableActions {
     pub resolve_attention: bool,
+    pub open_review_menu: bool,
     pub start_parent: bool,
     pub refine_parent: bool,
     pub decompose_parent: bool,

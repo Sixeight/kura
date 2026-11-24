@@ -1,10 +1,15 @@
 use crate::app::{App, InboxItem};
 use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
-use crate::ui::markdown::render_markdown_nonblocking as render_markdown;
-use crate::ui::{push_hit, session_status_color, sticky_scroll};
+use crate::ui::markdown::{
+    add_modifier_to_lines, prefix_lines, prefixed_content_width,
+    render_markdown_nonblocking as render_markdown,
+    render_markdown_prefixed_nonblocking as render_markdown_prefixed, tint_plain_spans,
+};
+use crate::ui::{format_local_hms, push_hit, session_status_color, sticky_scroll};
 use kura_core::{
-    AttentionRequest, AttentionSeverity, InboxPriority, InboxPriorityLevel, Issue, SessionRole,
+    AttentionRequest, AttentionSeverity, InboxPriority, InboxPriorityLevel, Issue, ParentState,
+    SessionRole, SessionStatus,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -12,14 +17,34 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Padding, Paragraph, Row, Table, Wrap};
 
+const EMPTY_INBOX_HEIGHT: u16 = 7;
+
+enum EmptyInboxState {
+    FilteredHidden {
+        repo_label: String,
+        hidden_count: usize,
+    },
+    Running {
+        running_sessions: usize,
+        awake_parents: usize,
+    },
+    Idle,
+}
+
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+    let items = app.inbox_items();
+    let vertical_constraints = if items.is_empty() {
+        [Constraint::Length(EMPTY_INBOX_HEIGHT), Constraint::Fill(1)]
+    } else {
+        [Constraint::Fill(56), Constraint::Fill(44)]
+    };
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .spacing(1)
-        .constraints([Constraint::Fill(56), Constraint::Fill(44)])
+        .constraints(vertical_constraints)
         .split(area);
 
-    render_attention_section(frame, app, vertical[0]);
+    render_attention_section(frame, app, &items, vertical[0]);
 
     let bottom = Layout::default()
         .direction(Direction::Horizontal)
@@ -31,34 +56,140 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     render_event_timeline(frame, app, bottom[1]);
 }
 
-fn render_attention_section(frame: &mut Frame, app: &App, area: Rect) {
+fn classify_empty_inbox(app: &App) -> EmptyInboxState {
     let state = app.state();
-    let items = app.inbox_items();
+    let rf = app.repo_filter.as_ref();
+
+    if rf.is_some() {
+        let hidden_count = state.pending_attentions(None).len() + state.pending_reviews(None).len();
+        if hidden_count > 0 {
+            return EmptyInboxState::FilteredHidden {
+                repo_label: app.active_repo_filter_label(),
+                hidden_count,
+            };
+        }
+    }
+
+    let running_sessions = state
+        .sessions
+        .iter()
+        .filter(|s| {
+            s.status == SessionStatus::Running
+                && !state.is_issue_id_archived(&s.issue_id)
+                && rf.is_none_or(|f| &s.repo_id == f)
+        })
+        .count();
+    let awake_parents = state
+        .parent_contexts
+        .iter()
+        .filter(|c| {
+            c.state == ParentState::Awake
+                && !state.is_issue_id_archived(&c.issue_id)
+                && rf.is_none_or(|f| {
+                    state
+                        .issue_by_id(&c.issue_id)
+                        .is_some_and(|issue| &issue.repo_id == f)
+                })
+        })
+        .count();
+
+    if running_sessions > 0 || awake_parents > 0 {
+        EmptyInboxState::Running {
+            running_sessions,
+            awake_parents,
+        }
+    } else {
+        EmptyInboxState::Idle
+    }
+}
+
+fn render_empty_inbox(frame: &mut Frame, app: &App, area: Rect) {
+    let t = app.t();
+    let (border_color, icon, title, subtitle, hints): (
+        Color,
+        &'static str,
+        String,
+        String,
+        Vec<(&'static str, &'static str)>,
+    ) = match classify_empty_inbox(app) {
+        EmptyInboxState::FilteredHidden {
+            repo_label,
+            hidden_count,
+        } => (
+            Color::Yellow,
+            "! ",
+            t.inbox_empty_filtered_title(&repo_label),
+            t.inbox_empty_filtered_subtitle(hidden_count),
+            vec![
+                ("r", t.inbox_hint_switch_repo()),
+                ("1", t.inbox_hint_tree()),
+            ],
+        ),
+        EmptyInboxState::Running {
+            running_sessions,
+            awake_parents,
+        } => (
+            Color::Green,
+            "✓ ",
+            t.inbox_empty_running_title().into(),
+            t.inbox_empty_running_subtitle(running_sessions, awake_parents),
+            vec![("1", t.inbox_hint_tree()), ("6", t.inbox_hint_monitor())],
+        ),
+        EmptyInboxState::Idle => (
+            Color::DarkGray,
+            "· ",
+            t.inbox_empty_idle_title().into(),
+            t.inbox_empty_idle_subtitle().into(),
+            vec![
+                ("1", t.inbox_hint_start_in_tree()),
+                ("R", t.inbox_hint_sync_linear()),
+            ],
+        ),
+    };
+
+    let mut hint_spans = Vec::new();
+    for (idx, (key, label)) in hints.into_iter().enumerate() {
+        if idx > 0 {
+            hint_spans.push(Span::raw("   "));
+        }
+        hint_spans.push(Span::styled(
+            format!("{key} "),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+        hint_spans.push(Span::styled(label, Style::default().fg(Color::Gray)));
+    }
+
+    let block = Block::default()
+        .title(format!(" {} ", t.attention_inbox_title(0)))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .padding(Padding::new(2, 2, 1, 1));
+    let p = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled(
+                icon,
+                Style::default()
+                    .fg(border_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(Span::styled(subtitle, Style::default().fg(Color::DarkGray))),
+        Line::from(hint_spans),
+    ])
+    .block(block);
+    frame.render_widget(p, area);
+}
+
+fn render_attention_section(frame: &mut Frame, app: &App, items: &[InboxItem], area: Rect) {
+    let state = app.state();
     let t = app.t();
 
     if items.is_empty() {
-        let block = Block::default()
-            .title(format!(" {} ", t.attention_inbox_title(0)))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Green))
-            .padding(Padding::new(2, 2, 1, 1));
-        let p = Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled("✓ ", Style::default().fg(Color::Green)),
-                Span::styled(
-                    t.inbox_clear_title(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(""),
-            Line::from(Span::styled(
-                t.inbox_clear_subtitle(),
-                Style::default().fg(Color::DarkGray),
-            )),
-        ])
-        .block(block);
-        frame.render_widget(p, area);
+        render_empty_inbox(frame, app, area);
         return;
     }
 
@@ -188,7 +319,11 @@ fn priority_badge_span(t: crate::i18n::Text, prio: &InboxPriority) -> Span<'stat
     )
 }
 
-fn priority_detail_lines(t: crate::i18n::Text, prio: &InboxPriority) -> Vec<Line<'static>> {
+fn priority_detail_lines(
+    t: crate::i18n::Text,
+    prio: &InboxPriority,
+    content_width: u16,
+) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(vec![
         priority_badge_span(t, prio),
         Span::styled(
@@ -198,13 +333,33 @@ fn priority_detail_lines(t: crate::i18n::Text, prio: &InboxPriority) -> Vec<Line
     ])];
     let reason = prio.reason.trim();
     if !reason.is_empty() {
-        lines.push(Line::from(Span::styled(
-            reason.to_string(),
-            Style::default().fg(inbox_priority_color(prio.level)),
-        )));
+        lines.extend(tint_plain_spans(
+            render_markdown(reason, content_width),
+            inbox_priority_color(prio.level),
+            Modifier::empty(),
+        ));
     }
     lines.push(Line::from(""));
     lines
+}
+
+fn priority_reason_card_line(reason: &str, max_width: u16) -> Line<'static> {
+    let rendered = render_markdown(reason, max_width.max(1));
+    let truncated = rendered.len() > 1;
+    let first = rendered
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Line::from(""));
+    let mut styled = tint_plain_spans(vec![first], Color::DarkGray, Modifier::empty())
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Line::from(""));
+    let mut spans = vec![Span::styled("  ↳ ", Style::default().fg(Color::DarkGray))];
+    spans.append(&mut styled.spans);
+    if truncated {
+        spans.push(Span::styled("…", Style::default().fg(Color::DarkGray)));
+    }
+    Line::from(spans)
 }
 
 fn render_attention_card(
@@ -294,14 +449,8 @@ fn render_attention_card(
             .map(|p| p.reason.trim())
             .filter(|r| !r.is_empty())
             .map(|r| {
-                let max_chars = usize::from(card_area.width).saturating_sub(8).max(8);
-                Line::from(vec![
-                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        crate::ui::truncate_chars(r, max_chars),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ])
+                let max_width = card_area.width.saturating_sub(9).max(8);
+                priority_reason_card_line(r, max_width)
             })
             .unwrap_or_else(|| Line::from(""));
         card_lines.push(reason_line);
@@ -397,14 +546,8 @@ fn render_review_card(
             .map(|p| p.reason.trim())
             .filter(|r| !r.is_empty())
             .map(|r| {
-                let max_chars = usize::from(card_area.width).saturating_sub(8).max(8);
-                Line::from(vec![
-                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        crate::ui::truncate_chars(r, max_chars),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ])
+                let max_width = card_area.width.saturating_sub(9).max(8);
+                priority_reason_card_line(r, max_width)
             })
             .unwrap_or_else(|| Line::from(""));
         card_lines.push(reason_line);
@@ -423,6 +566,7 @@ fn render_review_card(
 fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest, area: Rect) {
     let state = app.state();
     let t = app.t();
+    let content_width = area.width.saturating_sub(6).max(1);
     let issue_key = state
         .issue_by_id(&att.issue_id)
         .map(|i| i.key.as_str())
@@ -435,7 +579,7 @@ fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest
         });
     let mut lines = Vec::new();
     if let Some(prio) = state.inbox_priority_for_attention(&att.id) {
-        lines.extend(priority_detail_lines(t, prio));
+        lines.extend(priority_detail_lines(t, prio, content_width));
     }
     if att.role == SessionRole::Supervisor {
         lines.push(Line::from(vec![
@@ -462,16 +606,20 @@ fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest
             t.question(),
             Style::default().fg(Color::DarkGray),
         )),
-        Line::from(att.question.clone()),
-        Line::from(""),
-        Line::from(Span::styled(
+    ]);
+    lines.extend(render_markdown(&att.question, content_width));
+    if !att.context.trim().is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
             t.context(),
             Style::default().fg(Color::DarkGray),
-        )),
-        Line::from(Span::styled(
-            att.context.clone(),
-            Style::default().add_modifier(Modifier::DIM),
-        )),
+        )));
+        lines.extend(add_modifier_to_lines(
+            render_markdown(&att.context, content_width),
+            Modifier::DIM,
+        ));
+    }
+    lines.extend([
         Line::from(""),
         Line::from(vec![
             Span::styled(t.options_heading(), Style::default().fg(Color::DarkGray)),
@@ -482,10 +630,14 @@ fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest
         ]),
     ]);
     for (idx, opt) in att.options.iter().enumerate() {
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {}  ", idx + 1), Style::default().fg(Color::Cyan)),
-            Span::raw(opt.clone()),
-        ]));
+        let prefix = format!("  {}  ", idx + 1);
+        let cont = " ".repeat(prefix.chars().count());
+        lines.extend(render_markdown_prefixed(
+            opt,
+            vec![Span::styled(prefix, Style::default().fg(Color::Cyan))],
+            vec![Span::raw(cont)],
+            content_width,
+        ));
     }
 
     let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
@@ -502,6 +654,7 @@ fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest
 fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
     let state = app.state();
     let t = app.t();
+    let content_width = area.width.saturating_sub(6).max(1);
     let conflicts = app.conflicts_for_issue(&issue.id);
     let actions = app.available_actions();
     let accent = if conflicts.is_empty() {
@@ -512,7 +665,7 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
 
     let mut lines = Vec::new();
     if let Some(prio) = state.inbox_priority_for_review(&issue.id) {
-        lines.extend(priority_detail_lines(t, prio));
+        lines.extend(priority_detail_lines(t, prio, content_width));
     }
     lines.extend([
         Line::from(vec![
@@ -600,7 +753,7 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
-        lines.push(Line::from(review.summary.clone()));
+        lines.extend(render_markdown(&review.summary, content_width));
         for f in review.findings.iter().take(4) {
             let loc = f
                 .file
@@ -608,10 +761,15 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
                 .filter(|p| !p.trim().is_empty())
                 .map(|p| format!("{p}: "))
                 .unwrap_or_default();
-            lines.push(Line::from(Span::styled(
-                format!("  - [{}] {loc}{}", f.severity, f.message),
+            let first_prefix = vec![Span::styled(
+                format!("  - [{}] {loc}", f.severity),
                 Style::default().fg(Color::DarkGray),
-            )));
+            )];
+            let cont_prefix = vec![Span::raw("    ")];
+            let msg_width = prefixed_content_width(&first_prefix, &cont_prefix, content_width);
+            let rendered =
+                add_modifier_to_lines(render_markdown(&f.message, msg_width), Modifier::DIM);
+            lines.extend(prefix_lines(rendered, first_prefix, cont_prefix));
         }
     } else if state.has_running_review(&issue.id) {
         lines.push(Line::from(""));
@@ -634,23 +792,28 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
             t.worker_report(),
             Style::default().fg(Color::DarkGray),
         )));
-        let inner_width = area.width.saturating_sub(6).max(1);
-        lines.extend(render_markdown(report, inner_width).into_iter().take(6));
+        lines.extend(render_markdown(report, content_width).into_iter().take(6));
     } else if !issue.description.trim().is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             t.description(),
             Style::default().fg(Color::DarkGray),
         )));
-        lines.push(Line::from(Span::styled(
-            issue.description.clone(),
-            Style::default().add_modifier(Modifier::DIM),
-        )));
+        lines.extend(
+            render_markdown(&issue.description, content_width)
+                .into_iter()
+                .take(6),
+        );
     }
 
     let mut action_items: Vec<(&str, &str, Color)> = Vec::new();
+    if actions.resolve_attention {
+        action_items.push(("⏎", t.action_resolve(), Color::Yellow));
+    } else if actions.open_review_menu {
+        action_items.push(("⏎", t.btn_review_menu(), Color::Cyan));
+    }
     if actions.view_diff {
-        action_items.push(("⏎/d", t.btn_diff(), Color::Cyan));
+        action_items.push(("d", t.btn_diff(), Color::Cyan));
     }
     if actions.open_viewer {
         action_items.push((
@@ -822,7 +985,7 @@ fn render_event_timeline(frame: &mut Frame, app: &App, area: Rect) {
         .map(|e| {
             Line::from(vec![
                 Span::styled(
-                    format!("{}  ", e.timestamp.format("%H:%M:%S")),
+                    format!("{}  ", format_local_hms(e.timestamp)),
                     Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled(

@@ -94,6 +94,7 @@ fn setup_pr_poll_fixture(
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         storage: crate::config::StorageConfig {
             worktree_root: wt_root.to_string_lossy().to_string(),
@@ -113,6 +114,7 @@ fn setup_pr_poll_fixture(
             linear_team: "SIX".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };

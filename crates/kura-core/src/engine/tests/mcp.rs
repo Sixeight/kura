@@ -44,6 +44,7 @@ fn parent_launch_spec_enables_mcp_and_readonly_codebase_tools() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -65,6 +66,7 @@ fn parent_launch_spec_enables_mcp_and_readonly_codebase_tools() {
                 linear_team: "ENG".into(),
                 linear_label: Some("repo:a".into()),
                 review_mode: None,
+                ..Default::default()
             },
             crate::config::RepoConfig {
                 id: "b".into(),
@@ -75,6 +77,7 @@ fn parent_launch_spec_enables_mcp_and_readonly_codebase_tools() {
                 linear_team: "ENG".into(),
                 linear_label: Some("repo:b".into()),
                 review_mode: None,
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -205,6 +208,7 @@ fn mcp_enforces_scope_and_messages_wakes_child_workers() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -225,6 +229,7 @@ fn mcp_enforces_scope_and_messages_wakes_child_workers() {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };

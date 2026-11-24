@@ -302,6 +302,36 @@ impl Text {
         }
     }
 
+    pub fn toast_cannot_create_pr_conflict(self, key: &str, preview: &str) -> String {
+        match self.lang {
+            Language::En => {
+                format!(
+                    "Cannot create PR for {key}: merge conflict in {preview} — press [r m] to resolve"
+                )
+            }
+            Language::Ja => {
+                format!(
+                    "{key} の PR を作成できません: {preview} でマージコンフリクト — [r m] で解消"
+                )
+            }
+        }
+    }
+
+    pub fn toast_cannot_run_review_conflict(self, key: &str, preview: &str) -> String {
+        match self.lang {
+            Language::En => {
+                format!(
+                    "Cannot run AI review for {key}: merge conflict in {preview} — press [r m] to resolve"
+                )
+            }
+            Language::Ja => {
+                format!(
+                    "{key} の AI レビューを実行できません: {preview} でマージコンフリクト — [r m] で解消"
+                )
+            }
+        }
+    }
+
     pub const fn toast_select_sub_for_changes(self) -> &'static str {
         self.pick(
             "Select a Sub Issue to request changes",
@@ -493,6 +523,27 @@ impl Text {
         self.pick(
             "Supervisor heartbeat disabled",
             "統括ハートビートを無効にしました",
+        )
+    }
+
+    pub const fn toast_knowledge_consolidation_triggered(self) -> &'static str {
+        self.pick(
+            "Knowledge consolidation triggered",
+            "知見の整理を実行しました",
+        )
+    }
+
+    pub const fn toast_knowledge_consolidation_enabled(self) -> &'static str {
+        self.pick(
+            "Auto knowledge consolidation enabled",
+            "知見の定期整理を有効にしました",
+        )
+    }
+
+    pub const fn toast_knowledge_consolidation_disabled(self) -> &'static str {
+        self.pick(
+            "Auto knowledge consolidation disabled",
+            "知見の定期整理を無効にしました",
         )
     }
 

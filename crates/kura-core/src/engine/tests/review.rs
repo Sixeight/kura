@@ -120,6 +120,7 @@ fn live_review_lifecycle_auto_commits_diffs_requests_changes_and_approves_locall
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -137,6 +138,7 @@ fn live_review_lifecycle_auto_commits_diffs_requests_changes_and_approves_locall
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -392,7 +394,7 @@ fn resolve_conflicts_resumes_worker_and_unblocks_local_approve() {
                         error: None,
                     });
                 }
-                SessionRole::Supervisor => {}
+                SessionRole::Supervisor | SessionRole::Knowledge => {}
             }
             Ok(crate::runner::RunnerHandle {
                 session_id: spec.session_id.clone(),
@@ -448,6 +450,7 @@ fn resolve_conflicts_resumes_worker_and_unblocks_local_approve() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -469,6 +472,7 @@ fn resolve_conflicts_resumes_worker_and_unblocks_local_approve() {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -684,6 +688,7 @@ fn resolve_conflicts_without_prior_session_forces_low_effort() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -705,6 +710,7 @@ fn resolve_conflicts_without_prior_session_forces_low_effort() {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -855,6 +861,7 @@ mod childless_parent {
                 assignee: vec![],
                 sync_interval_secs: 0,
                 workspaces: Default::default(),
+                ..Default::default()
             },
             storage: crate::config::StorageConfig {
                 worktree_root: base.join("worktrees").to_string_lossy().to_string(),
@@ -869,6 +876,7 @@ mod childless_parent {
                 linear_team: "ENG".into(),
                 linear_label: None,
                 review_mode: None,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -1106,6 +1114,7 @@ fn parent_agent_drafts_pr_with_repo_conventions_in_english() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -1122,6 +1131,7 @@ fn parent_agent_drafts_pr_with_repo_conventions_in_english() {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1375,7 +1385,7 @@ fn auto_review_triggers_on_in_review_and_auto_fixes_until_approved() {
                         error: None,
                     });
                 }
-                SessionRole::Supervisor => {}
+                SessionRole::Supervisor | SessionRole::Knowledge => {}
             }
             Ok(crate::runner::RunnerHandle {
                 session_id: spec.session_id.clone(),
@@ -1399,6 +1409,7 @@ fn auto_review_triggers_on_in_review_and_auto_fixes_until_approved() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         claude: crate::config::ClaudeConfig {
             review_model: Some("sonnet".into()),
@@ -1426,6 +1437,7 @@ fn auto_review_triggers_on_in_review_and_auto_fixes_until_approved() {
             linear_workspace: None,
             linear_label: None,
             review_mode: Some(ReviewMode::Local),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1643,7 +1655,7 @@ fn auto_review_stops_at_max_auto_fix_rounds_and_waits_for_human() {
                         error: None,
                     });
                 }
-                SessionRole::Supervisor => {}
+                SessionRole::Supervisor | SessionRole::Knowledge => {}
             }
             Ok(crate::runner::RunnerHandle {
                 session_id: spec.session_id.clone(),
@@ -1667,6 +1679,7 @@ fn auto_review_stops_at_max_auto_fix_rounds_and_waits_for_human() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         storage: crate::config::StorageConfig {
             db_path: ":memory:".into(),
@@ -1689,6 +1702,7 @@ fn auto_review_stops_at_max_auto_fix_rounds_and_waits_for_human() {
             linear_workspace: None,
             linear_label: None,
             review_mode: Some(ReviewMode::Local),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1856,7 +1870,7 @@ fn auto_review_disabled_skips_auto_launch_and_manual_run_review_works() {
                         error: None,
                     });
                 }
-                SessionRole::Supervisor => {}
+                SessionRole::Supervisor | SessionRole::Knowledge => {}
             }
             Ok(crate::runner::RunnerHandle {
                 session_id: spec.session_id.clone(),
@@ -1880,6 +1894,7 @@ fn auto_review_disabled_skips_auto_launch_and_manual_run_review_works() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         storage: crate::config::StorageConfig {
             db_path: ":memory:".into(),
@@ -1901,6 +1916,7 @@ fn auto_review_disabled_skips_auto_launch_and_manual_run_review_works() {
             linear_workspace: None,
             linear_label: None,
             review_mode: Some(ReviewMode::Local),
+            ..Default::default()
         }],
         ..Default::default()
     };
