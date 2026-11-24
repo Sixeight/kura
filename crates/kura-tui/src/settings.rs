@@ -496,6 +496,7 @@ impl SettingsState {
         }
     }
 
+    #[cfg(test)]
     pub fn activate_selected(&mut self) {
         self.activate_selected_with_catalog(|_| None);
     }
@@ -568,6 +569,7 @@ impl SettingsState {
         self.editing = None;
     }
 
+    #[cfg(test)]
     pub fn commit_edit(&mut self) -> bool {
         let Some(edit) = self.editing.as_mut() else {
             return false;
