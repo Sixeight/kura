@@ -333,16 +333,14 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent-pr"));
         let now = Utc::now();
 
-        let settings = match &self.mode {
-            EngineMode::Live { config, .. } => {
-                config.agent_settings_for_purpose(HarnessPurpose::PrDraft)
-            }
+        let role = match &self.mode {
+            EngineMode::Live { config, .. } => config.resolved_role(HarnessPurpose::PrDraft),
             EngineMode::Demo => return Ok(()),
         };
-        let backend = settings.backend;
-        let model = settings.pr_draft_model;
-        let pr_draft_effort = settings.pr_draft_effort;
-        let permission_mode = settings.permission_mode;
+        let backend = role.backend;
+        let model = role.model;
+        let pr_draft_effort = role.effort;
+        let permission_mode = role.permission_mode;
 
         let spec = AgentLaunchSpec {
             session_id: session_id.clone(),
@@ -379,7 +377,7 @@ impl KuraEngine {
             config, runners, ..
         } = &mut self.mode
         {
-            runners.launch(settings.backend, config, &spec)?;
+            runners.launch(backend, config, &spec)?;
         }
 
         if let EngineMode::Live {
@@ -973,16 +971,14 @@ impl KuraEngine {
             .unwrap_or_else(|| issue.id.clone());
         let prompt = self.build_review_prompt(&issue, &parent_id, &diff, next_round);
 
-        let settings = match &self.mode {
-            EngineMode::Live { config, .. } => {
-                config.agent_settings_for_purpose(HarnessPurpose::Review)
-            }
+        let role = match &self.mode {
+            EngineMode::Live { config, .. } => config.resolved_role(HarnessPurpose::Review),
             EngineMode::Demo => return Ok(()),
         };
-        let backend = settings.backend;
-        let model = settings.review_model;
-        let review_effort = settings.review_effort;
-        let permission_mode = settings.permission_mode;
+        let backend = role.backend;
+        let model = role.model;
+        let review_effort = role.effort;
+        let permission_mode = role.permission_mode;
 
         let session_id = SessionId(self.next_id("review"));
         let now = Utc::now();
@@ -1089,7 +1085,7 @@ impl KuraEngine {
 
         if let Some(ctx) = self.state.parent_context(parent_id) {
             let max_decisions = match &self.mode {
-                EngineMode::Live { config, .. } => config.claude.parent_max_decisions,
+                EngineMode::Live { config, .. } => config.parent_max_decisions(),
                 EngineMode::Demo => 20,
             };
             if !ctx.summary.trim().is_empty() || !ctx.decisions.is_empty() {

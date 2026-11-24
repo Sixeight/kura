@@ -36,8 +36,17 @@ fn settings_view_edits_and_saves_config_and_protects_text_input() {
 
     // Move to Linear section -> edit `label` with text containing uppercase 'Q'
     handle_key(&mut app, press(KeyCode::Char('h'), KeyModifiers::NONE));
-    handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE)); // Harnesses
-    handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE)); // Linear
+    let linear_idx = crate::settings::SettingsSection::ALL
+        .iter()
+        .position(|s| *s == crate::settings::SettingsSection::Linear)
+        .unwrap();
+    for _ in 0..linear_idx {
+        handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE));
+    }
+    assert_eq!(
+        app.settings.current_section(),
+        crate::settings::SettingsSection::Linear
+    );
     handle_key(&mut app, press(KeyCode::Char('l'), KeyModifiers::NONE)); // Fields
     handle_key(&mut app, press(KeyCode::Char('j'), KeyModifiers::NONE)); // label
     handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));

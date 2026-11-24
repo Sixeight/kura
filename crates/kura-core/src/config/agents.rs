@@ -8,7 +8,7 @@ use super::{
 use crate::model::AgentBackend;
 use serde::{Deserialize, Serialize};
 
-/// Purpose for which kura launches an agent session.
+/// Purpose / role for which kura launches an agent session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HarnessPurpose {
     Parent,
@@ -17,10 +17,129 @@ pub enum HarnessPurpose {
     Review,
     Conflict,
     PrDraft,
+    Supervisor,
 }
 
-/// Optional per-purpose harness overrides under `[harnesses]`.
-/// Any unset purpose falls back to top-level `harness`.
+impl HarnessPurpose {
+    pub const ALL: [Self; 7] = [
+        Self::Parent,
+        Self::Planner,
+        Self::Worker,
+        Self::Review,
+        Self::Conflict,
+        Self::PrDraft,
+        Self::Supervisor,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Parent => "parent",
+            Self::Planner => "planner",
+            Self::Worker => "worker",
+            Self::Review => "review",
+            Self::Conflict => "conflict",
+            Self::PrDraft => "pr_draft",
+            Self::Supervisor => "supervisor",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Parent => "Parent (Orchestrator)",
+            Self::Planner => "Planner (Decomposition & Spec)",
+            Self::Worker => "Worker (Sub Issue Coding)",
+            Self::Review => "Review (Automated Code Review)",
+            Self::Conflict => "Conflict (Merge Resolution)",
+            Self::PrDraft => "PR Draft (Title & Body)",
+            Self::Supervisor => "Supervisor (Global Heartbeat)",
+        }
+    }
+}
+
+/// Role-based agent override under `[agents.<role>]`.
+/// Any unset field falls back to defaults / parent-or-worker role inheritance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRoleConfig {
+    /// Optional harness override for this role (inherits top-level `harness`; `conflict` inherits `worker` first).
+    #[serde(default)]
+    pub harness: Option<AgentBackend>,
+    /// Optional model override for this role.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional reasoning/effort level override for this role.
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+impl AgentRoleConfig {
+    pub fn is_empty(&self) -> bool {
+        self.harness.is_none() && self.model.is_none() && self.effort.is_none()
+    }
+}
+
+/// Unified role-based agent configuration (`[agents.<role>]`).
+/// Replaces scattered per-harness model/effort overrides and `[harnesses]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsConfig {
+    #[serde(default)]
+    pub parent: AgentRoleConfig,
+    #[serde(default)]
+    pub planner: AgentRoleConfig,
+    #[serde(default)]
+    pub worker: AgentRoleConfig,
+    #[serde(default)]
+    pub review: AgentRoleConfig,
+    #[serde(default)]
+    pub conflict: AgentRoleConfig,
+    #[serde(default)]
+    pub pr_draft: AgentRoleConfig,
+    #[serde(default)]
+    pub supervisor: AgentRoleConfig,
+}
+
+impl AgentsConfig {
+    pub fn get(&self, purpose: HarnessPurpose) -> &AgentRoleConfig {
+        match purpose {
+            HarnessPurpose::Parent => &self.parent,
+            HarnessPurpose::Planner => &self.planner,
+            HarnessPurpose::Worker => &self.worker,
+            HarnessPurpose::Review => &self.review,
+            HarnessPurpose::Conflict => &self.conflict,
+            HarnessPurpose::PrDraft => &self.pr_draft,
+            HarnessPurpose::Supervisor => &self.supervisor,
+        }
+    }
+
+    pub fn get_mut(&mut self, purpose: HarnessPurpose) -> &mut AgentRoleConfig {
+        match purpose {
+            HarnessPurpose::Parent => &mut self.parent,
+            HarnessPurpose::Planner => &mut self.planner,
+            HarnessPurpose::Worker => &mut self.worker,
+            HarnessPurpose::Review => &mut self.review,
+            HarnessPurpose::Conflict => &mut self.conflict,
+            HarnessPurpose::PrDraft => &mut self.pr_draft,
+            HarnessPurpose::Supervisor => &mut self.supervisor,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        HarnessPurpose::ALL
+            .into_iter()
+            .all(|p| self.get(p).is_empty())
+    }
+}
+
+/// Resolved launch settings for a single agent role (`HarnessPurpose`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRoleSettings {
+    pub backend: AgentBackend,
+    pub model: String,
+    pub effort: Option<String>,
+    pub permission_mode: String,
+}
+
+/// Legacy per-purpose harness overrides under `[harnesses]`.
+/// Prefer `[agents.<role>].harness`; kept for backward compatibility with existing `config.toml` files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessesConfig {
     #[serde(default)]
@@ -46,6 +165,19 @@ impl HarnessesConfig {
             HarnessPurpose::Review => self.review,
             HarnessPurpose::Conflict => self.conflict,
             HarnessPurpose::PrDraft => self.pr_draft,
+            HarnessPurpose::Supervisor => None,
+        }
+    }
+
+    pub fn set(&mut self, purpose: HarnessPurpose, val: Option<AgentBackend>) {
+        match purpose {
+            HarnessPurpose::Parent => self.parent = val,
+            HarnessPurpose::Planner => self.planner = val,
+            HarnessPurpose::Worker => self.worker = val,
+            HarnessPurpose::Review => self.review = val,
+            HarnessPurpose::Conflict => self.conflict = val,
+            HarnessPurpose::PrDraft => self.pr_draft = val,
+            HarnessPurpose::Supervisor => {}
         }
     }
 }

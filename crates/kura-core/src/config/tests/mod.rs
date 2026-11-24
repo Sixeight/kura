@@ -1,4 +1,5 @@
 mod agents;
+mod agents_roles;
 mod harnesses;
 mod heartbeat;
 mod linear;

@@ -121,9 +121,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('S') if app.view == app::ViewMode::Settings => app.save_settings(),
         KeyCode::Char('u') if app.view == app::ViewMode::Settings => app.discard_settings(),
         KeyCode::Char('e') if app.view == app::ViewMode::Settings => app.open_config_in_editor(),
-        KeyCode::Char('n') if app.view == app::ViewMode::Settings => app.add_settings_repo(),
+        KeyCode::Char('n') if app.view == app::ViewMode::Settings => app.add_settings_item(),
         KeyCode::Char('D') if app.view == app::ViewMode::Settings => {
-            app.delete_selected_settings_repo()
+            app.delete_selected_settings_item()
         }
         KeyCode::Char('o') if app.view != app::ViewMode::Settings => {
             app.diff_scroll = 0;

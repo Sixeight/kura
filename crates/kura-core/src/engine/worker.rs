@@ -140,7 +140,7 @@ impl KuraEngine {
         let (worktree_root, max_decisions, agent_language) = match &self.mode {
             EngineMode::Live { config, .. } => (
                 config.worktree_root(),
-                config.claude.parent_max_decisions,
+                config.parent_max_decisions(),
                 config.effective_agent_language().to_string(),
             ),
             EngineMode::Demo => return Ok(()),

@@ -115,7 +115,6 @@ fn render_sections_pane(frame: &mut Frame, app: &App, area: Rect) {
     for (idx, section) in SettingsSection::ALL.iter().enumerate() {
         let selected = idx == s.section_idx;
         let dirty = s.section_is_dirty(*section);
-        let active_harness = section.matches_harness(s.draft.harness);
 
         let prefix = if selected { "❯ " } else { "  " };
         let mut spans = vec![
@@ -141,13 +140,28 @@ fn render_sections_pane(frame: &mut Frame, app: &App, area: Rect) {
             ),
         ];
 
-        if *section == SettingsSection::Repositories {
-            spans.push(Span::styled(
-                format!(" ({})", s.draft.repos.len()),
-                Style::default().fg(Color::DarkGray),
-            ));
-        } else if active_harness {
-            spans.push(Span::styled(" ●", Style::default().fg(Color::Green)));
+        match section {
+            SettingsSection::Repositories => {
+                spans.push(Span::styled(
+                    format!(" ({})", s.draft.repos.len()),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            SettingsSection::Linear if !s.draft.linear.workspaces.is_empty() => {
+                spans.push(Span::styled(
+                    format!(" (+{})", s.draft.linear.workspaces.len()),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            SettingsSection::Heartbeat if s.draft.heartbeat.enabled => {
+                spans.push(Span::styled(" ●", Style::default().fg(Color::Green)));
+            }
+            SettingsSection::Sandbox
+                if s.draft.sandbox.backend != kura_core::SandboxBackendKind::None =>
+            {
+                spans.push(Span::styled(" ●", Style::default().fg(Color::Green)));
+            }
+            _ => {}
         }
 
         if dirty {
@@ -448,6 +462,23 @@ fn render_field_inspector(frame: &mut Frame, app: &App, field: Option<&SettingsF
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
+    } else if s.current_section() == SettingsSection::Linear {
+        let mut hints = vec![
+            Span::styled("n", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(" add workspace", Style::default().fg(Color::DarkGray)),
+        ];
+        if s.selected_linear_workspace_index().is_some() {
+            hints.push(Span::styled("   ", Style::default().fg(Color::DarkGray)));
+            hints.push(Span::styled(
+                "D",
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            hints.push(Span::styled(
+                " delete selected workspace",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        lines.push(Line::from(hints));
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);

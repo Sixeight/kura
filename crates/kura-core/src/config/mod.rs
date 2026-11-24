@@ -9,8 +9,8 @@ mod ui;
 mod tests;
 
 pub use agents::{
-    AgentSettings, AntigravityConfig, ClaudeConfig, CodexConfig, GrokConfig, HarnessPurpose,
-    HarnessesConfig,
+    AgentRoleConfig, AgentSettings, AgentsConfig, AntigravityConfig, ClaudeConfig, CodexConfig,
+    GrokConfig, HarnessPurpose, HarnessesConfig, ResolvedRoleSettings,
 };
 pub use heartbeat::HeartbeatConfig;
 pub use linear::{LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace};
@@ -28,17 +28,23 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KuraConfig {
-    /// Agent CLI that runs parent and worker sessions (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
+    /// Default agent CLI for all roles (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
     #[serde(default)]
     pub harness: AgentBackend,
-    /// Optional per-purpose harness overrides (`[harnesses]`).
-    /// Unset purposes fall back to top-level `harness`.
+    /// Unified role-based agent overrides (`[agents.<role>]`: `harness`, `model`, `effort`).
+    #[serde(default)]
+    pub agents: AgentsConfig,
+    /// Legacy per-purpose harness overrides (`[harnesses]`); prefer `[agents.<role>].harness`.
     #[serde(default)]
     pub harnesses: HarnessesConfig,
     /// Maximum number of Sub Workers running concurrently across all repositories (default: 3).
     /// Takes precedence over the legacy `[claude].max_concurrent_workers` if both are set.
     #[serde(default)]
     pub max_concurrent_workers: Option<usize>,
+    /// Maximum number of recent `Recorded Decisions` injected into parent/worker/review prompts (0 = unlimited, default: 20).
+    /// Takes precedence over the legacy `[claude].parent_max_decisions` if both are set.
+    #[serde(default)]
+    pub parent_max_decisions: Option<usize>,
     /// Language for agent messages, reports, and attention requests (e.g. `"ja"`, `"en"`, `"Japanese"`).
     /// Defaults to `[ui] language` when unset or blank.
     #[serde(default)]
@@ -156,6 +162,13 @@ impl KuraConfig {
             .unwrap_or_else(default_max_workers)
     }
 
+    /// Maximum number of recent `Recorded Decisions` injected into prompts (`0` = unlimited).
+    /// Prefers top-level `parent_max_decisions`, falling back to legacy `[claude].parent_max_decisions` (default `20`).
+    pub fn parent_max_decisions(&self) -> usize {
+        self.parent_max_decisions
+            .unwrap_or(self.claude.parent_max_decisions)
+    }
+
     /// Configured UI language, falling back to `"en"` when blank.
     pub fn effective_ui_language(&self) -> &str {
         let trimmed = self.ui.language.trim();
@@ -175,23 +188,493 @@ impl KuraConfig {
         self.agent_settings_for(self.harness)
     }
 
+    /// Explicit harness override configured for `purpose` via `[agents.<role>].harness` or legacy `[harnesses].<role>`.
+    pub fn explicit_role_harness(&self, purpose: HarnessPurpose) -> Option<AgentBackend> {
+        self.agents
+            .get(purpose)
+            .harness
+            .or_else(|| self.harnesses.get(purpose))
+    }
+
     /// Effective harness for `purpose`.
-    /// `Conflict` falls back to `[harnesses].worker` before top-level `harness`;
+    /// Checks `[agents.<role>].harness`, then legacy `[harnesses].<role>`.
+    /// `Conflict` falls back to `Worker`'s override before top-level `harness`;
     /// all other purposes fall back directly to top-level `harness`.
     pub fn harness_for(&self, purpose: HarnessPurpose) -> AgentBackend {
         match purpose {
             HarnessPurpose::Conflict => self
-                .harnesses
-                .conflict
-                .or(self.harnesses.worker)
+                .explicit_role_harness(HarnessPurpose::Conflict)
+                .or_else(|| self.explicit_role_harness(HarnessPurpose::Worker))
                 .unwrap_or(self.harness),
-            _ => self.harnesses.get(purpose).unwrap_or(self.harness),
+            _ => self.explicit_role_harness(purpose).unwrap_or(self.harness),
         }
     }
 
-    /// Launch settings for the harness resolved for `purpose`.
+    /// True if `backend` is the top-level default harness or is assigned to any role.
+    pub fn is_harness_in_use(&self, backend: AgentBackend) -> bool {
+        let normalized = match backend {
+            AgentBackend::Simulated => AgentBackend::ClaudeCode,
+            other => other,
+        };
+        let norm = |b: AgentBackend| match b {
+            AgentBackend::Simulated => AgentBackend::ClaudeCode,
+            other => other,
+        };
+        norm(self.harness) == normalized
+            || HarnessPurpose::ALL
+                .into_iter()
+                .any(|p| norm(self.harness_for(p)) == normalized)
+    }
+
+    /// CLI permission/sandbox mode string for `backend`.
+    pub fn permission_mode_for(&self, backend: AgentBackend) -> &str {
+        match backend {
+            AgentBackend::Antigravity => &self.antigravity.mode,
+            AgentBackend::Codex => &self.codex.sandbox,
+            AgentBackend::GrokBuild => &self.grok.permission_mode,
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.permission_mode,
+        }
+    }
+
+    fn legacy_parent_model(&self, backend: AgentBackend) -> &str {
+        match backend {
+            AgentBackend::Antigravity => &self.antigravity.parent_model,
+            AgentBackend::Codex => &self.codex.parent_model,
+            AgentBackend::GrokBuild => &self.grok.parent_model,
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.parent_model,
+        }
+    }
+
+    fn legacy_worker_model(&self, backend: AgentBackend) -> &str {
+        match backend {
+            AgentBackend::Antigravity => &self.antigravity.worker_model,
+            AgentBackend::Codex => &self.codex.worker_model,
+            AgentBackend::GrokBuild => &self.grok.worker_model,
+            AgentBackend::ClaudeCode | AgentBackend::Simulated => &self.claude.worker_model,
+        }
+    }
+
+    fn legacy_optional_model(&self, backend: AgentBackend, purpose: HarnessPurpose) -> &Option<String> {
+        match (backend, purpose) {
+            (AgentBackend::Antigravity, HarnessPurpose::Planner) => &self.antigravity.planner_model,
+            (AgentBackend::Antigravity, HarnessPurpose::Review) => &self.antigravity.review_model,
+            (AgentBackend::Antigravity, HarnessPurpose::Conflict) => &self.antigravity.conflict_model,
+            (AgentBackend::Antigravity, HarnessPurpose::PrDraft) => &self.antigravity.pr_draft_model,
+            (AgentBackend::Codex, HarnessPurpose::Planner) => &self.codex.planner_model,
+            (AgentBackend::Codex, HarnessPurpose::Review) => &self.codex.review_model,
+            (AgentBackend::Codex, HarnessPurpose::Conflict) => &self.codex.conflict_model,
+            (AgentBackend::Codex, HarnessPurpose::PrDraft) => &self.codex.pr_draft_model,
+            (AgentBackend::GrokBuild, HarnessPurpose::Planner) => &self.grok.planner_model,
+            (AgentBackend::GrokBuild, HarnessPurpose::Review) => &self.grok.review_model,
+            (AgentBackend::GrokBuild, HarnessPurpose::Conflict) => &self.grok.conflict_model,
+            (AgentBackend::GrokBuild, HarnessPurpose::PrDraft) => &self.grok.pr_draft_model,
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Planner) => {
+                &self.claude.planner_model
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Review) => {
+                &self.claude.review_model
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Conflict) => {
+                &self.claude.conflict_model
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::PrDraft) => {
+                &self.claude.pr_draft_model
+            }
+            _ => &None,
+        }
+    }
+
+    fn legacy_effort(&self, backend: AgentBackend, purpose: HarnessPurpose) -> &Option<String> {
+        match (backend, purpose) {
+            (AgentBackend::Antigravity, HarnessPurpose::Parent) => &self.antigravity.parent_effort,
+            (AgentBackend::Antigravity, HarnessPurpose::Planner) => &self.antigravity.planner_effort,
+            (AgentBackend::Antigravity, HarnessPurpose::Worker) => &self.antigravity.worker_effort,
+            (AgentBackend::Antigravity, HarnessPurpose::Review) => &self.antigravity.review_effort,
+            (AgentBackend::Antigravity, HarnessPurpose::Conflict) => {
+                &self.antigravity.conflict_effort
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::PrDraft) => {
+                &self.antigravity.pr_draft_effort
+            }
+            (AgentBackend::Codex, HarnessPurpose::Parent) => &self.codex.parent_effort,
+            (AgentBackend::Codex, HarnessPurpose::Planner) => &self.codex.planner_effort,
+            (AgentBackend::Codex, HarnessPurpose::Worker) => &self.codex.worker_effort,
+            (AgentBackend::Codex, HarnessPurpose::Review) => &self.codex.review_effort,
+            (AgentBackend::Codex, HarnessPurpose::Conflict) => &self.codex.conflict_effort,
+            (AgentBackend::Codex, HarnessPurpose::PrDraft) => &self.codex.pr_draft_effort,
+            (AgentBackend::GrokBuild, HarnessPurpose::Parent) => &self.grok.parent_effort,
+            (AgentBackend::GrokBuild, HarnessPurpose::Planner) => &self.grok.planner_effort,
+            (AgentBackend::GrokBuild, HarnessPurpose::Worker) => &self.grok.worker_effort,
+            (AgentBackend::GrokBuild, HarnessPurpose::Review) => &self.grok.review_effort,
+            (AgentBackend::GrokBuild, HarnessPurpose::Conflict) => &self.grok.conflict_effort,
+            (AgentBackend::GrokBuild, HarnessPurpose::PrDraft) => &self.grok.pr_draft_effort,
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Parent) => {
+                &self.claude.parent_effort
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Planner) => {
+                &self.claude.planner_effort
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Worker) => {
+                &self.claude.worker_effort
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Review) => {
+                &self.claude.review_effort
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Conflict) => {
+                &self.claude.conflict_effort
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::PrDraft) => {
+                &self.claude.pr_draft_effort
+            }
+            (_, HarnessPurpose::Supervisor) => &self.heartbeat.effort,
+        }
+    }
+
+    /// True if `purpose` has an explicit model override (either in `[agents.<role>].model` or in the
+    /// legacy table for `backend`).
+    pub fn has_explicit_role_model(&self, purpose: HarnessPurpose, backend: AgentBackend) -> bool {
+        let non_empty = |opt: &Option<String>| {
+            opt.as_deref().is_some_and(|s| !s.trim().is_empty())
+        };
+        if non_empty(&self.agents.get(purpose).model) {
+            return true;
+        }
+        match purpose {
+            HarnessPurpose::Parent => self.legacy_parent_model(backend) != default_parent_model_for(backend),
+            HarnessPurpose::Worker => self.legacy_worker_model(backend) != default_worker_model_for(backend),
+            HarnessPurpose::Supervisor => non_empty(&self.heartbeat.model),
+            _ => non_empty(self.legacy_optional_model(backend, purpose)),
+        }
+    }
+
+    /// Explicit model override for `purpose` (preferring `[agents.<role>].model`, then customized legacy field).
+    pub fn explicit_role_model(&self, purpose: HarnessPurpose) -> Option<String> {
+        let trim_non_empty = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        if let Some(m) = trim_non_empty(&self.agents.get(purpose).model) {
+            return Some(m);
+        }
+        let backend = self.harness_for(purpose);
+        match purpose {
+            HarnessPurpose::Parent => {
+                let raw = self.legacy_parent_model(backend);
+                (raw != default_parent_model_for(backend)).then(|| raw.to_string())
+            }
+            HarnessPurpose::Worker => {
+                let raw = self.legacy_worker_model(backend);
+                (raw != default_worker_model_for(backend)).then(|| raw.to_string())
+            }
+            HarnessPurpose::Supervisor => trim_non_empty(&self.heartbeat.model),
+            _ => trim_non_empty(self.legacy_optional_model(backend, purpose)),
+        }
+    }
+
+    /// Explicit effort override for `purpose` (preferring `[agents.<role>].effort`, then customized legacy field).
+    pub fn explicit_role_effort(&self, purpose: HarnessPurpose) -> Option<String> {
+        if let Some(e) = normalize_effort(&self.agents.get(purpose).effort) {
+            return Some(e);
+        }
+        let backend = self.harness_for(purpose);
+        match purpose {
+            HarnessPurpose::Parent => {
+                if self.agents.parent.effort.is_some() {
+                    return None;
+                }
+                let raw = self.legacy_effort(backend, HarnessPurpose::Parent);
+                let default_eff = default_parent_effort_for(backend);
+                if raw.as_deref() == default_eff {
+                    None
+                } else {
+                    normalize_effort(raw)
+                }
+            }
+            HarnessPurpose::Supervisor => normalize_effort(&self.heartbeat.effort),
+            _ => normalize_effort(self.legacy_effort(backend, purpose)),
+        }
+    }
+
+    /// Clear any legacy per-harness or `[heartbeat]` model override for `purpose` on `backend`,
+    /// resetting it back to its built-in default so `[agents.<role>].model` is the single source of truth.
+    pub fn clear_legacy_role_model(&mut self, purpose: HarnessPurpose, backend: AgentBackend) {
+        match (backend, purpose) {
+            (_, HarnessPurpose::Supervisor) => self.heartbeat.model = None,
+            (AgentBackend::Antigravity, HarnessPurpose::Parent) => {
+                self.antigravity.parent_model = default_antigravity_parent_model();
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::Worker) => {
+                self.antigravity.worker_model = default_antigravity_worker_model();
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::Planner) => {
+                self.antigravity.planner_model = None;
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::Review) => {
+                self.antigravity.review_model = None;
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::Conflict) => {
+                self.antigravity.conflict_model = None;
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::PrDraft) => {
+                self.antigravity.pr_draft_model = None;
+            }
+            (AgentBackend::Codex, HarnessPurpose::Parent) => {
+                self.codex.parent_model = default_codex_parent_model();
+            }
+            (AgentBackend::Codex, HarnessPurpose::Worker) => {
+                self.codex.worker_model = default_codex_worker_model();
+            }
+            (AgentBackend::Codex, HarnessPurpose::Planner) => self.codex.planner_model = None,
+            (AgentBackend::Codex, HarnessPurpose::Review) => self.codex.review_model = None,
+            (AgentBackend::Codex, HarnessPurpose::Conflict) => self.codex.conflict_model = None,
+            (AgentBackend::Codex, HarnessPurpose::PrDraft) => self.codex.pr_draft_model = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::Parent) => {
+                self.grok.parent_model = default_grok_parent_model();
+            }
+            (AgentBackend::GrokBuild, HarnessPurpose::Worker) => {
+                self.grok.worker_model = default_grok_worker_model();
+            }
+            (AgentBackend::GrokBuild, HarnessPurpose::Planner) => self.grok.planner_model = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::Review) => self.grok.review_model = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::Conflict) => self.grok.conflict_model = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::PrDraft) => self.grok.pr_draft_model = None,
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Parent) => {
+                self.claude.parent_model = default_parent_model();
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Worker) => {
+                self.claude.worker_model = default_worker_model();
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Planner) => {
+                self.claude.planner_model = None;
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Review) => {
+                self.claude.review_model = None;
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Conflict) => {
+                self.claude.conflict_model = None;
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::PrDraft) => {
+                self.claude.pr_draft_model = None;
+            }
+        }
+    }
+
+    /// Clear any legacy per-harness or `[heartbeat]` effort override for `purpose` on `backend`,
+    /// resetting it back to its built-in default so `[agents.<role>].effort` is the single source of truth.
+    pub fn clear_legacy_role_effort(&mut self, purpose: HarnessPurpose, backend: AgentBackend) {
+        match (backend, purpose) {
+            (_, HarnessPurpose::Supervisor) => self.heartbeat.effort = None,
+            (AgentBackend::Antigravity, HarnessPurpose::Parent) => {
+                self.antigravity.parent_effort = None;
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::Planner) => {
+                self.antigravity.planner_effort = None;
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::Worker) => {
+                self.antigravity.worker_effort = None;
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::Review) => {
+                self.antigravity.review_effort = None;
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::Conflict) => {
+                self.antigravity.conflict_effort = None;
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::PrDraft) => {
+                self.antigravity.pr_draft_effort = None;
+            }
+            (AgentBackend::Codex, HarnessPurpose::Parent) => self.codex.parent_effort = None,
+            (AgentBackend::Codex, HarnessPurpose::Planner) => self.codex.planner_effort = None,
+            (AgentBackend::Codex, HarnessPurpose::Worker) => self.codex.worker_effort = None,
+            (AgentBackend::Codex, HarnessPurpose::Review) => self.codex.review_effort = None,
+            (AgentBackend::Codex, HarnessPurpose::Conflict) => self.codex.conflict_effort = None,
+            (AgentBackend::Codex, HarnessPurpose::PrDraft) => self.codex.pr_draft_effort = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::Parent) => self.grok.parent_effort = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::Planner) => self.grok.planner_effort = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::Worker) => self.grok.worker_effort = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::Review) => self.grok.review_effort = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::Conflict) => self.grok.conflict_effort = None,
+            (AgentBackend::GrokBuild, HarnessPurpose::PrDraft) => self.grok.pr_draft_effort = None,
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Parent) => {
+                self.claude.parent_effort = default_parent_effort();
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Planner) => {
+                self.claude.planner_effort = None;
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Worker) => {
+                self.claude.worker_effort = None;
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Review) => {
+                self.claude.review_effort = None;
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::Conflict) => {
+                self.claude.conflict_effort = None;
+            }
+            (AgentBackend::ClaudeCode | AgentBackend::Simulated, HarnessPurpose::PrDraft) => {
+                self.claude.pr_draft_effort = None;
+            }
+        }
+    }
+
+    fn resolve_role_model(&self, purpose: HarnessPurpose, backend: AgentBackend) -> String {
+        let trim_non_empty = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+
+        if let Some(m) = trim_non_empty(&self.agents.get(purpose).model) {
+            return m;
+        }
+
+        match purpose {
+            HarnessPurpose::Parent => self.legacy_parent_model(backend).to_string(),
+            HarnessPurpose::Worker => self.legacy_worker_model(backend).to_string(),
+            HarnessPurpose::Planner | HarnessPurpose::Review | HarnessPurpose::Conflict => {
+                if let Some(m) = trim_non_empty(self.legacy_optional_model(backend, purpose)) {
+                    return m;
+                }
+                if self.harness_for(HarnessPurpose::Worker) == backend
+                    && let Some(m) = trim_non_empty(&self.agents.worker.model)
+                {
+                    return m;
+                }
+                self.legacy_worker_model(backend).to_string()
+            }
+            HarnessPurpose::PrDraft => {
+                if let Some(m) = trim_non_empty(self.legacy_optional_model(backend, purpose)) {
+                    return m;
+                }
+                if self.harness_for(HarnessPurpose::Parent) == backend
+                    && let Some(m) = trim_non_empty(&self.agents.parent.model)
+                {
+                    return m;
+                }
+                self.legacy_parent_model(backend).to_string()
+            }
+            HarnessPurpose::Supervisor => {
+                if let Some(m) = trim_non_empty(&self.heartbeat.model) {
+                    return m;
+                }
+                if self.harness_for(HarnessPurpose::Parent) == backend
+                    && let Some(m) = trim_non_empty(&self.agents.parent.model)
+                {
+                    return m;
+                }
+                self.legacy_parent_model(backend).to_string()
+            }
+        }
+    }
+
+    fn resolve_role_effort(&self, purpose: HarnessPurpose, backend: AgentBackend) -> Option<String> {
+        if let Some(e) = normalize_effort(&self.agents.get(purpose).effort) {
+            return Some(e);
+        }
+
+        match purpose {
+            HarnessPurpose::Parent => {
+                if self.agents.parent.effort.is_some() {
+                    return None;
+                }
+                normalize_effort(self.legacy_effort(backend, HarnessPurpose::Parent))
+            }
+            HarnessPurpose::Worker => {
+                normalize_effort(self.legacy_effort(backend, HarnessPurpose::Worker))
+            }
+            HarnessPurpose::Planner | HarnessPurpose::Review => {
+                if let Some(e) = normalize_effort(self.legacy_effort(backend, purpose)) {
+                    return Some(e);
+                }
+                if self.harness_for(HarnessPurpose::Worker) == backend
+                    && let Some(e) = normalize_effort(&self.agents.worker.effort)
+                {
+                    return Some(e);
+                }
+                normalize_effort(self.legacy_effort(backend, HarnessPurpose::Worker))
+            }
+            HarnessPurpose::Conflict => {
+                normalize_effort(self.legacy_effort(backend, HarnessPurpose::Conflict))
+                    .or_else(|| Some("low".to_string()))
+            }
+            HarnessPurpose::PrDraft => {
+                if let Some(e) = normalize_effort(self.legacy_effort(backend, HarnessPurpose::PrDraft))
+                {
+                    return Some(e);
+                }
+                if self.harness_for(HarnessPurpose::Parent) == backend {
+                    return self.resolve_role_effort(HarnessPurpose::Parent, backend);
+                }
+                normalize_effort(self.legacy_effort(backend, HarnessPurpose::Parent))
+            }
+            HarnessPurpose::Supervisor => {
+                if let Some(e) = normalize_effort(&self.heartbeat.effort) {
+                    return Some(e);
+                }
+                if self.harness_for(HarnessPurpose::Parent) == backend {
+                    return self.resolve_role_effort(HarnessPurpose::Parent, backend);
+                }
+                normalize_effort(self.legacy_effort(backend, HarnessPurpose::Parent))
+            }
+        }
+    }
+
+    /// Resolve effective `(backend, model, effort, permission_mode)` for `purpose`.
+    /// Prefers `[agents.<role>]`, then legacy `[harnesses]` / `[<backend>]` / `[heartbeat]`,
+    /// then role inheritance (only across matching backends) and built-in defaults.
+    pub fn resolved_role(&self, purpose: HarnessPurpose) -> ResolvedRoleSettings {
+        let backend = self.harness_for(purpose);
+        let normalized_backend = match backend {
+            AgentBackend::Simulated => AgentBackend::ClaudeCode,
+            other => other,
+        };
+        let permission_mode = self.permission_mode_for(normalized_backend).to_string();
+        let model = self.resolve_role_model(purpose, normalized_backend);
+        let effort = self.resolve_role_effort(purpose, normalized_backend);
+        ResolvedRoleSettings {
+            backend: normalized_backend,
+            model,
+            effort,
+            permission_mode,
+        }
+    }
+
+    /// Launch settings for the harness resolved for `purpose`, with `[agents.<role>]` applied.
     pub fn agent_settings_for_purpose(&self, purpose: HarnessPurpose) -> AgentSettings {
-        self.agent_settings_for(self.harness_for(purpose))
+        let resolved = self.resolved_role(purpose);
+        let mut settings = self.agent_settings_for(resolved.backend);
+        match purpose {
+            HarnessPurpose::Parent => {
+                settings.parent_model = resolved.model;
+                settings.parent_effort = resolved.effort;
+            }
+            HarnessPurpose::Planner => {
+                settings.planner_model = resolved.model;
+                settings.planner_effort = resolved.effort;
+            }
+            HarnessPurpose::Worker => {
+                settings.worker_model = resolved.model;
+                settings.worker_effort = resolved.effort;
+            }
+            HarnessPurpose::Review => {
+                settings.review_model = resolved.model;
+                settings.review_effort = resolved.effort;
+            }
+            HarnessPurpose::Conflict => {
+                settings.conflict_model = resolved.model;
+                settings.conflict_effort = resolved.effort;
+            }
+            HarnessPurpose::PrDraft => {
+                settings.pr_draft_model = resolved.model;
+                settings.pr_draft_effort = resolved.effort;
+            }
+            HarnessPurpose::Supervisor => {
+                settings.parent_model = resolved.model;
+                settings.parent_effort = resolved.effort;
+            }
+        }
+        settings
     }
 
     pub fn agent_settings_for(&self, harness: AgentBackend) -> AgentSettings {
@@ -318,14 +801,23 @@ impl KuraConfig {
     }
 
     pub fn worker_defaults(&self) -> Vec<HarnessWorkerDefaults> {
+        let worker_role = self.resolved_role(HarnessPurpose::Worker);
         AgentBackend::LIVE_HARNESSES
             .into_iter()
             .map(|harness| {
-                let s = self.agent_settings_for(harness);
-                HarnessWorkerDefaults {
-                    harness,
-                    model: s.worker_model,
-                    effort: s.worker_effort,
+                if harness == worker_role.backend {
+                    HarnessWorkerDefaults {
+                        harness,
+                        model: worker_role.model.clone(),
+                        effort: worker_role.effort.clone(),
+                    }
+                } else {
+                    let s = self.agent_settings_for(harness);
+                    HarnessWorkerDefaults {
+                        harness,
+                        model: s.worker_model,
+                        effort: s.worker_effort,
+                    }
                 }
             })
             .collect()
@@ -513,6 +1005,17 @@ impl KuraConfig {
             doc.remove("max_concurrent_workers");
         }
 
+        let max_decisions_changed =
+            existing_cfg.is_none_or(|c| c.parent_max_decisions != self.parent_max_decisions);
+        if let Some(n) = self.parent_max_decisions {
+            doc["parent_max_decisions"] = value(n as i64);
+            if let Some(claude) = doc.get_mut("claude").and_then(Item::as_table_mut) {
+                claude.remove("parent_max_decisions");
+            }
+        } else if max_decisions_changed {
+            doc.remove("parent_max_decisions");
+        }
+
         let agent_lang_changed =
             existing_cfg.is_none_or(|c| c.agent_language != self.agent_language);
         if let Some(lang) = self.agent_language.as_deref() {
@@ -521,25 +1024,100 @@ impl KuraConfig {
             doc.remove("agent_language");
         }
 
-        // [harnesses]
+        // [agents.<role>] (canonical role-based configuration)
+        if doc.contains_key("agents") || !self.agents.is_empty() {
+            if !doc.contains_key("agents") || !doc["agents"].is_table() {
+                let mut t = Table::new();
+                t.set_implicit(true);
+                doc["agents"] = Item::Table(t);
+            }
+            if let Some(agents_tbl) = doc["agents"].as_table_mut() {
+                for purpose in HarnessPurpose::ALL {
+                    let key = purpose.key();
+                    let role = self.agents.get(purpose);
+                    if role.is_empty() {
+                        agents_tbl.remove(key);
+                    } else {
+                        if !agents_tbl.get(key).is_some_and(Item::is_table) {
+                            let mut sub = Table::new();
+                            sub.set_implicit(false);
+                            agents_tbl[key] = Item::Table(sub);
+                        }
+                        if let Some(sub) = agents_tbl[key].as_table_mut() {
+                            match role.harness {
+                                Some(b) => {
+                                    sub["harness"] = value(b.label());
+                                }
+                                None => {
+                                    sub.remove("harness");
+                                }
+                            }
+                            set_opt_string(sub, "model", &role.model);
+                            set_opt_string(sub, "effort", &role.effort);
+                        }
+                    }
+                }
+                if agents_tbl.is_empty() && self.agents.is_empty() {
+                    doc.remove("agents");
+                }
+            }
+        }
+
+        // [harnesses] (legacy; preserved when present/non-default, cleaned when superseded by [agents])
         if doc.contains_key("harnesses") || self.harnesses != HarnessesConfig::default() {
             let t = ensure_table(doc, "harnesses");
             let set_opt_harness =
-                |table: &mut Table, key: &str, val: Option<AgentBackend>| match val {
-                    Some(b) => {
-                        table[key] = value(b.label());
-                    }
-                    None => {
+                |table: &mut Table, key: &str, val: Option<AgentBackend>, superseded: bool| {
+                    if superseded {
                         table.remove(key);
+                        return;
+                    }
+                    match val {
+                        Some(b) => {
+                            table[key] = value(b.label());
+                        }
+                        None => {
+                            table.remove(key);
+                        }
                     }
                 };
-            set_opt_harness(t, "parent", self.harnesses.parent);
-            set_opt_harness(t, "planner", self.harnesses.planner);
-            set_opt_harness(t, "worker", self.harnesses.worker);
-            set_opt_harness(t, "review", self.harnesses.review);
-            set_opt_harness(t, "conflict", self.harnesses.conflict);
-            set_opt_harness(t, "pr_draft", self.harnesses.pr_draft);
-            if t.is_empty() && self.harnesses == HarnessesConfig::default() {
+            set_opt_harness(
+                t,
+                "parent",
+                self.harnesses.parent,
+                self.agents.parent.harness.is_some(),
+            );
+            set_opt_harness(
+                t,
+                "planner",
+                self.harnesses.planner,
+                self.agents.planner.harness.is_some(),
+            );
+            set_opt_harness(
+                t,
+                "worker",
+                self.harnesses.worker,
+                self.agents.worker.harness.is_some(),
+            );
+            set_opt_harness(
+                t,
+                "review",
+                self.harnesses.review,
+                self.agents.review.harness.is_some(),
+            );
+            set_opt_harness(
+                t,
+                "conflict",
+                self.harnesses.conflict,
+                self.agents.conflict.harness.is_some(),
+            );
+            set_opt_harness(
+                t,
+                "pr_draft",
+                self.harnesses.pr_draft,
+                self.agents.pr_draft.harness.is_some(),
+            );
+            if t.is_empty() {
                 doc.remove("harnesses");
             }
         }
@@ -560,30 +1138,84 @@ impl KuraConfig {
                 set_string_vec(t, "assignee", &owned, true);
             }
             t["sync_interval_secs"] = value(self.linear.sync_interval_secs as i64);
+
+            // [linear.workspaces.<name>]
+            let workspaces_changed =
+                existing_cfg.is_none_or(|c| c.linear.workspaces != self.linear.workspaces);
+            if workspaces_changed {
+                if self.linear.workspaces.is_empty() {
+                    t.remove("workspaces");
+                } else {
+                    if !t.get("workspaces").is_some_and(Item::is_table) {
+                        let mut ws_tbl = Table::new();
+                        ws_tbl.set_implicit(true);
+                        t["workspaces"] = Item::Table(ws_tbl);
+                    }
+                    if let Some(ws_tbl) = t["workspaces"].as_table_mut() {
+                        let stale: Vec<String> = ws_tbl
+                            .iter()
+                            .map(|(k, _)| k.to_string())
+                            .filter(|k| !self.linear.workspaces.contains_key(k))
+                            .collect();
+                        for k in stale {
+                            ws_tbl.remove(&k);
+                        }
+                        for (ws_name, ws) in &self.linear.workspaces {
+                            if !ws_tbl.get(ws_name).is_some_and(Item::is_table) {
+                                let mut sub = Table::new();
+                                sub.set_implicit(false);
+                                ws_tbl[ws_name] = Item::Table(sub);
+                            }
+                            if let Some(sub) = ws_tbl[ws_name].as_table_mut() {
+                                set_opt_string(sub, "api_key", &ws.api_key);
+                                set_opt_string(sub, "api_key_env", &ws.api_key_env);
+                                set_opt_string(sub, "label", &ws.label);
+                                match &ws.assignee {
+                                    None => {
+                                        sub.remove("assignee");
+                                    }
+                                    Some(vals) => {
+                                        let mut arr = Array::new();
+                                        for item in vals {
+                                            arr.push(item.as_str());
+                                        }
+                                        sub["assignee"] = value(arr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Helper for legacy model/effort fields: write only when customized or already present
+        // in the document (so fresh configs stay lean under [agents.*] without bloat).
+        fn set_legacy_string(table: &mut Table, key: &str, val: &str, default_val: &str) {
+            if val != default_val {
+                table[key] = value(val);
+            } else if table.contains_key(key) {
+                table.remove(key);
+            }
+        }
+        fn set_legacy_opt_string(
+            table: &mut Table,
+            key: &str,
+            val: &Option<String>,
+            default_val: Option<&str>,
+        ) {
+            if val.as_deref() == default_val {
+                table.remove(key);
+            } else {
+                set_opt_string(table, key, val);
+            }
         }
 
         // [claude]
         if doc.contains_key("claude") || self.claude != ClaudeConfig::default() {
             let t = ensure_table(doc, "claude");
             t["binary"] = value(self.claude.binary.as_str());
-            t["parent_model"] = value(self.claude.parent_model.as_str());
-            set_opt_string(t, "planner_model", &self.claude.planner_model);
-            t["worker_model"] = value(self.claude.worker_model.as_str());
-            set_opt_string(t, "review_model", &self.claude.review_model);
-            set_opt_string(t, "conflict_model", &self.claude.conflict_model);
-            set_opt_string(t, "pr_draft_model", &self.claude.pr_draft_model);
             t["permission_mode"] = value(self.claude.permission_mode.as_str());
-            if self.max_concurrent_workers.is_some() {
-                t.remove("max_concurrent_workers");
-            } else if let Some(n) = self.claude.max_concurrent_workers {
-                t["max_concurrent_workers"] = value(n as i64);
-            }
-            set_opt_string(t, "parent_effort", &self.claude.parent_effort);
-            set_opt_string(t, "planner_effort", &self.claude.planner_effort);
-            set_opt_string(t, "worker_effort", &self.claude.worker_effort);
-            set_opt_string(t, "review_effort", &self.claude.review_effort);
-            set_opt_string(t, "conflict_effort", &self.claude.conflict_effort);
-            set_opt_string(t, "pr_draft_effort", &self.claude.pr_draft_effort);
             match self.claude.worker_max_budget_usd {
                 Some(b) => {
                     t["worker_max_budget_usd"] = value(b);
@@ -592,17 +1224,63 @@ impl KuraConfig {
                     t.remove("worker_max_budget_usd");
                 }
             }
-            t["parent_max_decisions"] = value(self.claude.parent_max_decisions as i64);
             set_opt_string(t, "sandbox_profile", &self.claude.sandbox_profile);
+
+            // Legacy fields (only persisted when explicitly customized & not superseded)
+            set_legacy_string(t, "parent_model", &self.claude.parent_model, &default_parent_model());
+            set_opt_string(t, "planner_model", &self.claude.planner_model);
+            set_legacy_string(t, "worker_model", &self.claude.worker_model, &default_worker_model());
+            set_opt_string(t, "review_model", &self.claude.review_model);
+            set_opt_string(t, "conflict_model", &self.claude.conflict_model);
+            set_opt_string(t, "pr_draft_model", &self.claude.pr_draft_model);
+            if self.max_concurrent_workers.is_some() {
+                t.remove("max_concurrent_workers");
+            } else if let Some(n) = self.claude.max_concurrent_workers {
+                t["max_concurrent_workers"] = value(n as i64);
+            }
+            set_legacy_opt_string(
+                t,
+                "parent_effort",
+                &self.claude.parent_effort,
+                default_parent_effort().as_deref(),
+            );
+            set_opt_string(t, "planner_effort", &self.claude.planner_effort);
+            set_opt_string(t, "worker_effort", &self.claude.worker_effort);
+            set_opt_string(t, "review_effort", &self.claude.review_effort);
+            set_opt_string(t, "conflict_effort", &self.claude.conflict_effort);
+            set_opt_string(t, "pr_draft_effort", &self.claude.pr_draft_effort);
+            if self.parent_max_decisions.is_some() {
+                t.remove("parent_max_decisions");
+            } else if self.claude.parent_max_decisions != default_parent_max_decisions()
+                || t.contains_key("parent_max_decisions")
+            {
+                t["parent_max_decisions"] = value(self.claude.parent_max_decisions as i64);
+            }
         }
 
         // [antigravity]
         if doc.contains_key("antigravity") || self.antigravity != AntigravityConfig::default() {
             let t = ensure_table(doc, "antigravity");
             t["binary"] = value(self.antigravity.binary.as_str());
-            t["parent_model"] = value(self.antigravity.parent_model.as_str());
+            t["mode"] = value(self.antigravity.mode.as_str());
+            t["dangerously_skip_permissions"] =
+                value(self.antigravity.dangerously_skip_permissions);
+            set_opt_string(t, "sandbox_profile", &self.antigravity.sandbox_profile);
+
+            // Legacy model/effort fields
+            set_legacy_string(
+                t,
+                "parent_model",
+                &self.antigravity.parent_model,
+                &default_antigravity_parent_model(),
+            );
             set_opt_string(t, "planner_model", &self.antigravity.planner_model);
-            t["worker_model"] = value(self.antigravity.worker_model.as_str());
+            set_legacy_string(
+                t,
+                "worker_model",
+                &self.antigravity.worker_model,
+                &default_antigravity_worker_model(),
+            );
             set_opt_string(t, "review_model", &self.antigravity.review_model);
             set_opt_string(t, "conflict_model", &self.antigravity.conflict_model);
             set_opt_string(t, "pr_draft_model", &self.antigravity.pr_draft_model);
@@ -612,19 +1290,29 @@ impl KuraConfig {
             set_opt_string(t, "review_effort", &self.antigravity.review_effort);
             set_opt_string(t, "conflict_effort", &self.antigravity.conflict_effort);
             set_opt_string(t, "pr_draft_effort", &self.antigravity.pr_draft_effort);
-            t["mode"] = value(self.antigravity.mode.as_str());
-            t["dangerously_skip_permissions"] =
-                value(self.antigravity.dangerously_skip_permissions);
-            set_opt_string(t, "sandbox_profile", &self.antigravity.sandbox_profile);
         }
 
         // [codex]
         if doc.contains_key("codex") || self.codex != CodexConfig::default() {
             let t = ensure_table(doc, "codex");
             t["binary"] = value(self.codex.binary.as_str());
-            t["parent_model"] = value(self.codex.parent_model.as_str());
+            t["sandbox"] = value(self.codex.sandbox.as_str());
+            set_opt_string(t, "sandbox_profile", &self.codex.sandbox_profile);
+
+            // Legacy model/effort fields
+            set_legacy_string(
+                t,
+                "parent_model",
+                &self.codex.parent_model,
+                &default_codex_parent_model(),
+            );
             set_opt_string(t, "planner_model", &self.codex.planner_model);
-            t["worker_model"] = value(self.codex.worker_model.as_str());
+            set_legacy_string(
+                t,
+                "worker_model",
+                &self.codex.worker_model,
+                &default_codex_worker_model(),
+            );
             set_opt_string(t, "review_model", &self.codex.review_model);
             set_opt_string(t, "conflict_model", &self.codex.conflict_model);
             set_opt_string(t, "pr_draft_model", &self.codex.pr_draft_model);
@@ -634,17 +1322,29 @@ impl KuraConfig {
             set_opt_string(t, "review_effort", &self.codex.review_effort);
             set_opt_string(t, "conflict_effort", &self.codex.conflict_effort);
             set_opt_string(t, "pr_draft_effort", &self.codex.pr_draft_effort);
-            t["sandbox"] = value(self.codex.sandbox.as_str());
-            set_opt_string(t, "sandbox_profile", &self.codex.sandbox_profile);
         }
 
         // [grok]
         if doc.contains_key("grok") || self.grok != GrokConfig::default() {
             let t = ensure_table(doc, "grok");
             t["binary"] = value(self.grok.binary.as_str());
-            t["parent_model"] = value(self.grok.parent_model.as_str());
+            t["permission_mode"] = value(self.grok.permission_mode.as_str());
+            set_opt_string(t, "sandbox_profile", &self.grok.sandbox_profile);
+
+            // Legacy model/effort fields
+            set_legacy_string(
+                t,
+                "parent_model",
+                &self.grok.parent_model,
+                &default_grok_parent_model(),
+            );
             set_opt_string(t, "planner_model", &self.grok.planner_model);
-            t["worker_model"] = value(self.grok.worker_model.as_str());
+            set_legacy_string(
+                t,
+                "worker_model",
+                &self.grok.worker_model,
+                &default_grok_worker_model(),
+            );
             set_opt_string(t, "review_model", &self.grok.review_model);
             set_opt_string(t, "conflict_model", &self.grok.conflict_model);
             set_opt_string(t, "pr_draft_model", &self.grok.pr_draft_model);
@@ -654,8 +1354,6 @@ impl KuraConfig {
             set_opt_string(t, "review_effort", &self.grok.review_effort);
             set_opt_string(t, "conflict_effort", &self.grok.conflict_effort);
             set_opt_string(t, "pr_draft_effort", &self.grok.pr_draft_effort);
-            t["permission_mode"] = value(self.grok.permission_mode.as_str());
-            set_opt_string(t, "sandbox_profile", &self.grok.sandbox_profile);
         }
 
         // [storage]
@@ -680,6 +1378,14 @@ impl KuraConfig {
             t["pr_creation"] = value(self.review.pr_creation.label());
             t["local_merge_strategy"] = value(self.review.local_merge_strategy.label());
             t["cleanup_worktree_on_approve"] = value(self.review.cleanup_worktree_on_approve);
+            if t.contains_key("auto_review") || self.review.auto_review != default_auto_review() {
+                t["auto_review"] = value(self.review.auto_review);
+            }
+            if t.contains_key("max_auto_fix_rounds")
+                || self.review.max_auto_fix_rounds != default_max_auto_fix_rounds()
+            {
+                t["max_auto_fix_rounds"] = value(self.review.max_auto_fix_rounds as i64);
+            }
             set_opt_string(t, "viewer_command", &self.review.viewer_command);
             set_opt_string(t, "pr_viewer_command", &self.review.pr_viewer_command);
             if t.contains_key("rui_enabled") || self.review.rui_enabled != default_rui_enabled() {
@@ -738,8 +1444,17 @@ impl KuraConfig {
             let t = ensure_table(doc, "heartbeat");
             t["enabled"] = value(self.heartbeat.enabled);
             t["interval_secs"] = value(self.heartbeat.interval_secs as i64);
-            set_opt_string(t, "model", &self.heartbeat.model);
-            set_opt_string(t, "effort", &self.heartbeat.effort);
+            // Legacy model/effort overrides: omit when superseded by `[agents.supervisor]`
+            if self.agents.supervisor.model.is_some() {
+                t.remove("model");
+            } else {
+                set_opt_string(t, "model", &self.heartbeat.model);
+            }
+            if self.agents.supervisor.effort.is_some() {
+                t.remove("effort");
+            } else {
+                set_opt_string(t, "effort", &self.heartbeat.effort);
+            }
             t["skip_when_idle"] = value(self.heartbeat.skip_when_idle);
             t["max_history"] = value(self.heartbeat.max_history as i64);
         }
@@ -841,12 +1556,118 @@ impl KuraConfig {
         let template = format!(
             r#"# kura control center configuration
 
-# Agent CLI for parent and worker sessions: "claude-code" (default), "antigravity", "codex", or "grok-build"
-# harness = "codex"
+# Default agent CLI for all roles: "claude-code" (default), "antigravity", "codex", or "grok-build"
+# harness = "claude-code"
 # Maximum number of Sub Workers running concurrently across all repositories
 max_concurrent_workers = 3
+# Maximum number of recent Recorded Decisions injected into prompts (0 = unlimited)
+# parent_max_decisions = 20
 # Language for agent messages, reports, and attention requests (defaults to `[ui] language`)
 # agent_language = "ja"
+
+[ui]
+# Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
+show_backlog = true
+# UI display language: "en" (default) | "ja" (also used as the default for `agent_language`)
+language = "en"
+
+# Optional: role-based agent overrides (`harness`, `model`, `effort`).
+# Unset fields inherit the default `harness` and each CLI's built-in role defaults.
+# Built-in defaults (parent / worker):
+#   claude-code: sonnet / opus  (parent effort: low)
+#   antigravity: gemini-4-neon-medium / gemini-4-neon-high
+#   codex:       gpt-6.2-sol / gpt-6.2-astra
+#   grok-build:  grok-4.7-build-fast / grok-4.7
+#
+# [agents.parent]
+# harness = "claude-code"
+# model = "sonnet"
+# effort = "low"
+#
+# [agents.planner]
+# harness = "claude-code"
+# model = "opus"
+# effort = "high"
+#
+# [agents.worker]
+# harness = "codex"
+# model = "gpt-6.2-astra"
+# effort = "high"
+#
+# [agents.review]
+# harness = "claude-code"
+# model = "opus"
+# effort = "medium"
+#
+# [agents.conflict]
+# harness = "codex"        # defaults to worker harness
+# model = "gpt-6.2-astra"  # defaults to worker model
+# effort = "low"           # defaults to "low"
+#
+# [agents.pr_draft]
+# harness = "claude-code"
+# model = "sonnet"         # defaults to parent model
+# effort = "low"           # defaults to parent effort
+#
+# [agents.supervisor]
+# harness = "claude-code"
+# model = "sonnet"         # defaults to parent model
+# effort = "low"           # defaults to parent effort
+
+# Per-CLI runtime settings (binary, permissions, budget, sandbox profile)
+[claude]
+binary = "claude"
+permission_mode = "acceptEdits"
+# worker_max_budget_usd = 5.0
+# sandbox_profile = "claude"
+
+# [antigravity]
+# binary = "antigravity"
+# mode = ""  # empty uses CLI default; headless "accept-edits" denies shell commands
+# dangerously_skip_permissions = false
+# sandbox_profile = "antigravity"
+
+# [codex]
+# binary = "codex"
+# `workspace-write` cannot commit inside a git worktree; use "danger-full-access" to allow it.
+# sandbox = "workspace-write"
+# sandbox_profile = "codex"
+
+# [grok]
+# binary = "grok"
+# Headless Grok refuses tool calls that need approval; use "bypassPermissions" if needed.
+# permission_mode = "acceptEdits"
+# sandbox_profile = "grok"
+
+[review]
+# "auto" (GitHub PR if origin is GitHub & gh is authenticated, else local) | "github_pr" | "local"
+mode = "auto"
+# "manual" (default, press P in TUI) | "auto_draft" | "auto"
+pr_creation = "manual"
+# Local approve strategy: "merge" | "squash" | "ff_only"
+local_merge_strategy = "merge"
+cleanup_worktree_on_approve = true
+# Automatically run a Review Agent when a task moves to In Review
+auto_review = true
+# Max automatic worker fix rounds on Review Agent feedback (0 = report only)
+max_auto_fix_rounds = 2
+# GitHub PR status/review polling interval in seconds (0 disables polling)
+# pr_poll_interval_secs = 60
+# Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
+# viewer_command = "rui --local"       # or "lazygit", "git diff {{base}}...HEAD | delta"
+# pr_viewer_command = "rui {{pr_url}}"
+# Integrate with a running `rui` instance via its `control.sock` (default: true)
+# rui_enabled = true
+# rui_socket_path = "~/.cache/rui/owner_repo/control.sock"
+
+[heartbeat]
+# Enable periodic Supervisor heartbeat runs across all repositories
+# (configure Supervisor harness/model/effort under `[agents.supervisor]`)
+enabled = false
+interval_secs = 300
+# Skip automatic heartbeat when no parent, worker, or inbox item is active
+skip_when_idle = true
+max_history = 20
 
 [linear]
 # Set your Linear API key via `export LINEAR_API_KEY="lin_api_..."`
@@ -863,124 +1684,10 @@ sync_interval_secs = 60
 # label = "kura"       # optional override (inherits [linear].label if unset; "" disables)
 # assignee = "me"      # optional override (inherits [linear].assignee if unset; [] disables)
 
-# Optional: override the harness per purpose (unset purposes inherit top-level `harness`)
-# [harnesses]
-# parent = "claude-code"
-# planner = "claude-code"
-# worker = "codex"
-# review = "claude-code"
-# conflict = "codex"
-# pr_draft = "claude-code"
-
-[claude]
-binary = "claude"
-# Parent orchestrator runs one-shot with --restricted to conserve rate limits
-parent_model = "sonnet"
-# Optional stronger model for task decomposition into Sub Issues (defaults to worker_model)
-# planner_model = "opus"
-worker_model = "opus"
-# review_model = "opus"       # optional model override for Review Agent (defaults to worker_model)
-# conflict_model = "opus"     # optional model override for conflict resolution (defaults to worker_model)
-# pr_draft_model = "sonnet"   # optional model override for PR drafting (defaults to parent_model)
-permission_mode = "acceptEdits"
-parent_effort = "low"
-# planner_effort = "high"     # defaults to worker_effort
-# worker_effort = "high"
-# review_effort = "medium"    # defaults to worker_effort
-# conflict_effort = "low"     # defaults to "low"
-# pr_draft_effort = "low"     # defaults to parent_effort
-# worker_max_budget_usd = 5.0
-parent_max_decisions = 20
-
-# Used when harness = "antigravity". Set a model to "" to use the CLI default.
-# [antigravity]
-# binary = "antigravity"
-# parent_model = "gemini-4-neon-medium"
-# planner_model = "gemini-4-neon-high"
-# worker_model = "gemini-4-neon-high"
-# review_model = "gemini-4-neon-high"
-# conflict_model = "gemini-4-neon-high"
-# pr_draft_model = "gemini-4-neon-medium"
-# parent_effort = "low"
-# planner_effort = "high"
-# worker_effort = "high"
-# review_effort = "medium"
-# conflict_effort = "low"
-# pr_draft_effort = "low"
-# mode = ""  # empty uses the CLI default; headless "accept-edits" denies shell commands
-# dangerously_skip_permissions = false
-
-# Used when harness = "codex". Set a model to "" to use ~/.codex/config.toml.
-# `workspace-write` cannot commit inside a git worktree; use "danger-full-access" to allow it.
-# [codex]
-# binary = "codex"
-# parent_model = "gpt-6.2-sol"
-# planner_model = "gpt-6.2-astra"
-# worker_model = "gpt-6.2-astra"
-# review_model = "gpt-6.2-astra"
-# conflict_model = "gpt-6.2-astra"
-# pr_draft_model = "gpt-6.2-sol"
-# parent_effort = "low"
-# planner_effort = "high"
-# worker_effort = "high"
-# review_effort = "medium"
-# conflict_effort = "low"
-# pr_draft_effort = "low"
-# sandbox = "workspace-write"
-
-# Used when harness = "grok-build". Headless Grok refuses tool calls that need approval,
-# so workers whose shell commands your Grok rules do not allow need "bypassPermissions".
-# [grok]
-# binary = "grok"
-# parent_model = "grok-4.7-build-fast"
-# planner_model = "grok-4.7"
-# worker_model = "grok-4.7"
-# review_model = "grok-4.7"
-# conflict_model = "grok-4.7"
-# pr_draft_model = "grok-4.7-build-fast"
-# parent_effort = "low"
-# planner_effort = "high"
-# worker_effort = "high"
-# review_effort = "medium"
-# conflict_effort = "low"
-# pr_draft_effort = "low"
-# permission_mode = "acceptEdits"
-
-[storage]
-db_path = "~/.local/share/kura/kura.db"
-worktree_root = "~/.local/share/kura/worktrees"
-
-[review]
-# "auto" (GitHub PR if origin is GitHub & gh is authenticated, else local) | "github_pr" | "local"
-mode = "auto"
-# "manual" (default, press P in TUI) | "auto_draft" | "auto"
-pr_creation = "manual"
-# Local approve strategy: "merge" | "squash" | "ff_only"
-local_merge_strategy = "merge"
-cleanup_worktree_on_approve = true
-# Automatically run a Review Agent when a task moves to In Review
-auto_review = true
-# Max automatic worker fix rounds on Review Agent feedback (0 = report only)
-max_auto_fix_rounds = 2
-# Optional external viewer commands (defaults: `git diff | $PAGER` and `gh pr view --web`):
-# viewer_command = "rui --local"       # or "lazygit", "git diff {{base}}...HEAD | delta"
-# pr_viewer_command = "rui {{pr_url}}"
-# Integrate with a running `rui` instance via its `control.sock` (default: true)
-# rui_enabled = true
-# rui_socket_path = "~/.cache/rui/owner_repo/control.sock"
-# GitHub PR status/review polling interval in seconds (0 disables polling)
-# pr_poll_interval_secs = 60
-
-[ui]
-# Show Backlog issues in Tree and Board by default (toggle anytime with `b`)
-show_backlog = true
-# UI display language: "en" (default) | "ja" (also used as the default for `agent_language`)
-language = "en"
-
 [sandbox]
 # Wrap the agent CLI in a sandbox tool: "none" | "nono" | "safehouse" (macOS only) | "hyperlight" (hluk micro-VM)
 backend = "none"
-# profile = "claude"          # nono only: --profile; `sandbox_profile` in a harness section overrides it
+# profile = "claude"          # nono only: --profile; `sandbox_profile` in a CLI section overrides it
 # allow_dirs = ["~/.cache"]   # extra read-write directories
 # extra_args = []             # inserted before `--`
 #
@@ -995,15 +1702,9 @@ backend = "none"
 # guest_workdir = "/workspace" # optional guest mount point for working_dir (default: same as host path)
 # env_passthrough = ["ANTHROPIC_API_KEY"]         # host env vars forwarded via --env
 
-[heartbeat]
-# Enable periodic Supervisor heartbeat runs across all repositories
-enabled = false
-interval_secs = 300
-# model = "sonnet"            # optional override (defaults to the active harness's parent_model)
-# effort = "low"              # optional override (defaults to the active harness's parent_effort)
-# Skip automatic heartbeat when no parent, worker, or inbox item is active
-skip_when_idle = true
-max_history = 20
+[storage]
+db_path = "~/.local/share/kura/kura.db"
+worktree_root = "~/.local/share/kura/worktrees"
 
 # Add one [[repos]] block per local repository managed by kura.
 # Sub-issues are routed by `linear_label` first, then `linear_team`.
@@ -1108,6 +1809,31 @@ pub(super) fn default_grok_parent_model() -> String {
 
 pub(super) fn default_grok_worker_model() -> String {
     "grok-4.7".into()
+}
+
+pub fn default_parent_model_for(backend: AgentBackend) -> &'static str {
+    match backend {
+        AgentBackend::Antigravity => "gemini-4-neon-medium",
+        AgentBackend::Codex => "gpt-6.2-sol",
+        AgentBackend::GrokBuild => "grok-4.7-build-fast",
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => "sonnet",
+    }
+}
+
+pub fn default_worker_model_for(backend: AgentBackend) -> &'static str {
+    match backend {
+        AgentBackend::Antigravity => "gemini-4-neon-high",
+        AgentBackend::Codex => "gpt-6.2-astra",
+        AgentBackend::GrokBuild => "grok-4.7",
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => "opus",
+    }
+}
+
+pub fn default_parent_effort_for(backend: AgentBackend) -> Option<&'static str> {
+    match backend {
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => Some("low"),
+        AgentBackend::Antigravity | AgentBackend::Codex | AgentBackend::GrokBuild => None,
+    }
 }
 
 pub(super) fn default_db_path() -> String {
