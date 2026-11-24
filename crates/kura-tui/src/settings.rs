@@ -19,12 +19,13 @@ pub enum SettingsSection {
     Review,
     Ui,
     Sandbox,
+    Heartbeat,
     Repositories,
     Storage,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::General,
         Self::Harnesses,
         Self::Linear,
@@ -35,6 +36,7 @@ impl SettingsSection {
         Self::Review,
         Self::Ui,
         Self::Sandbox,
+        Self::Heartbeat,
         Self::Repositories,
         Self::Storage,
     ];
@@ -51,6 +53,7 @@ impl SettingsSection {
             Self::Review => "Review",
             Self::Ui => "UI",
             Self::Sandbox => "Sandbox",
+            Self::Heartbeat => "Heartbeat",
             Self::Repositories => "Repositories",
             Self::Storage => "Storage",
         }
@@ -68,6 +71,7 @@ impl SettingsSection {
             Self::Review => "[review]",
             Self::Ui => "[ui]",
             Self::Sandbox => "[sandbox]",
+            Self::Heartbeat => "[heartbeat]",
             Self::Repositories => "[[repos]]",
             Self::Storage => "[storage]",
         }
@@ -231,6 +235,14 @@ pub enum SettingsFieldId {
     SandboxHyperlightGuestWorkdir,
     SandboxHyperlightEnvPassthrough,
 
+    HeartbeatEnabled,
+    HeartbeatIntervalSecs,
+    HeartbeatModel,
+    HeartbeatEffort,
+    HeartbeatSkipWhenIdle,
+    HeartbeatAutoStartTodo,
+    HeartbeatMaxHistory,
+
     RepoId(usize),
     RepoName(usize),
     RepoPath(usize),
@@ -362,6 +374,7 @@ impl SettingsState {
             SettingsSection::Review => self.draft.review != self.saved.review,
             SettingsSection::Ui => self.draft.ui != self.saved.ui,
             SettingsSection::Sandbox => self.draft.sandbox != self.saved.sandbox,
+            SettingsSection::Heartbeat => self.draft.heartbeat != self.saved.heartbeat,
             SettingsSection::Repositories => self.draft.repos != self.saved.repos,
             SettingsSection::Storage => self.draft.storage != self.saved.storage,
         }
@@ -607,6 +620,15 @@ impl SettingsState {
             }
             SettingsFieldId::SandboxHyperlightNetwork => {
                 self.draft.sandbox.hyperlight.network = !self.draft.sandbox.hyperlight.network;
+            }
+            SettingsFieldId::HeartbeatEnabled => {
+                self.draft.heartbeat.enabled = !self.draft.heartbeat.enabled;
+            }
+            SettingsFieldId::HeartbeatSkipWhenIdle => {
+                self.draft.heartbeat.skip_when_idle = !self.draft.heartbeat.skip_when_idle;
+            }
+            SettingsFieldId::HeartbeatAutoStartTodo => {
+                self.draft.heartbeat.auto_start_todo = !self.draft.heartbeat.auto_start_todo;
             }
             _ => {}
         }
@@ -2081,6 +2103,100 @@ impl SettingsState {
                     restart_required: false,
                 },
             ],
+            SettingsSection::Heartbeat => {
+                let resolved = d.agent_settings_for_purpose(HarnessPurpose::Heartbeat);
+                vec![
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatEnabled,
+                        key: "enabled".into(),
+                        group: None,
+                        description: "Enable periodic automatic Supervisor heartbeat runs across all repositories.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.heartbeat.enabled),
+                        edit_seed: String::new(),
+                        modified: d.heartbeat.enabled != s.heartbeat.enabled,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatIntervalSecs,
+                        key: "interval_secs".into(),
+                        group: None,
+                        description: "Interval in seconds between automatic heartbeat runs (0 = periodic runs disabled).",
+                        kind: SettingsFieldKind::U64,
+                        value_display: if d.heartbeat.interval_secs == 0 {
+                            "0 (disabled)".into()
+                        } else {
+                            format!("{}s", d.heartbeat.interval_secs)
+                        },
+                        edit_seed: d.heartbeat.interval_secs.to_string(),
+                        modified: d.heartbeat.interval_secs != s.heartbeat.interval_secs,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatModel,
+                        key: "model".into(),
+                        group: None,
+                        description: "Optional model override for Supervisor heartbeat (defaults to active heartbeat harness's parent_model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_model_fallback(
+                            &d.heartbeat.model,
+                            "parent_model",
+                            &resolved.parent_model,
+                        ),
+                        edit_seed: d.heartbeat.model.clone().unwrap_or_default(),
+                        modified: d.heartbeat.model != s.heartbeat.model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatEffort,
+                        key: "effort".into(),
+                        group: None,
+                        description: "Optional effort override for Supervisor heartbeat (defaults to active heartbeat harness's parent_effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt_effort_fallback(
+                            &d.heartbeat.effort,
+                            "parent_effort",
+                            &resolved.parent_effort,
+                        ),
+                        edit_seed: d.heartbeat.effort.clone().unwrap_or_default(),
+                        modified: d.heartbeat.effort != s.heartbeat.effort,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatSkipWhenIdle,
+                        key: "skip_when_idle".into(),
+                        group: None,
+                        description: "Skip automatic heartbeat runs when no parent, worker, or inbox item is active.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.heartbeat.skip_when_idle),
+                        edit_seed: String::new(),
+                        modified: d.heartbeat.skip_when_idle != s.heartbeat.skip_when_idle,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatAutoStartTodo,
+                        key: "auto_start_todo".into(),
+                        group: None,
+                        description: "Allow Supervisor heartbeat to auto-start Ready (Todo) issues when worker slots are available.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.heartbeat.auto_start_todo),
+                        edit_seed: String::new(),
+                        modified: d.heartbeat.auto_start_todo != s.heartbeat.auto_start_todo,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::HeartbeatMaxHistory,
+                        key: "max_history".into(),
+                        group: None,
+                        description: "Maximum number of recent heartbeat reports retained in state.",
+                        kind: SettingsFieldKind::Usize,
+                        value_display: d.heartbeat.max_history.to_string(),
+                        edit_seed: d.heartbeat.max_history.to_string(),
+                        modified: d.heartbeat.max_history != s.heartbeat.max_history,
+                        restart_required: false,
+                    },
+                ]
+            }
             SettingsSection::Repositories => {
                 let mut fields = Vec::with_capacity(d.repos.len() * REPO_FIELDS_COUNT);
                 for (i, repo) in d.repos.iter().enumerate() {
@@ -2742,6 +2858,24 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         SettingsFieldId::SandboxHyperlightEnvPassthrough => {
             cfg.sandbox.hyperlight.env_passthrough = parse_string_list(raw);
         }
+        SettingsFieldId::HeartbeatIntervalSecs => {
+            let secs: u64 = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer in seconds (e.g. 300)".to_string())?;
+            cfg.heartbeat.interval_secs = secs;
+        }
+        SettingsFieldId::HeartbeatModel => {
+            cfg.heartbeat.model = parse_optional_string(raw);
+        }
+        SettingsFieldId::HeartbeatEffort => {
+            cfg.heartbeat.effort = parse_optional_string(raw);
+        }
+        SettingsFieldId::HeartbeatMaxHistory => {
+            let n: usize = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer (e.g. 20)".to_string())?;
+            cfg.heartbeat.max_history = n;
+        }
         SettingsFieldId::RepoId(idx) => {
             if trimmed.is_empty() {
                 return Err("Repository id cannot be empty".to_string());
@@ -2833,6 +2967,9 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         | SettingsFieldId::UiLanguage
         | SettingsFieldId::SandboxBackend
         | SettingsFieldId::SandboxHyperlightNetwork
+        | SettingsFieldId::HeartbeatEnabled
+        | SettingsFieldId::HeartbeatSkipWhenIdle
+        | SettingsFieldId::HeartbeatAutoStartTodo
         | SettingsFieldId::RepoReviewMode(_)
         | SettingsFieldId::RepoHarness(_)
         | SettingsFieldId::RepoHarnessesParent(_)
@@ -3332,6 +3469,214 @@ mod tests {
             state.selected_field().unwrap().id,
             SettingsFieldId::RepoId(1)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heartbeat_section_displays_fallbacks_validates_edits_and_persists_preserving_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-settings-heartbeat-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+        let starter = std::fs::read_to_string(&cfg_path).unwrap();
+        let with_comment = starter.replacen(
+            "[heartbeat]\n",
+            "[heartbeat]\n# Keep custom heartbeat comment\n",
+            1,
+        );
+        std::fs::write(&cfg_path, &with_comment).unwrap();
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        // Verify section placement (after Sandbox, before Repositories) and metadata.
+        let sandbox_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Sandbox)
+            .unwrap();
+        let heartbeat_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Heartbeat)
+            .unwrap();
+        let repos_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Repositories)
+            .unwrap();
+        assert_eq!(heartbeat_idx, sandbox_idx + 1);
+        assert_eq!(repos_idx, heartbeat_idx + 1);
+
+        state.select_section(heartbeat_idx);
+        assert_eq!(state.current_section(), SettingsSection::Heartbeat);
+        assert_eq!(state.current_section().title(), "Heartbeat");
+        assert_eq!(state.current_section().table_hint(), "[heartbeat]");
+
+        let fields = state.current_fields();
+        let keys: Vec<&str> = fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "enabled",
+                "interval_secs",
+                "model",
+                "effort",
+                "skip_when_idle",
+                "auto_start_todo",
+                "max_history",
+            ]
+        );
+        assert!(fields.iter().all(|f| !f.restart_required));
+
+        // Verify default values and fallback display for model / effort.
+        let default_settings = state
+            .draft
+            .agent_settings_for_purpose(HarnessPurpose::Heartbeat);
+        assert_eq!(fields[0].value_display, "false");
+        assert_eq!(fields[1].value_display, "300s");
+        assert_eq!(
+            fields[2].value_display,
+            format!("default ({})", default_settings.parent_model)
+        );
+        assert_eq!(
+            fields[3].value_display,
+            match default_settings.parent_effort.as_deref() {
+                Some(effort) => format!("default ({effort})"),
+                None => "inherit (parent_effort)".to_string(),
+            }
+        );
+        assert_eq!(fields[4].value_display, "true");
+        assert_eq!(fields[5].value_display, "false");
+        assert_eq!(fields[6].value_display, "20");
+
+        // When active heartbeat harness has no parent_effort, effort displays inherit hint.
+        state.draft.claude.parent_effort = None;
+        assert_eq!(
+            state.current_fields()[3].value_display,
+            "inherit (parent_effort)"
+        );
+
+        // Fallback follows active heartbeat harness's parent_model / parent_effort.
+        state.draft.harnesses.heartbeat = Some(AgentBackend::Codex);
+        state.draft.codex.parent_model = "gpt-5.4".into();
+        state.draft.codex.parent_effort = Some("high".into());
+        let fields_codex = state.current_fields();
+        assert_eq!(fields_codex[2].value_display, "default (gpt-5.4)");
+        assert_eq!(fields_codex[3].value_display, "default (high)");
+
+        // Toggle bool fields: enabled (0), skip_when_idle (4), auto_start_todo (5).
+        state.field_idx = 0;
+        state.activate_selected();
+        assert!(state.draft.heartbeat.enabled);
+
+        state.field_idx = 4;
+        state.activate_selected();
+        assert!(!state.draft.heartbeat.skip_when_idle);
+
+        state.field_idx = 5;
+        state.activate_selected();
+        assert!(state.draft.heartbeat.auto_start_todo);
+
+        // Edit interval_secs (1): reject invalid, accept 0 ("0 (disabled)"), then set 600 ("600s").
+        state.field_idx = 1;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("-10");
+        assert!(!state.commit_edit());
+        assert!(state.editing.as_ref().unwrap().error.is_some());
+
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("0");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.interval_secs, 0);
+        assert_eq!(state.current_fields()[1].value_display, "0 (disabled)");
+
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("600");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.interval_secs, 600);
+        assert_eq!(state.current_fields()[1].value_display, "600s");
+
+        // Edit model (2) and effort (3).
+        state.field_idx = 2;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("o3-mini");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.model.as_deref(), Some("o3-mini"));
+        assert_eq!(state.current_fields()[2].value_display, "o3-mini");
+
+        state.field_idx = 3;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("low");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.effort.as_deref(), Some("low"));
+        assert_eq!(state.current_fields()[3].value_display, "low");
+
+        // Edit max_history (6): reject invalid, accept 50.
+        state.field_idx = 6;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("abc");
+        assert!(!state.commit_edit());
+        assert!(state.editing.as_ref().unwrap().error.is_some());
+
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("50");
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.max_history, 50);
+        assert_eq!(state.current_fields()[6].value_display, "50");
+
+        assert!(state.section_is_dirty(SettingsSection::Heartbeat));
+        assert!(state.restart_required_changes().is_empty());
+
+        // Save to disk preserving comments and verify reload matches.
+        let outcome = state.save_to_disk().unwrap();
+        assert!(outcome.persisted_to_disk);
+        assert!(outcome.restart_notes.is_empty());
+        assert!(!state.is_dirty());
+
+        let written = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(written.contains("# Keep custom heartbeat comment"));
+
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert!(reloaded.heartbeat.enabled);
+        assert_eq!(reloaded.heartbeat.interval_secs, 600);
+        assert_eq!(reloaded.heartbeat.model.as_deref(), Some("o3-mini"));
+        assert_eq!(reloaded.heartbeat.effort.as_deref(), Some("low"));
+        assert!(!reloaded.heartbeat.skip_when_idle);
+        assert!(reloaded.heartbeat.auto_start_todo);
+        assert_eq!(reloaded.heartbeat.max_history, 50);
+
+        // Clearing model and effort with empty string removes overrides and restores fallbacks.
+        state.field_idx = 2;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.model, None);
+        assert_eq!(state.current_fields()[2].value_display, "default (gpt-5.4)");
+
+        state.field_idx = 3;
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        assert!(state.commit_edit());
+        assert_eq!(state.draft.heartbeat.effort, None);
+        assert_eq!(state.current_fields()[3].value_display, "default (high)");
+
+        let outcome2 = state.save_to_disk().unwrap();
+        assert!(outcome2.persisted_to_disk);
+        assert!(outcome2.restart_notes.is_empty());
+
+        let reloaded2 = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded2.heartbeat.model, None);
+        assert_eq!(reloaded2.heartbeat.effort, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
