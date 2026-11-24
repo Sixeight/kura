@@ -24,6 +24,7 @@ pub use types::{
 use crate::backend::KuraBackend;
 use crate::hyperlink::LinkMap;
 use crate::i18n::Text;
+use crate::model_picker::{ModelCatalogCache, ModelPickerState};
 use crate::mouse::HitMap;
 use crate::notification::{
     Notification, NotificationRecord, NotificationTracker, expire_notifications,
@@ -237,6 +238,8 @@ pub struct App {
     attach_resume_rx: mpsc::Receiver<(SessionId, String)>,
     /// Configured CLI binaries per agent backend, used to attach to worker sessions interactively.
     pub agent_binaries: AgentBinaries,
+    /// Non-blocking cache of latest available models per agent harness.
+    pub model_catalogs: ModelCatalogCache,
     pub toast: Option<(String, u8)>,
     pub notifications: Vec<Notification>,
     pub notification_history: Vec<NotificationRecord>,
@@ -319,6 +322,7 @@ impl App {
             attach_resume_tx,
             attach_resume_rx,
             agent_binaries: AgentBinaries::default(),
+            model_catalogs: ModelCatalogCache::new(!cfg!(test)),
             toast: None,
             notifications: Vec::new(),
             notification_history: Vec::new(),
@@ -487,6 +491,40 @@ impl App {
         true
     }
 
+    pub fn ensure_models_loaded(&mut self, backend: AgentBackend) {
+        let binary = self.agent_binaries.binary_for(backend).to_string();
+        self.model_catalogs.ensure_loaded(backend, &binary);
+    }
+
+    pub fn refresh_models(&mut self, backend: AgentBackend) {
+        let binary = self.agent_binaries.binary_for(backend).to_string();
+        self.model_catalogs.refresh(backend, &binary);
+    }
+
+    fn drain_model_catalog_results(&mut self) -> bool {
+        let updated = self.model_catalogs.drain();
+        if updated.is_empty() {
+            return false;
+        }
+        // Re-sync any open Settings model picker or WorkerConfigModal whose backend just loaded.
+        if let Some(edit) = self.settings.editing.as_mut()
+            && let Some(picker) = edit.picker.as_mut()
+            && !picker.filter_dirty
+        {
+            let catalog = self.model_catalogs.get(picker.backend);
+            picker.sync_selection_to_value(&edit.input.value, catalog);
+        }
+        if let Some(ActiveModal::WorkerConfig(modal)) = self.modal.as_mut()
+            && !modal.model_picker.filter_dirty
+        {
+            let catalog = self.model_catalogs.get(modal.model_picker.backend);
+            modal
+                .model_picker
+                .sync_selection_to_value(&modal.model_input.value, catalog);
+        }
+        true
+    }
+
     /// Drains completed background daemon polls, conflict probes, diff fetches, and Rex attach
     /// resumes without blocking the UI thread. Returns `true` if a redraw is warranted.
     pub fn drain_async_updates(&mut self) -> bool {
@@ -495,6 +533,7 @@ impl App {
         let attach_changed = self.drain_attach_resumes();
         let conflict_changed = self.drain_conflict_results();
         let diff_changed = self.drain_diff_results();
+        let models_changed = self.drain_model_catalog_results();
 
         if state_changed {
             let text = self.t();
@@ -506,13 +545,14 @@ impl App {
             self.clamp_selections();
         }
 
-        state_changed || attach_changed || conflict_changed || diff_changed
+        state_changed || attach_changed || conflict_changed || diff_changed || models_changed
     }
 
     /// Returns `true` when any background worker has an in-flight request whose completion should
     /// be picked up promptly by the event loop.
     pub fn has_async_work_in_flight(&self) -> bool {
         self.backend.has_poll_in_flight()
+            || self.model_catalogs.has_in_flight()
             || self
                 .conflict_worker
                 .as_ref()
@@ -562,6 +602,7 @@ impl App {
         let attach_changed = self.drain_attach_resumes();
         let conflict_changed = self.drain_conflict_results();
         let diff_changed = self.drain_diff_results();
+        let models_changed = self.drain_model_catalog_results();
 
         if state_changed || self.backend.is_demo() {
             let text = self.t();
@@ -581,6 +622,7 @@ impl App {
             || attach_changed
             || conflict_changed
             || diff_changed
+            || models_changed
             || self.has_active_animation()
     }
 

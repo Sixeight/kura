@@ -19,9 +19,22 @@ impl App {
         self.github_remote_cache.borrow_mut().clear();
     }
 
+    pub fn activate_settings_selected(&mut self) {
+        let catalog_ref = &self.model_catalogs;
+        let requested_backend = self
+            .settings
+            .activate_selected_with_catalog(|b| catalog_ref.get(b));
+        if let Some(backend) = requested_backend {
+            self.ensure_models_loaded(backend);
+        }
+    }
+
     pub fn save_settings(&mut self) {
-        if self.settings.is_editing() && !self.settings.commit_edit() {
-            return;
+        if self.settings.is_editing() {
+            let catalog_ref = &self.model_catalogs;
+            if !self.settings.commit_edit_with_catalog(|b| catalog_ref.get(b)) {
+                return;
+            }
         }
         match self.settings.save_to_disk() {
             Ok(outcome) => {
@@ -82,18 +95,83 @@ impl App {
     }
 
     pub fn handle_settings_edit_key(&mut self, key: KeyEvent) {
+        // Model picker shortcuts when editing a model field.
+        let picker_backend = self
+            .settings
+            .editing
+            .as_ref()
+            .and_then(|e| e.picker.as_ref().map(|p| p.backend));
+
+        if let Some(backend) = picker_backend {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
+                self.refresh_models(backend);
+                self.set_toast(format!("Refreshing {} models...", backend.label()));
+                return;
+            }
+            match key.code {
+                KeyCode::Down
+                | KeyCode::Char('n')
+                    if key.code == KeyCode::Down
+                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    let catalog = self.model_catalogs.get(backend);
+                    if let Some(edit) = self.settings.editing.as_mut()
+                        && let Some(picker) = edit.picker.as_mut()
+                    {
+                        let len = picker.items(&edit.input.value, catalog).len();
+                        picker.move_down(len);
+                    }
+                    return;
+                }
+                KeyCode::Up
+                | KeyCode::Char('p')
+                    if key.code == KeyCode::Up
+                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    if let Some(edit) = self.settings.editing.as_mut()
+                        && let Some(picker) = edit.picker.as_mut()
+                    {
+                        picker.move_up();
+                    }
+                    return;
+                }
+                KeyCode::Tab => {
+                    let catalog = self.model_catalogs.get(backend);
+                    if let Some(edit) = self.settings.editing.as_mut()
+                        && let Some(picker) = edit.picker.as_mut()
+                        && let Some(item) = picker.selected_item(&edit.input.value, catalog)
+                    {
+                        let val = item.value().to_string();
+                        edit.input.clear();
+                        edit.input.insert_str(&val);
+                        picker.filter_dirty = true;
+                        let len = picker.items(&edit.input.value, catalog).len();
+                        picker.clamp(len);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.settings.cancel_edit();
             }
             KeyCode::Enter => {
-                self.settings.commit_edit();
+                let catalog_ref = &self.model_catalogs;
+                self.settings
+                    .commit_edit_with_catalog(|b| catalog_ref.get(b));
             }
             _ => {
                 if let Some(edit) = self.settings.editing.as_mut()
                     && edit.input.handle_edit_key(key)
                 {
                     edit.error = None;
+                    if let Some(picker) = edit.picker.as_mut() {
+                        picker.filter_dirty = true;
+                        picker.selected_idx = 0;
+                    }
                 }
             }
         }

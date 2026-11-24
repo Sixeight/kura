@@ -745,7 +745,11 @@ impl App {
     }
 
     pub fn open_worker_config_modal(&mut self) {
-        let modal = WorkerConfigModal::from_state(&self.backend.state().worker_settings);
+        let harness = self.backend.state().worker_settings.harness;
+        self.ensure_models_loaded(harness);
+        let catalog = self.model_catalogs.get(harness);
+        let modal =
+            WorkerConfigModal::from_state_with_catalog(&self.backend.state().worker_settings, catalog);
         self.modal = Some(ActiveModal::WorkerConfig(modal));
     }
 

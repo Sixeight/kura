@@ -29,6 +29,7 @@ mod doctor;
 mod hyperlink;
 mod i18n;
 mod input;
+mod model_picker;
 mod mouse;
 mod notification;
 mod rex_pane;

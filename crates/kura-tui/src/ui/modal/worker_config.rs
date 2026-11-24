@@ -5,6 +5,7 @@ use crate::app::{
     WorkerConfigField, WorkerConfigModal,
 };
 use crate::notification::NotificationLevel;
+use crate::ui::helpers::render_model_picker_list;
 use crate::ui::markdown::render_markdown_indented;
 use crate::ui::{parent_state_color, spinner_char};
 use kura_core::{AgentBackend, ParentMessageSender, ParentState};
@@ -18,7 +19,7 @@ use ratatui::widgets::{
 };
 
 pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerConfigModal) {
-    let area = centered_rect(68, 60, frame.area());
+    let area = centered_rect(72, 74, frame.area());
     frame.render_widget(Clear, area);
 
     let settings = &app.state().worker_settings;
@@ -49,9 +50,9 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
             Constraint::Length(1), // gap
             Constraint::Length(1), // model label
             Constraint::Length(3), // model input box
-            Constraint::Length(1), // gap
+            Constraint::Min(3),    // model picker list
             Constraint::Length(2), // effort row
-            Constraint::Min(0),    // spacer
+            Constraint::Length(1), // gap
             Constraint::Length(1), // hints
         ])
         .split(inner);
@@ -122,8 +123,22 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
         sections[1],
     );
 
-    // 2) Model input
+    // 2) Model input + selectable catalog list
     let model_focused = modal.field == WorkerConfigField::Model;
+    let selected_harness = modal.selected_harness();
+    let catalog = app.model_catalogs.get(selected_harness);
+    let loading = app.model_catalogs.is_loading(selected_harness);
+    let source_hint = if loading {
+        "(loading latest models...)".to_string()
+    } else if let Some(cat) = catalog {
+        format!(
+            "({} · {} models, type to filter or custom)",
+            cat.source.label(),
+            cat.models.len()
+        )
+    } else {
+        "(empty = CLI default)".to_string()
+    };
     let model_label = Line::from(vec![
         Span::styled(
             if model_focused {
@@ -139,10 +154,7 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
                 Style::default().fg(Color::DarkGray)
             },
         ),
-        Span::styled(
-            "(empty = CLI default)",
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(source_hint, Style::default().fg(Color::DarkGray)),
     ]);
     frame.render_widget(Paragraph::new(model_label), sections[3]);
 
@@ -163,6 +175,17 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
         );
         frame.render_widget(box_widget, sections[4]);
     }
+
+    render_model_picker_list(
+        frame,
+        sections[5],
+        &modal.model_picker,
+        &modal.model_input.value,
+        catalog,
+        loading,
+        model_focused,
+        Color::Cyan,
+    );
 
     // 3) Effort selector
     let effort_focused = modal.field == WorkerConfigField::Effort;
@@ -205,12 +228,14 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
     // Hints
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("↑/↓/Tab", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled("Tab", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" field   ", Style::default().fg(Color::DarkGray)),
-            Span::styled("←/→", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled("↑/↓/←/→", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
             Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" apply   ", Style::default().fg(Color::DarkGray)),
+            Span::styled("ctrl+f", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(" refresh   ", Style::default().fg(Color::DarkGray)),
             Span::styled("ctrl+r", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" reset   ", Style::default().fg(Color::DarkGray)),
             Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),

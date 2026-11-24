@@ -114,14 +114,14 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('l') | KeyCode::Right => app.move_right(),
         KeyCode::Char(' ') => {
             if app.view == app::ViewMode::Settings {
-                app.settings.activate_selected();
+                app.activate_settings_selected();
             } else {
                 app.open_action_menu();
             }
         }
         KeyCode::Enter => {
             if app.view == app::ViewMode::Settings {
-                app.settings.activate_selected();
+                app.activate_settings_selected();
             } else if app.view == app::ViewMode::Monitor {
                 app.open_selected_monitor_issue();
             } else {

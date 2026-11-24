@@ -1,6 +1,7 @@
 use crate::app::App;
 use crate::mouse::MouseTarget;
 use crate::settings::{SettingsField, SettingsPaneFocus, SettingsSection};
+use crate::ui::helpers::render_model_picker_list;
 use crate::ui::modal::render_single_line_input;
 use crate::ui::{push_hit, sticky_scroll};
 use ratatui::Frame;
@@ -218,7 +219,14 @@ fn render_fields_pane(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let detail_height = if s.is_editing() { 7 } else { 4 };
+    let is_model_picker = s.editing.as_ref().is_some_and(|e| e.picker.is_some());
+    let detail_height = if is_model_picker {
+        13.min(inner.height.saturating_sub(4)).max(7)
+    } else if s.is_editing() {
+        7
+    } else {
+        4
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -377,6 +385,79 @@ fn render_field_rows(frame: &mut Frame, app: &App, fields: &[SettingsField], are
 fn render_field_inspector(frame: &mut Frame, app: &App, field: Option<&SettingsField>, area: Rect) {
     let s = &app.settings;
     if let Some(edit) = &s.editing {
+        if let Some(picker) = &edit.picker {
+            let catalog = app.model_catalogs.get(picker.backend);
+            let loading = app.model_catalogs.is_loading(picker.backend);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Length(3),
+                    Constraint::Min(2),
+                    Constraint::Length(1),
+                ])
+                .split(area);
+
+            let source_label = if loading {
+                format!("[{} · loading...]", picker.backend.label())
+            } else if let Some(cat) = catalog {
+                format!(
+                    "[{} · {} ({})]",
+                    picker.backend.label(),
+                    cat.source.label(),
+                    cat.models.len()
+                )
+            } else {
+                format!("[{}]", picker.backend.label())
+            };
+
+            let header = Line::from(vec![
+                Span::styled(
+                    format!("Editing `{}`  ", edit.key),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(source_label, Style::default().fg(Color::Cyan)),
+            ]);
+            frame.render_widget(Paragraph::new(header), chunks[0]);
+
+            render_single_line_input(frame, chunks[1], &edit.input, Color::Yellow);
+
+            render_model_picker_list(
+                frame,
+                chunks[2],
+                picker,
+                &edit.input.value,
+                catalog,
+                loading,
+                true,
+                Color::Yellow,
+            );
+
+            let footer = if let Some(err) = &edit.error {
+                Line::from(Span::styled(
+                    format!("! {err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(vec![
+                    Span::styled("↑/↓", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(" apply   ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("Tab", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(" fill   ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("ctrl+r", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(" refresh   ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+                ])
+            };
+            frame.render_widget(Paragraph::new(footer), chunks[3]);
+            return;
+        }
+
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
