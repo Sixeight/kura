@@ -1,5 +1,33 @@
 use super::*;
 
+fn tree_issue_sort_rank(state: &StateSnapshot, issue: &kura_core::Issue) -> u8 {
+    let status = state.effective_human_status(issue);
+    let parent_state = state.parent_context(&issue.id).map(|ctx| ctx.state);
+
+    if matches!(status, IssueStatus::WaitingHuman | IssueStatus::Failed)
+        || state.pending_attention_for_issue(&issue.id).is_some()
+        || parent_state == Some(ParentState::WaitingHuman)
+    {
+        return 0;
+    }
+    if status == IssueStatus::InReview {
+        return 1;
+    }
+    if status == IssueStatus::InProgress || parent_state == Some(ParentState::Awake) {
+        return 2;
+    }
+    match status {
+        IssueStatus::Ready => 3,
+        IssueStatus::Backlog => 4,
+        IssueStatus::Done => 5,
+        IssueStatus::Archived => 6,
+        IssueStatus::WaitingHuman
+        | IssueStatus::Failed
+        | IssueStatus::InReview
+        | IssueStatus::InProgress => unreachable!(),
+    }
+}
+
 impl App {
     pub fn cycle_repo_filter(&mut self) {
         let repos = &self.state().repos;
@@ -49,6 +77,8 @@ impl App {
                 .position(|r| matches!(r, TreeRow::Parent(id) if id == &parent_id))
             {
                 self.tree_idx = pos;
+                self.selected_tree_issue_id = Some(parent_id);
+                self.synced_tree_idx = pos;
             }
         }
         self.clamp_selections();
@@ -102,6 +132,8 @@ impl App {
         self.diff_scroll = 0;
         self.logs_scroll_from_bottom.set(0);
         self.tree_idx = 0;
+        self.selected_tree_issue_id = None;
+        self.synced_tree_idx = 0;
         self.board_row = 0;
         self.clamp_selections();
     }
@@ -131,10 +163,10 @@ impl App {
         let state = self.state();
         let rf = self.repo_filter.as_ref();
         let searching = self.is_searching();
-        let mut rows = Vec::new();
+        let mut groups: Vec<(u8, &kura_core::Issue, Vec<&kura_core::Issue>)> = Vec::new();
         for parent in state.visible_parent_issues(rf) {
             let parent_hit = !searching || self.issue_matches_search(parent);
-            let subs: Vec<_> = state
+            let mut subs: Vec<_> = state
                 .visible_sub_issues(&parent.id, rf)
                 .into_iter()
                 .filter(|sub| !self.is_hidden_backlog(sub))
@@ -143,6 +175,17 @@ impl App {
             if (!parent_hit || self.is_hidden_backlog(parent)) && subs.is_empty() {
                 continue;
             }
+            subs.sort_by_key(|sub| tree_issue_sort_rank(state, sub));
+            let parent_rank = subs
+                .iter()
+                .map(|sub| tree_issue_sort_rank(state, sub))
+                .fold(tree_issue_sort_rank(state, parent), u8::min);
+            groups.push((parent_rank, parent, subs));
+        }
+        groups.sort_by_key(|(rank, _, _)| *rank);
+
+        let mut rows = Vec::new();
+        for (_, parent, subs) in groups {
             rows.push(TreeRow::Parent(parent.id.clone()));
             // Folding would hide the hits, so search results are always expanded.
             if searching || !self.collapsed_parents.contains(&parent.id) {
@@ -306,6 +349,25 @@ impl App {
         }
     }
 
+    pub(crate) fn sync_selected_tree_issue(&mut self) {
+        self.selected_tree_issue_id = self
+            .tree_rows()
+            .get(self.tree_idx)
+            .map(|r| r.issue_id().clone());
+        self.synced_tree_idx = self.tree_idx;
+    }
+
+    pub(crate) fn sync_selected_tree_issue_if_diverged(&mut self) {
+        if self.tree_idx != self.synced_tree_idx {
+            self.sync_selected_tree_issue();
+        }
+    }
+
+    pub(crate) fn set_tree_idx(&mut self, idx: usize) {
+        self.tree_idx = idx;
+        self.sync_selected_tree_issue();
+    }
+
     pub(crate) fn clamp_selections(&mut self) {
         if let Some(rf) = &self.repo_filter
             && self.state().repo_by_id(rf).is_none()
@@ -313,11 +375,22 @@ impl App {
             self.repo_filter = None;
         }
 
-        let tree_len = self.tree_rows().len();
-        if tree_len == 0 {
+        let rows = self.tree_rows();
+        if rows.is_empty() {
             self.tree_idx = 0;
-        } else if self.tree_idx >= tree_len {
-            self.tree_idx = tree_len - 1;
+            self.selected_tree_issue_id = None;
+            self.synced_tree_idx = 0;
+        } else {
+            if self.tree_idx == self.synced_tree_idx
+                && let Some(selected_id) = &self.selected_tree_issue_id
+                && let Some(pos) = rows.iter().position(|r| r.issue_id() == selected_id)
+            {
+                self.tree_idx = pos;
+            } else if self.tree_idx >= rows.len() {
+                self.tree_idx = rows.len() - 1;
+            }
+            self.selected_tree_issue_id = Some(rows[self.tree_idx].issue_id().clone());
+            self.synced_tree_idx = self.tree_idx;
         }
 
         let inbox_len = self.inbox_items().len();
@@ -358,7 +431,7 @@ impl App {
             ViewMode::Tree => {
                 let len = self.tree_rows().len();
                 if len > 0 {
-                    self.tree_idx = (self.tree_idx + 1).min(len - 1);
+                    self.set_tree_idx((self.tree_idx + 1).min(len - 1));
                 }
             }
             ViewMode::Inbox => {
@@ -393,7 +466,7 @@ impl App {
         self.diff_scroll = 0;
         self.logs_scroll_from_bottom.set(0);
         match self.view {
-            ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(1),
+            ViewMode::Tree => self.set_tree_idx(self.tree_idx.saturating_sub(1)),
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(1),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(1),
             ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(1),
@@ -406,7 +479,7 @@ impl App {
         self.diff_scroll = 0;
         self.logs_scroll_from_bottom.set(0);
         match self.view {
-            ViewMode::Tree => self.tree_idx = 0,
+            ViewMode::Tree => self.set_tree_idx(0),
             ViewMode::Inbox => self.inbox_idx = 0,
             ViewMode::Board => self.board_row = 0,
             ViewMode::Usage => self.usage_idx = 0,
@@ -422,7 +495,7 @@ impl App {
             ViewMode::Tree => {
                 let len = self.tree_rows().len();
                 if len > 0 {
-                    self.tree_idx = len - 1;
+                    self.set_tree_idx(len - 1);
                 }
             }
             ViewMode::Inbox => {
@@ -461,7 +534,7 @@ impl App {
             ViewMode::Tree => {
                 let len = self.tree_rows().len();
                 if len > 0 {
-                    self.tree_idx = (self.tree_idx + STEP).min(len - 1);
+                    self.set_tree_idx((self.tree_idx + STEP).min(len - 1));
                 }
             }
             ViewMode::Inbox => {
@@ -501,7 +574,7 @@ impl App {
         self.logs_scroll_from_bottom.set(0);
         const STEP: usize = 5;
         match self.view {
-            ViewMode::Tree => self.tree_idx = self.tree_idx.saturating_sub(STEP),
+            ViewMode::Tree => self.set_tree_idx(self.tree_idx.saturating_sub(STEP)),
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(STEP),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(STEP),
             ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(STEP),
@@ -525,7 +598,7 @@ impl App {
             .skip(self.tree_idx + 1)
             .find_map(|(i, r)| matches!(r, TreeRow::Parent(_)).then_some(i))
         {
-            self.tree_idx = next_idx;
+            self.set_tree_idx(next_idx);
         }
     }
 
@@ -540,7 +613,7 @@ impl App {
             .rev()
             .find_map(|(i, r)| matches!(r, TreeRow::Parent(_)).then_some(i))
         {
-            self.tree_idx = prev_idx;
+            self.set_tree_idx(prev_idx);
         }
     }
 
@@ -607,8 +680,8 @@ impl App {
             if self.tree_idx != idx {
                 self.diff_scroll = 0;
                 self.logs_scroll_from_bottom.set(0);
-                self.tree_idx = idx;
             }
+            self.set_tree_idx(idx);
             self.view = ViewMode::Tree;
         }
     }

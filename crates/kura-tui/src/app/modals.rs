@@ -123,7 +123,7 @@ impl App {
                         let attention_id = modal.attention_id.clone();
                         self.modal = None;
                         let t = self.t();
-                        match self.backend.dispatch(Command::ResolveAttention {
+                        match self.dispatch_command(Command::ResolveAttention {
                             attention_id,
                             answer,
                         }) {
@@ -157,12 +157,8 @@ impl App {
             KeyCode::Char('x') => {
                 let attention_id = modal.attention_id.clone();
                 self.modal = None;
-                match self
-                    .backend
-                    .dispatch(Command::DismissAttention { attention_id })
-                {
+                match self.dispatch_command(Command::DismissAttention { attention_id }) {
                     Ok(()) => {
-                        self.clamp_selections();
                         self.set_toast("Attention dismissed");
                     }
                     Err(e) => self.set_toast(format!("Error: {e}")),
@@ -174,7 +170,7 @@ impl App {
                     let attention_id = modal.attention_id.clone();
                     self.modal = None;
                     let t = self.t();
-                    match self.backend.dispatch(Command::ResolveAttention {
+                    match self.dispatch_command(Command::ResolveAttention {
                         attention_id,
                         answer: ans,
                     }) {
@@ -188,7 +184,7 @@ impl App {
                     let attention_id = modal.attention_id.clone();
                     self.modal = None;
                     let t = self.t();
-                    match self.backend.dispatch(Command::ResolveAttention {
+                    match self.dispatch_command(Command::ResolveAttention {
                         attention_id,
                         answer: ans,
                     }) {
@@ -233,7 +229,7 @@ impl App {
                     .unwrap_or_else(|| parent_id.0.clone());
 
                 let t = self.t();
-                match self.backend.dispatch(Command::SendParentMessage {
+                match self.dispatch_command(Command::SendParentMessage {
                     issue_id: parent_id,
                     message,
                 }) {
