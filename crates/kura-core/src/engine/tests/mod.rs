@@ -6,6 +6,7 @@ mod linear;
 mod linear_comments;
 mod mcp;
 mod parent;
+mod parent_status;
 mod pr_poll;
 mod repo_harnesses;
 mod review;

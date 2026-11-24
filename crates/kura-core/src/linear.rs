@@ -528,6 +528,16 @@ impl LinearClient {
         input: &UpdateIssueInput,
         repos: &[RepoConfig],
     ) -> Result<LinearUpdatedIssue> {
+        self.update_issue_with_archive_guard(issue_id, input, repos, None)
+    }
+
+    pub fn update_issue_with_archive_guard(
+        &self,
+        issue_id: &str,
+        input: &UpdateIssueInput,
+        repos: &[RepoConfig],
+        archive_guard_error: Option<&str>,
+    ) -> Result<LinearUpdatedIssue> {
         let needs_metadata =
             input.state_name.is_some() || input.labels.is_some() || !input.add_labels.is_empty();
         let detail = if needs_metadata {
@@ -536,55 +546,7 @@ impl LinearClient {
             None
         };
 
-        let mut gql_input = Map::new();
-        if let Some(title) = &input.title {
-            let trimmed = title.trim();
-            if trimmed.is_empty() {
-                bail!("Issue title cannot be empty");
-            }
-            gql_input.insert("title".into(), json!(trimmed));
-        }
-        if let Some(desc) = &input.description {
-            gql_input.insert("description".into(), json!(desc));
-        }
-        if let Some(priority) = input.priority {
-            if !(0..=4).contains(&priority) {
-                bail!("Linear priority must be between 0 (none) and 4 (low)");
-            }
-            gql_input.insert("priority".into(), json!(priority));
-        }
-        if let Some(state_name) = input
-            .state_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let states = &detail
-                .as_ref()
-                .expect("detail fetched when state_name is set")
-                .available_states;
-            let state_id = resolve_state_id(states, state_name)?;
-            gql_input.insert("stateId".into(), json!(state_id));
-        }
-        if let Some(labels) = &input.labels {
-            let avail = &detail
-                .as_ref()
-                .expect("detail fetched when labels is set")
-                .available_labels;
-            let label_ids = resolve_label_ids(avail, labels)?;
-            gql_input.insert("labelIds".into(), json!(label_ids));
-        } else if !input.add_labels.is_empty() {
-            let avail = &detail
-                .as_ref()
-                .expect("detail fetched when add_labels is non-empty")
-                .available_labels;
-            let label_ids = resolve_label_ids(avail, &input.add_labels)?;
-            gql_input.insert("addedLabelIds".into(), json!(label_ids));
-        }
-
-        if gql_input.is_empty() {
-            bail!("No fields provided to update");
-        }
+        let gql_input = build_issue_update_gql_input(input, detail.as_ref(), archive_guard_error)?;
 
         let payload = json!({
             "query": ISSUE_UPDATE_MUTATION,
@@ -1034,24 +996,98 @@ fn map_linear_state(state_type: &str, state_name: &str) -> IssueStatus {
     crate::linear_status::classify_linear_state(state_type, state_name)
 }
 
-fn resolve_state_id(states: &[LinearWorkflowState], name_or_type: &str) -> Result<String> {
+pub(crate) fn is_known_terminal_linear_state_name(state_name: &str) -> bool {
+    matches!(
+        state_name.trim().to_ascii_lowercase().as_str(),
+        "completed" | "canceled" | "cancelled" | "done"
+    )
+}
+
+fn resolve_workflow_state<'a>(
+    states: &'a [LinearWorkflowState],
+    name_or_type: &str,
+) -> Result<&'a LinearWorkflowState> {
     if let Some(st) = states
         .iter()
         .find(|s| s.name.eq_ignore_ascii_case(name_or_type))
     {
-        return Ok(st.id.clone());
+        return Ok(st);
     }
     if let Some(st) = states
         .iter()
         .find(|s| s.state_type.eq_ignore_ascii_case(name_or_type))
     {
-        return Ok(st.id.clone());
+        return Ok(st);
     }
     let valid: Vec<&str> = states.iter().map(|s| s.name.as_str()).collect();
     bail!(
         "Unknown Linear workflow state `{name_or_type}`. Available states: {}",
         valid.join(", ")
     );
+}
+
+fn resolve_state_id(states: &[LinearWorkflowState], name_or_type: &str) -> Result<String> {
+    resolve_workflow_state(states, name_or_type).map(|st| st.id.clone())
+}
+
+pub(crate) fn build_issue_update_gql_input(
+    input: &UpdateIssueInput,
+    detail: Option<&LinearIssueDetail>,
+    archive_guard_error: Option<&str>,
+) -> Result<Map<String, Value>> {
+    let mut gql_input = Map::new();
+    if let Some(title) = &input.title {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            bail!("Issue title cannot be empty");
+        }
+        gql_input.insert("title".into(), json!(trimmed));
+    }
+    if let Some(desc) = &input.description {
+        gql_input.insert("description".into(), json!(desc));
+    }
+    if let Some(priority) = input.priority {
+        if !(0..=4).contains(&priority) {
+            bail!("Linear priority must be between 0 (none) and 4 (low)");
+        }
+        gql_input.insert("priority".into(), json!(priority));
+    }
+    if let Some(state_name) = input
+        .state_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let states = &detail
+            .context("Missing Linear issue detail while resolving workflow state")?
+            .available_states;
+        let state = resolve_workflow_state(states, state_name)?;
+        if map_linear_state(&state.state_type, &state.name).is_archived()
+            && let Some(err_msg) = archive_guard_error
+        {
+            bail!("{err_msg}");
+        }
+        gql_input.insert("stateId".into(), json!(state.id));
+    }
+    if let Some(labels) = &input.labels {
+        let avail = &detail
+            .context("Missing Linear issue detail while resolving labels")?
+            .available_labels;
+        let label_ids = resolve_label_ids(avail, labels)?;
+        gql_input.insert("labelIds".into(), json!(label_ids));
+    } else if !input.add_labels.is_empty() {
+        let avail = &detail
+            .context("Missing Linear issue detail while resolving added labels")?
+            .available_labels;
+        let label_ids = resolve_label_ids(avail, &input.add_labels)?;
+        gql_input.insert("addedLabelIds".into(), json!(label_ids));
+    }
+
+    if gql_input.is_empty() {
+        bail!("No fields provided to update");
+    }
+
+    Ok(gql_input)
 }
 
 fn resolve_label_ids(available: &[LinearLabel], requested: &[String]) -> Result<Vec<String>> {
@@ -2251,5 +2287,89 @@ mod tests {
                 labels: vec!["kura".into(), "follow-up".into()],
             })
         );
+    }
+
+    #[test]
+    fn build_issue_update_gql_input_enforces_archive_guard_on_custom_terminal_states() {
+        let detail = LinearIssueDetail {
+            id: "iss-1".into(),
+            key: "SIX-86".into(),
+            title: "Parent".into(),
+            description: "".into(),
+            url: "https://linear.app/sixeight/issue/SIX-86".into(),
+            priority: 2,
+            branch_name: None,
+            state_name: "In Progress".into(),
+            state_type: "started".into(),
+            assignee: None,
+            labels: vec![],
+            comments: vec![],
+            team_id: "team-1".into(),
+            team_key: "SIX".into(),
+            team_name: "Sixeight".into(),
+            available_states: vec![
+                LinearWorkflowState {
+                    id: "st-progress".into(),
+                    name: "In Progress".into(),
+                    state_type: "started".into(),
+                },
+                LinearWorkflowState {
+                    id: "st-released".into(),
+                    name: "Released".into(),
+                    state_type: "completed".into(),
+                },
+                LinearWorkflowState {
+                    id: "st-wontfix".into(),
+                    name: "Won't Fix".into(),
+                    state_type: "canceled".into(),
+                },
+            ],
+            available_labels: vec![],
+        };
+
+        // Custom completed state is rejected when archive guard is active
+        let released_input = UpdateIssueInput {
+            state_name: Some("Released".into()),
+            ..Default::default()
+        };
+        let err = build_issue_update_gql_input(
+            &released_input,
+            Some(&detail),
+            Some("active worker exists"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("active worker exists"));
+
+        // Custom canceled state is also rejected when archive guard is active
+        let wontfix_input = UpdateIssueInput {
+            state_name: Some("Won't Fix".into()),
+            ..Default::default()
+        };
+        let err = build_issue_update_gql_input(
+            &wontfix_input,
+            Some(&detail),
+            Some("active worker exists"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("active worker exists"));
+
+        // Non-terminal state is allowed even when archive guard is active
+        let active_input = UpdateIssueInput {
+            state_name: Some("In Progress".into()),
+            ..Default::default()
+        };
+        let gql = build_issue_update_gql_input(
+            &active_input,
+            Some(&detail),
+            Some("active worker exists"),
+        )
+        .unwrap();
+        assert_eq!(gql["stateId"], json!("st-progress"));
+
+        // Custom completed state is allowed when archive guard is None
+        let gql = build_issue_update_gql_input(&released_input, Some(&detail), None).unwrap();
+        assert_eq!(gql["stateId"], json!("st-released"));
     }
 }

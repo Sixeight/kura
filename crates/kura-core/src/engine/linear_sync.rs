@@ -642,4 +642,174 @@ impl KuraEngine {
             format!("Failed to auto-start after Linear moved it to In Progress: {err:#}"),
         );
     }
+
+    /// 対象 Issue（親 Issue の場合は配下の Sub Issue も含む）にアクティブな Worker
+    /// （`Queued` / `Running` / `Paused` / `WaitingHuman`）が存在すれば `(issue_key, status)` を返す。
+    pub(super) fn active_workers_blocking_archive(
+        &self,
+        target: &Issue,
+    ) -> Vec<(String, SessionStatus)> {
+        let mut watched_ids = HashSet::new();
+        watched_ids.insert(target.id.clone());
+        if target.is_parent() {
+            for sub in self
+                .state
+                .issues
+                .iter()
+                .filter(|i| i.parent_id() == Some(&target.id))
+            {
+                watched_ids.insert(sub.id.clone());
+            }
+        }
+        self.state
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.role == SessionRole::SubWorker
+                    && watched_ids.contains(&s.issue_id)
+                    && matches!(
+                        s.status,
+                        SessionStatus::Queued
+                            | SessionStatus::Running
+                            | SessionStatus::Paused
+                            | SessionStatus::WaitingHuman
+                    )
+            })
+            .map(|s| {
+                let key = self
+                    .state
+                    .issue_by_id(&s.issue_id)
+                    .map(|i| i.key.clone())
+                    .unwrap_or_else(|| s.issue_id.0.clone());
+                (key, s.status)
+            })
+            .collect()
+    }
+
+    /// ステータス変更前にアクティブ Worker ガードを検証する。
+    /// 既知の終了状態名（`Done` / `Canceled` 等）なら Linear API 呼び出し前に即拒否し、
+    /// カスタム状態名（`Released` 等）向けには `issueUpdate` 前の検証用エラーメッセージを返す。
+    pub(super) fn check_archive_guard_for_state_name(
+        &self,
+        target: &Issue,
+        state_name: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(state_name) = state_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let blockers = self.active_workers_blocking_archive(target);
+        if blockers.is_empty() {
+            return Ok(None);
+        }
+        let details = blockers
+            .iter()
+            .map(|(key, status)| format!("{key} ({})", status.label()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let err_msg = format!(
+            "Cannot move {} to a completed/canceled state while active worker(s) exist: {details}",
+            target.key
+        );
+        if crate::linear::is_known_terminal_linear_state_name(state_name) {
+            bail!("{err_msg}");
+        }
+        Ok(Some(err_msg))
+    }
+
+    /// Linear の `issueUpdate` 結果を kura の内部状態へ整合的に反映する。
+    /// `Issue.status`・`Issue.linear_fields`・`linear_status.baseline`・`ParentContext`・未解決 Attention を同期する。
+    pub(super) fn apply_linear_issue_update(
+        &mut self,
+        target_id: &IssueId,
+        updated: &LinearUpdatedIssue,
+        state_updated: bool,
+        resolve_reason: &str,
+    ) {
+        let Some((is_parent, effective_status, status_synced)) = self
+            .state
+            .issues
+            .iter_mut()
+            .find(|i| &i.id == target_id)
+            .map(|existing| {
+                existing.title = updated.title.clone();
+                existing.description = updated.description.clone();
+                existing.repo_id = updated.repo_id.clone();
+                match existing.linear_fields.as_mut() {
+                    Some(fields) => {
+                        fields.state_name = updated.state_name.clone();
+                        fields.priority = updated.priority;
+                        fields.labels = updated.labels.clone();
+                    }
+                    None => {
+                        existing.linear_fields = Some(LinearFields {
+                            state_name: updated.state_name.clone(),
+                            priority: updated.priority,
+                            assignee: None,
+                            labels: updated.labels.clone(),
+                        });
+                    }
+                }
+                let should_update_status = state_updated
+                    || updated.status.is_archived()
+                    || !matches!(
+                        existing.status,
+                        IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
+                    );
+                if should_update_status {
+                    existing.status = updated.status;
+                }
+                (existing.is_parent(), existing.status, should_update_status)
+            })
+        else {
+            return;
+        };
+
+        if status_synced {
+            self.linear_status
+                .baseline
+                .insert(target_id.clone(), effective_status);
+        }
+
+        if effective_status.is_archived() {
+            self.resolve_pending_attentions_for_issue(target_id, None, resolve_reason);
+            if is_parent
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| &c.issue_id == target_id)
+            {
+                ctx.state = ParentState::Completed;
+            }
+        } else if is_parent {
+            match self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| &c.issue_id == target_id)
+            {
+                Some(ctx) => {
+                    if ctx.state == ParentState::Completed {
+                        ctx.state = ParentState::Idle;
+                    }
+                }
+                None => {
+                    self.state.parent_contexts.push(ParentContext {
+                        issue_id: target_id.clone(),
+                        state: ParentState::Idle,
+                        summary: "Synced from Linear. Press [s] to wake Parent Orchestrator."
+                            .into(),
+                        plan: vec![],
+                        decisions: vec![],
+                        messages: vec![],
+                        wake_count: 0,
+                        total_tokens: 0,
+                        last_woke_reason: None,
+                        last_woke_at: None,
+                        awake_ticks_remaining: 0,
+                    });
+                }
+            }
+        }
+    }
 }

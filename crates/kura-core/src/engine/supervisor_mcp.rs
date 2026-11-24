@@ -40,6 +40,10 @@ impl KuraEngine {
                 mutated = true;
                 self.supervisor_mcp_create_parent_issue(&arguments)
             }
+            "kura_supervisor_update_parent_status" => {
+                mutated = true;
+                self.supervisor_mcp_update_parent_status(&arguments)
+            }
             other => bail!("Unknown supervisor MCP tool: {other}"),
         }?;
 
@@ -690,5 +694,67 @@ impl KuraEngine {
             self.resolve_supervisor_parent_creation_target(args)?;
         let created = client.create_parent_issue(&input, target_repo_id.as_ref(), &repos)?;
         Ok(self.register_created_parent_issue(created))
+    }
+
+    pub(super) fn apply_supervisor_parent_status_update(
+        &mut self,
+        parent_id: &IssueId,
+        updated: &LinearUpdatedIssue,
+    ) -> serde_json::Value {
+        self.apply_linear_issue_update(
+            parent_id,
+            updated,
+            true,
+            "Parent issue archived by Supervisor",
+        );
+        self.push_event(
+            Some(updated.repo_id.clone()),
+            Some(updated.key.clone()),
+            format!(
+                "Supervisor updated parent {} status to {} ({})",
+                updated.key,
+                updated.state_name,
+                updated.status.label()
+            ),
+        );
+        serde_json::json!({
+            "ok": true,
+            "id": updated.id,
+            "key": updated.key,
+            "status": updated.status.label(),
+            "state_name": updated.state_name,
+            "linear_url": updated.url,
+        })
+    }
+
+    fn supervisor_mcp_update_parent_status(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
+        let parent = self.resolve_global_parent(key)?;
+        let state_name = args
+            .get("state_name")
+            .or_else(|| args.get("state"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `state_name`"))?
+            .to_string();
+
+        let archive_guard_error =
+            self.check_archive_guard_for_state_name(&parent, Some(&state_name))?;
+        let (client, repos) = self.linear_client_and_workspace_repos(&parent.repo_id)?;
+        let input = UpdateIssueInput {
+            state_name: Some(state_name),
+            ..Default::default()
+        };
+        let updated = client.update_issue_with_archive_guard(
+            &parent.id.0,
+            &input,
+            &repos,
+            archive_guard_error.as_deref(),
+        )?;
+        Ok(self.apply_supervisor_parent_status_update(&parent.id, &updated))
     }
 }
