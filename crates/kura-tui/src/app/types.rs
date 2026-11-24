@@ -613,7 +613,7 @@ pub struct ExternalViewerLaunch {
     /// false for background openers (e.g. browser `xdg-open` / `gh pr view --web`) that must not
     /// tear down the TUI alternate screen.
     pub interactive: bool,
-    /// When true and `kura` is running inside Rex (`REX_SESSION`), open in a Rex floating pane
+    /// When true and `kura` is running inside Rex (`REX_BLOCK`), open in a Rex floating pane
     /// instead of taking over `kura`'s terminal.
     pub prefer_rex_floating_pane: bool,
     /// Appended to the toast shown when an interactive launch exits (or opens in a floating pane).

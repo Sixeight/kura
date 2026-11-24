@@ -7,15 +7,37 @@ use std::process::{Command as ProcessCommand, Stdio};
 const TERMINAL_SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 const FLOATING_PANE_BOUNDS: [f64; 4] = [0.1, 0.1, 0.8, 0.8];
 
-/// Returns the active Rex session ID from `REX_SESSION`, or `None` when not running inside Rex.
+/// Resolves the active Rex session ID from `REX_BLOCK` via `rex whoami --json`,
+/// or `None` when not running inside Rex or the block cannot be resolved.
 pub fn current_session_id() -> Option<String> {
-    parse_session_id(std::env::var("REX_SESSION").ok().as_deref())
+    let block_id = parse_non_empty(std::env::var("REX_BLOCK").ok().as_deref())?;
+    resolve_session_id_for_block(&block_id)
 }
 
-fn parse_session_id(raw: Option<&str>) -> Option<String> {
+fn parse_non_empty(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn resolve_session_id_for_block(block_id: &str) -> Option<String> {
+    let output = ProcessCommand::new("rex")
+        .args(["whoami", "--autostart=false", "--json"])
+        .env("REX_BLOCK", block_id)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_whoami_session_id(&output.stdout)
+}
+
+fn parse_whoami_session_id(stdout: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(stdout).ok()?;
+    parse_non_empty(value.get("session_id").and_then(Value::as_str))
 }
 
 /// Builds the `session.new_layer` JSON arguments for launching `launch` in a floating terminal pane.
@@ -132,14 +154,33 @@ mod tests {
     }
 
     #[test]
-    fn parse_session_id_ignores_missing_or_blank_values() {
-        assert_eq!(parse_session_id(None), None);
-        assert_eq!(parse_session_id(Some("")), None);
-        assert_eq!(parse_session_id(Some("   \t\n ")), None);
+    fn parse_non_empty_ignores_missing_or_blank_values() {
+        assert_eq!(parse_non_empty(None), None);
+        assert_eq!(parse_non_empty(Some("")), None);
+        assert_eq!(parse_non_empty(Some("   \t\n ")), None);
         assert_eq!(
-            parse_session_id(Some(" session:abc-123 \n")),
+            parse_non_empty(Some(" block:abc-123 \n")),
+            Some("block:abc-123".into())
+        );
+    }
+
+    #[test]
+    fn parse_whoami_session_id_extracts_non_empty_session_id() {
+        assert_eq!(
+            parse_whoami_session_id(
+                br#"{"session_id":"session:abc-123","window_id":"window:1","block_id":"block:1"}"#
+            ),
             Some("session:abc-123".into())
         );
+        assert_eq!(
+            parse_whoami_session_id(br#"{"session_id":"  session:abc-123  "}"#),
+            Some("session:abc-123".into())
+        );
+        assert_eq!(parse_whoami_session_id(br#"{"session_id":""}"#), None);
+        assert_eq!(parse_whoami_session_id(br#"{"session_id":"   "}"#), None);
+        assert_eq!(parse_whoami_session_id(br#"{"session_id":null}"#), None);
+        assert_eq!(parse_whoami_session_id(br#"{"account":"user"}"#), None);
+        assert_eq!(parse_whoami_session_id(b"not json"), None);
     }
 
     #[test]
