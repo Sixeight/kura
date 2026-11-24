@@ -2,7 +2,7 @@ use super::*;
 use crate::settings::SettingsSection;
 
 #[test]
-fn settings_view_renders_all_nine_reorganized_sections() {
+fn settings_view_renders_all_ten_reorganized_sections() {
     let mut terminal = Terminal::new(TestBackend::new(140, 42)).unwrap();
     let mut app = App::new(KuraEngine::with_demo_data());
     app.set_view(ViewMode::Settings);
@@ -46,6 +46,6 @@ fn settings_view_renders_all_nine_reorganized_sections() {
     terminal.draw(|f| render(f, &app)).unwrap();
     let hb_screen = screen_text(&terminal);
     assert!(hb_screen.contains("Supervisor Heartbeat"));
-    assert!(hb_screen.contains("interval_secs"));
+    assert!(hb_screen.contains("auto_start_todo"));
     assert!(hb_screen.contains("Heartbeat ●"));
 }

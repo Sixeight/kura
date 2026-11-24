@@ -19,18 +19,7 @@ impl KuraEngine {
         if is_archived {
             bail!("{key} is archived");
         }
-        let has_active_or_queued_worker = self.state.sessions.iter().any(|s| {
-            &s.issue_id == issue_id
-                && s.role == SessionRole::SubWorker
-                && matches!(
-                    s.status,
-                    SessionStatus::Queued
-                        | SessionStatus::Running
-                        | SessionStatus::WaitingHuman
-                        | SessionStatus::Paused
-                )
-        });
-        if has_active_or_queued_worker {
+        if self.has_active_or_queued_worker(issue_id) {
             bail!("{key} already has an active or queued worker");
         }
         if !matches!(
@@ -170,9 +159,9 @@ impl KuraEngine {
             mut permission_mode,
             mut worker_max_budget_usd,
         ) = if is_conflict_resolution {
-            self.effective_conflict_settings()
+            self.effective_conflict_settings(&sub.repo_id)
         } else {
-            self.effective_worker_settings()
+            self.effective_worker_settings(&sub.repo_id)
         };
 
         // Resuming an existing external session ID must stay on the backend that created it
@@ -218,6 +207,11 @@ impl KuraEngine {
 
         let worker_sys = worker_system_prompt(&sub.key, &agent_language);
 
+        let shared_knowledge = self
+            .format_shared_knowledge_prompt_section(Some(&sub.repo_id.0))
+            .map(|k| format!("\n\n{k}"))
+            .unwrap_or_default();
+
         let now = Utc::now();
         let build_fresh_prompt = |state: &StateSnapshot| {
             let parent_decisions = state
@@ -238,7 +232,7 @@ impl KuraEngine {
                 .unwrap_or_default();
 
             format!(
-                "Implement Linear {} {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}{extra}",
+                "Implement Linear {} {} ({}):\n\n{}\n\nLinear URL: {}{parent_decisions}{shared_knowledge}{extra}",
                 if sub.is_parent() {
                     "issue"
                 } else {
@@ -499,6 +493,20 @@ impl KuraEngine {
         })
     }
 
+    pub(super) fn has_active_or_queued_worker(&self, issue_id: &IssueId) -> bool {
+        self.state.sessions.iter().any(|s| {
+            &s.issue_id == issue_id
+                && s.role == SessionRole::SubWorker
+                && matches!(
+                    s.status,
+                    SessionStatus::Queued
+                        | SessionStatus::Running
+                        | SessionStatus::WaitingHuman
+                        | SessionStatus::Paused
+                )
+        })
+    }
+
     pub(super) fn max_concurrent_workers(&self) -> usize {
         match &self.mode {
             EngineMode::Live { config, .. } => config.max_concurrent_workers(),
@@ -598,7 +606,7 @@ impl KuraEngine {
                 let now = Utc::now();
                 let (backend, model, worker_effort) = match &self.mode {
                     EngineMode::Live { .. } => {
-                        let (b, m, e, _, _) = self.effective_worker_settings();
+                        let (b, m, e, _, _) = self.effective_worker_settings(&issue.repo_id);
                         (b, m, e)
                     }
                     EngineMode::Demo => {
@@ -732,11 +740,11 @@ impl KuraEngine {
         let failed_sid = SessionId(self.next_id("worker"));
         let (backend, worker_model, worker_effort) = match &self.mode {
             EngineMode::Live { .. } => {
-                let (b, m, e, _, _) = self.effective_worker_settings();
+                let (b, m, e, _, _) = self.effective_worker_settings(repo_id);
                 (b, m, e)
             }
             EngineMode::Demo => {
-                let (b, m, e, _, _) = self.effective_worker_settings();
+                let (b, m, e, _, _) = self.effective_worker_settings(repo_id);
                 (b, m, e)
             }
         };
@@ -987,7 +995,8 @@ impl KuraEngine {
                     {
                         let (base_ref, conflict_files) =
                             self.refresh_conflict_context(&issue_id, &conflict_ctx);
-                        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings();
+                        let (conflict_backend, _, _, _, _) =
+                            self.effective_conflict_settings(&repo_id);
                         match ext_id {
                             Some(external_session_id) if sess_backend == conflict_backend => {
                                 WorkerResumePrompt::ResolveConflicts {
@@ -1134,7 +1143,8 @@ impl KuraEngine {
                     } else {
                         let (base_ref, conflict_files) =
                             self.refresh_conflict_context(&issue_id, &conflict_ctx);
-                        let (conflict_backend, _, _, _, _) = self.effective_conflict_settings();
+                        let (conflict_backend, _, _, _, _) =
+                            self.effective_conflict_settings(&repo_id);
                         let operator_note =
                             (!is_standard_resume_answer(&answer)).then(|| answer.clone());
                         if let Some(ext_id) = ext_session_id.clone()
@@ -1639,6 +1649,28 @@ impl KuraEngine {
                 issue_id,
                 Some(SessionRole::SubWorker),
                 "Resolved by worker completion",
+            );
+            self.extract_knowledge_from_worker_completion(
+                session_id, issue_id, repo_id, &issue_key, final_text,
+            );
+
+            let comment_body = format_worker_completed_comment(
+                issue_snapshot
+                    .as_ref()
+                    .and_then(|i| i.branch_name.as_deref()),
+                summary.as_ref(),
+                {
+                    let r = final_text.trim();
+                    (!r.is_empty()).then_some(r)
+                },
+                DEFAULT_MAX_FINAL_REPORT_CHARS,
+            );
+            self.post_linear_lifecycle_comment(
+                issue_id,
+                repo_id,
+                &issue_key,
+                LinearCommentEvent::WorkerCompleted,
+                comment_body,
             );
 
             // Handle automatic push (if PR already exists) or automatic PR creation (if configured)

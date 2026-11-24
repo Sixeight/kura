@@ -156,6 +156,9 @@ fn render_sections_pane(frame: &mut Frame, app: &App, area: Rect) {
             SettingsSection::Heartbeat if s.draft.heartbeat.enabled => {
                 spans.push(Span::styled(" ●", Style::default().fg(Color::Green)));
             }
+            SettingsSection::Knowledge if s.draft.knowledge.enabled => {
+                spans.push(Span::styled(" ●", Style::default().fg(Color::Green)));
+            }
             SettingsSection::Sandbox
                 if s.draft.sandbox.backend != kura_core::SandboxBackendKind::None =>
             {

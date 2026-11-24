@@ -17,15 +17,19 @@ fn supervisor_system_prompt(backend: AgentBackend, agent_language: &str) -> Stri
              (`kura_supervisor_overview`, `kura_supervisor_get_worker_logs`, `kura_supervisor_get_issue_diff`, \
              `kura_supervisor_wake_parent`, `kura_supervisor_message_parent`, `kura_supervisor_pause_worker`, \
              `kura_supervisor_resume_worker`, `kura_supervisor_reorder_queue`, `kura_supervisor_dismiss_attention`, \
-             `kura_supervisor_create_parent_issue`). \
+             `kura_supervisor_create_parent_issue`, `kura_supervisor_update_parent_status`, \
+             `kura_supervisor_start_issue`). \
              Use your tools to inspect stalled workers, merge conflicts, or queue bottlenecks and intervene when \
              clearly helpful. When you identify a new top-level follow-up task or cross-cutting issue that should \
-             be tracked independently, you can create a new Linear parent issue with `kura_supervisor_create_parent_issue`. \
+             be tracked independently, you can create a new Linear parent issue with `kura_supervisor_create_parent_issue`, \
+             and you can update a parent issue's workflow state in Linear and kura with `kura_supervisor_update_parent_status`. \
+             When `auto_start_todo` is enabled and worker slots are available, you may start suitable Ready (Todo) \
+             parent or sub-issues within the available capacity using `kura_supervisor_start_issue`. \
              Always return `HeartbeatDecisionOutput` JSON prioritizing pending Inbox items \
              (attentions and reviews), recording concise handoff notes for the next heartbeat in `notes_to_record`, \
              and raising a global `attention_request` only when human judgment is genuinely required. \
              Do not duplicate actions already performed via MCP in `wake_parents`, `pause_workers`, `resume_workers`, \
-             or `reorder_queue`. {lang_rule}"
+             `reorder_queue`, or `start_issues`. {lang_rule}"
         ),
         AgentBackend::Codex | AgentBackend::Antigravity => format!(
             "You are kura's global stateless Supervisor heartbeat agent. \
@@ -34,10 +38,14 @@ fn supervisor_system_prompt(backend: AgentBackend, agent_language: &str) -> Stri
              (`kura_supervisor_overview`, `kura_supervisor_get_worker_logs`, `kura_supervisor_get_issue_diff`, \
              `kura_supervisor_wake_parent`, `kura_supervisor_message_parent`, `kura_supervisor_pause_worker`, \
              `kura_supervisor_resume_worker`, `kura_supervisor_reorder_queue`, `kura_supervisor_dismiss_attention`, \
-             `kura_supervisor_create_parent_issue`). \
+             `kura_supervisor_create_parent_issue`, `kura_supervisor_update_parent_status`, \
+             `kura_supervisor_start_issue`). \
              Inspect stalled workers, merge conflicts, or queue bottlenecks and intervene when clearly helpful. \
              When a new top-level follow-up task or cross-cutting issue should be tracked independently, you can \
-             create a new Linear parent issue with `kura_supervisor_create_parent_issue`. \
+             create a new Linear parent issue with `kura_supervisor_create_parent_issue`, and you can update a \
+             parent issue's workflow state with `kura_supervisor_update_parent_status`. \
+             When `auto_start_todo` is enabled and worker slots are available, you may start suitable Ready (Todo) \
+             parent or sub-issues within the available capacity using `kura_supervisor_start_issue`. \
              Return `HeartbeatDecisionOutput` JSON prioritizing pending Inbox items, recording concise handoff notes \
              in `notes_to_record`, and raising a global `attention_request` only when human judgment is genuinely required. \
              Do not duplicate actions already performed via MCP in the fallback fields. {lang_rule}"
@@ -47,7 +55,7 @@ fn supervisor_system_prompt(backend: AgentBackend, agent_language: &str) -> Stri
              You sit above all Parent Orchestrators and Sub Workers across every configured repository. \
              You act by returning the structured `HeartbeatDecisionOutput` JSON (`summary`, `notes_to_record`, \
              `inbox_priorities`, `actions_taken`, `wake_parents`, `pause_workers`, `resume_workers`, \
-             `reorder_queue`, `attention_request`). \
+             `reorder_queue`, `start_issues`, `attention_request`). \
              Prioritize pending Inbox items (attentions and reviews), record concise handoff notes for the next \
              heartbeat, and raise a global `attention_request` only when human judgment is genuinely required. {lang_rule}"
         ),
@@ -89,10 +97,114 @@ impl KuraEngine {
         self.push_event(None, None, format!("Supervisor heartbeat {status}"));
     }
 
-    /// Returns true when there are no active parents/workers/reviews and no pending Inbox items.
+    pub(super) fn heartbeat_auto_start_todo_enabled(&self) -> bool {
+        match &self.mode {
+            EngineMode::Live { config, .. } => config.heartbeat.auto_start_todo,
+            EngineMode::Demo => false,
+        }
+    }
+
+    pub(super) fn available_worker_slots(&self) -> usize {
+        let running = self.running_worker_count();
+        let queued = self.queued_worker_sessions().count();
+        let pending_auto_started = self
+            .active_heartbeat_auto_started
+            .iter()
+            .filter(|id| !self.has_active_or_queued_worker(id))
+            .count();
+        self.max_concurrent_workers()
+            .saturating_sub(running + queued + pending_auto_started)
+    }
+
+    pub(super) fn startable_ready_issues(&self) -> Vec<&Issue> {
+        let mut issues: Vec<&Issue> = self
+            .state
+            .issues
+            .iter()
+            .filter(|i| {
+                !self.state.is_issue_archived(i)
+                    && i.status == IssueStatus::Ready
+                    && !self.has_active_or_queued_worker(&i.id)
+                    && (!i.is_parent()
+                        || self.state.parent_context(&i.id).is_none_or(|c| {
+                            !matches!(c.state, ParentState::Awake | ParentState::WaitingHuman)
+                        }))
+            })
+            .collect();
+        issues.sort_by_key(|i| {
+            i.linear_fields
+                .as_ref()
+                .map(|f| f.priority)
+                .filter(|p| (1..=4).contains(p))
+                .unwrap_or(i32::MAX)
+        });
+        issues
+    }
+
+    /// Start a Ready (Todo) parent or sub-issue on behalf of the Supervisor, enforcing engine guardrails.
+    pub(super) fn supervisor_start_ready_issue(
+        &mut self,
+        key_or_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Issue> {
+        if !self.heartbeat_auto_start_todo_enabled() {
+            bail!("Heartbeat `auto_start_todo` is disabled in `[heartbeat]` configuration");
+        }
+        let available = self.available_worker_slots();
+        if available == 0 {
+            bail!(
+                "No available worker slots ({} running, {} queued, max {})",
+                self.running_worker_count(),
+                self.queued_worker_sessions().count(),
+                self.max_concurrent_workers()
+            );
+        }
+        let target = self.resolve_global_issue(Some(key_or_id))?;
+        if self.state.is_issue_archived(&target) {
+            bail!("Issue {} is archived", target.key);
+        }
+        if target.status != IssueStatus::Ready {
+            bail!(
+                "Issue {} is {} (only Ready issues can be auto-started)",
+                target.key,
+                target.status.label()
+            );
+        }
+        if self.has_active_or_queued_worker(&target.id) {
+            bail!(
+                "Issue {} already has an active or queued worker",
+                target.key
+            );
+        }
+        if target.is_parent()
+            && let Some(ctx) = self.state.parent_context(&target.id)
+            && matches!(ctx.state, ParentState::Awake | ParentState::WaitingHuman)
+        {
+            bail!("Parent {} is {}", target.key, ctx.state.label());
+        }
+
+        if target.is_parent() {
+            self.start_parent_issue(&target.id)?;
+        } else {
+            self.start_sub_issue(&target.id)?;
+        }
+        self.active_heartbeat_auto_started.insert(target.id.clone());
+
+        if let Some(note) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            self.push_event(
+                Some(target.repo_id.clone()),
+                Some(target.key.clone()),
+                format!("Supervisor auto-started {}: {note}", target.key),
+            );
+        }
+        Ok(target)
+    }
+
+    /// Returns true when there are no active parents/workers/reviews, no pending Inbox items,
+    /// and (unless `auto_start_todo` has both capacity and startable Ready issues) nothing to act on.
     pub(super) fn is_system_idle_for_heartbeat(&self) -> bool {
         let has_active_session = self.state.sessions.iter().any(|s| {
-            s.role != SessionRole::Supervisor
+            !matches!(s.role, SessionRole::Supervisor | SessionRole::Knowledge)
                 && matches!(
                     s.status,
                     SessionStatus::Queued
@@ -122,8 +234,14 @@ impl KuraEngine {
         if has_active_issue {
             return false;
         }
-        self.state.pending_attentions(None).is_empty()
-            && self.state.pending_reviews(None).is_empty()
+        if !self.state.pending_attentions(None).is_empty()
+            || !self.state.pending_reviews(None).is_empty()
+        {
+            return false;
+        }
+        !(self.heartbeat_auto_start_todo_enabled()
+            && self.available_worker_slots() > 0
+            && !self.startable_ready_issues().is_empty())
     }
 
     pub(super) fn maybe_tick_live_heartbeat(&mut self) -> bool {
@@ -187,7 +305,7 @@ impl KuraEngine {
 
         let (role, socket_path, agent_language) = match &self.mode {
             EngineMode::Live { config, .. } => (
-                config.resolved_role(HarnessPurpose::Supervisor),
+                config.resolved_role(HarnessPurpose::Heartbeat),
                 config.socket_path(),
                 config.effective_agent_language().to_string(),
             ),
@@ -277,6 +395,7 @@ impl KuraEngine {
 
         self.state.heartbeat.state = HeartbeatState::Running;
         self.active_heartbeat_reason = Some(trigger_reason.to_string());
+        self.active_heartbeat_auto_started.clear();
 
         self.state.sessions.push(AgentSession {
             id: session_id,
@@ -351,11 +470,8 @@ impl KuraEngine {
             ));
         }
 
-        out.push_str(&format!(
-            "\nWorker Capacity: {}/{} running\n",
-            self.running_worker_count(),
-            self.max_concurrent_workers()
-        ));
+        let running_workers = self.running_worker_count();
+        let max_workers = self.max_concurrent_workers();
         let queued: Vec<String> = self
             .queued_worker_sessions()
             .enumerate()
@@ -368,8 +484,63 @@ impl KuraEngine {
                 format!("#{} {key}", idx + 1)
             })
             .collect();
+        let available_slots = self.available_worker_slots();
+        let auto_start_todo = self.heartbeat_auto_start_todo_enabled();
+
+        out.push_str(&format!(
+            "\nWorker Capacity: {running_workers}/{max_workers} running, {} queued, {available_slots} available slot(s)\n",
+            queued.len()
+        ));
+        out.push_str(&format!(
+            "Auto-Start Todo: {}\n",
+            if auto_start_todo {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        ));
         if !queued.is_empty() {
             out.push_str(&format!("Queued Workers: {}\n", queued.join(", ")));
+        }
+
+        let startable_ready = self.startable_ready_issues();
+        out.push_str(&format!(
+            "\nStartable Ready (Todo) Issues ({}):\n",
+            startable_ready.len()
+        ));
+        for issue in &startable_ready {
+            let kind_label = match &issue.kind {
+                IssueKind::Parent => "parent".to_string(),
+                IssueKind::Sub { parent_id } => {
+                    let parent_key = self
+                        .state
+                        .issue_by_id(parent_id)
+                        .map(|p| p.key.as_str())
+                        .unwrap_or(parent_id.0.as_str());
+                    format!("sub of {parent_key}")
+                }
+            };
+            let repo_name = self
+                .state
+                .repo_by_id(&issue.repo_id)
+                .map(|r| r.name.as_str())
+                .unwrap_or("?");
+            let priority_label = issue
+                .linear_fields
+                .as_ref()
+                .and_then(LinearFields::priority_label)
+                .unwrap_or("None");
+            let labels_str = issue
+                .linear_fields
+                .as_ref()
+                .filter(|f| !f.labels.is_empty())
+                .map(|f| f.labels.join(", "))
+                .unwrap_or_else(|| "none".into());
+            let has_description = !issue.description.trim().is_empty();
+            out.push_str(&format!(
+                "  - {} ({kind_label}, repo={repo_name}, priority={priority_label}, labels=[{labels_str}], has_description={has_description}): {}\n",
+                issue.key, issue.title
+            ));
         }
 
         let attentions = self.state.pending_attentions(None);
@@ -406,12 +577,25 @@ impl KuraEngine {
         out.push_str(
             "\nInspect the global system state (using `kura_supervisor_*` MCP tools when available), \
              take any safe traffic-control or recovery actions if needed (including creating a new \
-             top-level Linear parent issue with `kura_supervisor_create_parent_issue` when appropriate), \
+             top-level Linear parent issue with `kura_supervisor_create_parent_issue` or updating a \
+             parent issue's workflow state with `kura_supervisor_update_parent_status` when appropriate), \
              prioritize pending Inbox items \
              in `inbox_priorities` (use exact attention `id` for `target_type: \"attention\"` and issue `id` \
              or `key` for `target_type: \"review\"`), record concise handoff notes in `notes_to_record`, \
              and return JSON matching `HeartbeatDecisionOutput`.",
         );
+        if auto_start_todo && available_slots > 0 && !startable_ready.is_empty() {
+            out.push_str(&format!(
+                "\n\nAuto-start guidance: `auto_start_todo` is enabled and {available_slots} worker slot(s) \
+                 are available. Consider priority, dependencies, and readiness among the Startable Ready (Todo) \
+                 Issues above, and start up to {available_slots} suitable issue(s) using \
+                 `kura_supervisor_start_issue` (or `start_issues` in JSON if MCP tools are unavailable)."
+            ));
+        } else if !auto_start_todo {
+            out.push_str(
+                "\n\nAuto-start guidance: `auto_start_todo` is disabled; do not start Ready (Todo) issues automatically.",
+            );
+        }
         out
     }
 
@@ -464,6 +648,7 @@ impl KuraEngine {
         self.state.heartbeat.state = HeartbeatState::Idle;
 
         if !success {
+            self.active_heartbeat_auto_started.clear();
             let err_msg = error.unwrap_or_else(|| "Supervisor heartbeat failed".into());
             self.push_heartbeat_report(
                 HeartbeatReport {
@@ -490,6 +675,7 @@ impl KuraEngine {
             .or_else(|| serde_json::from_str(final_text.trim()).ok());
 
         let Some(dec) = decision else {
+            self.active_heartbeat_auto_started.clear();
             let summary = if final_text.trim().is_empty() {
                 "Supervisor heartbeat completed".to_string()
             } else {
@@ -542,8 +728,10 @@ impl KuraEngine {
             &dec.pause_workers,
             &dec.resume_workers,
             &dec.reorder_queue,
+            &dec.start_issues,
             &mut actions_taken,
         );
+        self.active_heartbeat_auto_started.clear();
 
         if let Some(att) = dec.attention_request {
             self.raise_attention(issue_id, session_id, repo_id, SessionRole::Supervisor, att);
@@ -642,6 +830,7 @@ impl KuraEngine {
         pause_workers: &[String],
         resume_workers: &[String],
         reorder_queue: &[String],
+        start_issues: &[String],
         actions_taken: &mut Vec<String>,
     ) {
         for raw_key in wake_parents {
@@ -722,6 +911,28 @@ impl KuraEngine {
             if !ids.is_empty() {
                 self.reorder_worker_queue(&ids);
                 actions_taken.push(format!("Reordered worker queue ({} item(s))", ids.len()));
+            }
+        }
+
+        if !start_issues.is_empty() {
+            let mut seen_keys = HashSet::new();
+            for raw_key in start_issues {
+                let key = raw_key.trim();
+                if key.is_empty() || !seen_keys.insert(key.to_ascii_lowercase()) {
+                    continue;
+                }
+                match self.supervisor_start_ready_issue(key, Some("heartbeat decision")) {
+                    Ok(started) => {
+                        actions_taken.push(format!("Started issue {}", started.key));
+                    }
+                    Err(e) => {
+                        self.push_event(
+                            None,
+                            Some(key.to_string()),
+                            format!("Supervisor skipped start_issue: {e:#}"),
+                        );
+                    }
+                }
             }
         }
     }

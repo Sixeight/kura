@@ -12,7 +12,8 @@ fn issue_header_shows_linear_state_priority_assignee_and_labels() {
     assert!(!buffer_rows(&terminal).iter().any(|r| r.contains("Linear:")));
 
     // CORE-101 carries Linear fields in the demo data
-    app.move_down();
+    let core101 = issue_id_by_key(&app, "CORE-101");
+    app.select_issue_in_tree(&core101);
     terminal.draw(|f| render(f, &app)).unwrap();
     let rows = buffer_rows(&terminal);
     let row = rows
@@ -76,6 +77,7 @@ fn tree_rows_show_linear_state_name_for_parents_and_sub_issues() {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {
@@ -86,6 +88,7 @@ fn tree_rows_show_linear_state_name_for_parents_and_sub_issues() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -282,6 +285,7 @@ fn archived_issues_are_hidden_from_tree_board_and_inbox() {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {
@@ -292,6 +296,7 @@ fn archived_issues_are_hidden_from_tree_board_and_inbox() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -409,16 +414,17 @@ fn tree_adds_blank_line_between_parents_but_not_sub_issues() {
     };
 
     // Parent -> Sub and Sub -> Sub stay compact without blank lines.
+    // Under CORE-100, WaitingHuman (CORE-102) sorts before InReview (CORE-101).
     let core_100 = line_of("CORE-100");
-    let core_101 = line_of("CORE-101");
+    let core_102 = line_of("CORE-102");
     assert_eq!(
-        core_101,
+        core_102,
         core_100 + 1,
         "no blank line expected between parent and sub:\n{screen}"
     );
     assert_eq!(
-        line_of("CORE-102"),
-        core_101 + 1,
+        line_of("CORE-101"),
+        core_102 + 1,
         "no blank line expected between sub rows:\n{screen}"
     );
 
@@ -479,6 +485,7 @@ fn overview_latest_message_and_parent_memo_render_markdown_with_line_breaks() {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {
@@ -489,6 +496,7 @@ fn overview_latest_message_and_parent_memo_render_markdown_with_line_breaks() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: None,
@@ -594,7 +602,7 @@ fn overview_shows_phase_stepper_intent_checklist_and_milestones_without_live_log
         "Raw-log Live strip should no longer appear in Tree view:\n{text}"
     );
     assert!(
-        text.contains("Explore") && text.contains("Implement") && text.contains("Test"),
+        text.contains("Explore") && text.contains("Implement") && text.contains("Verify"),
         "Overview should render 4-stage phase stepper:\n{text}"
     );
     assert!(
@@ -694,6 +702,7 @@ fn logs_tab_auto_tails_and_scrolls_up_from_bottom() {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -746,6 +755,7 @@ fn build_tree_test_app(snapshot: kura_core::StateSnapshot) -> App {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {
@@ -756,6 +766,7 @@ fn build_tree_test_app(snapshot: kura_core::StateSnapshot) -> App {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         repos,
         ..Default::default()

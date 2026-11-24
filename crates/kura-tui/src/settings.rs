@@ -14,6 +14,7 @@ pub enum SettingsSection {
     Harnesses,
     Review,
     Heartbeat,
+    Knowledge,
     Linear,
     Repositories,
     Sandbox,
@@ -21,12 +22,13 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::General,
         Self::Agents,
         Self::Harnesses,
         Self::Review,
         Self::Heartbeat,
+        Self::Knowledge,
         Self::Linear,
         Self::Repositories,
         Self::Sandbox,
@@ -40,6 +42,7 @@ impl SettingsSection {
             Self::Harnesses => "Harnesses",
             Self::Review => "Review",
             Self::Heartbeat => "Heartbeat",
+            Self::Knowledge => "Knowledge",
             Self::Linear => "Linear",
             Self::Repositories => "Repositories",
             Self::Sandbox => "Sandbox",
@@ -54,6 +57,7 @@ impl SettingsSection {
             Self::Harnesses => "[claude] / [antigravity] / [codex] / [grok]",
             Self::Review => "[review]",
             Self::Heartbeat => "[heartbeat]",
+            Self::Knowledge => "[knowledge]",
             Self::Linear => "[linear]",
             Self::Repositories => "[[repos]]",
             Self::Sandbox => "[sandbox]",
@@ -153,13 +157,30 @@ pub enum SettingsFieldId {
     HeartbeatEnabled,
     HeartbeatIntervalSecs,
     HeartbeatSkipWhenIdle,
+    HeartbeatAutoStartTodo,
     HeartbeatMaxHistory,
 
-    // Linear ([linear] & [linear.workspaces.<name>])
+    // Knowledge ([knowledge])
+    KnowledgeEnabled,
+    KnowledgeDir,
+    KnowledgeInjectMaxChars,
+    KnowledgeAutoExtract,
+    KnowledgeConsolidateEnabled,
+    KnowledgeConsolidateIntervalSecs,
+    KnowledgeConsolidateMinEntries,
+    KnowledgeModel,
+    KnowledgeEffort,
+
+    // Linear ([linear], [linear.comments], [linear.workspaces.<name>])
     LinearApiKeyEnv,
     LinearLabel,
     LinearAssignee,
     LinearSyncIntervalSecs,
+    LinearCommentsEnabled,
+    LinearCommentsOnWorkerCompleted,
+    LinearCommentsOnPrCreated,
+    LinearCommentsOnReviewCompleted,
+    LinearCommentsOnApproved,
     LinearWorkspaceName(usize),
     LinearWorkspaceApiKeyEnv(usize),
     LinearWorkspaceLabel(usize),
@@ -174,6 +195,13 @@ pub enum SettingsFieldId {
     RepoLinearTeam(usize),
     RepoLinearLabel(usize),
     RepoReviewMode(usize),
+    RepoHarness(usize),
+    RepoHarnessesParent(usize),
+    RepoHarnessesPlanner(usize),
+    RepoHarnessesWorker(usize),
+    RepoHarnessesReview(usize),
+    RepoHarnessesConflict(usize),
+    RepoHarnessesPrDraft(usize),
 
     // Sandbox ([sandbox] & [sandbox.hyperlight])
     SandboxBackend,
@@ -207,7 +235,14 @@ impl SettingsFieldId {
             | Self::RepoLinearWorkspace(i)
             | Self::RepoLinearTeam(i)
             | Self::RepoLinearLabel(i)
-            | Self::RepoReviewMode(i) => Some(i),
+            | Self::RepoReviewMode(i)
+            | Self::RepoHarness(i)
+            | Self::RepoHarnessesParent(i)
+            | Self::RepoHarnessesPlanner(i)
+            | Self::RepoHarnessesWorker(i)
+            | Self::RepoHarnessesReview(i)
+            | Self::RepoHarnessesConflict(i)
+            | Self::RepoHarnessesPrDraft(i) => Some(i),
             _ => None,
         }
     }
@@ -335,8 +370,10 @@ impl SettingsState {
                 d.heartbeat.enabled != s.heartbeat.enabled
                     || d.heartbeat.interval_secs != s.heartbeat.interval_secs
                     || d.heartbeat.skip_when_idle != s.heartbeat.skip_when_idle
+                    || d.heartbeat.auto_start_todo != s.heartbeat.auto_start_todo
                     || d.heartbeat.max_history != s.heartbeat.max_history
             }
+            SettingsSection::Knowledge => d.knowledge != s.knowledge,
             SettingsSection::Linear => d.linear != s.linear,
             SettingsSection::Repositories => d.repos != s.repos,
             SettingsSection::Sandbox => d.sandbox != s.sandbox,
@@ -506,9 +543,12 @@ impl SettingsState {
                         .workspaces
                         .keys()
                         .position(|k| k == &new_name)
+                    && let Some(pos) = self
+                        .current_fields()
+                        .iter()
+                        .position(|f| f.id == SettingsFieldId::LinearWorkspaceName(new_idx))
                 {
-                    // 4 default Linear fields + 4 fields per named workspace
-                    self.field_idx = 4 + new_idx * 4;
+                    self.field_idx = pos;
                 }
                 self.clamp();
                 true
@@ -530,10 +570,8 @@ impl SettingsState {
             name: id,
             path: ".".into(),
             default_branch: "main".into(),
-            linear_workspace: None,
             linear_team: "ENG".into(),
-            linear_label: None,
-            review_mode: None,
+            ..Default::default()
         });
         let repo_section_idx = SettingsSection::ALL
             .iter()
@@ -541,8 +579,14 @@ impl SettingsState {
             .unwrap_or(0);
         self.section_idx = repo_section_idx;
         self.focus = SettingsPaneFocus::Fields;
-        // Jump to the first field of the newly added repository (8 fields per repo).
-        self.field_idx = (self.draft.repos.len() - 1) * 8;
+        let new_repo_idx = self.draft.repos.len() - 1;
+        if let Some(pos) = self
+            .current_fields()
+            .iter()
+            .position(|f| f.id == SettingsFieldId::RepoId(new_repo_idx))
+        {
+            self.field_idx = pos;
+        }
         self.clamp();
     }
 
@@ -584,8 +628,13 @@ impl SettingsState {
             .unwrap_or(0);
         self.section_idx = linear_idx;
         self.focus = SettingsPaneFocus::Fields;
-        if let Some(ws_pos) = self.draft.linear.workspaces.keys().position(|k| k == &name) {
-            self.field_idx = 4 + ws_pos * 4;
+        if let Some(ws_pos) = self.draft.linear.workspaces.keys().position(|k| k == &name)
+            && let Some(pos) = self
+                .current_fields()
+                .iter()
+                .position(|f| f.id == SettingsFieldId::LinearWorkspaceName(ws_pos))
+        {
+            self.field_idx = pos;
         }
         self.clamp();
         name
@@ -660,6 +709,37 @@ impl SettingsState {
             }
             SettingsFieldId::HeartbeatSkipWhenIdle => {
                 self.draft.heartbeat.skip_when_idle = !self.draft.heartbeat.skip_when_idle;
+            }
+            SettingsFieldId::HeartbeatAutoStartTodo => {
+                self.draft.heartbeat.auto_start_todo = !self.draft.heartbeat.auto_start_todo;
+            }
+            SettingsFieldId::KnowledgeEnabled => {
+                self.draft.knowledge.enabled = !self.draft.knowledge.enabled;
+            }
+            SettingsFieldId::KnowledgeAutoExtract => {
+                self.draft.knowledge.auto_extract = !self.draft.knowledge.auto_extract;
+            }
+            SettingsFieldId::KnowledgeConsolidateEnabled => {
+                self.draft.knowledge.consolidate_enabled =
+                    !self.draft.knowledge.consolidate_enabled;
+            }
+            SettingsFieldId::LinearCommentsEnabled => {
+                self.draft.linear.comments.enabled = !self.draft.linear.comments.enabled;
+            }
+            SettingsFieldId::LinearCommentsOnWorkerCompleted => {
+                self.draft.linear.comments.on_worker_completed =
+                    !self.draft.linear.comments.on_worker_completed;
+            }
+            SettingsFieldId::LinearCommentsOnPrCreated => {
+                self.draft.linear.comments.on_pr_created =
+                    !self.draft.linear.comments.on_pr_created;
+            }
+            SettingsFieldId::LinearCommentsOnReviewCompleted => {
+                self.draft.linear.comments.on_review_completed =
+                    !self.draft.linear.comments.on_review_completed;
+            }
+            SettingsFieldId::LinearCommentsOnApproved => {
+                self.draft.linear.comments.on_approved = !self.draft.linear.comments.on_approved;
             }
             SettingsFieldId::SandboxHyperlightNetwork => {
                 self.draft.sandbox.hyperlight.network = !self.draft.sandbox.hyperlight.network;
@@ -779,6 +859,44 @@ impl SettingsState {
                         (idx + OPTIONS.len() - 1) % OPTIONS.len()
                     };
                     repo.review_mode = OPTIONS[next];
+                }
+            }
+            SettingsFieldId::RepoHarness(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harness = cycle_optional_harness(repo.harness, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesParent(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.parent = cycle_optional_harness(repo.harnesses.parent, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesPlanner(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.planner =
+                        cycle_optional_harness(repo.harnesses.planner, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesWorker(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.worker = cycle_optional_harness(repo.harnesses.worker, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesReview(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.review = cycle_optional_harness(repo.harnesses.review, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesConflict(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.conflict =
+                        cycle_optional_harness(repo.harnesses.conflict, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesPrDraft(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.pr_draft =
+                        cycle_optional_harness(repo.harnesses.pr_draft, forward);
                 }
             }
             _ => {}
@@ -1299,7 +1417,7 @@ impl SettingsState {
                     id: SettingsFieldId::HeartbeatEnabled,
                     key: "enabled".into(),
                     group: Some("Supervisor Heartbeat".into()),
-                    description: "Enable periodic global Supervisor heartbeat runs (model/harness configured under Agents -> Supervisor).",
+                    description: "Enable periodic global Supervisor heartbeat runs (harness/model/effort under Agents -> Heartbeat).",
                     kind: SettingsFieldKind::Bool,
                     value_display: display_bool(d.heartbeat.enabled),
                     edit_seed: String::new(),
@@ -1329,6 +1447,17 @@ impl SettingsState {
                     restart_required: false,
                 },
                 SettingsField {
+                    id: SettingsFieldId::HeartbeatAutoStartTodo,
+                    key: "auto_start_todo".into(),
+                    group: None,
+                    description: "Allow Supervisor heartbeat to auto-start Ready (Todo) issues when worker slots are available.",
+                    kind: SettingsFieldKind::Bool,
+                    value_display: display_bool(d.heartbeat.auto_start_todo),
+                    edit_seed: String::new(),
+                    modified: d.heartbeat.auto_start_todo != s.heartbeat.auto_start_todo,
+                    restart_required: false,
+                },
+                SettingsField {
                     id: SettingsFieldId::HeartbeatMaxHistory,
                     key: "max_history".into(),
                     group: None,
@@ -1340,6 +1469,141 @@ impl SettingsState {
                     restart_required: false,
                 },
             ],
+
+            SettingsSection::Knowledge => {
+                let parent_role = d.resolved_role(HarnessPurpose::Parent);
+                let model_display = match d
+                    .knowledge
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(m) => m.to_string(),
+                    None if !parent_role.model.trim().is_empty() => {
+                        format!("default ({})", parent_role.model)
+                    }
+                    None => "(CLI default)".into(),
+                };
+                let effort_display = match d
+                    .knowledge
+                    .effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(e) => e.to_string(),
+                    None => match parent_role.effort.as_deref() {
+                        Some(e) => format!("default ({e})"),
+                        None => "(CLI default)".into(),
+                    },
+                };
+
+                vec![
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeEnabled,
+                        key: "enabled".into(),
+                        group: Some("Shared Knowledge".into()),
+                        description: "Enable cross-harness shared knowledge injection and automatic extraction.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.knowledge.enabled),
+                        edit_seed: String::new(),
+                        modified: d.knowledge.enabled != s.knowledge.enabled,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeDir,
+                        key: "dir".into(),
+                        group: None,
+                        description: "Directory storing shared Markdown knowledge files (supports `~/`).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.knowledge.dir),
+                        edit_seed: d.knowledge.dir.clone(),
+                        modified: d.knowledge.dir != s.knowledge.dir,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeInjectMaxChars,
+                        key: "inject_max_chars".into(),
+                        group: None,
+                        description: "Maximum characters injected into agent prompts from shared knowledge.",
+                        kind: SettingsFieldKind::Usize,
+                        value_display: d.knowledge.inject_max_chars.to_string(),
+                        edit_seed: d.knowledge.inject_max_chars.to_string(),
+                        modified: d.knowledge.inject_max_chars != s.knowledge.inject_max_chars,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeAutoExtract,
+                        key: "auto_extract".into(),
+                        group: None,
+                        description: "Automatically extract knowledge entries from completed agent runs.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.knowledge.auto_extract),
+                        edit_seed: String::new(),
+                        modified: d.knowledge.auto_extract != s.knowledge.auto_extract,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeConsolidateEnabled,
+                        key: "consolidate_enabled".into(),
+                        group: Some("Consolidation".into()),
+                        description: "Enable periodic background consolidation of inbox knowledge entries.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.knowledge.consolidate_enabled),
+                        edit_seed: String::new(),
+                        modified: d.knowledge.consolidate_enabled
+                            != s.knowledge.consolidate_enabled,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeConsolidateIntervalSecs,
+                        key: "consolidate_interval_secs".into(),
+                        group: None,
+                        description: "Interval in seconds between automatic consolidation runs (default: 86400).",
+                        kind: SettingsFieldKind::U64,
+                        value_display: display_secs(d.knowledge.consolidate_interval_secs),
+                        edit_seed: d.knowledge.consolidate_interval_secs.to_string(),
+                        modified: d.knowledge.consolidate_interval_secs
+                            != s.knowledge.consolidate_interval_secs,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeConsolidateMinEntries,
+                        key: "consolidate_min_entries".into(),
+                        group: None,
+                        description: "Minimum pending inbox entries required before automatic consolidation runs.",
+                        kind: SettingsFieldKind::Usize,
+                        value_display: d.knowledge.consolidate_min_entries.to_string(),
+                        edit_seed: d.knowledge.consolidate_min_entries.to_string(),
+                        modified: d.knowledge.consolidate_min_entries
+                            != s.knowledge.consolidate_min_entries,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeModel,
+                        key: "model".into(),
+                        group: None,
+                        description: "Optional model override for knowledge consolidation (defaults to Parent model).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: model_display,
+                        edit_seed: d.knowledge.model.clone().unwrap_or_default(),
+                        modified: d.knowledge.model != s.knowledge.model,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeEffort,
+                        key: "effort".into(),
+                        group: None,
+                        description: "Optional effort override for knowledge consolidation (defaults to Parent effort).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: effort_display,
+                        edit_seed: d.knowledge.effort.clone().unwrap_or_default(),
+                        modified: d.knowledge.effort != s.knowledge.effort,
+                        restart_required: false,
+                    },
+                ]
+            }
 
             SettingsSection::Linear => {
                 let mut fields = vec![
@@ -1387,7 +1651,72 @@ impl SettingsState {
                         modified: d.linear.sync_interval_secs != s.linear.sync_interval_secs,
                         restart_required: false,
                     },
+                    // Lifecycle Comments
+                    SettingsField {
+                        id: SettingsFieldId::LinearCommentsEnabled,
+                        key: "comments.enabled".into(),
+                        group: Some("Lifecycle Comments [linear.comments]".into()),
+                        description: "Master switch for automatic lifecycle summary comments posted to Linear issues.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.linear.comments.enabled),
+                        edit_seed: String::new(),
+                        modified: d.linear.comments.enabled != s.linear.comments.enabled,
+                        restart_required: false,
+                    },
                 ];
+
+                if d.linear.comments.enabled {
+                    fields.extend([
+                        SettingsField {
+                            id: SettingsFieldId::LinearCommentsOnWorkerCompleted,
+                            key: "comments.on_worker_completed".into(),
+                            group: None,
+                            description: "Post a summary comment when a Sub Worker finishes implementation.",
+                            kind: SettingsFieldKind::Bool,
+                            value_display: display_bool(d.linear.comments.on_worker_completed),
+                            edit_seed: String::new(),
+                            modified: d.linear.comments.on_worker_completed
+                                != s.linear.comments.on_worker_completed,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::LinearCommentsOnPrCreated,
+                            key: "comments.on_pr_created".into(),
+                            group: None,
+                            description: "Post a comment when a GitHub PR is created.",
+                            kind: SettingsFieldKind::Bool,
+                            value_display: display_bool(d.linear.comments.on_pr_created),
+                            edit_seed: String::new(),
+                            modified: d.linear.comments.on_pr_created
+                                != s.linear.comments.on_pr_created,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::LinearCommentsOnReviewCompleted,
+                            key: "comments.on_review_completed".into(),
+                            group: None,
+                            description: "Post a summary comment when automated AI review completes.",
+                            kind: SettingsFieldKind::Bool,
+                            value_display: display_bool(d.linear.comments.on_review_completed),
+                            edit_seed: String::new(),
+                            modified: d.linear.comments.on_review_completed
+                                != s.linear.comments.on_review_completed,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::LinearCommentsOnApproved,
+                            key: "comments.on_approved".into(),
+                            group: None,
+                            description: "Post a comment when an issue is approved / merged.",
+                            kind: SettingsFieldKind::Bool,
+                            value_display: display_bool(d.linear.comments.on_approved),
+                            edit_seed: String::new(),
+                            modified: d.linear.comments.on_approved
+                                != s.linear.comments.on_approved,
+                            restart_required: false,
+                        },
+                    ]);
+                }
 
                 let default_label_hint = d
                     .linear
@@ -1478,10 +1807,31 @@ impl SettingsState {
             }
 
             SettingsSection::Repositories => {
-                let mut fields = Vec::with_capacity(d.repos.len() * 8);
+                let mut fields = Vec::with_capacity(d.repos.len() * 15);
+                let opt_harness_display = |opt: Option<AgentBackend>, fallback: &str| match opt {
+                    Some(b) => b.label().to_string(),
+                    None => format!("inherit ({fallback})"),
+                };
+                let opt_harness_seed = |opt: Option<AgentBackend>| {
+                    opt.map(|b| b.label()).unwrap_or_default().to_string()
+                };
                 for (i, repo) in d.repos.iter().enumerate() {
                     let saved_repo = s.repos.get(i);
                     let group_label = format!("repo #{} — {}", i + 1, repo.name);
+                    let purpose_fallback = |p: HarnessPurpose| -> &'static str {
+                        match p {
+                            HarnessPurpose::Conflict => repo
+                                .harnesses
+                                .worker
+                                .or(repo.harness)
+                                .unwrap_or_else(|| d.harness_for(HarnessPurpose::Conflict))
+                                .label(),
+                            _ => repo
+                                .harness
+                                .unwrap_or_else(|| d.harness_for(p))
+                                .label(),
+                        }
+                    };
                     fields.push(SettingsField {
                         id: SettingsFieldId::RepoId(i),
                         key: "id".into(),
@@ -1576,6 +1926,107 @@ impl SettingsState {
                             .map(|m| m.label().to_string())
                             .unwrap_or_default(),
                         modified: saved_repo.is_none_or(|sr| sr.review_mode != repo.review_mode),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarness(i),
+                        key: "harness".into(),
+                        group: None,
+                        description: "Per-repository default harness override (inherit uses global harness / [agents.*]).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(repo.harness, d.harness.label()),
+                        edit_seed: opt_harness_seed(repo.harness),
+                        modified: saved_repo.is_none_or(|sr| sr.harness != repo.harness),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesParent(i),
+                        key: "harnesses.parent".into(),
+                        group: None,
+                        description: "Per-repository harness override for Parent Orchestrator wakes.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.parent,
+                            purpose_fallback(HarnessPurpose::Parent),
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.parent),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.parent != repo.harnesses.parent),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesPlanner(i),
+                        key: "harnesses.planner".into(),
+                        group: None,
+                        description: "Per-repository harness override for Planner decomposition wakes.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.planner,
+                            purpose_fallback(HarnessPurpose::Planner),
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.planner),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.planner != repo.harnesses.planner),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesWorker(i),
+                        key: "harnesses.worker".into(),
+                        group: None,
+                        description: "Per-repository harness override for Sub Worker sessions.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.worker,
+                            purpose_fallback(HarnessPurpose::Worker),
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.worker),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.worker != repo.harnesses.worker),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesReview(i),
+                        key: "harnesses.review".into(),
+                        group: None,
+                        description: "Per-repository harness override for Review Agent runs.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.review,
+                            purpose_fallback(HarnessPurpose::Review),
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.review),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.review != repo.harnesses.review),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesConflict(i),
+                        key: "harnesses.conflict".into(),
+                        group: None,
+                        description: "Per-repository harness override for merge conflict resolution.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.conflict,
+                            purpose_fallback(HarnessPurpose::Conflict),
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.conflict),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.conflict != repo.harnesses.conflict),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesPrDraft(i),
+                        key: "harnesses.pr_draft".into(),
+                        group: None,
+                        description: "Per-repository harness override for GitHub PR drafting.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.pr_draft,
+                            purpose_fallback(HarnessPurpose::PrDraft),
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.pr_draft),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.pr_draft != repo.harnesses.pr_draft),
                         restart_required: false,
                     });
                 }
@@ -1829,7 +2280,7 @@ fn role_descriptions(purpose: HarnessPurpose) -> (&'static str, &'static str, &'
             "Model override for PR drafting (empty inherits Parent model when same harness).",
             "Effort override for PR drafting (empty inherits Parent effort when same harness).",
         ),
-        HarnessPurpose::Supervisor => (
+        HarnessPurpose::Heartbeat => (
             "Harness override for global Supervisor heartbeat runs (default inherits top-level harness).",
             "Model override for Supervisor heartbeat (empty inherits Parent model when same harness).",
             "Effort override for Supervisor heartbeat (empty inherits Parent effort when same harness).",
@@ -2073,6 +2524,36 @@ fn apply_text_value(
             }
             cfg.heartbeat.max_history = n;
         }
+        SettingsFieldId::KnowledgeDir => {
+            if trimmed.is_empty() {
+                return Err("Knowledge dir cannot be empty".to_string());
+            }
+            cfg.knowledge.dir = trimmed.to_string();
+        }
+        SettingsFieldId::KnowledgeInjectMaxChars => {
+            let n: usize = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer (e.g. 8000)".to_string())?;
+            cfg.knowledge.inject_max_chars = n;
+        }
+        SettingsFieldId::KnowledgeConsolidateIntervalSecs => {
+            let secs: u64 = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer in seconds (e.g. 86400)".to_string())?;
+            cfg.knowledge.consolidate_interval_secs = secs;
+        }
+        SettingsFieldId::KnowledgeConsolidateMinEntries => {
+            let n: usize = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer (e.g. 3)".to_string())?;
+            cfg.knowledge.consolidate_min_entries = n;
+        }
+        SettingsFieldId::KnowledgeModel => {
+            cfg.knowledge.model = parse_optional_string(raw);
+        }
+        SettingsFieldId::KnowledgeEffort => {
+            cfg.knowledge.effort = parse_optional_string(raw);
+        }
         SettingsFieldId::LinearApiKeyEnv => {
             if trimmed.is_empty() {
                 return Err("Environment variable name cannot be empty".to_string());
@@ -2255,9 +2736,25 @@ fn apply_text_value(
         | SettingsFieldId::ReviewRuiEnabled
         | SettingsFieldId::HeartbeatEnabled
         | SettingsFieldId::HeartbeatSkipWhenIdle
+        | SettingsFieldId::HeartbeatAutoStartTodo
+        | SettingsFieldId::KnowledgeEnabled
+        | SettingsFieldId::KnowledgeAutoExtract
+        | SettingsFieldId::KnowledgeConsolidateEnabled
+        | SettingsFieldId::LinearCommentsEnabled
+        | SettingsFieldId::LinearCommentsOnWorkerCompleted
+        | SettingsFieldId::LinearCommentsOnPrCreated
+        | SettingsFieldId::LinearCommentsOnReviewCompleted
+        | SettingsFieldId::LinearCommentsOnApproved
         | SettingsFieldId::SandboxBackend
         | SettingsFieldId::SandboxHyperlightNetwork
-        | SettingsFieldId::RepoReviewMode(_) => {}
+        | SettingsFieldId::RepoReviewMode(_)
+        | SettingsFieldId::RepoHarness(_)
+        | SettingsFieldId::RepoHarnessesParent(_)
+        | SettingsFieldId::RepoHarnessesPlanner(_)
+        | SettingsFieldId::RepoHarnessesWorker(_)
+        | SettingsFieldId::RepoHarnessesReview(_)
+        | SettingsFieldId::RepoHarnessesConflict(_)
+        | SettingsFieldId::RepoHarnessesPrDraft(_) => {}
     }
     Ok(None)
 }
@@ -2389,9 +2886,9 @@ mod tests {
         edit_field_by_key(&mut state, "worker.model", "gpt-6.2-pro");
         edit_field_by_key(&mut state, "worker.effort", "high");
 
-        // Edit supervisor.model & supervisor.effort (unified from [heartbeat])
-        edit_field_by_key(&mut state, "supervisor.model", "haiku");
-        edit_field_by_key(&mut state, "supervisor.effort", "low");
+        // Edit heartbeat.model & heartbeat.effort (unified from [heartbeat])
+        edit_field_by_key(&mut state, "heartbeat.model", "haiku");
+        edit_field_by_key(&mut state, "heartbeat.effort", "low");
 
         assert!(state.section_is_dirty(SettingsSection::Agents));
         state.save_to_disk().unwrap();
@@ -2402,10 +2899,10 @@ mod tests {
         assert_eq!(worker.model, "gpt-6.2-pro");
         assert_eq!(worker.effort.as_deref(), Some("high"));
 
-        let supervisor = reloaded.resolved_role(HarnessPurpose::Supervisor);
-        assert_eq!(supervisor.backend, AgentBackend::ClaudeCode);
-        assert_eq!(supervisor.model, "haiku");
-        assert_eq!(supervisor.effort.as_deref(), Some("low"));
+        let heartbeat = reloaded.resolved_role(HarnessPurpose::Heartbeat);
+        assert_eq!(heartbeat.backend, AgentBackend::ClaudeCode);
+        assert_eq!(heartbeat.model, "haiku");
+        assert_eq!(heartbeat.effort.as_deref(), Some("low"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2445,12 +2942,12 @@ mod tests {
     }
 
     #[test]
-    fn review_and_heartbeat_sections_expose_and_persist_all_fields() {
-        let (dir, cfg_path) = temp_config_path("kura-settings-review-hb");
+    fn review_heartbeat_and_knowledge_sections_expose_and_persist_all_fields() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-review-hb-kn");
         let initial = KuraConfig::load(&cfg_path).unwrap();
         let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
 
-        // Review section: toggle auto_review, edit max_auto_fix_rounds, pr_poll_interval_secs, rui_socket_path
+        // Review section
         select_section(&mut state, SettingsSection::Review);
         let auto_review_idx = state
             .current_fields()
@@ -2465,7 +2962,6 @@ mod tests {
         edit_field_by_key(&mut state, "pr_poll_interval_secs", "120");
         edit_field_by_key(&mut state, "rui_socket_path", "~/custom/rui.sock");
 
-        // Toggling rui_enabled off hides rui_socket_path
         let rui_idx = state
             .current_fields()
             .iter()
@@ -2481,13 +2977,27 @@ mod tests {
                 .all(|f| f.key != "rui_socket_path")
         );
 
-        // Heartbeat section
+        // Heartbeat section (including auto_start_todo)
         select_section(&mut state, SettingsSection::Heartbeat);
         state.field_idx = 0; // enabled
         state.activate_selected();
         assert!(state.draft.heartbeat.enabled);
         edit_field_by_key(&mut state, "interval_secs", "180");
+        let auto_start_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "auto_start_todo")
+            .unwrap();
+        state.field_idx = auto_start_idx;
+        state.activate_selected();
+        assert!(state.draft.heartbeat.auto_start_todo);
         edit_field_by_key(&mut state, "max_history", "35");
+
+        // Knowledge section
+        select_section(&mut state, SettingsSection::Knowledge);
+        edit_field_by_key(&mut state, "inject_max_chars", "12000");
+        edit_field_by_key(&mut state, "consolidate_min_entries", "5");
+        edit_field_by_key(&mut state, "model", "opus");
 
         state.save_to_disk().unwrap();
         let reloaded = KuraConfig::load(&cfg_path).unwrap();
@@ -2501,16 +3011,31 @@ mod tests {
         );
         assert!(reloaded.heartbeat.enabled);
         assert_eq!(reloaded.heartbeat.interval_secs, 180);
+        assert!(reloaded.heartbeat.auto_start_todo);
         assert_eq!(reloaded.heartbeat.max_history, 35);
+        assert_eq!(reloaded.knowledge.inject_max_chars, 12000);
+        assert_eq!(reloaded.knowledge.consolidate_min_entries, 5);
+        assert_eq!(reloaded.knowledge.model.as_deref(), Some("opus"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn linear_section_adds_renames_edits_and_deletes_workspaces() {
+    fn linear_section_edits_comments_and_workspaces() {
         let (dir, cfg_path) = temp_config_path("kura-settings-linear-ws");
         let initial = KuraConfig::load(&cfg_path).unwrap();
         let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        select_section(&mut state, SettingsSection::Linear);
+        // Toggle comments.on_approved off
+        let on_approved_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "comments.on_approved")
+            .unwrap();
+        state.field_idx = on_approved_idx;
+        state.activate_selected();
+        assert!(!state.draft.linear.comments.on_approved);
 
         let added = state.add_linear_workspace();
         assert_eq!(added, "workspace-1");
@@ -2524,7 +3049,7 @@ mod tests {
         assert!(state.commit_edit());
         assert!(state.draft.linear.workspaces.contains_key("work"));
 
-        // Edit label to "none" (explicitly disable inherited filter) and assignee to "me, alice"
+        // Edit label to "none" and assignee to "me, alice"
         state.move_down(); // api_key_env
         state.move_down(); // label
         state.activate_selected();
@@ -2545,6 +3070,7 @@ mod tests {
 
         state.save_to_disk().unwrap();
         let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert!(!reloaded.linear.comments.on_approved);
         let work = reloaded.linear.workspaces.get("work").expect("work workspace");
         assert_eq!(work.label.as_deref(), Some(""));
         assert_eq!(
@@ -2552,10 +3078,51 @@ mod tests {
             Some(&["me".to_string(), "alice".to_string()][..])
         );
 
-        // Delete selected workspace
         let deleted = state.delete_selected_linear_workspace();
         assert_eq!(deleted.as_deref(), Some("work"));
         assert!(state.draft.linear.workspaces.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repositories_section_edits_per_repo_harnesses_and_persists() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-repo-harnesses");
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        select_section(&mut state, SettingsSection::Repositories);
+        let harness_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "harness")
+            .unwrap();
+        state.field_idx = harness_idx;
+        // None -> ClaudeCode -> Antigravity -> Codex
+        for _ in 0..3 {
+            state.activate_selected();
+        }
+        assert_eq!(state.draft.repos[0].harness, Some(AgentBackend::Codex));
+
+        let review_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "harnesses.review")
+            .unwrap();
+        state.field_idx = review_idx;
+        state.activate_selected(); // ClaudeCode
+        assert_eq!(
+            state.draft.repos[0].harnesses.review,
+            Some(AgentBackend::ClaudeCode)
+        );
+
+        state.save_to_disk().unwrap();
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.repos[0].harness, Some(AgentBackend::Codex));
+        assert_eq!(
+            reloaded.repos[0].harnesses.review,
+            Some(AgentBackend::ClaudeCode)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

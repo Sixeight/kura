@@ -124,6 +124,10 @@ impl Text {
         self.pick("resolve", "回答")
     }
 
+    pub const fn action_review_menu(self) -> &'static str {
+        self.pick("review menu", "レビュー操作")
+    }
+
     pub const fn action_dismiss(self) -> &'static str {
         self.pick("dismiss", "消去")
     }

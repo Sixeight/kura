@@ -3,14 +3,16 @@ use crate::hyperlink::format_pr_label;
 use crate::i18n::Text;
 use crate::mouse::MouseTarget;
 use crate::ui::markdown::{
-    render_inline, render_markdown_indented_nonblocking as render_markdown_indented,
+    add_modifier_to_lines, prefix_lines, prefixed_content_width,
+    render_markdown_indented_nonblocking as render_markdown_indented,
     render_markdown_nonblocking as render_markdown,
+    render_markdown_prefixed_nonblocking as render_markdown_prefixed, tint_plain_spans,
 };
 use crate::ui::{
-    format_activity_age, format_elapsed, format_tokens, format_usd, human_summary_text,
-    latest_activity_text, parent_state_color, phase_color, phase_stepper_spans, progress_bar,
-    push_hit, session_status_color, sparkline_str, spinner_char, status_color, sticky_scroll,
-    tool_call_count, truncate_chars,
+    format_activity_age, format_elapsed, format_local_hm, format_local_hms, format_tokens,
+    format_usd, human_summary_text, latest_activity_text, parent_state_color, phase_color,
+    phase_stepper_spans, progress_bar, push_hit, session_status_color, sparkline_str, spinner_char,
+    status_color, sticky_scroll, tool_call_count, truncate_chars,
 };
 use chrono::Utc;
 use kura_core::{
@@ -658,10 +660,12 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]));
-        lines.push(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(Color::Yellow)),
-            Span::raw(att.question.clone()),
-        ]));
+        lines.extend(render_markdown_prefixed(
+            &att.question,
+            vec![Span::styled("│ ", Style::default().fg(Color::Yellow))],
+            vec![Span::styled("│ ", Style::default().fg(Color::Yellow))],
+            area.width,
+        ));
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Yellow)),
             Span::styled(
@@ -945,8 +949,12 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                         Style::default().fg(Color::DarkGray),
                     ));
                 }
-                fspans.push(Span::raw(f.message.clone()));
-                lines.push(Line::from(fspans));
+                lines.extend(render_markdown_prefixed(
+                    &f.message,
+                    fspans,
+                    vec![Span::raw("    ")],
+                    area.width,
+                ));
             }
             lines.push(Line::from(""));
         }
@@ -1024,7 +1032,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("  {}", last_msg.timestamp.format("%H:%M")),
+                    format!("  {}", format_local_hm(last_msg.timestamp)),
                     Style::default().fg(Color::DarkGray),
                 ),
             ]));
@@ -1270,7 +1278,7 @@ fn push_worker_session_section(
                 trail.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
             }
             trail.push(Span::styled(
-                format!("{} ", ms.timestamp.format("%H:%M")),
+                format!("{} ", format_local_hm(ms.timestamp)),
                 Style::default().fg(Color::DarkGray),
             ));
             trail.push(Span::styled(
@@ -1505,7 +1513,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             if match_key {
                 body_lines.push(Line::from(vec![
                     Span::styled(
-                        format!("{}  ", ev.timestamp.format("%H:%M:%S")),
+                        format!("{}  ", format_local_hms(ev.timestamp)),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::styled(
@@ -1537,7 +1545,7 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             for ev in matching_events.into_iter().rev() {
                 body_lines.push(Line::from(vec![
                     Span::styled(
-                        format!("{}  ", ev.timestamp.format("%H:%M:%S")),
+                        format!("{}  ", format_local_hms(ev.timestamp)),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::raw(ev.message.clone()),
@@ -1642,13 +1650,14 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
             Style::default().fg(Color::DarkGray),
         )));
         for step in &ctx.plan {
-            let (badge, badge_style, rest, text_style) =
+            let (badge, badge_style, rest, completed, warning) =
                 if let Some(rest) = step.strip_prefix("[x]") {
                     (
                         "✓ ",
                         Style::default().fg(Color::Green),
                         rest.trim_start(),
-                        Style::default().add_modifier(Modifier::DIM),
+                        true,
+                        false,
                     )
                 } else if let Some(rest) = step.strip_prefix("[!]") {
                     (
@@ -1657,33 +1666,36 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                         rest.trim_start(),
-                        Style::default().fg(Color::Yellow),
+                        false,
+                        true,
                     )
                 } else if let Some(rest) = step.strip_prefix("[ ]") {
                     (
                         "☐ ",
                         Style::default().fg(Color::DarkGray),
                         rest.trim_start(),
-                        Style::default(),
+                        false,
+                        false,
                     )
                 } else {
                     (
                         "• ",
                         Style::default().fg(Color::Cyan),
                         step.as_str(),
-                        Style::default(),
+                        false,
+                        false,
                     )
                 };
-            let mut step_lines = rest.lines();
-            let first = step_lines.next().unwrap_or("");
-            let mut first_spans = vec![Span::raw("  "), Span::styled(badge, badge_style)];
-            first_spans.extend(render_inline(first, text_style));
-            lines.push(Line::from(first_spans));
-            for cont in step_lines {
-                let mut cont_spans = vec![Span::raw("    ")];
-                cont_spans.extend(render_inline(cont, text_style));
-                lines.push(Line::from(cont_spans));
+            let first_prefix = vec![Span::raw("  "), Span::styled(badge, badge_style)];
+            let cont_prefix = vec![Span::raw("    ")];
+            let step_width = prefixed_content_width(&first_prefix, &cont_prefix, area.width);
+            let mut rendered = render_markdown(rest, step_width);
+            if completed {
+                rendered = add_modifier_to_lines(rendered, Modifier::DIM);
+            } else if warning {
+                rendered = tint_plain_spans(rendered, Color::Yellow, Modifier::empty());
             }
+            lines.extend(prefix_lines(rendered, first_prefix, cont_prefix));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1696,20 +1708,13 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
-            let decision_width = area.width.saturating_sub(4).max(1);
             for d in &ctx.decisions {
-                let rendered = render_markdown(d, decision_width);
-                if let Some((first, rest)) = rendered.split_first() {
-                    let mut first_spans =
-                        vec![Span::styled("  · ", Style::default().fg(Color::Cyan))];
-                    first_spans.extend(first.spans.iter().cloned());
-                    lines.push(Line::from(first_spans));
-                    for line in rest {
-                        let mut spans = vec![Span::raw("    ")];
-                        spans.extend(line.spans.iter().cloned());
-                        lines.push(Line::from(spans));
-                    }
-                }
+                lines.extend(render_markdown_prefixed(
+                    d,
+                    vec![Span::styled("  · ", Style::default().fg(Color::Cyan))],
+                    vec![Span::raw("    ")],
+                    area.width,
+                ));
             }
         }
         lines.push(Line::from(""));
@@ -1736,7 +1741,7 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                 };
                 let mut meta_spans = vec![
                     Span::styled(
-                        format!("  {}  ", msg.timestamp.format("%H:%M")),
+                        format!("  {}  ", format_local_hm(msg.timestamp)),
                         Style::default().fg(Color::DarkGray),
                     ),
                     Span::styled(
@@ -2074,7 +2079,7 @@ fn format_log_line(entry: &kura_core::LogEntry) -> Line<'static> {
     };
     Line::from(vec![
         Span::styled(
-            format!("{}  ", entry.timestamp.format("%H:%M:%S")),
+            format!("{}  ", format_local_hms(entry.timestamp)),
             Style::default().fg(Color::DarkGray),
         ),
         Span::styled(format!("{tag:<4}  "), Style::default().fg(color)),

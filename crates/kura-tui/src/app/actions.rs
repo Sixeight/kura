@@ -19,7 +19,11 @@ impl App {
                             || issue.pr_url.is_some()
                             || worker_sess.and_then(|s| s.worktree_path.as_ref()).is_some();
                         let has_conflicts = !self.conflicts_for_issue(&issue_id).is_empty();
+                        let has_pending_attention =
+                            state.pending_attention_for_issue(&issue_id).is_some();
 
+                        actions.resolve_attention = has_pending_attention;
+                        actions.open_review_menu = !has_pending_attention;
                         actions.has_pr = issue.pr_url.is_some();
                         actions.message_parent = self.selected_parent_id().is_some();
                         actions.attach_worker = worker_sess.is_some_and(|s| {
@@ -39,10 +43,12 @@ impl App {
                                     .and_then(|s| s.worktree_path.as_deref())
                                     .is_some_and(|p| Path::new(p).exists())
                             };
-                        actions.create_pr = issue.pr_url.is_none()
+                        actions.create_pr = !has_conflicts
+                            && issue.pr_url.is_none()
                             && has_worktree_or_branch
                             && self.is_github_pr_available_for_issue(issue);
-                        actions.run_review = issue.status == IssueStatus::InReview
+                        actions.run_review = !has_conflicts
+                            && issue.status == IssueStatus::InReview
                             && !state.has_running_review(&issue_id)
                             && (self.backend.is_demo() || has_worktree_or_branch);
                         actions.request_changes = true;
@@ -75,6 +81,10 @@ impl App {
         actions.has_pr = issue.pr_url.is_some();
         actions.move_to_todo = issue.status == IssueStatus::Backlog;
         actions.resolve_attention = state.pending_attention_for_issue(&issue_id).is_some();
+        actions.open_review_menu = matches!(self.view, ViewMode::Tree | ViewMode::Board)
+            && !actions.resolve_attention
+            && is_leaf
+            && issue.status == IssueStatus::InReview;
         actions.fold_parent = self.view == ViewMode::Tree && is_container && !self.is_searching();
 
         if let Some(parent_id) = self.selected_parent_id() {
@@ -164,11 +174,13 @@ impl App {
                 };
 
             if !is_terminal && !is_running {
-                actions.create_pr = issue.pr_url.is_none()
+                actions.create_pr = !has_conflicts
+                    && issue.pr_url.is_none()
                     && has_worktree_or_branch
                     && self.is_github_pr_available_for_issue(issue);
 
-                actions.run_review = issue.status == IssueStatus::InReview
+                actions.run_review = !has_conflicts
+                    && issue.status == IssueStatus::InReview
                     && !state.has_running_review(&issue_id)
                     && (self.backend.is_demo() || has_worktree_or_branch);
 
@@ -200,7 +212,7 @@ impl App {
             return;
         }
         let key = issue.key.clone();
-        match self.backend.dispatch(Command::MoveIssueToTodo { issue_id }) {
+        match self.dispatch_command(Command::MoveIssueToTodo { issue_id }) {
             Ok(()) => self.set_toast(t.toast_moved_to_todo(&key)),
             Err(e) => self.set_toast(t.toast_error(e)),
         }
@@ -272,7 +284,7 @@ impl App {
             });
             let key = issue.key.clone();
             let is_demo = self.backend.is_demo();
-            match self.backend.dispatch(Command::StartSubIssue { issue_id }) {
+            match self.dispatch_command(Command::StartSubIssue { issue_id }) {
                 Ok(()) => {
                     if parent_awake && !is_demo {
                         self.set_toast(format!(
@@ -298,7 +310,7 @@ impl App {
             self.set_toast(t.toast_parent_already_started());
             return;
         }
-        match self.backend.dispatch(Command::StartParentIssue {
+        match self.dispatch_command(Command::StartParentIssue {
             issue_id: parent_id,
         }) {
             Ok(()) => self.set_toast(t.toast_parent_started()),
@@ -311,6 +323,10 @@ impl App {
             self.set_toast("Select an In Review issue to run AI review");
             return;
         };
+        self.run_review_for_issue(issue_id);
+    }
+
+    pub fn run_review_for_issue(&mut self, issue_id: IssueId) {
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             self.set_toast("Select an In Review issue to run AI review");
             return;
@@ -327,8 +343,17 @@ impl App {
             self.set_toast(format!("Review agent is already running for {}", issue.key));
             return;
         }
+        let (_, conflict_files) = self.refresh_conflict_cache_for_issue(&issue_id);
+        if !conflict_files.is_empty() {
+            let preview = self.format_conflict_preview(&conflict_files);
+            let msg = self
+                .t()
+                .toast_cannot_run_review_conflict(&issue.key, &preview);
+            self.set_toast(msg);
+            return;
+        }
         let key = issue.key.clone();
-        match self.backend.dispatch(Command::RunReview { issue_id }) {
+        match self.dispatch_command(Command::RunReview { issue_id }) {
             Ok(()) => self.set_toast(format!("Started AI review agent for {key}")),
             Err(e) => self.set_toast(format!("Review error: {e}")),
         }
@@ -339,7 +364,7 @@ impl App {
         let Some(parent_id) = self.selected_parent_id() else {
             return;
         };
-        let res = self.backend.dispatch(Command::WakeParent {
+        let res = self.dispatch_command(Command::WakeParent {
             issue_id: parent_id,
             reason: "Manual wake requested by operator".into(),
         });
@@ -358,7 +383,7 @@ impl App {
             .issue_by_id(&parent_id)
             .map(|i| i.key.clone())
             .unwrap_or_else(|| parent_id.0.clone());
-        match self.backend.dispatch(Command::DecomposeParentIssue {
+        match self.dispatch_command(Command::DecomposeParentIssue {
             issue_id: parent_id,
         }) {
             Ok(()) => self.set_toast(format!(
@@ -378,7 +403,7 @@ impl App {
             .issue_by_id(&parent_id)
             .map(|i| i.key.clone())
             .unwrap_or_else(|| parent_id.0.clone());
-        match self.backend.dispatch(Command::RefineParentIssue {
+        match self.dispatch_command(Command::RefineParentIssue {
             issue_id: parent_id,
         }) {
             Ok(()) => self.set_toast(t.toast_refining_spec(&key)),
@@ -498,7 +523,7 @@ impl App {
         }
         self.view = ViewMode::Tree;
         if let Some(idx) = pos {
-            self.tree_idx = idx;
+            self.set_tree_idx(idx);
         }
         self.diff_scroll = 0;
         self.logs_scroll_from_bottom.set(0);
@@ -506,18 +531,87 @@ impl App {
         self.clamp_selections();
     }
 
-    pub fn open_attention_for_selection(&mut self) {
-        if self.view == ViewMode::Inbox
-            && let Some(InboxItem::Review(issue_id)) = self.selected_inbox_item()
-        {
-            self.jump_to_issue_diff(&issue_id);
-            return;
+    pub fn review_menu_actions_for_issue(&self, issue_id: &IssueId) -> Vec<ReviewMenuAction> {
+        let state = self.state();
+        let Some(issue) = state.issue_by_id(issue_id) else {
+            return Vec::new();
+        };
+        if state.has_sub_issues(&issue.id) || issue.status != IssueStatus::InReview {
+            return Vec::new();
         }
+        let worker_sess = state.latest_worker_session_for_issue(issue_id);
+        let has_worktree_or_branch = issue.branch_name.is_some()
+            || issue.pr_url.is_some()
+            || worker_sess.and_then(|s| s.worktree_path.as_ref()).is_some();
+        let has_conflicts = !self.conflicts_for_issue(issue_id).is_empty();
 
+        let mut menu = Vec::new();
+        let can_view_diff = (self.view != ViewMode::Tree || self.detail_tab != DetailTab::Diff)
+            && (has_worktree_or_branch || issue.review_summary.is_some());
+        if can_view_diff {
+            menu.push(ReviewMenuAction::ViewDiff);
+        }
+        let can_open_viewer = issue.pr_url.is_some()
+            || if self.backend.is_demo() {
+                has_worktree_or_branch
+            } else {
+                worker_sess
+                    .and_then(|s| s.worktree_path.as_deref())
+                    .is_some_and(|p| Path::new(p).exists())
+            };
+        if can_open_viewer {
+            menu.push(ReviewMenuAction::OpenViewer);
+        }
+        if has_conflicts {
+            menu.push(ReviewMenuAction::ResolveConflicts);
+        }
+        if !has_conflicts
+            && issue.pr_url.is_none()
+            && has_worktree_or_branch
+            && self.is_github_pr_available_for_issue(issue)
+        {
+            menu.push(ReviewMenuAction::CreatePr);
+        }
+        if !has_conflicts
+            && !state.has_running_review(issue_id)
+            && (self.backend.is_demo() || has_worktree_or_branch)
+        {
+            menu.push(ReviewMenuAction::RunReview);
+        }
+        menu.push(ReviewMenuAction::RequestChanges);
+        if !has_conflicts {
+            menu.push(ReviewMenuAction::Approve);
+        }
+        menu
+    }
+
+    pub(super) fn execute_review_menu_action(
+        &mut self,
+        issue_id: IssueId,
+        action: ReviewMenuAction,
+    ) {
+        match action {
+            ReviewMenuAction::ViewDiff => self.jump_to_issue_diff(&issue_id),
+            ReviewMenuAction::OpenViewer => self.open_external_viewer_for_issue(issue_id),
+            ReviewMenuAction::ResolveConflicts => {
+                self.open_resolve_conflicts_modal_for_issue(issue_id)
+            }
+            ReviewMenuAction::CreatePr => self.open_create_pr_modal_for_issue(issue_id),
+            ReviewMenuAction::RunReview => self.run_review_for_issue(issue_id),
+            ReviewMenuAction::RequestChanges => self.open_request_changes_modal_for_issue(issue_id),
+            ReviewMenuAction::Approve => self.open_approve_modal_for_issue(issue_id),
+        }
+    }
+
+    pub fn open_attention_for_selection(&mut self) {
         let pending_id = match self.view {
             ViewMode::Inbox => match self.selected_inbox_item() {
                 Some(InboxItem::Attention(att_id)) => Some(att_id),
-                _ => None,
+                Some(InboxItem::Review(issue_id)) => self
+                    .state()
+                    .pending_attention_for_issue(&issue_id)
+                    .map(|a| a.id.clone()),
+                None => None,
             },
             ViewMode::Tree
             | ViewMode::Board
@@ -542,6 +636,33 @@ impl App {
                 custom_input: TextInput::new(),
             }));
             return;
+        }
+
+        let review_issue_id = match self.view {
+            ViewMode::Inbox => match self.selected_inbox_item() {
+                Some(InboxItem::Review(issue_id)) => Some(issue_id),
+                _ => None,
+            },
+            ViewMode::Tree | ViewMode::Board => self.selected_issue_id().filter(|id| {
+                let state = self.state();
+                state.issue_by_id(id).is_some_and(|i| {
+                    i.status == IssueStatus::InReview && !state.has_sub_issues(&i.id)
+                })
+            }),
+            ViewMode::Usage | ViewMode::Monitor | ViewMode::Settings => None,
+        };
+
+        if let Some(issue_id) = review_issue_id {
+            let _ = self.refresh_conflict_cache_for_issue(&issue_id);
+            let actions = self.review_menu_actions_for_issue(&issue_id);
+            if !actions.is_empty() {
+                self.review_modal = Some(ReviewModal::Menu {
+                    issue_id,
+                    actions,
+                    selected_option: 0,
+                });
+                return;
+            }
         }
 
         // If on a Ready/Backlog/Idle parent and user pressed Enter, start it!
@@ -572,7 +693,11 @@ impl App {
         let pending_id = match self.view {
             ViewMode::Inbox => match self.selected_inbox_item() {
                 Some(InboxItem::Attention(att_id)) => Some(att_id),
-                _ => None,
+                Some(InboxItem::Review(issue_id)) => self
+                    .state()
+                    .pending_attention_for_issue(&issue_id)
+                    .map(|a| a.id.clone()),
+                None => None,
             },
             ViewMode::Tree | ViewMode::Board | ViewMode::Usage | ViewMode::Monitor => {
                 self.selected_issue_id().and_then(|issue_id| {
@@ -589,12 +714,8 @@ impl App {
             return;
         };
 
-        match self
-            .backend
-            .dispatch(Command::DismissAttention { attention_id })
-        {
+        match self.dispatch_command(Command::DismissAttention { attention_id }) {
             Ok(()) => {
-                self.clamp_selections();
                 self.set_toast("Attention dismissed");
             }
             Err(e) => self.set_toast(format!("Error: {e}")),
@@ -643,6 +764,34 @@ impl App {
                 t.toast_heartbeat_enabled()
             } else {
                 t.toast_heartbeat_disabled()
+            }),
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
+    pub fn trigger_knowledge_consolidation(&mut self) {
+        let t = self.t();
+        match self
+            .backend
+            .dispatch(Command::TriggerKnowledgeConsolidation)
+        {
+            Ok(()) => self.set_toast(t.toast_knowledge_consolidation_triggered()),
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
+    pub fn toggle_knowledge_consolidation_enabled(&mut self) {
+        let next_enabled = !self.backend.state().knowledge.enabled;
+        let t = self.t();
+        match self
+            .backend
+            .dispatch(Command::SetKnowledgeConsolidationEnabled {
+                enabled: next_enabled,
+            }) {
+            Ok(()) => self.set_toast(if next_enabled {
+                t.toast_knowledge_consolidation_enabled()
+            } else {
+                t.toast_knowledge_consolidation_disabled()
             }),
             Err(e) => self.set_toast(t.toast_error(e)),
         }
@@ -704,10 +853,14 @@ impl App {
     }
 
     pub fn open_external_viewer(&mut self) {
-        let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
+        self.open_external_viewer_for_issue(issue_id);
+    }
+
+    pub fn open_external_viewer_for_issue(&mut self, issue_id: IssueId) {
+        let t = self.t();
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };

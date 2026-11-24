@@ -123,7 +123,7 @@ impl App {
                         let attention_id = modal.attention_id.clone();
                         self.modal = None;
                         let t = self.t();
-                        match self.backend.dispatch(Command::ResolveAttention {
+                        match self.dispatch_command(Command::ResolveAttention {
                             attention_id,
                             answer,
                         }) {
@@ -157,12 +157,8 @@ impl App {
             KeyCode::Char('x') => {
                 let attention_id = modal.attention_id.clone();
                 self.modal = None;
-                match self
-                    .backend
-                    .dispatch(Command::DismissAttention { attention_id })
-                {
+                match self.dispatch_command(Command::DismissAttention { attention_id }) {
                     Ok(()) => {
-                        self.clamp_selections();
                         self.set_toast("Attention dismissed");
                     }
                     Err(e) => self.set_toast(format!("Error: {e}")),
@@ -174,7 +170,7 @@ impl App {
                     let attention_id = modal.attention_id.clone();
                     self.modal = None;
                     let t = self.t();
-                    match self.backend.dispatch(Command::ResolveAttention {
+                    match self.dispatch_command(Command::ResolveAttention {
                         attention_id,
                         answer: ans,
                     }) {
@@ -188,7 +184,7 @@ impl App {
                     let attention_id = modal.attention_id.clone();
                     self.modal = None;
                     let t = self.t();
-                    match self.backend.dispatch(Command::ResolveAttention {
+                    match self.dispatch_command(Command::ResolveAttention {
                         attention_id,
                         answer: ans,
                     }) {
@@ -233,7 +229,7 @@ impl App {
                     .unwrap_or_else(|| parent_id.0.clone());
 
                 let t = self.t();
-                match self.backend.dispatch(Command::SendParentMessage {
+                match self.dispatch_command(Command::SendParentMessage {
                     issue_id: parent_id,
                     message,
                 }) {
@@ -358,6 +354,52 @@ impl App {
         };
 
         match modal {
+            ReviewModal::Menu {
+                issue_id,
+                actions,
+                selected_option,
+            } => match key.code {
+                KeyCode::Esc => self.review_modal = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    let max_idx = actions.len().saturating_sub(1);
+                    self.review_modal = Some(ReviewModal::Menu {
+                        issue_id,
+                        actions,
+                        selected_option: (selected_option + 1).min(max_idx),
+                    });
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.review_modal = Some(ReviewModal::Menu {
+                        issue_id,
+                        actions,
+                        selected_option: selected_option.saturating_sub(1),
+                    });
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                    let idx = (c as usize) - ('1' as usize);
+                    if let Some(&action) = actions.get(idx) {
+                        self.review_modal = None;
+                        self.execute_review_menu_action(issue_id, action);
+                    }
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    if let Some(action) = actions.iter().copied().find(|a| a.shortcut_key() == c) {
+                        self.review_modal = None;
+                        self.execute_review_menu_action(issue_id, action);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(&action) = actions.get(selected_option) {
+                        self.review_modal = None;
+                        self.execute_review_menu_action(issue_id, action);
+                    }
+                }
+                _ => {}
+            },
             ReviewModal::CreatePr {
                 issue_id,
                 selected_option,

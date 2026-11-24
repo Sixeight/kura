@@ -17,7 +17,7 @@ pub enum HarnessPurpose {
     Review,
     Conflict,
     PrDraft,
-    Supervisor,
+    Heartbeat,
 }
 
 impl HarnessPurpose {
@@ -28,7 +28,7 @@ impl HarnessPurpose {
         Self::Review,
         Self::Conflict,
         Self::PrDraft,
-        Self::Supervisor,
+        Self::Heartbeat,
     ];
 
     pub fn key(self) -> &'static str {
@@ -39,7 +39,7 @@ impl HarnessPurpose {
             Self::Review => "review",
             Self::Conflict => "conflict",
             Self::PrDraft => "pr_draft",
-            Self::Supervisor => "supervisor",
+            Self::Heartbeat => "heartbeat",
         }
     }
 
@@ -51,7 +51,7 @@ impl HarnessPurpose {
             Self::Review => "Review (Automated Code Review)",
             Self::Conflict => "Conflict (Merge Resolution)",
             Self::PrDraft => "PR Draft (Title & Body)",
-            Self::Supervisor => "Supervisor (Global Heartbeat)",
+            Self::Heartbeat => "Heartbeat (Supervisor)",
         }
     }
 }
@@ -93,8 +93,8 @@ pub struct AgentsConfig {
     pub conflict: AgentRoleConfig,
     #[serde(default)]
     pub pr_draft: AgentRoleConfig,
-    #[serde(default)]
-    pub supervisor: AgentRoleConfig,
+    #[serde(default, alias = "supervisor")]
+    pub heartbeat: AgentRoleConfig,
 }
 
 impl AgentsConfig {
@@ -106,7 +106,7 @@ impl AgentsConfig {
             HarnessPurpose::Review => &self.review,
             HarnessPurpose::Conflict => &self.conflict,
             HarnessPurpose::PrDraft => &self.pr_draft,
-            HarnessPurpose::Supervisor => &self.supervisor,
+            HarnessPurpose::Heartbeat => &self.heartbeat,
         }
     }
 
@@ -118,7 +118,7 @@ impl AgentsConfig {
             HarnessPurpose::Review => &mut self.review,
             HarnessPurpose::Conflict => &mut self.conflict,
             HarnessPurpose::PrDraft => &mut self.pr_draft,
-            HarnessPurpose::Supervisor => &mut self.supervisor,
+            HarnessPurpose::Heartbeat => &mut self.heartbeat,
         }
     }
 
@@ -154,6 +154,8 @@ pub struct HarnessesConfig {
     pub conflict: Option<AgentBackend>,
     #[serde(default)]
     pub pr_draft: Option<AgentBackend>,
+    #[serde(default)]
+    pub heartbeat: Option<AgentBackend>,
 }
 
 impl HarnessesConfig {
@@ -165,7 +167,7 @@ impl HarnessesConfig {
             HarnessPurpose::Review => self.review,
             HarnessPurpose::Conflict => self.conflict,
             HarnessPurpose::PrDraft => self.pr_draft,
-            HarnessPurpose::Supervisor => None,
+            HarnessPurpose::Heartbeat => self.heartbeat,
         }
     }
 
@@ -177,8 +179,44 @@ impl HarnessesConfig {
             HarnessPurpose::Review => self.review = val,
             HarnessPurpose::Conflict => self.conflict = val,
             HarnessPurpose::PrDraft => self.pr_draft = val,
-            HarnessPurpose::Supervisor => {}
+            HarnessPurpose::Heartbeat => self.heartbeat = val,
         }
+    }
+}
+
+/// Optional per-repository per-purpose harness overrides under `[repos.harnesses]`.
+/// `Heartbeat` is global Supervisor-only and therefore excluded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoHarnessesConfig {
+    #[serde(default)]
+    pub parent: Option<AgentBackend>,
+    #[serde(default)]
+    pub planner: Option<AgentBackend>,
+    #[serde(default)]
+    pub worker: Option<AgentBackend>,
+    #[serde(default)]
+    pub review: Option<AgentBackend>,
+    #[serde(default)]
+    pub conflict: Option<AgentBackend>,
+    #[serde(default)]
+    pub pr_draft: Option<AgentBackend>,
+}
+
+impl RepoHarnessesConfig {
+    pub fn get(&self, purpose: HarnessPurpose) -> Option<AgentBackend> {
+        match purpose {
+            HarnessPurpose::Parent => self.parent,
+            HarnessPurpose::Planner => self.planner,
+            HarnessPurpose::Worker => self.worker,
+            HarnessPurpose::Review => self.review,
+            HarnessPurpose::Conflict => self.conflict,
+            HarnessPurpose::PrDraft => self.pr_draft,
+            HarnessPurpose::Heartbeat => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
 }
 

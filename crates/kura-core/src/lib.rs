@@ -8,7 +8,9 @@ pub mod desktop_notification;
 pub mod engine;
 pub mod grok_runner;
 pub mod ipc;
+pub mod knowledge;
 pub mod linear;
+pub mod linear_comment;
 pub mod linear_status;
 pub mod mcp;
 pub mod model;
@@ -28,13 +30,20 @@ pub use codex_runner::CodexRunner;
 pub use command::Command;
 pub use config::{
     AgentRoleConfig, AgentsConfig, HarnessPurpose, HarnessesConfig, HeartbeatConfig,
-    HyperlightConfig, KuraConfig, Language, LinearWorkspaceConfig, LocalMergeStrategy,
-    PrCreationMode, RepoConfig, ResolvedRoleSettings, ReviewConfig, ReviewMode, SandboxBackendKind,
-    SandboxConfig, UiConfig,
+    HyperlightConfig, KnowledgeConfig, KuraConfig, Language, LinearCommentsConfig,
+    LinearWorkspaceConfig, LocalMergeStrategy, PrCreationMode, RepoConfig, RepoHarnessesConfig,
+    ResolvedRoleSettings, ReviewConfig, ReviewMode, SandboxBackendKind, SandboxConfig, UiConfig,
+    normalize_sandbox_profile,
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
-pub use engine::KuraEngine;
+pub use engine::{
+    KNOWLEDGE_CONSOLIDATION_SCHEMA, KnowledgeConsolidationOutput, KuraEngine, RepoKnowledgeOutput,
+};
 pub use ipc::{DaemonStatus, DaemonStatusPoll, IPC_PROTOCOL_VERSION, IpcClient};
+pub use knowledge::{
+    ConsolidationResult, ConsolidationUpdate, InboxEntry, KnowledgeScope, KnowledgeStore,
+    validate_repo_id,
+};
 pub use linear::LinearClient;
 pub use mcp::{
     build_parent_mcp_config_json, build_supervisor_mcp_config_json, mcp_tool_definitions,
@@ -48,14 +57,18 @@ pub use pr_poll::{
 };
 pub use review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, ReviewDiagnosis, binary_in_path,
-    collect_issue_diff, detect_github_remote, detect_merge_conflicts, diagnose_repo_review,
+    collect_issue_diff, detect_github_remote, detect_merge_conflicts,
+    detect_merge_conflicts_against_base, diagnose_repo_review,
 };
 pub use rui::{
     RuiClient, default_rui_socket_path, parse_github_owner_repo, parse_pr_number,
     resolve_rui_socket_path,
 };
 pub use runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
-pub use sandbox::{SandboxBackend, SandboxDiagnosis, build_sandbox, diagnose_sandbox};
+pub use sandbox::{
+    HarnessDiagnosis, SandboxBackend, SandboxDiagnosis, SandboxProfileSource, build_sandbox,
+    diagnose_harnesses, diagnose_sandbox,
+};
 pub use sqlite_store::SqliteStore;
 pub use store::{InMemoryStore, StateStore};
 pub use worktree::{ensure_worktree, git_commit_exists};

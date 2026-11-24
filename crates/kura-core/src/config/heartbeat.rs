@@ -23,6 +23,9 @@ pub struct HeartbeatConfig {
     /// Skip automatic heartbeat runs when there are no active parents, workers, or inbox items (default: `true`).
     #[serde(default = "default_heartbeat_skip_when_idle")]
     pub skip_when_idle: bool,
+    /// Allow Supervisor heartbeat to auto-start Ready (Todo) issues when worker slots are available (default: `false`).
+    #[serde(default)]
+    pub auto_start_todo: bool,
     /// Maximum number of recent heartbeat reports retained in state (default: `20`).
     #[serde(default = "default_heartbeat_max_history")]
     pub max_history: usize,
@@ -36,6 +39,7 @@ impl Default for HeartbeatConfig {
             model: None,
             effort: None,
             skip_when_idle: default_heartbeat_skip_when_idle(),
+            auto_start_todo: false,
             max_history: default_heartbeat_max_history(),
         }
     }

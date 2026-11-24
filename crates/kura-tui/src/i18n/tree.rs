@@ -96,6 +96,10 @@ impl Text {
         }
     }
 
+    pub const fn btn_review_menu(self) -> &'static str {
+        self.pick("Review menu", "レビュー操作")
+    }
+
     pub const fn btn_diff(self) -> &'static str {
         self.pick("Diff", "差分")
     }

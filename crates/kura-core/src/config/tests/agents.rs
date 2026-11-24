@@ -140,7 +140,7 @@ fn starter_config_lists_default_models_for_codex_and_antigravity() {
     assert!(content.contains("gpt-6.2-astra"));
     assert!(content.contains("# [agents.parent]"));
     assert!(content.contains("# [agents.worker]"));
-    assert!(content.contains("# [agents.supervisor]"));
+    assert!(content.contains("# [agents.heartbeat]"));
 
     // Top-level `max_concurrent_workers` must appear before the first `[section]`.
     let max_workers_pos = content.find("max_concurrent_workers = 3").unwrap();

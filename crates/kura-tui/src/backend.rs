@@ -58,9 +58,34 @@ pub enum KuraBackend {
     },
 }
 
+#[cfg(test)]
+pub type TestPollSender = mpsc::Sender<(u64, Result<DaemonStatusPoll, ()>)>;
+
 impl KuraBackend {
     pub fn local(engine: KuraEngine) -> Self {
         Self::Local(Box::new(engine))
+    }
+
+    #[cfg(test)]
+    pub fn test_daemon(snapshot: StateSnapshot) -> (Self, TestPollSender) {
+        let (req_tx, _req_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let backend = Self::Daemon {
+            client: IpcClient::new(std::path::PathBuf::from("/tmp/kura-test-unused.sock")),
+            poller: DaemonPoller {
+                req_tx,
+                res_rx,
+                in_flight: true,
+            },
+            poll_epoch: 1,
+            cached_state: Box::new(snapshot),
+            state_version: 1,
+            is_syncing: false,
+            daemon_pid: 1,
+            protocol_version: IPC_PROTOCOL_VERSION,
+            disconnected: false,
+        };
+        (backend, res_tx)
     }
 
     pub fn connect_daemon(client: IpcClient) -> Result<Self> {

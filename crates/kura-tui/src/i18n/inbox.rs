@@ -11,18 +11,94 @@ impl Text {
         }
     }
 
-    pub const fn inbox_clear_title(self) -> &'static str {
+    pub fn inbox_empty_filtered_title(self, repo: &str) -> String {
+        match self.lang {
+            Language::En => format!("No pending items in {repo}"),
+            Language::Ja => format!("{repo} に確認待ちはありません"),
+        }
+    }
+
+    pub fn inbox_empty_filtered_subtitle(self, hidden_count: usize) -> String {
+        match self.lang {
+            Language::En => {
+                if hidden_count == 1 {
+                    "1 item is waiting in another repository.".into()
+                } else {
+                    format!("{hidden_count} items are waiting in other repositories.")
+                }
+            }
+            Language::Ja => format!("他のリポジトリに {hidden_count} 件の確認待ちがあります。"),
+        }
+    }
+
+    pub const fn inbox_empty_running_title(self) -> &'static str {
         self.pick(
-            "Inbox clear — no pending decisions or reviews",
-            "確認待ちはありません — 判断待ちやレビュー待ちは 0 件です",
+            "Inbox clear — agents are running",
+            "確認待ちはありません — エージェント稼働中",
         )
     }
 
-    pub const fn inbox_clear_subtitle(self) -> &'static str {
+    pub fn inbox_empty_running_subtitle(
+        self,
+        running_sessions: usize,
+        awake_parents: usize,
+    ) -> String {
+        match self.lang {
+            Language::En => match (running_sessions, awake_parents) {
+                (s, p) if s > 0 && p > 0 => {
+                    let s_label = if s == 1 { "session" } else { "sessions" };
+                    let p_label = if p == 1 { "parent" } else { "parents" };
+                    format!("{s} running {s_label} · {p} awake {p_label}.")
+                }
+                (1, 0) => "1 session is currently running.".into(),
+                (s, 0) => format!("{s} sessions are currently running."),
+                (0, 1) => "1 parent agent is currently awake.".into(),
+                (0, p) => format!("{p} parent agents are currently awake."),
+                _ => unreachable!(),
+            },
+            Language::Ja => match (running_sessions, awake_parents) {
+                (s, p) if s > 0 && p > 0 => {
+                    format!("稼働中: セッション {s} 件 · 親エージェント {p} 件。")
+                }
+                (s, 0) => format!("{s} 件のセッションが稼働中です。"),
+                (0, p) => format!("{p} 件の親エージェントが稼働中です。"),
+                _ => unreachable!(),
+            },
+        }
+    }
+
+    pub const fn inbox_empty_idle_title(self) -> &'static str {
         self.pick(
-            "Agents are running autonomously. Press 1 for Tree view to inspect progress and parent memos.",
-            "エージェントは自律的に稼働中です。1 キーでツリー画面に戻り、進捗や親メモを確認できます。",
+            "Inbox clear — no active agents",
+            "確認待ちはありません — 稼働中のエージェントはありません",
         )
+    }
+
+    pub const fn inbox_empty_idle_subtitle(self) -> &'static str {
+        self.pick(
+            "No pending decisions, reviews, or running agents right now.",
+            "判断待ち・レビュー待ち・稼働中エージェントはいずれも 0 件です。",
+        )
+    }
+
+    pub const fn inbox_hint_switch_repo(self) -> &'static str {
+        self.pick("switch/clear repo filter", "リポジトリフィルタ切替・解除")
+    }
+
+    pub const fn inbox_hint_tree(self) -> &'static str {
+        self.pick("Tree view", "ツリー画面")
+    }
+
+    pub const fn inbox_hint_monitor(self) -> &'static str {
+        self.pick("Monitor progress", "モニター画面で進捗確認")
+    }
+
+    pub const fn inbox_hint_start_in_tree(self) -> &'static str {
+        self.pick("start an issue in Tree", "ツリー画面からイシューを開始")
+    }
+
+    pub const fn inbox_hint_sync_linear(self) -> &'static str {
+        self.pick("sync Linear", "Linear 同期")
     }
 
     pub const fn card_badge_conflict(self) -> &'static str {
@@ -145,7 +221,7 @@ impl Text {
             kura_core::SessionPhase::Starting => self.pick("Starting", "起動中"),
             kura_core::SessionPhase::Exploring => self.pick("Explore", "調査"),
             kura_core::SessionPhase::Implementing => self.pick("Implement", "実装"),
-            kura_core::SessionPhase::Testing => self.pick("Test", "テスト"),
+            kura_core::SessionPhase::Testing => self.pick("Verify", "検査"),
             kura_core::SessionPhase::Reviewing => self.pick("Review", "レビュー"),
             kura_core::SessionPhase::WrappingUp => self.pick("Finish", "仕上げ"),
         }
@@ -153,8 +229,8 @@ impl Text {
 
     pub const fn phase_steps(self) -> [&'static str; 4] {
         match self.lang {
-            Language::En => ["Explore", "Implement", "Test", "Finish"],
-            Language::Ja => ["調査", "実装", "テスト", "完了"],
+            Language::En => ["Explore", "Implement", "Verify", "Finish"],
+            Language::Ja => ["調査", "実装", "検査", "完了"],
         }
     }
 
@@ -221,5 +297,35 @@ impl Text {
 
     pub const fn monitor_no_milestones(self) -> &'static str {
         self.pick("No milestones yet.", "マイルストーンはまだありません。")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kura_core::SessionPhase;
+
+    #[test]
+    fn session_phase_testing_returns_verify_label() {
+        assert_eq!(
+            Text::new(Language::En).session_phase(SessionPhase::Testing),
+            "Verify"
+        );
+        assert_eq!(
+            Text::new(Language::Ja).session_phase(SessionPhase::Testing),
+            "検査"
+        );
+    }
+
+    #[test]
+    fn phase_steps_uses_verify_for_third_step() {
+        assert_eq!(
+            Text::new(Language::En).phase_steps(),
+            ["Explore", "Implement", "Verify", "Finish"]
+        );
+        assert_eq!(
+            Text::new(Language::Ja).phase_steps(),
+            ["調査", "実装", "検査", "完了"]
+        );
     }
 }

@@ -1,8 +1,9 @@
 use anyhow::Result;
 use kura_core::{
-    IPC_PROTOCOL_VERSION, IpcClient, KuraConfig, SandboxBackendKind, diagnose_repo_review,
-    diagnose_sandbox,
+    IPC_PROTOCOL_VERSION, IpcClient, KuraConfig, SandboxBackendKind, SandboxProfileSource,
+    diagnose_harnesses, diagnose_repo_review, diagnose_sandbox,
 };
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 fn diagnose_linear_workspace(
@@ -139,47 +140,8 @@ pub(crate) fn run_doctor(config_path: &Path) -> Result<()> {
             .unwrap_or("(none — all assignees)")
     );
 
-    let sb = diagnose_sandbox(&cfg.sandbox);
-    println!("\nSandbox:");
-    match sb.backend {
-        SandboxBackendKind::None => {
-            println!("  backend: none (agents run directly on host)");
-        }
-        _ => {
-            let bin = sb.binary.as_deref().unwrap_or("(default)");
-            let bin_status = if sb.binary_found { "OK" } else { "ERR" };
-            println!(
-                "  [{bin_status}] backend={}, binary={bin}",
-                sb.backend.label()
-            );
-            if let Some(hv_ok) = sb.hypervisor_ok {
-                let hv_status = if hv_ok { "OK" } else { "ERR" };
-                println!("  [{hv_status}] hypervisor available");
-            }
-            if sb.backend == SandboxBackendKind::Hyperlight {
-                let hl = &cfg.sandbox.hyperlight;
-                let net_desc = if !hl.net_allow.is_empty() {
-                    format!("allow-list ({})", hl.net_allow.join(", "))
-                } else if hl.network {
-                    "enabled (--net)".into()
-                } else {
-                    "disabled (default-deny)".into()
-                };
-                println!(
-                    "  hyperlight: runtime={}, initrd={}, snapshot={}, network={net_desc}",
-                    hl.runtime.as_deref().unwrap_or("(unset)"),
-                    hl.initrd.as_deref().unwrap_or("(unset)"),
-                    hl.snapshot.as_deref().unwrap_or("(unset)"),
-                );
-            }
-            for err in &sb.errors {
-                println!("  [ERR]  {err}");
-            }
-            for warn in &sb.warnings {
-                println!("  [WARN] {warn}");
-            }
-        }
-    }
+    print!("{}", format_sandbox_section(&cfg));
+    print!("{}", format_harnesses_section(&cfg));
 
     println!("\nRepositories & Review Modes:");
     println!(
@@ -303,4 +265,227 @@ pub(crate) fn run_doctor(config_path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn format_sandbox_section(cfg: &KuraConfig) -> String {
+    let sb = diagnose_sandbox(&cfg.sandbox);
+    let mut out = String::new();
+    let _ = writeln!(out, "\nSandbox:");
+    match sb.backend {
+        SandboxBackendKind::None => {
+            let _ = writeln!(out, "  backend: none (agents run directly on host)");
+        }
+        _ => {
+            let bin = sb.binary.as_deref().unwrap_or("(default)");
+            let bin_status = if sb.binary_found { "OK" } else { "ERR" };
+            let _ = writeln!(
+                out,
+                "  [{bin_status}] backend={}, binary={bin}",
+                sb.backend.label()
+            );
+            if let Some(hv_ok) = sb.hypervisor_ok {
+                let hv_status = if hv_ok { "OK" } else { "ERR" };
+                let _ = writeln!(out, "  [{hv_status}] hypervisor available");
+            }
+            if sb.backend == SandboxBackendKind::Nono {
+                let default_profile = cfg.sandbox.normalized_profile();
+                let _ = writeln!(
+                    out,
+                    "  nono default profile: {}",
+                    default_profile.as_deref().unwrap_or("(unset)")
+                );
+                let _ = writeln!(out, "  nono effective profiles by harness:");
+                for h in diagnose_harnesses(cfg) {
+                    match (&h.sandbox_profile, h.sandbox_profile_source) {
+                        (Some(profile), source) => {
+                            if h.sandbox_profile_path_exists == Some(false) {
+                                let _ = writeln!(
+                                    out,
+                                    "    [ERR]  {:<12} -> {profile} (from {}; path does not exist)",
+                                    h.harness.label(),
+                                    source.label()
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    [OK]   {:<12} -> {profile} (from {})",
+                                    h.harness.label(),
+                                    source.label()
+                                );
+                            }
+                        }
+                        (None, SandboxProfileSource::Unset) => {
+                            let _ =
+                                writeln!(out, "    [--]   {:<12} -> (unset)", h.harness.label());
+                        }
+                        (None, source) => {
+                            let _ = writeln!(
+                                out,
+                                "    [--]   {:<12} -> (unset; from {})",
+                                h.harness.label(),
+                                source.label()
+                            );
+                        }
+                    }
+                }
+            }
+            if sb.backend == SandboxBackendKind::Hyperlight {
+                let hl = &cfg.sandbox.hyperlight;
+                let net_desc = if !hl.net_allow.is_empty() {
+                    format!("allow-list ({})", hl.net_allow.join(", "))
+                } else if hl.network {
+                    "enabled (--net)".into()
+                } else {
+                    "disabled (default-deny)".into()
+                };
+                let _ = writeln!(
+                    out,
+                    "  hyperlight: runtime={}, initrd={}, snapshot={}, network={net_desc}",
+                    hl.runtime.as_deref().unwrap_or("(unset)"),
+                    hl.initrd.as_deref().unwrap_or("(unset)"),
+                    hl.snapshot.as_deref().unwrap_or("(unset)"),
+                );
+            }
+            for err in &sb.errors {
+                let _ = writeln!(out, "  [ERR]  {err}");
+            }
+            for warn in &sb.warnings {
+                let _ = writeln!(out, "  [WARN] {warn}");
+            }
+        }
+    }
+    out
+}
+
+fn format_harnesses_section(cfg: &KuraConfig) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "\nHarnesses:");
+    let _ = writeln!(out, "  default harness: {}", cfg.harness.label());
+    for h in diagnose_harnesses(cfg) {
+        let bin_display = if h.binary.is_empty() {
+            "(empty)"
+        } else {
+            h.binary.as_str()
+        };
+        let active_tag = if h.active_purposes.is_empty() {
+            "unused".to_string()
+        } else {
+            format!("active: {}", h.active_purposes.join(", "))
+        };
+        if h.binary_found {
+            let _ = writeln!(
+                out,
+                "  [OK]   {:<12} binary={bin_display} ({active_tag})",
+                h.harness.label()
+            );
+        } else if !h.active_purposes.is_empty() {
+            let _ = writeln!(
+                out,
+                "  [ERR]  {:<12} binary={bin_display} (not found; {active_tag})",
+                h.harness.label()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  [--]   {:<12} binary={bin_display} (not found; unused)",
+                h.harness.label()
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kura_core::AgentBackend;
+
+    #[test]
+    fn format_sandbox_and_harnesses_sections_show_nono_profiles_allow_dirs_and_binaries() {
+        let tmp = std::env::temp_dir().join(format!("kura-doctor-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let fake_bin = tmp.join("fake-bin");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+        let existing_profile = tmp.join("codex.json");
+        std::fs::write(&existing_profile, "{}").unwrap();
+        let missing_profile = tmp.join("missing-agy.json");
+        let missing_dir = tmp.join("missing-allow-dir");
+        let missing_codex = tmp.join("missing-codex");
+
+        let mut cfg = KuraConfig {
+            harness: AgentBackend::ClaudeCode,
+            ..KuraConfig::default()
+        };
+        cfg.harnesses.worker = Some(AgentBackend::Codex);
+        cfg.sandbox.backend = SandboxBackendKind::Nono;
+        cfg.sandbox.binary = Some(fake_bin.to_string_lossy().into_owned());
+        cfg.sandbox.profile = Some("claude-code".into());
+        cfg.sandbox.allow_dirs = vec![missing_dir.to_string_lossy().into_owned()];
+
+        cfg.claude.binary = fake_bin.to_string_lossy().into_owned();
+        cfg.antigravity.binary = fake_bin.to_string_lossy().into_owned();
+        cfg.antigravity.sandbox_profile = Some(missing_profile.to_string_lossy().into_owned());
+        cfg.codex.binary = missing_codex.to_string_lossy().into_owned();
+        cfg.codex.sandbox_profile = Some(existing_profile.to_string_lossy().into_owned());
+        cfg.grok.binary = tmp.join("missing-grok").to_string_lossy().into_owned();
+
+        let sandbox_out = format_sandbox_section(&cfg);
+        assert!(
+            sandbox_out.contains("nono effective profiles by harness:"),
+            "got:\n{sandbox_out}"
+        );
+        assert!(
+            sandbox_out.contains("claude-code  -> claude-code (from [sandbox].profile)"),
+            "got:\n{sandbox_out}"
+        );
+        assert!(
+            sandbox_out.contains(&format!(
+                "[ERR]  antigravity  -> {} (from harness; path does not exist)",
+                missing_profile.display()
+            )),
+            "got:\n{sandbox_out}"
+        );
+        assert!(
+            sandbox_out.contains(&format!(
+                "[OK]   codex        -> {} (from harness)",
+                existing_profile.display()
+            )),
+            "got:\n{sandbox_out}"
+        );
+        assert!(
+            sandbox_out.contains(&format!(
+                "[WARN] [sandbox] allow_dirs path does not exist: {}",
+                missing_dir.display()
+            )),
+            "got:\n{sandbox_out}"
+        );
+
+        let harnesses_out = format_harnesses_section(&cfg);
+        assert!(
+            harnesses_out.contains("default harness: claude-code"),
+            "got:\n{harnesses_out}"
+        );
+        assert!(
+            harnesses_out.contains(&format!(
+                "[OK]   claude-code  binary={} (active: parent, planner, review, pr_draft)",
+                fake_bin.display()
+            )),
+            "got:\n{harnesses_out}"
+        );
+        assert!(
+            harnesses_out.contains(&format!(
+                "[ERR]  codex        binary={} (not found; active: worker, conflict)",
+                missing_codex.display()
+            )),
+            "got:\n{harnesses_out}"
+        );
+        assert!(
+            harnesses_out.contains("[--]   grok-build   binary="),
+            "got:\n{harnesses_out}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

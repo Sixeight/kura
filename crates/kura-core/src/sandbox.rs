@@ -1,4 +1,8 @@
-use crate::config::{SandboxBackendKind, SandboxConfig, expand_tilde};
+use crate::config::{
+    HarnessPurpose, KuraConfig, SandboxBackendKind, SandboxConfig, expand_tilde,
+    normalize_sandbox_profile,
+};
+use crate::model::AgentBackend;
 use crate::review::binary_in_path;
 use crate::runner::AgentLaunchSpec;
 use std::os::unix::process::CommandExt;
@@ -69,9 +73,9 @@ impl SandboxBackend for NonoSandbox {
             args.push("--allow-unix-socket".into());
             args.push(sock.to_string_lossy().into_owned());
         }
-        if let Some(profile) = &self.profile {
+        if let Some(profile) = normalize_sandbox_profile(self.profile.as_deref()) {
             args.push("--profile".into());
-            args.push(profile.clone());
+            args.push(profile);
         }
         args.extend(self.extra_args.iter().cloned());
         args.push("--".into());
@@ -273,7 +277,7 @@ pub fn build_sandbox(cfg: &SandboxConfig) -> Box<dyn SandboxBackend> {
         SandboxBackendKind::None => Box::new(NoSandbox),
         SandboxBackendKind::Nono => Box::new(NonoSandbox {
             binary: resolve_sandbox_binary(cfg.binary.as_deref(), "nono"),
-            profile: cfg.profile.clone(),
+            profile: cfg.normalized_profile(),
             extra_args: cfg.extra_args.clone(),
         }),
         SandboxBackendKind::Safehouse => Box::new(SafehouseSandbox {
@@ -378,6 +382,30 @@ pub fn diagnose_sandbox(cfg: &SandboxConfig) -> SandboxDiagnosis {
         }
     }
 
+    for raw_dir in &cfg.allow_dirs {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = expand_tilde(trimmed);
+        if !expanded.exists() {
+            warnings.push(format!(
+                "[sandbox] allow_dirs path does not exist: {}",
+                expanded.display()
+            ));
+        }
+    }
+
+    if cfg.backend == SandboxBackendKind::Nono
+        && let Some(profile) = cfg.normalized_profile()
+        && is_path_like(&profile)
+        && !Path::new(&profile).exists()
+    {
+        errors.push(format!(
+            "[sandbox] nono profile path does not exist: {profile}"
+        ));
+    }
+
     if cfg.backend == SandboxBackendKind::Hyperlight {
         #[cfg(target_os = "linux")]
         {
@@ -467,6 +495,158 @@ pub fn diagnose_sandbox(cfg: &SandboxConfig) -> SandboxDiagnosis {
         errors,
         warnings,
     }
+}
+
+/// Where a harness's effective nono sandbox profile was resolved from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxProfileSource {
+    /// Configured directly on the harness section (e.g. `[codex].sandbox_profile`).
+    Harness,
+    /// Inherited from `[sandbox].profile`.
+    SandboxFallback,
+    /// Neither the harness nor `[sandbox].profile` sets a profile.
+    Unset,
+}
+
+impl SandboxProfileSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Harness => "harness",
+            Self::SandboxFallback => "[sandbox].profile",
+            Self::Unset => "unset",
+        }
+    }
+}
+
+/// Diagnostic result for a single agent harness (binary presence and effective sandbox profile).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessDiagnosis {
+    pub harness: AgentBackend,
+    /// Resolved harness binary name or tilde-expanded path.
+    pub binary: String,
+    /// Whether the harness binary exists on PATH or at the configured path.
+    pub binary_found: bool,
+    /// Purposes that currently resolve to this harness (e.g. `["parent", "worker"]`).
+    pub active_purposes: Vec<&'static str>,
+    /// Effective normalized sandbox profile (harness override -> `[sandbox].profile` fallback).
+    pub sandbox_profile: Option<String>,
+    /// Where `sandbox_profile` was resolved from.
+    pub sandbox_profile_source: SandboxProfileSource,
+    /// For path-like `sandbox_profile` values, whether the expanded path exists on disk.
+    pub sandbox_profile_path_exists: Option<bool>,
+    /// Hard configuration/environment problems for this harness.
+    pub errors: Vec<String>,
+    /// Non-fatal warnings for this harness.
+    pub warnings: Vec<String>,
+}
+
+fn harness_raw_binary(cfg: &KuraConfig, harness: AgentBackend) -> &str {
+    match harness {
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => &cfg.claude.binary,
+        AgentBackend::Antigravity => &cfg.antigravity.binary,
+        AgentBackend::Codex => &cfg.codex.binary,
+        AgentBackend::GrokBuild => &cfg.grok.binary,
+    }
+}
+
+fn harness_raw_sandbox_profile(cfg: &KuraConfig, harness: AgentBackend) -> Option<&str> {
+    match harness {
+        AgentBackend::ClaudeCode | AgentBackend::Simulated => cfg.claude.sandbox_profile.as_deref(),
+        AgentBackend::Antigravity => cfg.antigravity.sandbox_profile.as_deref(),
+        AgentBackend::Codex => cfg.codex.sandbox_profile.as_deref(),
+        AgentBackend::GrokBuild => cfg.grok.sandbox_profile.as_deref(),
+    }
+}
+
+/// Inspect all live harnesses (`claude-code`, `antigravity`, `codex`, `grok-build`) for binary
+/// availability, active purposes, and effective `sandbox_profile` resolution.
+pub fn diagnose_harnesses(cfg: &KuraConfig) -> Vec<HarnessDiagnosis> {
+    const PURPOSES: [(HarnessPurpose, &str); 6] = [
+        (HarnessPurpose::Parent, "parent"),
+        (HarnessPurpose::Planner, "planner"),
+        (HarnessPurpose::Worker, "worker"),
+        (HarnessPurpose::Review, "review"),
+        (HarnessPurpose::Conflict, "conflict"),
+        (HarnessPurpose::PrDraft, "pr_draft"),
+    ];
+
+    let sandbox_fallback = cfg.sandbox.normalized_profile();
+
+    AgentBackend::LIVE_HARNESSES
+        .into_iter()
+        .map(|harness| {
+            let raw_binary = harness_raw_binary(cfg, harness).trim();
+            let binary = if is_path_like(raw_binary) {
+                expand_tilde(raw_binary).to_string_lossy().into_owned()
+            } else {
+                raw_binary.to_string()
+            };
+            let binary_found = !binary.is_empty() && sandbox_binary_exists(&binary);
+
+            let active_purposes: Vec<&'static str> = PURPOSES
+                .iter()
+                .filter_map(|&(purpose, label)| {
+                    (cfg.harness_for(purpose) == harness).then_some(label)
+                })
+                .collect();
+
+            let (sandbox_profile, sandbox_profile_source) = if let Some(p) =
+                normalize_sandbox_profile(harness_raw_sandbox_profile(cfg, harness))
+            {
+                (Some(p), SandboxProfileSource::Harness)
+            } else if let Some(p) = sandbox_fallback.clone() {
+                (Some(p), SandboxProfileSource::SandboxFallback)
+            } else {
+                (None, SandboxProfileSource::Unset)
+            };
+
+            let sandbox_profile_path_exists = sandbox_profile
+                .as_deref()
+                .filter(|p| is_path_like(p))
+                .map(|p| Path::new(p).exists());
+
+            let mut errors = Vec::new();
+            let warnings = Vec::new();
+
+            if !binary_found && !active_purposes.is_empty() {
+                if binary.is_empty() {
+                    errors.push(format!("Harness `{}` binary is empty.", harness.label()));
+                } else if is_path_like(&binary) {
+                    errors.push(format!(
+                        "Harness `{}` binary `{binary}` not found.",
+                        harness.label()
+                    ));
+                } else {
+                    errors.push(format!(
+                        "Harness `{}` binary `{binary}` not found in PATH.",
+                        harness.label()
+                    ));
+                }
+            }
+
+            if cfg.sandbox.backend == SandboxBackendKind::Nono
+                && sandbox_profile_path_exists == Some(false)
+                && let Some(profile) = sandbox_profile.as_deref()
+            {
+                errors.push(format!(
+                    "Harness `{}` nono profile path does not exist: {profile}",
+                    harness.label()
+                ));
+            }
+
+            HarnessDiagnosis {
+                harness,
+                binary,
+                binary_found,
+                active_purposes,
+                sandbox_profile,
+                sandbox_profile_source,
+                sandbox_profile_path_exists,
+                errors,
+                warnings,
+            }
+        })
+        .collect()
 }
 
 /// The sandbox every agent runner launches its CLI through.
@@ -753,6 +933,68 @@ mod tests {
     }
 
     #[test]
+    fn nono_omits_blank_profile_and_expands_tilde_profile() {
+        for blank in [None, Some(String::new()), Some("   \t ".into())] {
+            let direct = NonoSandbox {
+                binary: "nono".into(),
+                profile: blank.clone(),
+                extra_args: vec![],
+            };
+            let got = direct.wrap(claude(), &ctx());
+            assert!(
+                !got.args.iter().any(|a| a == "--profile"),
+                "direct NonoSandbox must omit --profile for {blank:?}, got {:?}",
+                got.args
+            );
+
+            let cfg = SandboxConfig {
+                backend: SandboxBackendKind::Nono,
+                profile: blank.clone(),
+                ..SandboxConfig::default()
+            };
+            let built = build_sandbox(&cfg).wrap(claude(), &ctx());
+            assert!(
+                !built.args.iter().any(|a| a == "--profile"),
+                "build_sandbox must omit --profile for {blank:?}, got {:?}",
+                built.args
+            );
+        }
+
+        let tilde_cfg = SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            profile: Some("  ~/profiles/claude.json  ".into()),
+            ..SandboxConfig::default()
+        };
+        let expected_path = expand_tilde("~/profiles/claude.json")
+            .to_string_lossy()
+            .into_owned();
+        let got_tilde = build_sandbox(&tilde_cfg).wrap(claude(), &ctx());
+        assert!(
+            got_tilde
+                .args
+                .windows(2)
+                .any(|w| w == ["--profile", expected_path.as_str()]),
+            "expected expanded --profile {expected_path}, got {:?}",
+            got_tilde.args
+        );
+
+        let name_cfg = SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            profile: Some("  claude-code  ".into()),
+            ..SandboxConfig::default()
+        };
+        let got_name = build_sandbox(&name_cfg).wrap(claude(), &ctx());
+        assert!(
+            got_name
+                .args
+                .windows(2)
+                .any(|w| w == ["--profile", "claude-code"]),
+            "expected plain profile name, got {:?}",
+            got_name.args
+        );
+    }
+
+    #[test]
     fn extracts_socket_paths_from_mcp_config_json() {
         let json = r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp","--parent-issue","p-1","--socket","/tmp/kura.sock"]}}}"#;
         assert_eq!(
@@ -968,6 +1210,250 @@ mod tests {
         assert!(none_diag.binary_found);
         assert!(none_diag.errors.is_empty());
         assert!(none_diag.warnings.is_empty());
+    }
+
+    #[test]
+    fn diagnose_sandbox_reports_nono_missing_profile_path_and_allow_dirs() {
+        let tmp = std::env::temp_dir().join(format!("kura-sandbox-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let existing_profile = tmp.join("ok-profile.json");
+        std::fs::write(&existing_profile, "{}").unwrap();
+        let existing_dir = tmp.join("allowed");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let missing_profile = tmp.join("missing-profile.json");
+        let missing_dir = tmp.join("missing-dir");
+
+        // Missing path-like profile and missing allow_dir (plus tilde path)
+        let tilde_missing_dir = "~/kura-nonexistent-allow-dir-six-77";
+        let expanded_tilde_dir = expand_tilde(tilde_missing_dir)
+            .to_string_lossy()
+            .into_owned();
+        let cfg = SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            binary: Some(existing_profile.to_string_lossy().into_owned()),
+            profile: Some(missing_profile.to_string_lossy().into_owned()),
+            allow_dirs: vec![
+                existing_dir.to_string_lossy().into_owned(),
+                missing_dir.to_string_lossy().into_owned(),
+                tilde_missing_dir.into(),
+                "   ".into(),
+            ],
+            ..SandboxConfig::default()
+        };
+        let diag = diagnose_sandbox(&cfg);
+        assert!(diag.binary_found);
+        assert!(
+            diag.errors
+                .iter()
+                .any(|e| e.contains(&missing_profile.to_string_lossy().to_string())),
+            "expected missing nono profile error, got: {:?}",
+            diag.errors
+        );
+        assert!(
+            diag.warnings
+                .iter()
+                .any(|w| w.contains(&missing_dir.to_string_lossy().to_string())),
+            "expected missing allow_dir warning, got: {:?}",
+            diag.warnings
+        );
+        assert!(
+            diag.warnings
+                .iter()
+                .any(|w| w.contains(&expanded_tilde_dir)),
+            "expected tilde-expanded missing allow_dir warning, got: {:?}",
+            diag.warnings
+        );
+        assert!(
+            !diag
+                .warnings
+                .iter()
+                .any(|w| w.contains(&existing_dir.to_string_lossy().to_string())),
+            "existing allow_dir must not warn, got: {:?}",
+            diag.warnings
+        );
+
+        // Tilde-expanded missing nono profile path
+        let tilde_missing_profile = "~/kura-nonexistent-profile-six-77.json";
+        let expanded_tilde_profile = expand_tilde(tilde_missing_profile)
+            .to_string_lossy()
+            .into_owned();
+        let tilde_cfg = SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            binary: Some(existing_profile.to_string_lossy().into_owned()),
+            profile: Some(tilde_missing_profile.into()),
+            ..SandboxConfig::default()
+        };
+        let tilde_diag = diagnose_sandbox(&tilde_cfg);
+        assert!(
+            tilde_diag
+                .errors
+                .iter()
+                .any(|e| e.contains(&expanded_tilde_profile)),
+            "expected tilde-expanded missing nono profile error, got: {:?}",
+            tilde_diag.errors
+        );
+
+        // Builtin profile name (not path-like) and existing profile path should produce no errors
+        for profile in [
+            Some("claude-code".into()),
+            Some(existing_profile.to_string_lossy().into_owned()),
+        ] {
+            let ok_cfg = SandboxConfig {
+                backend: SandboxBackendKind::Nono,
+                binary: Some(existing_profile.to_string_lossy().into_owned()),
+                profile,
+                allow_dirs: vec![existing_dir.to_string_lossy().into_owned()],
+                ..SandboxConfig::default()
+            };
+            let ok_diag = diagnose_sandbox(&ok_cfg);
+            assert!(
+                ok_diag.errors.is_empty(),
+                "unexpected errors: {:?}",
+                ok_diag.errors
+            );
+            assert!(
+                ok_diag.warnings.is_empty(),
+                "unexpected warnings: {:?}",
+                ok_diag.warnings
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn diagnose_harnesses_resolves_profiles_sources_and_binaries() {
+        let tmp = std::env::temp_dir().join(format!("kura-harness-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let existing_bin = tmp.join("fake-claude");
+        std::fs::write(&existing_bin, "#!/bin/sh\n").unwrap();
+        let existing_profile = tmp.join("codex-profile.json");
+        std::fs::write(&existing_profile, "{}").unwrap();
+        let missing_profile = tmp.join("missing-agy-profile.json");
+        let missing_codex_bin = tmp.join("missing-codex");
+        let missing_grok_bin = tmp.join("missing-grok");
+
+        let mut cfg = KuraConfig {
+            harness: AgentBackend::ClaudeCode,
+            ..KuraConfig::default()
+        };
+        cfg.harnesses.worker = Some(AgentBackend::Codex);
+        cfg.sandbox.backend = SandboxBackendKind::Nono;
+        cfg.sandbox.profile = Some("default-nono".into());
+
+        cfg.claude.binary = existing_bin.to_string_lossy().into_owned();
+        cfg.claude.sandbox_profile = None; // falls back to [sandbox].profile
+
+        cfg.antigravity.binary = existing_bin.to_string_lossy().into_owned();
+        cfg.antigravity.sandbox_profile = Some(missing_profile.to_string_lossy().into_owned());
+
+        cfg.codex.binary = missing_codex_bin.to_string_lossy().into_owned();
+        cfg.codex.sandbox_profile = Some(existing_profile.to_string_lossy().into_owned());
+
+        cfg.grok.binary = missing_grok_bin.to_string_lossy().into_owned();
+        cfg.grok.sandbox_profile = Some("   ".into()); // blank -> falls back to [sandbox].profile
+
+        let results = diagnose_harnesses(&cfg);
+        assert_eq!(results.len(), 4);
+
+        let by_harness = |h: AgentBackend| {
+            results
+                .iter()
+                .find(|r| r.harness == h)
+                .unwrap_or_else(|| panic!("missing harness {h:?}"))
+        };
+
+        let claude = by_harness(AgentBackend::ClaudeCode);
+        assert!(claude.binary_found);
+        assert_eq!(
+            claude.active_purposes,
+            vec!["parent", "planner", "review", "pr_draft"]
+        );
+        assert_eq!(claude.sandbox_profile.as_deref(), Some("default-nono"));
+        assert_eq!(
+            claude.sandbox_profile_source,
+            SandboxProfileSource::SandboxFallback
+        );
+        assert_eq!(claude.sandbox_profile_path_exists, None);
+        assert!(claude.errors.is_empty());
+
+        let agy = by_harness(AgentBackend::Antigravity);
+        assert!(agy.binary_found);
+        assert!(agy.active_purposes.is_empty());
+        assert_eq!(
+            agy.sandbox_profile.as_deref(),
+            Some(missing_profile.to_string_lossy().as_ref())
+        );
+        assert_eq!(agy.sandbox_profile_source, SandboxProfileSource::Harness);
+        assert_eq!(agy.sandbox_profile_path_exists, Some(false));
+        assert!(
+            agy.errors
+                .iter()
+                .any(|e| e.contains(&missing_profile.to_string_lossy().to_string())),
+            "expected missing profile error for antigravity, got: {:?}",
+            agy.errors
+        );
+
+        let codex = by_harness(AgentBackend::Codex);
+        assert!(!codex.binary_found);
+        assert_eq!(codex.active_purposes, vec!["worker", "conflict"]);
+        assert_eq!(
+            codex.sandbox_profile.as_deref(),
+            Some(existing_profile.to_string_lossy().as_ref())
+        );
+        assert_eq!(codex.sandbox_profile_source, SandboxProfileSource::Harness);
+        assert_eq!(codex.sandbox_profile_path_exists, Some(true));
+        assert!(
+            codex
+                .errors
+                .iter()
+                .any(|e| e.contains(&missing_codex_bin.to_string_lossy().to_string())),
+            "expected missing active binary error for codex, got: {:?}",
+            codex.errors
+        );
+
+        let grok = by_harness(AgentBackend::GrokBuild);
+        assert!(!grok.binary_found);
+        assert!(grok.active_purposes.is_empty());
+        assert_eq!(grok.sandbox_profile.as_deref(), Some("default-nono"));
+        assert_eq!(
+            grok.sandbox_profile_source,
+            SandboxProfileSource::SandboxFallback
+        );
+        // Unused harness with missing binary should not produce an error
+        assert!(
+            grok.errors.is_empty(),
+            "unexpected errors: {:?}",
+            grok.errors
+        );
+
+        // When [sandbox].profile is unset and harness sandbox_profile is unset -> Unset
+        cfg.sandbox.profile = None;
+        cfg.claude.sandbox_profile = None;
+        let unset_results = diagnose_harnesses(&cfg);
+        let unset_claude = unset_results
+            .iter()
+            .find(|r| r.harness == AgentBackend::ClaudeCode)
+            .unwrap();
+        assert_eq!(unset_claude.sandbox_profile, None);
+        assert_eq!(
+            unset_claude.sandbox_profile_source,
+            SandboxProfileSource::Unset
+        );
+        assert_eq!(unset_claude.sandbox_profile_path_exists, None);
+
+        // Every harness's resolved profile must match KuraConfig::effective_sandbox_profile_for
+        for diag in &unset_results {
+            assert_eq!(
+                diag.sandbox_profile,
+                cfg.effective_sandbox_profile_for(diag.harness)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

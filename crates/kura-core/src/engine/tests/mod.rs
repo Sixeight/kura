@@ -1,12 +1,19 @@
+mod conflict_guards;
 mod conflict_resolution;
 mod harnesses;
 mod heartbeat;
+mod heartbeat_auto_start;
+mod knowledge;
 mod linear;
+mod linear_comments;
 mod mcp;
 mod parent;
+mod parent_status;
 mod pr_poll;
+mod repo_harnesses;
 mod review;
 mod rui;
+mod sandbox_reload;
 mod spec_refinement;
 mod worker;
 
@@ -147,6 +154,7 @@ pub(super) fn worker_queue_fixture(name: &str) -> QueueFixture {
             assignee: vec![],
             sync_interval_secs: 0,
             workspaces: Default::default(),
+            ..Default::default()
         },
         harness: Default::default(),
         max_concurrent_workers: Some(1),
@@ -157,6 +165,10 @@ pub(super) fn worker_queue_fixture(name: &str) -> QueueFixture {
             daemon_log_path: base.join("daemon.log").to_string_lossy().to_string(),
         },
         review: crate::config::ReviewConfig::default(),
+        knowledge: crate::config::KnowledgeConfig {
+            dir: base.join("knowledge").to_string_lossy().to_string(),
+            ..Default::default()
+        },
         repos: vec![crate::config::RepoConfig {
             id: "r1".into(),
             name: "repo".into(),
@@ -166,6 +178,7 @@ pub(super) fn worker_queue_fixture(name: &str) -> QueueFixture {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };

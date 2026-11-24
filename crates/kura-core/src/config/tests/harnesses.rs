@@ -12,6 +12,7 @@ fn harnesses_table_falls_back_to_top_level_harness() {
         HarnessPurpose::Review,
         HarnessPurpose::Conflict,
         HarnessPurpose::PrDraft,
+        HarnessPurpose::Heartbeat,
     ] {
         assert_eq!(cfg.harness_for(purpose), AgentBackend::Codex, "{purpose:?}");
         assert_eq!(
@@ -35,10 +36,12 @@ worker = "codex"
 review = "grok-build"
 conflict = "antigravity"
 pr_draft = "codex"
+heartbeat = "codex"
 
 [codex]
 parent_model = "gpt-6.2-sol"
 worker_model = "gpt-6.2-astra"
+parent_effort = "medium"
 
 [grok]
 review_model = "grok-review"
@@ -67,6 +70,10 @@ review_model = "grok-review"
         cfg.harness_for(HarnessPurpose::PrDraft),
         AgentBackend::Codex
     );
+    assert_eq!(
+        cfg.harness_for(HarnessPurpose::Heartbeat),
+        AgentBackend::Codex
+    );
 
     assert_eq!(
         cfg.agent_settings_for_purpose(HarnessPurpose::Worker)
@@ -83,6 +90,10 @@ review_model = "grok-review"
             .parent_model,
         "gpt-6.2-sol"
     );
+    let hb_settings = cfg.agent_settings_for_purpose(HarnessPurpose::Heartbeat);
+    assert_eq!(hb_settings.backend, AgentBackend::Codex);
+    assert_eq!(hb_settings.parent_model, "gpt-6.2-sol");
+    assert_eq!(hb_settings.parent_effort.as_deref(), Some("medium"));
 }
 
 #[test]
@@ -133,6 +144,7 @@ harness = "claude-code"
     cfg.harnesses.review = Some(AgentBackend::Codex);
     cfg.harnesses.conflict = Some(AgentBackend::Antigravity);
     cfg.harnesses.pr_draft = Some(AgentBackend::GrokBuild);
+    cfg.harnesses.heartbeat = Some(AgentBackend::Codex);
     cfg.save_preserving_comments(&path).unwrap();
 
     let written = fs::read_to_string(&path).unwrap();
@@ -141,6 +153,7 @@ harness = "claude-code"
     assert!(written.contains(r#"review = "codex""#));
     assert!(written.contains(r#"conflict = "antigravity""#));
     assert!(written.contains(r#"pr_draft = "grok-build""#));
+    assert!(written.contains(r#"heartbeat = "codex""#));
 
     let reloaded = KuraConfig::load(&path).unwrap();
     assert_eq!(reloaded, cfg);
@@ -174,7 +187,7 @@ fn starter_config_includes_role_based_agents_template() {
     assert!(content.contains("# [agents.review]"));
     assert!(content.contains("# [agents.conflict]"));
     assert!(content.contains("# [agents.pr_draft]"));
-    assert!(content.contains("# [agents.supervisor]"));
+    assert!(content.contains("# [agents.heartbeat]"));
 
     let parsed: KuraConfig = toml::from_str(&content).unwrap();
     assert_eq!(parsed.agents, AgentsConfig::default());

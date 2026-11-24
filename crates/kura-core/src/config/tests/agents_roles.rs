@@ -62,8 +62,8 @@ effort = "low"
     assert_eq!(pr_draft.model, "haiku");
     assert_eq!(pr_draft.effort.as_deref(), Some("medium"));
 
-    // Supervisor uses its own role config
-    let supervisor = cfg.resolved_role(HarnessPurpose::Supervisor);
+    // Supervisor (Heartbeat) uses its own role config (and accepts `[agents.supervisor]` alias)
+    let supervisor = cfg.resolved_role(HarnessPurpose::Heartbeat);
     assert_eq!(supervisor.backend, AgentBackend::GrokBuild);
     assert_eq!(supervisor.model, "grok-super");
     assert_eq!(supervisor.effort.as_deref(), Some("low"));
@@ -108,7 +108,7 @@ effort = "low"
     assert_eq!(worker.model, "canonical-codex");
     assert_eq!(worker.effort.as_deref(), Some("medium"));
 
-    let supervisor = cfg.resolved_role(HarnessPurpose::Supervisor);
+    let supervisor = cfg.resolved_role(HarnessPurpose::Heartbeat);
     assert_eq!(supervisor.backend, AgentBackend::ClaudeCode);
     assert_eq!(supervisor.model, "canonical-supervisor");
     assert_eq!(supervisor.effort.as_deref(), Some("low"));
@@ -153,7 +153,7 @@ fn save_preserving_comments_roundtrips_agents_workspaces_review_and_omits_legacy
         model: Some("gpt-6.2-pro".into()),
         effort: Some("high".into()),
     };
-    cfg.agents.supervisor = AgentRoleConfig {
+    cfg.agents.heartbeat = AgentRoleConfig {
         harness: Some(AgentBackend::Antigravity),
         model: Some("gemini-4-neon-medium".into()),
         effort: Some("low".into()),
@@ -186,7 +186,7 @@ fn save_preserving_comments_roundtrips_agents_workspaces_review_and_omits_legacy
     // Canonical sections are written cleanly
     assert!(written.contains("parent_max_decisions = 10"));
     assert!(written.contains("[agents.worker]"));
-    assert!(written.contains("[agents.supervisor]"));
+    assert!(written.contains("[agents.heartbeat]"));
     assert!(written.contains("auto_review = false"));
     assert!(written.contains("max_auto_fix_rounds = 4"));
     assert!(written.contains("[linear.workspaces.work]"));

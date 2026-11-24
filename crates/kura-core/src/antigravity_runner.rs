@@ -988,4 +988,176 @@ mod tests {
         );
         assert!(stopped, "grandchild {grandchild} survived stop()");
     }
+
+    #[test]
+    fn launch_inside_nono_with_mcp_add_dirs_and_unix_socket() {
+        use crate::config::{SandboxBackendKind, SandboxConfig, expand_tilde};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kura-antigravity-nono-mcp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let repo_dir = dir.join("repo");
+        let extra_dir = dir.join("extra-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&extra_dir).unwrap();
+
+        let sock_path = dir.join("kura.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        let captured_args = dir.join("captured_args.txt");
+        let captured_cwd = dir.join("captured_cwd.txt");
+        let fake_nono = dir.join("fake-nono");
+        fs::write(
+            &fake_nono,
+            format!(
+                "#!/bin/sh\npwd > \"{}\"\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                captured_cwd.display(),
+                captured_args.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_nono, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mcp_json = serde_json::json!({
+            "mcpServers": {
+                "kura": {
+                    "command": "/usr/bin/kura",
+                    "args": ["mcp", "--parent-issue", "p-1", "--socket", sock_path.to_string_lossy()]
+                }
+            }
+        })
+        .to_string();
+
+        let runner = AntigravityRunner::new("antigravity", false).sandboxed(SandboxConfig {
+            backend: SandboxBackendKind::Nono,
+            binary: Some(fake_nono.to_string_lossy().into_owned()),
+            profile: Some("~/profiles/antigravity.json".into()),
+            ..SandboxConfig::default()
+        });
+
+        let mut s = spec();
+        s.session_id = SessionId("s-nono-mcp".into());
+        s.one_shot = true;
+        s.working_dir = repo_dir.to_string_lossy().into_owned();
+        s.repo_dir = repo_dir.to_string_lossy().into_owned();
+        s.add_dirs = vec![extra_dir.to_string_lossy().into_owned()];
+        s.mcp_config_json = Some(mcp_json);
+
+        runner.launch(&s).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished = false;
+        while Instant::now() < deadline {
+            if runner
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, RunnerEvent::Finished { success: true, .. }))
+            {
+                finished = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(finished, "fake nono did not finish");
+
+        let expected_temp_ws = std::env::temp_dir().join(format!(
+            "kura-antigravity-mcp-{}-{}",
+            std::process::id(),
+            s.session_id.0
+        ));
+        let temp_ws = PathBuf::from(fs::read_to_string(&captured_cwd).unwrap().trim());
+        assert!(!temp_ws.exists(), "temp MCP workspace was not cleaned up");
+        assert!(
+            !expected_temp_ws.exists(),
+            "temp MCP workspace was not cleaned up"
+        );
+
+        let args: Vec<String> = fs::read_to_string(&captured_args)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let sep = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("no `--` separator in nono args");
+        let nono_args = &args[..sep];
+        let inner_args = &args[sep + 1..];
+
+        assert_eq!(nono_args[0], "run");
+        assert!(
+            nono_args
+                .windows(2)
+                .any(|w| w == ["--allow", expected_temp_ws.to_str().unwrap()]),
+            "expected --allow temp MCP workspace {} in {nono_args:?}",
+            expected_temp_ws.display()
+        );
+        assert!(
+            nono_args
+                .windows(2)
+                .any(|w| w == ["--read", repo_dir.to_str().unwrap()]),
+            "expected --read original working_dir in {nono_args:?}"
+        );
+        assert!(
+            nono_args
+                .windows(2)
+                .any(|w| w == ["--read", extra_dir.to_str().unwrap()]),
+            "expected --read extra add_dir in {nono_args:?}"
+        );
+        assert!(
+            nono_args
+                .windows(2)
+                .any(|w| w == ["--allow-unix-socket", sock_path.to_str().unwrap()]),
+            "expected --allow-unix-socket in {nono_args:?}"
+        );
+        let expected_profile = expand_tilde("~/profiles/antigravity.json")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            nono_args
+                .windows(2)
+                .any(|w| w == ["--profile", expected_profile.as_str()]),
+            "expected expanded --profile in {nono_args:?}"
+        );
+
+        assert_eq!(inner_args[0], "antigravity");
+        assert!(
+            inner_args
+                .windows(2)
+                .any(|w| w == ["--add-dir", repo_dir.to_str().unwrap()]),
+            "expected --add-dir repo_dir in {inner_args:?}"
+        );
+        assert!(
+            inner_args
+                .windows(2)
+                .any(|w| w == ["--add-dir", extra_dir.to_str().unwrap()]),
+            "expected --add-dir extra_dir in {inner_args:?}"
+        );
+        let settings_idx = inner_args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("--settings flag");
+        let parsed: Value = serde_json::from_str(&inner_args[settings_idx + 1]).unwrap();
+        assert_eq!(parsed["enableTerminalSandbox"], serde_json::json!(false));
+        assert_eq!(
+            parsed["permissions"]["allow"],
+            serde_json::json!(["mcp(kura/*)"])
+        );
+        assert_eq!(
+            parsed["permissions"]["deny"],
+            serde_json::json!(["write_file(*)", "command(*)"])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
