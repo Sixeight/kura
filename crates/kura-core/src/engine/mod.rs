@@ -46,7 +46,7 @@ use crate::pr_poll::{
 use crate::review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
     collect_pr_draft_context, collect_review_summary, create_github_pr_with_content,
-    detect_github_remote, detect_merge_conflicts, ensure_linear_url_in_body,
+    detect_github_remote, detect_merge_conflicts_against_base, ensure_linear_url_in_body,
     ensure_worktree_committed, merge_github_pr, merge_local_branch, push_branch,
     remove_worktree_and_branch, resolve_base_ref, resolve_effective_review_mode,
 };
