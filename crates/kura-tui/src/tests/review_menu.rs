@@ -560,3 +560,95 @@ fn inbox_in_review_issue_with_pending_attention_resolves_or_dismisses_then_enter
         Some(ReviewModal::Menu { issue_id, .. }) if issue_id == &core101.id
     ));
 }
+
+#[test]
+fn review_menu_accepts_action_shortcut_keys() {
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.set_view(ViewMode::Tree);
+    select_tree_key(&mut app, "CORE-101");
+    let core101 = issue_id_by_key(&app, "CORE-101");
+
+    // 'A' (with SHIFT) triggers Approve directly from ReviewModal::Menu
+    handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    assert!(matches!(
+        &app.review_modal,
+        Some(ReviewModal::Approve { issue_id, .. }) if issue_id == &core101
+    ));
+    handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+
+    // 'C' triggers RequestChanges
+    handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('C'), KeyModifiers::SHIFT));
+    assert!(matches!(
+        &app.review_modal,
+        Some(ReviewModal::RequestChanges { issue_id, .. }) if issue_id == &core101
+    ));
+    handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+
+    // 'd' triggers ViewDiff
+    app.detail_tab = DetailTab::Overview;
+    handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(app.review_modal.is_none());
+    assert_eq!(app.detail_tab, DetailTab::Diff);
+
+    // When already on Diff tab, ViewDiff is absent so 'd' is a no-op and keeps menu open
+    handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(matches!(app.review_modal, Some(ReviewModal::Menu { .. })));
+
+    // Ctrl+A / Alt+A must not trigger Approve
+    handle_key(&mut app, press(KeyCode::Char('A'), KeyModifiers::CONTROL));
+    assert!(matches!(app.review_modal, Some(ReviewModal::Menu { .. })));
+    handle_key(&mut app, press(KeyCode::Char('A'), KeyModifiers::ALT));
+    assert!(matches!(app.review_modal, Some(ReviewModal::Menu { .. })));
+
+    // 'v' triggers OpenViewer (distinct from 'V' RunReview)
+    app.toast = None;
+    handle_key(&mut app, press(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert!(app.review_modal.is_none());
+    assert!(app.toast.is_some());
+    assert!(!app.state().has_running_review(&core101));
+
+    // 'V' triggers RunReview
+    handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('V'), KeyModifiers::SHIFT));
+    assert!(app.review_modal.is_none());
+    assert!(app.state().has_running_review(&core101));
+
+    // With conflict: 'A' is ignored because Approve is hidden; 'M' opens ResolveConflicts
+    app.detail_tab = DetailTab::Diff;
+    app.ensure_diff_loaded();
+    app.cached_diff
+        .as_mut()
+        .unwrap()
+        .conflict_files
+        .push("src/conflict.rs".into());
+    app.detail_tab = DetailTab::Overview;
+    handle_key(&mut app, press(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(&mut app, press(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    assert!(matches!(app.review_modal, Some(ReviewModal::Menu { .. })));
+    handle_key(&mut app, press(KeyCode::Char('M'), KeyModifiers::SHIFT));
+    assert!(matches!(
+        &app.review_modal,
+        Some(ReviewModal::ResolveConflicts { issue_id, .. }) if issue_id == &core101
+    ));
+    handle_key(&mut app, press(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Without PR: 'P' opens CreatePr
+    let mut snapshot = kura_core::seed::demo_snapshot();
+    if let Some(issue) = snapshot.issues.iter_mut().find(|i| i.key == "CORE-101") {
+        issue.pr_url = None;
+    }
+    let mut no_pr_app = app_from_snapshot(snapshot);
+    no_pr_app.review_config.mode = ReviewMode::GithubPr;
+    no_pr_app.set_view(ViewMode::Tree);
+    select_tree_key(&mut no_pr_app, "CORE-101");
+    handle_key(&mut no_pr_app, press(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(&mut no_pr_app, press(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    assert!(matches!(
+        &no_pr_app.review_modal,
+        Some(ReviewModal::CreatePr { issue_id, .. }) if issue_id == &core101
+    ));
+}

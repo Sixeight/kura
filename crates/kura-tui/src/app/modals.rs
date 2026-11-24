@@ -382,6 +382,16 @@ impl App {
                         self.execute_review_menu_action(issue_id, action);
                     }
                 }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    if let Some(action) = actions.iter().copied().find(|a| a.shortcut_key() == c) {
+                        self.review_modal = None;
+                        self.execute_review_menu_action(issue_id, action);
+                    }
+                }
                 KeyCode::Enter => {
                     if let Some(&action) = actions.get(selected_option) {
                         self.review_modal = None;
