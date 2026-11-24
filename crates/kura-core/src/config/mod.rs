@@ -11,7 +11,7 @@ mod tests;
 
 pub use agents::{
     AgentSettings, AntigravityConfig, ClaudeConfig, CodexConfig, GrokConfig, HarnessPurpose,
-    HarnessesConfig,
+    HarnessesConfig, RepoHarnessesConfig,
 };
 pub use heartbeat::HeartbeatConfig;
 pub use knowledge::KnowledgeConfig;
@@ -113,11 +113,52 @@ pub struct RepoConfig {
     /// Optional per-repository review mode override ("auto" | "github_pr" | "local")
     #[serde(default)]
     pub review_mode: Option<ReviewMode>,
+    /// Optional per-repository default harness override.
+    #[serde(default)]
+    pub harness: Option<AgentBackend>,
+    /// Optional per-repository per-purpose harness overrides (`[repos.harnesses]`).
+    #[serde(default)]
+    pub harnesses: RepoHarnessesConfig,
+}
+
+impl Default for RepoConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            path: String::new(),
+            default_branch: default_branch(),
+            linear_workspace: None,
+            linear_team: String::new(),
+            linear_label: None,
+            review_mode: None,
+            harness: None,
+            harnesses: RepoHarnessesConfig::default(),
+        }
+    }
 }
 
 impl RepoConfig {
     pub fn effective_review_mode(&self, global: ReviewMode) -> ReviewMode {
         self.review_mode.unwrap_or(global)
+    }
+
+    /// Effective harness for `purpose` in this repository, falling back to `global`.
+    pub fn harness_for(&self, purpose: HarnessPurpose, global: &KuraConfig) -> AgentBackend {
+        match purpose {
+            HarnessPurpose::Heartbeat => global.harness_for(HarnessPurpose::Heartbeat),
+            HarnessPurpose::Conflict => self
+                .harnesses
+                .conflict
+                .or(self.harnesses.worker)
+                .or(self.harness)
+                .unwrap_or_else(|| global.harness_for(HarnessPurpose::Conflict)),
+            _ => self
+                .harnesses
+                .get(purpose)
+                .or(self.harness)
+                .unwrap_or_else(|| global.harness_for(purpose)),
+        }
     }
 
     pub fn normalized_linear_workspace(&self) -> Option<&str> {
@@ -198,6 +239,27 @@ impl KuraConfig {
     /// Launch settings for the harness resolved for `purpose`.
     pub fn agent_settings_for_purpose(&self, purpose: HarnessPurpose) -> AgentSettings {
         self.agent_settings_for(self.harness_for(purpose))
+    }
+
+    /// Effective harness for `purpose` in `repo_id`.
+    /// `Heartbeat` always uses the global Supervisor harness.
+    pub fn harness_for_repo(&self, repo_id: &RepoId, purpose: HarnessPurpose) -> AgentBackend {
+        if purpose == HarnessPurpose::Heartbeat {
+            return self.harness_for(HarnessPurpose::Heartbeat);
+        }
+        let Some(repo) = self.repos.iter().find(|r| r.id == repo_id.0) else {
+            return self.harness_for(purpose);
+        };
+        repo.harness_for(purpose, self)
+    }
+
+    /// Launch settings for the harness resolved for `repo_id` and `purpose`.
+    pub fn agent_settings_for_repo_purpose(
+        &self,
+        repo_id: &RepoId,
+        purpose: HarnessPurpose,
+    ) -> AgentSettings {
+        self.agent_settings_for(self.harness_for_repo(repo_id, purpose))
     }
 
     pub fn agent_settings_for(&self, harness: AgentBackend) -> AgentSettings {
@@ -490,6 +552,17 @@ impl KuraConfig {
             }
         }
 
+        fn set_opt_harness(table: &mut Table, key: &str, val: Option<AgentBackend>) {
+            match val {
+                Some(b) => {
+                    table[key] = value(b.label());
+                }
+                None => {
+                    table.remove(key);
+                }
+            }
+        }
+
         fn set_string_vec(table: &mut Table, key: &str, vals: &[String], remove_if_empty: bool) {
             if vals.is_empty() && remove_if_empty {
                 table.remove(key);
@@ -531,15 +604,6 @@ impl KuraConfig {
         // [harnesses]
         if doc.contains_key("harnesses") || self.harnesses != HarnessesConfig::default() {
             let t = ensure_table(doc, "harnesses");
-            let set_opt_harness =
-                |table: &mut Table, key: &str, val: Option<AgentBackend>| match val {
-                    Some(b) => {
-                        table[key] = value(b.label());
-                    }
-                    None => {
-                        table.remove(key);
-                    }
-                };
             set_opt_harness(t, "parent", self.harnesses.parent);
             set_opt_harness(t, "planner", self.harnesses.planner);
             set_opt_harness(t, "worker", self.harnesses.worker);
@@ -806,6 +870,18 @@ impl KuraConfig {
                         None => {
                             t.remove("review_mode");
                         }
+                    }
+                    set_opt_harness(&mut t, "harness", repo.harness);
+                    if !repo.harnesses.is_empty() {
+                        let mut sub = Table::new();
+                        sub.set_implicit(false);
+                        set_opt_harness(&mut sub, "parent", repo.harnesses.parent);
+                        set_opt_harness(&mut sub, "planner", repo.harnesses.planner);
+                        set_opt_harness(&mut sub, "worker", repo.harnesses.worker);
+                        set_opt_harness(&mut sub, "review", repo.harnesses.review);
+                        set_opt_harness(&mut sub, "conflict", repo.harnesses.conflict);
+                        set_opt_harness(&mut sub, "pr_draft", repo.harnesses.pr_draft);
+                        t["harnesses"] = Item::Table(sub);
                     }
                     arr.push(t);
                 }
@@ -1078,6 +1154,10 @@ default_branch = "main"
 linear_team = "ENG"
 # linear_label = "repo:{detected_id}"
 # review_mode = "auto"
+# harness = "codex"
+# [repos.harnesses]
+# review = "claude-code"
+# pr_draft = "claude-code"
 "#
         );
 

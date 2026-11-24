@@ -296,6 +296,7 @@ pub enum SessionRole {
     SubWorker,
     Reviewer,
     Supervisor,
+    Knowledge,
 }
 
 impl SessionRole {
@@ -305,6 +306,7 @@ impl SessionRole {
             Self::SubWorker => "Worker",
             Self::Reviewer => "Reviewer",
             Self::Supervisor => "Supervisor",
+            Self::Knowledge => "Knowledge",
         }
     }
 }
@@ -894,6 +896,80 @@ impl Default for HeartbeatContext {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KnowledgeState {
+    #[default]
+    Idle,
+    Running,
+    Error,
+}
+
+impl KnowledgeState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Running => "Running",
+            Self::Error => "Error",
+        }
+    }
+}
+
+fn default_knowledge_enabled() -> bool {
+    true
+}
+
+fn default_knowledge_interval_secs() -> u64 {
+    86_400
+}
+
+fn default_knowledge_min_entries() -> usize {
+    3
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeContext {
+    #[serde(default = "default_knowledge_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_knowledge_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default = "default_knowledge_min_entries")]
+    pub min_entries: usize,
+    #[serde(default)]
+    pub state: KnowledgeState,
+    #[serde(default)]
+    pub consolidation_count: u32,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub last_consolidated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub next_consolidation_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub latest_summary: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub pending_inbox_count: usize,
+}
+
+impl Default for KnowledgeContext {
+    fn default() -> Self {
+        Self {
+            enabled: default_knowledge_enabled(),
+            interval_secs: default_knowledge_interval_secs(),
+            min_entries: default_knowledge_min_entries(),
+            state: KnowledgeState::Idle,
+            consolidation_count: 0,
+            total_tokens: 0,
+            last_consolidated_at: None,
+            next_consolidation_at: None,
+            latest_summary: None,
+            last_error: None,
+            pending_inbox_count: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboxPriorityLevel {
@@ -963,6 +1039,8 @@ pub struct StateSnapshot {
     pub worker_settings: WorkerSettingsState,
     #[serde(default)]
     pub heartbeat: HeartbeatContext,
+    #[serde(default)]
+    pub knowledge: KnowledgeContext,
     #[serde(default)]
     pub inbox_priorities: Vec<InboxPriority>,
     #[serde(default)]
@@ -1434,5 +1512,21 @@ mod tests {
                 .inbox_priority_for_review(&IssueId("missing".into()))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn knowledge_role_and_context_defaults() {
+        assert_eq!(SessionRole::Knowledge.label(), "Knowledge");
+        assert_eq!(KnowledgeState::default(), KnowledgeState::Idle);
+        assert_eq!(KnowledgeState::Running.label(), "Running");
+        assert_eq!(KnowledgeState::Error.label(), "Error");
+
+        let ctx = KnowledgeContext::default();
+        assert!(ctx.enabled);
+        assert_eq!(ctx.interval_secs, 86_400);
+        assert_eq!(ctx.min_entries, 3);
+        assert_eq!(ctx.state, KnowledgeState::Idle);
+        assert_eq!(ctx.consolidation_count, 0);
+        assert_eq!(ctx.pending_inbox_count, 0);
     }
 }

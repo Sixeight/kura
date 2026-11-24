@@ -1,8 +1,8 @@
 use crate::app::TextInput;
 use anyhow::Result;
 use kura_core::{
-    AgentBackend, KuraConfig, LocalMergeStrategy, PrCreationMode, RepoConfig, ReviewMode,
-    SandboxBackendKind,
+    AgentBackend, HarnessPurpose, KuraConfig, LocalMergeStrategy, PrCreationMode, RepoConfig,
+    RepoHarnessesConfig, ReviewMode, SandboxBackendKind,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -239,6 +239,13 @@ pub enum SettingsFieldId {
     RepoLinearTeam(usize),
     RepoLinearLabel(usize),
     RepoReviewMode(usize),
+    RepoHarness(usize),
+    RepoHarnessesParent(usize),
+    RepoHarnessesPlanner(usize),
+    RepoHarnessesWorker(usize),
+    RepoHarnessesReview(usize),
+    RepoHarnessesConflict(usize),
+    RepoHarnessesPrDraft(usize),
 
     StorageDbPath,
     StorageWorktreeRoot,
@@ -256,11 +263,20 @@ impl SettingsFieldId {
             | Self::RepoLinearWorkspace(i)
             | Self::RepoLinearTeam(i)
             | Self::RepoLinearLabel(i)
-            | Self::RepoReviewMode(i) => Some(i),
+            | Self::RepoReviewMode(i)
+            | Self::RepoHarness(i)
+            | Self::RepoHarnessesParent(i)
+            | Self::RepoHarnessesPlanner(i)
+            | Self::RepoHarnessesWorker(i)
+            | Self::RepoHarnessesReview(i)
+            | Self::RepoHarnessesConflict(i)
+            | Self::RepoHarnessesPrDraft(i) => Some(i),
             _ => None,
         }
     }
 }
+
+const REPO_FIELDS_COUNT: usize = 15;
 
 #[derive(Debug, Clone)]
 pub struct SettingsField {
@@ -515,6 +531,8 @@ impl SettingsState {
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            harness: None,
+            harnesses: RepoHarnessesConfig::default(),
         });
         let repo_section_idx = SettingsSection::ALL
             .iter()
@@ -522,8 +540,8 @@ impl SettingsState {
             .unwrap_or(0);
         self.section_idx = repo_section_idx;
         self.focus = SettingsPaneFocus::Fields;
-        // Jump to the first field of the newly added repository (8 fields per repo).
-        self.field_idx = (self.draft.repos.len() - 1) * 8;
+        // Jump to the first field of the newly added repository.
+        self.field_idx = (self.draft.repos.len() - 1) * REPO_FIELDS_COUNT;
         self.clamp();
     }
 
@@ -726,6 +744,44 @@ impl SettingsState {
                         (idx + OPTIONS.len() - 1) % OPTIONS.len()
                     };
                     repo.review_mode = OPTIONS[next];
+                }
+            }
+            SettingsFieldId::RepoHarness(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harness = cycle_optional_harness(repo.harness, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesParent(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.parent = cycle_optional_harness(repo.harnesses.parent, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesPlanner(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.planner =
+                        cycle_optional_harness(repo.harnesses.planner, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesWorker(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.worker = cycle_optional_harness(repo.harnesses.worker, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesReview(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.review = cycle_optional_harness(repo.harnesses.review, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesConflict(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.conflict =
+                        cycle_optional_harness(repo.harnesses.conflict, forward);
+                }
+            }
+            SettingsFieldId::RepoHarnessesPrDraft(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    repo.harnesses.pr_draft =
+                        cycle_optional_harness(repo.harnesses.pr_draft, forward);
                 }
             }
             _ => {}
@@ -2026,10 +2082,18 @@ impl SettingsState {
                 },
             ],
             SettingsSection::Repositories => {
-                let mut fields = Vec::with_capacity(d.repos.len() * 7);
+                let mut fields = Vec::with_capacity(d.repos.len() * REPO_FIELDS_COUNT);
                 for (i, repo) in d.repos.iter().enumerate() {
                     let saved_repo = s.repos.get(i);
                     let group_label = format!("repo #{} — {}", i + 1, repo.name);
+                    let opt_harness_display =
+                        |opt: Option<AgentBackend>, purpose: HarnessPurpose| match opt {
+                            Some(b) => b.label().to_string(),
+                            None => format!("inherit ({})", repo.harness_for(purpose, d).label()),
+                        };
+                    let opt_harness_seed = |opt: Option<AgentBackend>| {
+                        opt.map(|b| b.label().to_string()).unwrap_or_default()
+                    };
                     fields.push(SettingsField {
                         id: SettingsFieldId::RepoId(i),
                         key: "id".into(),
@@ -2124,6 +2188,110 @@ impl SettingsState {
                             .map(|m| m.label().to_string())
                             .unwrap_or_default(),
                         modified: saved_repo.is_none_or(|sr| sr.review_mode != repo.review_mode),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarness(i),
+                        key: "harness".into(),
+                        group: None,
+                        description: "Per-repository default harness override (inherit uses global harness).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: repo
+                            .harness
+                            .map(|b| b.label().to_string())
+                            .unwrap_or_else(|| format!("inherit ({})", d.harness.label())),
+                        edit_seed: opt_harness_seed(repo.harness),
+                        modified: saved_repo.is_none_or(|sr| sr.harness != repo.harness),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesParent(i),
+                        key: "harnesses.parent".into(),
+                        group: None,
+                        description: "Per-repository harness override for Parent Orchestrator standard wakes.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.parent,
+                            HarnessPurpose::Parent,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.parent),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.parent != repo.harnesses.parent),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesPlanner(i),
+                        key: "harnesses.planner".into(),
+                        group: None,
+                        description: "Per-repository harness override for task decomposition / planning wakes.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.planner,
+                            HarnessPurpose::Planner,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.planner),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.planner != repo.harnesses.planner),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesWorker(i),
+                        key: "harnesses.worker".into(),
+                        group: None,
+                        description: "Per-repository harness override for Sub Workers.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.worker,
+                            HarnessPurpose::Worker,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.worker),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.worker != repo.harnesses.worker),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesReview(i),
+                        key: "harnesses.review".into(),
+                        group: None,
+                        description: "Per-repository harness override for automated Review Agent runs.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.review,
+                            HarnessPurpose::Review,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.review),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.review != repo.harnesses.review),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesConflict(i),
+                        key: "harnesses.conflict".into(),
+                        group: None,
+                        description: "Per-repository harness override for merge conflict resolution (inherits repo worker/default then global).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.conflict,
+                            HarnessPurpose::Conflict,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.conflict),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.conflict != repo.harnesses.conflict),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoHarnessesPrDraft(i),
+                        key: "harnesses.pr_draft".into(),
+                        group: None,
+                        description: "Per-repository harness override for PR title/description drafting.",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: opt_harness_display(
+                            repo.harnesses.pr_draft,
+                            HarnessPurpose::PrDraft,
+                        ),
+                        edit_seed: opt_harness_seed(repo.harnesses.pr_draft),
+                        modified: saved_repo
+                            .is_none_or(|sr| sr.harnesses.pr_draft != repo.harnesses.pr_draft),
                         restart_required: false,
                     });
                 }
@@ -2665,7 +2833,14 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         | SettingsFieldId::UiLanguage
         | SettingsFieldId::SandboxBackend
         | SettingsFieldId::SandboxHyperlightNetwork
-        | SettingsFieldId::RepoReviewMode(_) => {}
+        | SettingsFieldId::RepoReviewMode(_)
+        | SettingsFieldId::RepoHarness(_)
+        | SettingsFieldId::RepoHarnessesParent(_)
+        | SettingsFieldId::RepoHarnessesPlanner(_)
+        | SettingsFieldId::RepoHarnessesWorker(_)
+        | SettingsFieldId::RepoHarnessesReview(_)
+        | SettingsFieldId::RepoHarnessesConflict(_)
+        | SettingsFieldId::RepoHarnessesPrDraft(_) => {}
     }
     Ok(())
 }
@@ -3029,6 +3204,134 @@ mod tests {
                 Some(format!("{prefix}-pr_draft_effort").as_str())
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repositories_section_edits_displays_inheritance_and_saves_repo_harnesses() {
+        let dir = std::env::temp_dir().join(format!(
+            "kura-settings-repo-harnesses-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+        let mut initial = KuraConfig::load(&cfg_path).unwrap();
+        initial.harness = AgentBackend::ClaudeCode;
+        initial.harnesses.review = Some(AgentBackend::GrokBuild);
+        initial.save_preserving_comments(&cfg_path).unwrap();
+
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+        let repo_section_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Repositories)
+            .unwrap();
+        state.select_section(repo_section_idx);
+
+        let fields = state.current_fields();
+        assert_eq!(fields.len(), REPO_FIELDS_COUNT);
+        let find_display = |fs: &[SettingsField], key: &str| -> String {
+            fs.iter()
+                .find(|f| f.key == key)
+                .unwrap_or_else(|| panic!("missing field {key}"))
+                .value_display
+                .clone()
+        };
+
+        // Initial inherited display reflects global harness and [harnesses].review.
+        assert_eq!(find_display(&fields, "harness"), "inherit (claude-code)");
+        assert_eq!(
+            find_display(&fields, "harnesses.parent"),
+            "inherit (claude-code)"
+        );
+        assert_eq!(
+            find_display(&fields, "harnesses.review"),
+            "inherit (grok-build)"
+        );
+        assert_eq!(
+            find_display(&fields, "harnesses.conflict"),
+            "inherit (claude-code)"
+        );
+
+        // Cycle repo.harness: None -> ClaudeCode -> Antigravity -> Codex
+        let harness_idx = fields.iter().position(|f| f.key == "harness").unwrap();
+        state.field_idx = harness_idx;
+        for _ in 0..3 {
+            state.activate_selected();
+        }
+        assert_eq!(state.draft.repos[0].harness, Some(AgentBackend::Codex));
+
+        // Unset repo.harnesses.* now inherit from repo.harness (codex), overriding global [harnesses].review.
+        let fields_after = state.current_fields();
+        assert_eq!(find_display(&fields_after, "harness"), "codex");
+        assert_eq!(
+            find_display(&fields_after, "harnesses.review"),
+            "inherit (codex)"
+        );
+        assert_eq!(
+            find_display(&fields_after, "harnesses.conflict"),
+            "inherit (codex)"
+        );
+
+        // Cycle repo.harnesses.worker: None -> ClaudeCode -> Antigravity
+        let worker_idx = fields_after
+            .iter()
+            .position(|f| f.key == "harnesses.worker")
+            .unwrap();
+        state.field_idx = worker_idx;
+        state.activate_selected();
+        state.activate_selected();
+        assert_eq!(
+            state.draft.repos[0].harnesses.worker,
+            Some(AgentBackend::Antigravity)
+        );
+        // Unset harnesses.conflict inherits from repo.harnesses.worker.
+        let fields_worker = state.current_fields();
+        assert_eq!(
+            find_display(&fields_worker, "harnesses.conflict"),
+            "inherit (antigravity)"
+        );
+
+        // Cycle repo.harnesses.pr_draft: None -> ClaudeCode
+        let pr_draft_idx = fields_worker
+            .iter()
+            .position(|f| f.key == "harnesses.pr_draft")
+            .unwrap();
+        state.field_idx = pr_draft_idx;
+        state.activate_selected();
+        assert_eq!(
+            state.draft.repos[0].harnesses.pr_draft,
+            Some(AgentBackend::ClaudeCode)
+        );
+
+        // Save to disk (no daemon restart required) and verify roundtrip.
+        let outcome = state.save_to_disk().unwrap();
+        assert!(outcome.persisted_to_disk);
+        assert!(outcome.restart_notes.is_empty());
+        assert!(!state.is_dirty());
+
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.repos[0].harness, Some(AgentBackend::Codex));
+        assert_eq!(
+            reloaded.repos[0].harnesses.worker,
+            Some(AgentBackend::Antigravity)
+        );
+        assert_eq!(
+            reloaded.repos[0].harnesses.pr_draft,
+            Some(AgentBackend::ClaudeCode)
+        );
+
+        // add_repo jumps to the first field (RepoId(1)) of the newly added repository.
+        state.add_repo();
+        assert_eq!(state.draft.repos.len(), 2);
+        assert_eq!(
+            state.selected_field().unwrap().id,
+            SettingsFieldId::RepoId(1)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

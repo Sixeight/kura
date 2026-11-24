@@ -22,6 +22,7 @@ fn inbox_sessions_table_shows_harness_model_and_effort() {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {
@@ -177,6 +178,7 @@ fn app_from_snapshot(snapshot: kura_core::StateSnapshot) -> App {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = kura_core::KuraConfig {

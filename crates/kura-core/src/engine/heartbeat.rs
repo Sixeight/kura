@@ -200,7 +200,7 @@ impl KuraEngine {
     /// and (unless `auto_start_todo` has both capacity and startable Ready issues) nothing to act on.
     pub(super) fn is_system_idle_for_heartbeat(&self) -> bool {
         let has_active_session = self.state.sessions.iter().any(|s| {
-            s.role != SessionRole::Supervisor
+            !matches!(s.role, SessionRole::Supervisor | SessionRole::Knowledge)
                 && matches!(
                     s.status,
                     SessionStatus::Queued

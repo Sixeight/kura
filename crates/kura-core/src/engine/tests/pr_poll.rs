@@ -114,6 +114,7 @@ fn setup_pr_poll_fixture(
             linear_team: "SIX".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };

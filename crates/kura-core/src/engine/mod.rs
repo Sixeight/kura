@@ -60,6 +60,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
+pub use knowledge::{
+    KNOWLEDGE_CONSOLIDATION_SCHEMA, KnowledgeConsolidationOutput, RepoKnowledgeOutput,
+};
+
 enum WorkerResumePrompt {
     AttentionAnswer {
         session_id: SessionId,
@@ -646,6 +650,8 @@ pub struct KuraEngine {
     /// Issues auto-started during the current Supervisor heartbeat run (used to reserve worker slots
     /// until their SubWorker sessions are actually spawned/queued).
     active_heartbeat_auto_started: HashSet<IssueId>,
+    /// Inbox scopes snapshotted when the currently running knowledge consolidation session was launched.
+    active_knowledge_inboxes: Vec<crate::knowledge::KnowledgeScope>,
 }
 
 impl KuraEngine {
@@ -669,6 +675,7 @@ impl KuraEngine {
             worker_override: None,
             active_heartbeat_reason: None,
             active_heartbeat_auto_started: HashSet::new(),
+            active_knowledge_inboxes: Vec::new(),
         };
         engine.sync_worker_settings_snapshot();
         engine
@@ -760,6 +767,29 @@ impl KuraEngine {
         }
         state.heartbeat.enabled = config.heartbeat.enabled;
         state.heartbeat.interval_secs = config.heartbeat.interval_secs;
+        if state.knowledge.state == KnowledgeState::Running {
+            state.knowledge.state = KnowledgeState::Idle;
+        }
+        state.knowledge.enabled = config.knowledge.enabled && config.knowledge.consolidate_enabled;
+        state.knowledge.interval_secs = config.knowledge.consolidate_interval_secs;
+        state.knowledge.min_entries = config.knowledge.consolidate_min_entries;
+        if !state.knowledge.enabled {
+            state.knowledge.next_consolidation_at = None;
+        } else if state.knowledge.interval_secs > 0
+            && state.knowledge.next_consolidation_at.is_none()
+        {
+            let base = state
+                .knowledge
+                .last_consolidated_at
+                .unwrap_or_else(Utc::now);
+            state.knowledge.next_consolidation_at =
+                Some(base + chrono::Duration::seconds(state.knowledge.interval_secs as i64));
+        }
+        if let Ok(count) = crate::knowledge::KnowledgeStore::from_config(&config.knowledge)
+            .count_all_inbox_entries()
+        {
+            state.knowledge.pending_inbox_count = count;
+        }
 
         let linear = LinearClients::from_config(&config);
 
@@ -806,6 +836,7 @@ impl KuraEngine {
             worker_override: None,
             active_heartbeat_reason: None,
             active_heartbeat_auto_started: HashSet::new(),
+            active_knowledge_inboxes: Vec::new(),
         };
         engine.sync_worker_settings_snapshot();
 
@@ -889,6 +920,9 @@ impl KuraEngine {
         }
         if self.state.heartbeat.state == HeartbeatState::Running {
             self.state.heartbeat.state = HeartbeatState::Idle;
+        }
+        if self.state.knowledge.state == KnowledgeState::Running {
+            self.state.knowledge.state = KnowledgeState::Idle;
         }
 
         self.push_event(None, None, "Daemon stopped gracefully".into());
@@ -1006,6 +1040,14 @@ impl KuraEngine {
                 self.set_heartbeat_enabled(enabled);
                 Ok(true)
             }
+            Command::TriggerKnowledgeConsolidation => {
+                self.trigger_knowledge_consolidation()?;
+                Ok(true)
+            }
+            Command::SetKnowledgeConsolidationEnabled { enabled } => {
+                self.set_knowledge_consolidation_enabled(enabled);
+                Ok(true)
+            }
             Command::ReorderWorkerQueue { issue_ids } => {
                 self.reorder_worker_queue(&issue_ids);
                 Ok(true)
@@ -1016,6 +1058,7 @@ impl KuraEngine {
 
     fn effective_worker_settings(
         &self,
+        repo_id: &RepoId,
     ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
         match &self.mode {
             EngineMode::Live { config, .. } => {
@@ -1032,7 +1075,8 @@ impl KuraEngine {
                         budget,
                     )
                 } else {
-                    let base = config.agent_settings_for_purpose(HarnessPurpose::Worker);
+                    let base =
+                        config.agent_settings_for_repo_purpose(repo_id, HarnessPurpose::Worker);
                     let budget = (base.backend == AgentBackend::ClaudeCode)
                         .then_some(config.claude.worker_max_budget_usd)
                         .flatten();
@@ -1069,10 +1113,19 @@ impl KuraEngine {
 
     fn effective_conflict_settings(
         &self,
+        repo_id: &RepoId,
     ) -> (AgentBackend, String, Option<String>, String, Option<f64>) {
         match &self.mode {
             EngineMode::Live { config, .. } => {
-                let (backend, model_override) = if let Some(h) = config.harnesses.conflict {
+                let repo = config.repos.iter().find(|r| r.id == repo_id.0);
+                let explicit_conflict = repo.and_then(|r| r.harnesses.conflict).or_else(|| {
+                    let has_repo_worker_or_default =
+                        repo.is_some_and(|r| r.harnesses.worker.is_some() || r.harness.is_some());
+                    (!has_repo_worker_or_default)
+                        .then_some(config.harnesses.conflict)
+                        .flatten()
+                });
+                let (backend, model_override) = if let Some(h) = explicit_conflict {
                     (h, None)
                 } else if let Some(ov) = &self.worker_override {
                     let raw_conflict_model = match ov.harness {
@@ -1091,7 +1144,10 @@ impl KuraEngine {
                         (!has_explicit_conflict_model).then(|| ov.model.clone()),
                     )
                 } else {
-                    (config.harness_for(HarnessPurpose::Conflict), None)
+                    (
+                        config.harness_for_repo(repo_id, HarnessPurpose::Conflict),
+                        None,
+                    )
                 };
                 let base = config.agent_settings_for(backend);
                 let model = model_override.unwrap_or(base.conflict_model);
@@ -1107,7 +1163,8 @@ impl KuraEngine {
                 )
             }
             EngineMode::Demo => {
-                let (backend, model, _, permission_mode, budget) = self.effective_worker_settings();
+                let (backend, model, _, permission_mode, budget) =
+                    self.effective_worker_settings(repo_id);
                 (backend, model, Some("low".into()), permission_mode, budget)
             }
         }

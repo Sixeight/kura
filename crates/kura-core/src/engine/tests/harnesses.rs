@@ -54,6 +54,7 @@ fn base_config(base: &Path, repo_dir: &Path, harnesses: HarnessesConfig) -> Kura
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     }

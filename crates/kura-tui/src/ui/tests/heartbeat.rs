@@ -41,6 +41,7 @@ fn build_live_app_from_snapshot(snapshot: kura_core::StateSnapshot) -> App {
             linear_team: r.linear_team.clone(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         })
         .collect();
     let cfg = KuraConfig {

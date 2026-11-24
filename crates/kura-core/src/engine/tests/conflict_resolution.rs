@@ -159,6 +159,7 @@ fn make_conflict_engine(
             linear_team: "ENG".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };

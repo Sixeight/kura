@@ -756,6 +756,34 @@ impl App {
         }
     }
 
+    pub fn trigger_knowledge_consolidation(&mut self) {
+        let t = self.t();
+        match self
+            .backend
+            .dispatch(Command::TriggerKnowledgeConsolidation)
+        {
+            Ok(()) => self.set_toast(t.toast_knowledge_consolidation_triggered()),
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
+    pub fn toggle_knowledge_consolidation_enabled(&mut self) {
+        let next_enabled = !self.backend.state().knowledge.enabled;
+        let t = self.t();
+        match self
+            .backend
+            .dispatch(Command::SetKnowledgeConsolidationEnabled {
+                enabled: next_enabled,
+            }) {
+            Ok(()) => self.set_toast(if next_enabled {
+                t.toast_knowledge_consolidation_enabled()
+            } else {
+                t.toast_knowledge_consolidation_disabled()
+            }),
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
     #[cfg(test)]
     pub fn record_notification_history_for_test(&mut self, entries: &[(&str, &str)]) {
         let new: Vec<Notification> = entries

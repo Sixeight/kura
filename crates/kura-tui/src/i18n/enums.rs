@@ -58,6 +58,7 @@ impl Text {
             SessionRole::SubWorker => self.pick("Worker", "ワーカー"),
             SessionRole::Reviewer => self.pick("Reviewer", "レビュアー"),
             SessionRole::Supervisor => self.pick("Supervisor", "統括"),
+            SessionRole::Knowledge => self.pick("Knowledge", "知見"),
         }
     }
 

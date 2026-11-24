@@ -128,6 +128,7 @@ fn build_engine(
             linear_team: "SIX".into(),
             linear_label: None,
             review_mode: None,
+            ..Default::default()
         }],
         ..Default::default()
     };
