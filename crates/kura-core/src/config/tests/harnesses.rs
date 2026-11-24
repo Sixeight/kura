@@ -169,7 +169,7 @@ harness = "claude-code"
 }
 
 #[test]
-fn starter_config_includes_harnesses_template() {
+fn starter_config_includes_role_based_agents_template() {
     let dir = std::env::temp_dir().join(format!(
         "kura-starter-harnesses-{}",
         std::time::SystemTime::now()
@@ -182,12 +182,14 @@ fn starter_config_includes_harnesses_template() {
     let content = fs::read_to_string(&path).unwrap();
     let _ = fs::remove_dir_all(&dir);
 
-    assert!(content.contains("# [harnesses]"));
-    assert!(content.contains(r#"# review = "claude-code""#));
-    assert!(content.contains(r#"# conflict = "codex""#));
-    assert!(content.contains(r#"# pr_draft = "claude-code""#));
-    assert!(content.contains(r#"# heartbeat = "claude-code""#));
+    assert!(content.contains("# [agents.parent]"));
+    assert!(content.contains("# [agents.worker]"));
+    assert!(content.contains("# [agents.review]"));
+    assert!(content.contains("# [agents.conflict]"));
+    assert!(content.contains("# [agents.pr_draft]"));
+    assert!(content.contains("# [agents.heartbeat]"));
 
     let parsed: KuraConfig = toml::from_str(&content).unwrap();
+    assert_eq!(parsed.agents, AgentsConfig::default());
     assert_eq!(parsed.harnesses, HarnessesConfig::default());
 }

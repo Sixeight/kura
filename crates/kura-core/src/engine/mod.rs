@@ -1065,7 +1065,7 @@ impl KuraEngine {
         match &self.mode {
             EngineMode::Live { config, .. } => {
                 if let Some(ov) = &self.worker_override {
-                    let base = config.agent_settings_for(ov.harness);
+                    let permission_mode = config.permission_mode_for(ov.harness).to_string();
                     let budget = (ov.harness == AgentBackend::ClaudeCode)
                         .then_some(config.claude.worker_max_budget_usd)
                         .flatten();
@@ -1073,20 +1073,19 @@ impl KuraEngine {
                         ov.harness,
                         ov.model.clone(),
                         ov.effort.clone(),
-                        base.permission_mode,
+                        permission_mode,
                         budget,
                     )
                 } else {
-                    let base =
-                        config.agent_settings_for_repo_purpose(repo_id, HarnessPurpose::Worker);
-                    let budget = (base.backend == AgentBackend::ClaudeCode)
+                    let role = config.resolved_role_for_repo(repo_id, HarnessPurpose::Worker);
+                    let budget = (role.backend == AgentBackend::ClaudeCode)
                         .then_some(config.claude.worker_max_budget_usd)
                         .flatten();
                     (
-                        base.backend,
-                        base.worker_model,
-                        base.worker_effort,
-                        base.permission_mode,
+                        role.backend,
+                        role.model,
+                        role.effort,
+                        role.permission_mode,
                         budget,
                     )
                 }
@@ -1124,45 +1123,59 @@ impl KuraEngine {
                     let has_repo_worker_or_default =
                         repo.is_some_and(|r| r.harnesses.worker.is_some() || r.harness.is_some());
                     (!has_repo_worker_or_default)
-                        .then_some(config.harnesses.conflict)
+                        .then(|| config.explicit_role_harness(HarnessPurpose::Conflict))
                         .flatten()
                 });
-                let (backend, model_override) = if let Some(h) = explicit_conflict {
-                    (h, None)
-                } else if let Some(ov) = &self.worker_override {
-                    let raw_conflict_model = match ov.harness {
-                        AgentBackend::ClaudeCode | AgentBackend::Simulated => {
-                            &config.claude.conflict_model
-                        }
-                        AgentBackend::Antigravity => &config.antigravity.conflict_model,
-                        AgentBackend::Codex => &config.codex.conflict_model,
-                        AgentBackend::GrokBuild => &config.grok.conflict_model,
-                    };
-                    let has_explicit_conflict_model = raw_conflict_model
+                if explicit_conflict.is_none()
+                    && let Some(ov) = &self.worker_override
+                {
+                    let base = config.agent_settings_for(ov.harness);
+                    let conflict_model = config
+                        .agents
+                        .conflict
+                        .model
                         .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty());
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            config
+                                .has_explicit_role_model(HarnessPurpose::Conflict, ov.harness)
+                                .then(|| base.conflict_model.clone())
+                        })
+                        .unwrap_or_else(|| ov.model.clone());
+                    let conflict_effort = config
+                        .agents
+                        .conflict
+                        .effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or(base.conflict_effort);
+                    let budget = (ov.harness == AgentBackend::ClaudeCode)
+                        .then_some(config.claude.worker_max_budget_usd)
+                        .flatten();
                     (
                         ov.harness,
-                        (!has_explicit_conflict_model).then(|| ov.model.clone()),
+                        conflict_model,
+                        conflict_effort,
+                        base.permission_mode,
+                        budget,
                     )
                 } else {
+                    let role = config.resolved_role_for_repo(repo_id, HarnessPurpose::Conflict);
+                    let budget = (role.backend == AgentBackend::ClaudeCode)
+                        .then_some(config.claude.worker_max_budget_usd)
+                        .flatten();
                     (
-                        config.harness_for_repo(repo_id, HarnessPurpose::Conflict),
-                        None,
+                        role.backend,
+                        role.model,
+                        role.effort,
+                        role.permission_mode,
+                        budget,
                     )
-                };
-                let base = config.agent_settings_for(backend);
-                let model = model_override.unwrap_or(base.conflict_model);
-                let budget = (base.backend == AgentBackend::ClaudeCode)
-                    .then_some(config.claude.worker_max_budget_usd)
-                    .flatten();
-                (
-                    base.backend,
-                    model,
-                    base.conflict_effort,
-                    base.permission_mode,
-                    budget,
-                )
+                }
             }
             EngineMode::Demo => {
                 let (backend, model, _, permission_mode, budget) =
@@ -1175,11 +1188,11 @@ impl KuraEngine {
     fn sync_worker_settings_snapshot(&mut self) {
         let (default_harness, default_model, default_effort, harness_defaults) = match &self.mode {
             EngineMode::Live { config, .. } => {
-                let s = config.agent_settings_for_purpose(HarnessPurpose::Worker);
+                let role = config.resolved_role(HarnessPurpose::Worker);
                 (
-                    s.backend,
-                    s.worker_model,
-                    s.worker_effort,
+                    role.backend,
+                    role.model,
+                    role.effort,
                     config.worker_defaults(),
                 )
             }
@@ -1231,8 +1244,8 @@ impl KuraEngine {
 
         let (default_harness, default_model, default_effort) = match &self.mode {
             EngineMode::Live { config, .. } => {
-                let s = config.agent_settings_for_purpose(HarnessPurpose::Worker);
-                (s.backend, s.worker_model, s.worker_effort)
+                let role = config.resolved_role(HarnessPurpose::Worker);
+                (role.backend, role.model, role.effort)
             }
             EngineMode::Demo => (AgentBackend::ClaudeCode, "opus".into(), None),
         };

@@ -303,26 +303,18 @@ impl KuraEngine {
             bail!("Heartbeat is already running");
         }
 
-        let (settings, model, effort, socket_path, agent_language) = match &self.mode {
-            EngineMode::Live { config, .. } => {
-                let settings = config.agent_settings_for_purpose(HarnessPurpose::Heartbeat);
-                let model = config
-                    .heartbeat
-                    .effective_model(&settings.parent_model)
-                    .to_string();
-                let effort = config
-                    .heartbeat
-                    .effective_effort(settings.parent_effort.as_deref());
-                (
-                    settings,
-                    model,
-                    effort,
-                    config.socket_path(),
-                    config.effective_agent_language().to_string(),
-                )
-            }
+        let (role, socket_path, agent_language) = match &self.mode {
+            EngineMode::Live { config, .. } => (
+                config.resolved_role(HarnessPurpose::Heartbeat),
+                config.socket_path(),
+                config.effective_agent_language().to_string(),
+            ),
             EngineMode::Demo => return Ok(()),
         };
+        let backend = role.backend;
+        let model = role.model;
+        let effort = role.effort;
+        let permission_mode = role.permission_mode;
 
         let working_dir = self
             .state
@@ -374,9 +366,9 @@ impl KuraEngine {
             repo_dir: working_dir.clone(),
             working_dir,
             prompt,
-            append_system_prompt: Some(supervisor_system_prompt(settings.backend, &agent_language)),
+            append_system_prompt: Some(supervisor_system_prompt(backend, &agent_language)),
             model: model.clone(),
-            permission_mode: settings.permission_mode,
+            permission_mode,
             one_shot: true,
             json_schema: Some(HEARTBEAT_DECISION_SCHEMA.to_string()),
             resume_session_id: None,
@@ -398,7 +390,7 @@ impl KuraEngine {
             config, runners, ..
         } = &mut self.mode
         {
-            runners.launch(settings.backend, config, &spec)?;
+            runners.launch(backend, config, &spec)?;
         }
 
         self.state.heartbeat.state = HeartbeatState::Running;
@@ -411,7 +403,7 @@ impl KuraEngine {
             repo_id,
             role: SessionRole::Supervisor,
             status: SessionStatus::Running,
-            backend: settings.backend,
+            backend,
             model,
             effort,
             external_session_id: None,

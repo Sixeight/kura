@@ -501,20 +501,18 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("parent"));
         let now = Utc::now();
 
-        let (settings, socket_path, agent_language) = match &self.mode {
+        let (role, socket_path, agent_language) = match &self.mode {
             EngineMode::Live { config, .. } => (
-                config.agent_settings_for_repo_purpose(&parent.repo_id, mode.harness_purpose()),
+                config.resolved_role_for_repo(&parent.repo_id, mode.harness_purpose()),
                 config.socket_path(),
                 config.effective_agent_language().to_string(),
             ),
             EngineMode::Demo => return Ok(()),
         };
-        let (model, parent_effort) = if mode.uses_planner_model() {
-            (settings.planner_model, settings.planner_effort)
-        } else {
-            (settings.parent_model, settings.parent_effort)
-        };
-        let permission_mode = settings.permission_mode;
+        let backend = role.backend;
+        let model = role.model;
+        let parent_effort = role.effort;
+        let permission_mode = role.permission_mode;
 
         let mut add_dirs: Vec<String> = Vec::new();
         for repo in &self.state.repos {
@@ -552,7 +550,7 @@ impl KuraEngine {
             repo_dir: working_dir.clone(),
             working_dir,
             prompt,
-            append_system_prompt: Some(parent_system_prompt(settings.backend, &agent_language)),
+            append_system_prompt: Some(parent_system_prompt(backend, &agent_language)),
             model: model.clone(),
             permission_mode,
             one_shot: true,
@@ -576,7 +574,7 @@ impl KuraEngine {
             config, runners, ..
         } = &mut self.mode
         {
-            runners.launch(settings.backend, config, &spec)?;
+            runners.launch(backend, config, &spec)?;
         }
 
         if let Some(ctx) = self
@@ -607,7 +605,7 @@ impl KuraEngine {
             repo_id: parent.repo_id,
             role: SessionRole::ParentOrchestrator,
             status: SessionStatus::Running,
-            backend: settings.backend,
+            backend,
             model,
             effort: parent_effort,
             external_session_id: None,
@@ -675,7 +673,7 @@ impl KuraEngine {
                 }
             }
             let max_decisions = match &self.mode {
-                EngineMode::Live { config, .. } => config.claude.parent_max_decisions,
+                EngineMode::Live { config, .. } => config.parent_max_decisions(),
                 EngineMode::Demo => 20,
             };
             let recent_decisions = slice_recent_decisions(&c.decisions, max_decisions);

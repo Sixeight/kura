@@ -222,11 +222,20 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("h/l", "pane", None));
             pairs.push(("j/k", t.action_select(), None));
             pairs.push(("⏎/Space", "edit", Some(Color::Cyan)));
-            if app.settings.current_section() == crate::settings::SettingsSection::Repositories {
-                pairs.push(("n", "add repo", Some(Color::Green)));
-                if !app.settings.draft.repos.is_empty() {
-                    pairs.push(("D", "del repo", Some(Color::Red)));
+            match app.settings.current_section() {
+                crate::settings::SettingsSection::Repositories => {
+                    pairs.push(("n", "add repo", Some(Color::Green)));
+                    if !app.settings.draft.repos.is_empty() {
+                        pairs.push(("D", "del repo", Some(Color::Red)));
+                    }
                 }
+                crate::settings::SettingsSection::Linear => {
+                    pairs.push(("n", "add workspace", Some(Color::Green)));
+                    if app.settings.selected_linear_workspace_index().is_some() {
+                        pairs.push(("D", "del workspace", Some(Color::Red)));
+                    }
+                }
+                _ => {}
             }
             if app.settings.is_dirty() {
                 pairs.push(("S", "save", Some(Color::Yellow)));

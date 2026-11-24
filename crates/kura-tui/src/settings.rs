@@ -1,8 +1,8 @@
 use crate::app::TextInput;
 use anyhow::Result;
 use kura_core::{
-    AgentBackend, HarnessPurpose, KuraConfig, LocalMergeStrategy, PrCreationMode, RepoConfig,
-    RepoHarnessesConfig, ReviewMode, SandboxBackendKind,
+    AgentBackend, HarnessPurpose, KuraConfig, LinearWorkspaceConfig, LocalMergeStrategy,
+    PrCreationMode, RepoConfig, ReviewMode, SandboxBackendKind,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -10,83 +10,59 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     General,
+    Agents,
     Harnesses,
-    Linear,
-    Claude,
-    Antigravity,
-    Codex,
-    Grok,
     Review,
-    Ui,
-    Sandbox,
     Heartbeat,
+    Knowledge,
+    Linear,
     Repositories,
+    Sandbox,
     Storage,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 10] = [
         Self::General,
+        Self::Agents,
         Self::Harnesses,
-        Self::Linear,
-        Self::Claude,
-        Self::Antigravity,
-        Self::Codex,
-        Self::Grok,
         Self::Review,
-        Self::Ui,
-        Self::Sandbox,
         Self::Heartbeat,
+        Self::Knowledge,
+        Self::Linear,
         Self::Repositories,
+        Self::Sandbox,
         Self::Storage,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Agents => "Agents",
             Self::Harnesses => "Harnesses",
-            Self::Linear => "Linear",
-            Self::Claude => "Claude",
-            Self::Antigravity => "Antigravity",
-            Self::Codex => "Codex",
-            Self::Grok => "Grok",
             Self::Review => "Review",
-            Self::Ui => "UI",
-            Self::Sandbox => "Sandbox",
             Self::Heartbeat => "Heartbeat",
+            Self::Knowledge => "Knowledge",
+            Self::Linear => "Linear",
             Self::Repositories => "Repositories",
+            Self::Sandbox => "Sandbox",
             Self::Storage => "Storage",
         }
     }
 
     pub fn table_hint(self) -> &'static str {
         match self {
-            Self::General => "top-level",
-            Self::Harnesses => "[harnesses]",
-            Self::Linear => "[linear]",
-            Self::Claude => "[claude]",
-            Self::Antigravity => "[antigravity]",
-            Self::Codex => "[codex]",
-            Self::Grok => "[grok]",
+            Self::General => "top-level & [ui]",
+            Self::Agents => "[agents.*]",
+            Self::Harnesses => "[claude] / [antigravity] / [codex] / [grok]",
             Self::Review => "[review]",
-            Self::Ui => "[ui]",
-            Self::Sandbox => "[sandbox]",
             Self::Heartbeat => "[heartbeat]",
+            Self::Knowledge => "[knowledge]",
+            Self::Linear => "[linear]",
             Self::Repositories => "[[repos]]",
+            Self::Sandbox => "[sandbox]",
             Self::Storage => "[storage]",
         }
-    }
-
-    pub fn matches_harness(self, backend: AgentBackend) -> bool {
-        matches!(
-            (self, backend),
-            (
-                Self::Claude,
-                AgentBackend::ClaudeCode | AgentBackend::Simulated
-            ) | (Self::Antigravity, AgentBackend::Antigravity)
-                | (Self::Codex, AgentBackend::Codex)
-                | (Self::Grok, AgentBackend::GrokBuild)
-        )
     }
 }
 
@@ -104,9 +80,12 @@ pub enum SettingsFieldKind {
     OptionalText,
     Usize,
     OptionalUsize,
+    U32,
     U64,
     OptionalF64,
     StringList,
+    /// Optional list/override where empty inherits default and `none` disables.
+    WorkspaceFilter,
 }
 
 impl SettingsFieldKind {
@@ -115,134 +94,99 @@ impl SettingsFieldKind {
             Self::Bool => "Enter / Space to toggle",
             Self::Enum => "Enter / Space to cycle options",
             Self::Text => "Enter to edit text",
-            Self::OptionalText => "Enter to edit (empty clears)",
+            Self::OptionalText => "Enter to edit (empty = default)",
             Self::Usize => "Enter to edit integer (>= 0)",
-            Self::OptionalUsize => "Enter to edit positive integer (empty = default)",
+            Self::OptionalUsize => "Enter to edit integer (empty = default)",
+            Self::U32 => "Enter to edit integer (>= 0)",
             Self::U64 => "Enter to edit seconds (0 = disabled)",
             Self::OptionalF64 => "Enter to edit USD amount (empty = unlimited)",
             Self::StringList => "Enter to edit comma-separated list (empty clears)",
+            Self::WorkspaceFilter => "Enter to edit (empty = inherit, \"none\" = disable)",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsFieldId {
+    // General (top-level & [ui])
     Harness,
     MaxConcurrentWorkers,
+    ParentMaxDecisions,
+    UiLanguage,
     AgentLanguage,
+    UiShowBacklog,
 
-    HarnessesParent,
-    HarnessesPlanner,
-    HarnessesWorker,
-    HarnessesReview,
-    HarnessesConflict,
-    HarnessesPrDraft,
-    HarnessesHeartbeat,
+    // Agents (role-based: [agents.<role>])
+    AgentHarness(HarnessPurpose),
+    AgentModel(HarnessPurpose),
+    AgentEffort(HarnessPurpose),
 
-    LinearApiKeyEnv,
-    LinearLabel,
-    LinearAssignee,
-    LinearSyncIntervalSecs,
-
+    // Harnesses (CLI-level runtime settings)
     ClaudeBinary,
-    ClaudeParentModel,
-    ClaudePlannerModel,
-    ClaudeWorkerModel,
-    ClaudeReviewModel,
-    ClaudeConflictModel,
-    ClaudePrDraftModel,
     ClaudePermissionMode,
-    ClaudeParentEffort,
-    ClaudePlannerEffort,
-    ClaudeWorkerEffort,
-    ClaudeReviewEffort,
-    ClaudeConflictEffort,
-    ClaudePrDraftEffort,
     ClaudeWorkerMaxBudgetUsd,
-    ClaudeParentMaxDecisions,
     ClaudeSandboxProfile,
 
     AntigravityBinary,
-    AntigravityParentModel,
-    AntigravityPlannerModel,
-    AntigravityWorkerModel,
-    AntigravityReviewModel,
-    AntigravityConflictModel,
-    AntigravityPrDraftModel,
-    AntigravityParentEffort,
-    AntigravityPlannerEffort,
-    AntigravityWorkerEffort,
-    AntigravityReviewEffort,
-    AntigravityConflictEffort,
-    AntigravityPrDraftEffort,
     AntigravityMode,
     AntigravityDangerouslySkipPermissions,
     AntigravitySandboxProfile,
 
     CodexBinary,
-    CodexParentModel,
-    CodexPlannerModel,
-    CodexWorkerModel,
-    CodexReviewModel,
-    CodexConflictModel,
-    CodexPrDraftModel,
-    CodexParentEffort,
-    CodexPlannerEffort,
-    CodexWorkerEffort,
-    CodexReviewEffort,
-    CodexConflictEffort,
-    CodexPrDraftEffort,
     CodexSandbox,
     CodexSandboxProfile,
 
     GrokBinary,
-    GrokParentModel,
-    GrokPlannerModel,
-    GrokWorkerModel,
-    GrokReviewModel,
-    GrokConflictModel,
-    GrokPrDraftModel,
-    GrokParentEffort,
-    GrokPlannerEffort,
-    GrokWorkerEffort,
-    GrokReviewEffort,
-    GrokConflictEffort,
-    GrokPrDraftEffort,
     GrokPermissionMode,
     GrokSandboxProfile,
 
+    // Review ([review])
     ReviewMode,
     ReviewPrCreation,
     ReviewLocalMergeStrategy,
     ReviewCleanupWorktree,
+    ReviewAutoReview,
+    ReviewMaxAutoFixRounds,
+    ReviewPrPollIntervalSecs,
     ReviewViewerCommand,
     ReviewPrViewerCommand,
+    ReviewRuiEnabled,
+    ReviewRuiSocketPath,
 
-    UiShowBacklog,
-    UiLanguage,
-
-    SandboxBackend,
-    SandboxBinary,
-    SandboxProfile,
-    SandboxAllowDirs,
-    SandboxExtraArgs,
-    SandboxHyperlightRuntime,
-    SandboxHyperlightInitrd,
-    SandboxHyperlightSnapshot,
-    SandboxHyperlightNetwork,
-    SandboxHyperlightNetAllow,
-    SandboxHyperlightScratchMb,
-    SandboxHyperlightGuestWorkdir,
-    SandboxHyperlightEnvPassthrough,
-
+    // Heartbeat ([heartbeat])
     HeartbeatEnabled,
     HeartbeatIntervalSecs,
-    HeartbeatModel,
-    HeartbeatEffort,
     HeartbeatSkipWhenIdle,
     HeartbeatAutoStartTodo,
     HeartbeatMaxHistory,
 
+    // Knowledge ([knowledge])
+    KnowledgeEnabled,
+    KnowledgeDir,
+    KnowledgeInjectMaxChars,
+    KnowledgeAutoExtract,
+    KnowledgeConsolidateEnabled,
+    KnowledgeConsolidateIntervalSecs,
+    KnowledgeConsolidateMinEntries,
+    KnowledgeModel,
+    KnowledgeEffort,
+
+    // Linear ([linear], [linear.comments], [linear.workspaces.<name>])
+    LinearApiKeyEnv,
+    LinearLabel,
+    LinearAssignee,
+    LinearSyncIntervalSecs,
+    LinearCommentsEnabled,
+    LinearCommentsOnWorkerCompleted,
+    LinearCommentsOnPrCreated,
+    LinearCommentsOnReviewCompleted,
+    LinearCommentsOnApproved,
+    LinearWorkspaceName(usize),
+    LinearWorkspaceApiKeyEnv(usize),
+    LinearWorkspaceLabel(usize),
+    LinearWorkspaceAssignee(usize),
+
+    // Repositories ([[repos]])
     RepoId(usize),
     RepoName(usize),
     RepoPath(usize),
@@ -259,6 +203,22 @@ pub enum SettingsFieldId {
     RepoHarnessesConflict(usize),
     RepoHarnessesPrDraft(usize),
 
+    // Sandbox ([sandbox] & [sandbox.hyperlight])
+    SandboxBackend,
+    SandboxBinary,
+    SandboxProfile,
+    SandboxAllowDirs,
+    SandboxExtraArgs,
+    SandboxHyperlightRuntime,
+    SandboxHyperlightInitrd,
+    SandboxHyperlightSnapshot,
+    SandboxHyperlightNetwork,
+    SandboxHyperlightNetAllow,
+    SandboxHyperlightScratchMb,
+    SandboxHyperlightGuestWorkdir,
+    SandboxHyperlightEnvPassthrough,
+
+    // Storage ([storage])
     StorageDbPath,
     StorageWorktreeRoot,
     StorageSocketPath,
@@ -286,9 +246,17 @@ impl SettingsFieldId {
             _ => None,
         }
     }
-}
 
-const REPO_FIELDS_COUNT: usize = 15;
+    pub fn linear_workspace_index(self) -> Option<usize> {
+        match self {
+            Self::LinearWorkspaceName(i)
+            | Self::LinearWorkspaceApiKeyEnv(i)
+            | Self::LinearWorkspaceLabel(i)
+            | Self::LinearWorkspaceAssignee(i) => Some(i),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SettingsField {
@@ -359,24 +327,57 @@ impl SettingsState {
     }
 
     pub fn section_is_dirty(&self, section: SettingsSection) -> bool {
+        let d = &self.draft;
+        let s = &self.saved;
         match section {
             SettingsSection::General => {
-                self.draft.harness != self.saved.harness
-                    || self.draft.max_concurrent_workers != self.saved.max_concurrent_workers
-                    || self.draft.agent_language != self.saved.agent_language
+                d.harness != s.harness
+                    || d.max_concurrent_workers() != s.max_concurrent_workers()
+                    || d.max_concurrent_workers != s.max_concurrent_workers
+                    || d.parent_max_decisions() != s.parent_max_decisions()
+                    || d.parent_max_decisions != s.parent_max_decisions
+                    || d.agent_language != s.agent_language
+                    || d.ui != s.ui
             }
-            SettingsSection::Harnesses => self.draft.harnesses != self.saved.harnesses,
-            SettingsSection::Linear => self.draft.linear != self.saved.linear,
-            SettingsSection::Claude => self.draft.claude != self.saved.claude,
-            SettingsSection::Antigravity => self.draft.antigravity != self.saved.antigravity,
-            SettingsSection::Codex => self.draft.codex != self.saved.codex,
-            SettingsSection::Grok => self.draft.grok != self.saved.grok,
-            SettingsSection::Review => self.draft.review != self.saved.review,
-            SettingsSection::Ui => self.draft.ui != self.saved.ui,
-            SettingsSection::Sandbox => self.draft.sandbox != self.saved.sandbox,
-            SettingsSection::Heartbeat => self.draft.heartbeat != self.saved.heartbeat,
-            SettingsSection::Repositories => self.draft.repos != self.saved.repos,
-            SettingsSection::Storage => self.draft.storage != self.saved.storage,
+            SettingsSection::Agents => {
+                d.agents != s.agents
+                    || d.harnesses != s.harnesses
+                    || HarnessPurpose::ALL.into_iter().any(|p| {
+                        d.resolved_role(p) != s.resolved_role(p)
+                            || d.explicit_role_model(p) != s.explicit_role_model(p)
+                            || d.explicit_role_effort(p) != s.explicit_role_effort(p)
+                    })
+            }
+            SettingsSection::Harnesses => {
+                d.claude.binary != s.claude.binary
+                    || d.claude.permission_mode != s.claude.permission_mode
+                    || d.claude.worker_max_budget_usd != s.claude.worker_max_budget_usd
+                    || d.claude.sandbox_profile != s.claude.sandbox_profile
+                    || d.antigravity.binary != s.antigravity.binary
+                    || d.antigravity.mode != s.antigravity.mode
+                    || d.antigravity.dangerously_skip_permissions
+                        != s.antigravity.dangerously_skip_permissions
+                    || d.antigravity.sandbox_profile != s.antigravity.sandbox_profile
+                    || d.codex.binary != s.codex.binary
+                    || d.codex.sandbox != s.codex.sandbox
+                    || d.codex.sandbox_profile != s.codex.sandbox_profile
+                    || d.grok.binary != s.grok.binary
+                    || d.grok.permission_mode != s.grok.permission_mode
+                    || d.grok.sandbox_profile != s.grok.sandbox_profile
+            }
+            SettingsSection::Review => d.review != s.review,
+            SettingsSection::Heartbeat => {
+                d.heartbeat.enabled != s.heartbeat.enabled
+                    || d.heartbeat.interval_secs != s.heartbeat.interval_secs
+                    || d.heartbeat.skip_when_idle != s.heartbeat.skip_when_idle
+                    || d.heartbeat.auto_start_todo != s.heartbeat.auto_start_todo
+                    || d.heartbeat.max_history != s.heartbeat.max_history
+            }
+            SettingsSection::Knowledge => d.knowledge != s.knowledge,
+            SettingsSection::Linear => d.linear != s.linear,
+            SettingsSection::Repositories => d.repos != s.repos,
+            SettingsSection::Sandbox => d.sandbox != s.sandbox,
+            SettingsSection::Storage => d.storage != s.storage,
         }
     }
 
@@ -398,6 +399,14 @@ impl SettingsState {
             return None;
         }
         self.selected_field().and_then(|f| f.id.repo_index())
+    }
+
+    pub fn selected_linear_workspace_index(&self) -> Option<usize> {
+        if self.current_section() != SettingsSection::Linear {
+            return None;
+        }
+        self.selected_field()
+            .and_then(|f| f.id.linear_workspace_index())
     }
 
     pub fn clamp(&mut self) {
@@ -484,17 +493,23 @@ impl SettingsState {
             return;
         };
         match field.kind {
-            SettingsFieldKind::Bool => self.toggle_bool(field.id),
+            SettingsFieldKind::Bool => {
+                self.toggle_bool(field.id);
+                self.clamp();
+            }
             SettingsFieldKind::Enum => {
                 self.cycle_enum(field.id, true);
+                self.clamp();
             }
             SettingsFieldKind::Text
             | SettingsFieldKind::OptionalText
             | SettingsFieldKind::Usize
             | SettingsFieldKind::OptionalUsize
+            | SettingsFieldKind::U32
             | SettingsFieldKind::U64
             | SettingsFieldKind::OptionalF64
-            | SettingsFieldKind::StringList => {
+            | SettingsFieldKind::StringList
+            | SettingsFieldKind::WorkspaceFilter => {
                 let mut input = TextInput::new();
                 input.insert_str(&field.edit_seed);
                 self.editing = Some(SettingsFieldEdit {
@@ -519,8 +534,23 @@ impl SettingsState {
         let field_id = edit.field_id;
         let raw = edit.input.value.clone();
         match apply_text_value(&mut self.draft, field_id, &raw) {
-            Ok(()) => {
+            Ok(renamed_ws) => {
                 self.editing = None;
+                if let Some(new_name) = renamed_ws
+                    && let Some(new_idx) = self
+                        .draft
+                        .linear
+                        .workspaces
+                        .keys()
+                        .position(|k| k == &new_name)
+                    && let Some(pos) = self
+                        .current_fields()
+                        .iter()
+                        .position(|f| f.id == SettingsFieldId::LinearWorkspaceName(new_idx))
+                {
+                    self.field_idx = pos;
+                }
+                self.clamp();
                 true
             }
             Err(msg) => {
@@ -540,12 +570,8 @@ impl SettingsState {
             name: id,
             path: ".".into(),
             default_branch: "main".into(),
-            linear_workspace: None,
             linear_team: "ENG".into(),
-            linear_label: None,
-            review_mode: None,
-            harness: None,
-            harnesses: RepoHarnessesConfig::default(),
+            ..Default::default()
         });
         let repo_section_idx = SettingsSection::ALL
             .iter()
@@ -553,8 +579,14 @@ impl SettingsState {
             .unwrap_or(0);
         self.section_idx = repo_section_idx;
         self.focus = SettingsPaneFocus::Fields;
-        // Jump to the first field of the newly added repository.
-        self.field_idx = (self.draft.repos.len() - 1) * REPO_FIELDS_COUNT;
+        let new_repo_idx = self.draft.repos.len() - 1;
+        if let Some(pos) = self
+            .current_fields()
+            .iter()
+            .position(|f| f.id == SettingsFieldId::RepoId(new_repo_idx))
+        {
+            self.field_idx = pos;
+        }
         self.clamp();
     }
 
@@ -566,6 +598,54 @@ impl SettingsState {
         let removed = self.draft.repos.remove(idx);
         self.clamp();
         Some(removed.name)
+    }
+
+    pub fn add_linear_workspace(&mut self) -> String {
+        let mut n = self.draft.linear.workspaces.len() + 1;
+        let name = loop {
+            let candidate = format!("workspace-{n}");
+            if !self.draft.linear.workspaces.contains_key(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let env_var = format!(
+            "LINEAR_{}_API_KEY",
+            name.to_ascii_uppercase().replace('-', "_")
+        );
+        self.draft.linear.workspaces.insert(
+            name.clone(),
+            LinearWorkspaceConfig {
+                api_key: None,
+                api_key_env: Some(env_var),
+                label: None,
+                assignee: None,
+            },
+        );
+        let linear_idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == SettingsSection::Linear)
+            .unwrap_or(0);
+        self.section_idx = linear_idx;
+        self.focus = SettingsPaneFocus::Fields;
+        if let Some(ws_pos) = self.draft.linear.workspaces.keys().position(|k| k == &name)
+            && let Some(pos) = self
+                .current_fields()
+                .iter()
+                .position(|f| f.id == SettingsFieldId::LinearWorkspaceName(ws_pos))
+        {
+            self.field_idx = pos;
+        }
+        self.clamp();
+        name
+    }
+
+    pub fn delete_selected_linear_workspace(&mut self) -> Option<String> {
+        let idx = self.selected_linear_workspace_index()?;
+        let key = self.draft.linear.workspaces.keys().nth(idx)?.clone();
+        self.draft.linear.workspaces.remove(&key);
+        self.clamp();
+        Some(key)
     }
 
     pub fn discard_changes(&mut self) {
@@ -607,6 +687,9 @@ impl SettingsState {
 
     fn toggle_bool(&mut self, id: SettingsFieldId) {
         match id {
+            SettingsFieldId::UiShowBacklog => {
+                self.draft.ui.show_backlog = !self.draft.ui.show_backlog;
+            }
             SettingsFieldId::AntigravityDangerouslySkipPermissions => {
                 self.draft.antigravity.dangerously_skip_permissions =
                     !self.draft.antigravity.dangerously_skip_permissions;
@@ -615,11 +698,11 @@ impl SettingsState {
                 self.draft.review.cleanup_worktree_on_approve =
                     !self.draft.review.cleanup_worktree_on_approve;
             }
-            SettingsFieldId::UiShowBacklog => {
-                self.draft.ui.show_backlog = !self.draft.ui.show_backlog;
+            SettingsFieldId::ReviewAutoReview => {
+                self.draft.review.auto_review = !self.draft.review.auto_review;
             }
-            SettingsFieldId::SandboxHyperlightNetwork => {
-                self.draft.sandbox.hyperlight.network = !self.draft.sandbox.hyperlight.network;
+            SettingsFieldId::ReviewRuiEnabled => {
+                self.draft.review.rui_enabled = !self.draft.review.rui_enabled;
             }
             SettingsFieldId::HeartbeatEnabled => {
                 self.draft.heartbeat.enabled = !self.draft.heartbeat.enabled;
@@ -629,6 +712,37 @@ impl SettingsState {
             }
             SettingsFieldId::HeartbeatAutoStartTodo => {
                 self.draft.heartbeat.auto_start_todo = !self.draft.heartbeat.auto_start_todo;
+            }
+            SettingsFieldId::KnowledgeEnabled => {
+                self.draft.knowledge.enabled = !self.draft.knowledge.enabled;
+            }
+            SettingsFieldId::KnowledgeAutoExtract => {
+                self.draft.knowledge.auto_extract = !self.draft.knowledge.auto_extract;
+            }
+            SettingsFieldId::KnowledgeConsolidateEnabled => {
+                self.draft.knowledge.consolidate_enabled =
+                    !self.draft.knowledge.consolidate_enabled;
+            }
+            SettingsFieldId::LinearCommentsEnabled => {
+                self.draft.linear.comments.enabled = !self.draft.linear.comments.enabled;
+            }
+            SettingsFieldId::LinearCommentsOnWorkerCompleted => {
+                self.draft.linear.comments.on_worker_completed =
+                    !self.draft.linear.comments.on_worker_completed;
+            }
+            SettingsFieldId::LinearCommentsOnPrCreated => {
+                self.draft.linear.comments.on_pr_created =
+                    !self.draft.linear.comments.on_pr_created;
+            }
+            SettingsFieldId::LinearCommentsOnReviewCompleted => {
+                self.draft.linear.comments.on_review_completed =
+                    !self.draft.linear.comments.on_review_completed;
+            }
+            SettingsFieldId::LinearCommentsOnApproved => {
+                self.draft.linear.comments.on_approved = !self.draft.linear.comments.on_approved;
+            }
+            SettingsFieldId::SandboxHyperlightNetwork => {
+                self.draft.sandbox.hyperlight.network = !self.draft.sandbox.hyperlight.network;
             }
             _ => {}
         }
@@ -654,33 +768,23 @@ impl SettingsState {
                 };
                 self.draft.harness = OPTIONS[next];
             }
-            SettingsFieldId::HarnessesParent => {
-                self.draft.harnesses.parent =
-                    cycle_optional_harness(self.draft.harnesses.parent, forward);
+            SettingsFieldId::UiLanguage => {
+                const OPTIONS: [&str; 2] = ["en", "ja"];
+                let current = self.draft.ui.resolved_language().code();
+                let idx = OPTIONS.iter().position(|c| *c == current).unwrap_or(0);
+                let next = if forward {
+                    (idx + 1) % OPTIONS.len()
+                } else {
+                    (idx + OPTIONS.len() - 1) % OPTIONS.len()
+                };
+                self.draft.ui.language = OPTIONS[next].to_string();
             }
-            SettingsFieldId::HarnessesPlanner => {
-                self.draft.harnesses.planner =
-                    cycle_optional_harness(self.draft.harnesses.planner, forward);
-            }
-            SettingsFieldId::HarnessesWorker => {
-                self.draft.harnesses.worker =
-                    cycle_optional_harness(self.draft.harnesses.worker, forward);
-            }
-            SettingsFieldId::HarnessesReview => {
-                self.draft.harnesses.review =
-                    cycle_optional_harness(self.draft.harnesses.review, forward);
-            }
-            SettingsFieldId::HarnessesConflict => {
-                self.draft.harnesses.conflict =
-                    cycle_optional_harness(self.draft.harnesses.conflict, forward);
-            }
-            SettingsFieldId::HarnessesPrDraft => {
-                self.draft.harnesses.pr_draft =
-                    cycle_optional_harness(self.draft.harnesses.pr_draft, forward);
-            }
-            SettingsFieldId::HarnessesHeartbeat => {
-                self.draft.harnesses.heartbeat =
-                    cycle_optional_harness(self.draft.harnesses.heartbeat, forward);
+            SettingsFieldId::AgentHarness(purpose) => {
+                let current = self.draft.explicit_role_harness(purpose);
+                let next = cycle_optional_harness(current, forward);
+                self.draft.agents.get_mut(purpose).harness = next;
+                // Clear legacy `[harnesses].<role>` so `[agents.<role>].harness` is authoritative.
+                self.draft.harnesses.set(purpose, None);
             }
             SettingsFieldId::ReviewMode => {
                 self.draft.review.mode = cycle_review_mode(self.draft.review.mode, forward);
@@ -718,17 +822,6 @@ impl SettingsState {
                     (idx + OPTIONS.len() - 1) % OPTIONS.len()
                 };
                 self.draft.review.local_merge_strategy = OPTIONS[next];
-            }
-            SettingsFieldId::UiLanguage => {
-                const OPTIONS: [&str; 2] = ["en", "ja"];
-                let current = self.draft.ui.resolved_language().code();
-                let idx = OPTIONS.iter().position(|c| *c == current).unwrap_or(0);
-                let next = if forward {
-                    (idx + 1) % OPTIONS.len()
-                } else {
-                    (idx + OPTIONS.len() - 1) % OPTIONS.len()
-                };
-                self.draft.ui.language = OPTIONS[next].to_string();
             }
             SettingsFieldId::SandboxBackend => {
                 const OPTIONS: [SandboxBackendKind; 4] = [
@@ -814,199 +907,203 @@ impl SettingsState {
         let d = &self.draft;
         let s = &self.saved;
         match section {
-            SettingsSection::General => vec![
-                SettingsField {
-                    id: SettingsFieldId::Harness,
-                    key: "harness".into(),
-                    group: None,
-                    description: "Agent CLI for parent and worker sessions (claude-code, antigravity, codex, grok-build).",
-                    kind: SettingsFieldKind::Enum,
-                    value_display: d.harness.label().into(),
-                    edit_seed: d.harness.label().into(),
-                    modified: d.harness != s.harness,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::MaxConcurrentWorkers,
-                    key: "max_concurrent_workers".into(),
-                    group: None,
-                    description: "Maximum Sub Workers running concurrently across all repositories (empty = default 3).",
-                    kind: SettingsFieldKind::OptionalUsize,
-                    value_display: d
-                        .max_concurrent_workers
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| format!("default ({})", d.max_concurrent_workers())),
-                    edit_seed: d
-                        .max_concurrent_workers
-                        .map(|n| n.to_string())
-                        .unwrap_or_default(),
-                    modified: d.max_concurrent_workers != s.max_concurrent_workers,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::AgentLanguage,
-                    key: "agent_language".into(),
-                    group: None,
-                    description: "Language for agent messages & reports (e.g. \"ja\", \"en\"); empty inherits [ui].language.",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: d
-                        .agent_language
-                        .as_deref()
-                        .filter(|v| !v.trim().is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("inherit ({})", d.ui.language)),
-                    edit_seed: d.agent_language.clone().unwrap_or_default(),
-                    modified: d.agent_language != s.agent_language,
-                    restart_required: false,
-                },
-            ],
-            SettingsSection::Harnesses => {
-                let default_label = d.harness.label();
-                let worker_fallback = d.harnesses.worker.unwrap_or(d.harness).label();
-                let opt_display = |opt: Option<AgentBackend>, fallback: &str| match opt {
-                    Some(b) => b.label().to_string(),
-                    None => format!("default ({fallback})"),
+            SettingsSection::General => {
+                let effective_decisions = d.parent_max_decisions();
+                let decisions_display = match d.parent_max_decisions {
+                    Some(0) => "0 (unlimited)".into(),
+                    Some(n) => n.to_string(),
+                    None if effective_decisions == 0 => "0 (unlimited, legacy [claude])".into(),
+                    None if effective_decisions != 20 => {
+                        format!("{effective_decisions} (legacy [claude])")
+                    }
+                    None => format!("default ({effective_decisions})"),
                 };
-                let opt_seed = |opt: Option<AgentBackend>| {
-                    opt.map(|b| b.label()).unwrap_or("default").to_string()
-                };
+                let decisions_seed = d
+                    .parent_max_decisions
+                    .map(|n| n.to_string())
+                    .or_else(|| (effective_decisions != 20).then(|| effective_decisions.to_string()))
+                    .unwrap_or_default();
+
                 vec![
                     SettingsField {
-                        id: SettingsFieldId::HarnessesParent,
-                        key: "parent".into(),
-                        group: None,
-                        description: "Harness override for Parent Orchestrator standard wakes (default inherits top-level harness).",
+                        id: SettingsFieldId::Harness,
+                        key: "harness".into(),
+                        group: Some("Execution".into()),
+                        description: "Default agent CLI for all roles (claude-code, antigravity, codex, grok-build).",
                         kind: SettingsFieldKind::Enum,
-                        value_display: opt_display(d.harnesses.parent, default_label),
-                        edit_seed: opt_seed(d.harnesses.parent),
-                        modified: d.harnesses.parent != s.harnesses.parent,
+                        value_display: d.harness.label().into(),
+                        edit_seed: d.harness.label().into(),
+                        modified: d.harness != s.harness,
                         restart_required: false,
                     },
                     SettingsField {
-                        id: SettingsFieldId::HarnessesPlanner,
-                        key: "planner".into(),
+                        id: SettingsFieldId::MaxConcurrentWorkers,
+                        key: "max_concurrent_workers".into(),
                         group: None,
-                        description: "Harness override for Parent planning & task decomposition wakes (default inherits top-level harness).",
-                        kind: SettingsFieldKind::Enum,
-                        value_display: opt_display(d.harnesses.planner, default_label),
-                        edit_seed: opt_seed(d.harnesses.planner),
-                        modified: d.harnesses.planner != s.harnesses.planner,
+                        description: "Maximum Sub Workers running concurrently across all repositories (empty = default 3).",
+                        kind: SettingsFieldKind::OptionalUsize,
+                        value_display: d
+                            .max_concurrent_workers
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| format!("default ({})", d.max_concurrent_workers())),
+                        edit_seed: d
+                            .max_concurrent_workers
+                            .map(|n| n.to_string())
+                            .unwrap_or_default(),
+                        modified: d.max_concurrent_workers() != s.max_concurrent_workers()
+                            || d.max_concurrent_workers != s.max_concurrent_workers,
                         restart_required: false,
                     },
                     SettingsField {
-                        id: SettingsFieldId::HarnessesWorker,
-                        key: "worker".into(),
+                        id: SettingsFieldId::ParentMaxDecisions,
+                        key: "parent_max_decisions".into(),
                         group: None,
-                        description: "Harness override for Sub Worker sessions (default inherits top-level harness).",
-                        kind: SettingsFieldKind::Enum,
-                        value_display: opt_display(d.harnesses.worker, default_label),
-                        edit_seed: opt_seed(d.harnesses.worker),
-                        modified: d.harnesses.worker != s.harnesses.worker,
+                        description: "Max recent Recorded Decisions injected into prompts (0 = unlimited, empty = default 20).",
+                        kind: SettingsFieldKind::OptionalUsize,
+                        value_display: decisions_display,
+                        edit_seed: decisions_seed,
+                        modified: d.parent_max_decisions() != s.parent_max_decisions()
+                            || d.parent_max_decisions != s.parent_max_decisions,
                         restart_required: false,
                     },
                     SettingsField {
-                        id: SettingsFieldId::HarnessesReview,
-                        key: "review".into(),
-                        group: None,
-                        description: "Harness override for Review Agent runs (default inherits top-level harness).",
+                        id: SettingsFieldId::UiLanguage,
+                        key: "ui.language".into(),
+                        group: Some("Interface & Language".into()),
+                        description: "Display language for the TUI (en, ja). Also used as the fallback for agent_language.",
                         kind: SettingsFieldKind::Enum,
-                        value_display: opt_display(d.harnesses.review, default_label),
-                        edit_seed: opt_seed(d.harnesses.review),
-                        modified: d.harnesses.review != s.harnesses.review,
+                        value_display: format!(
+                            "{} ({})",
+                            d.ui.resolved_language().code(),
+                            d.ui.resolved_language().display_name()
+                        ),
+                        edit_seed: d.ui.language.clone(),
+                        modified: d.ui.language != s.ui.language,
                         restart_required: false,
                     },
                     SettingsField {
-                        id: SettingsFieldId::HarnessesConflict,
-                        key: "conflict".into(),
+                        id: SettingsFieldId::AgentLanguage,
+                        key: "agent_language".into(),
                         group: None,
-                        description: "Harness override for merge conflict resolution runs (default inherits worker harness).",
-                        kind: SettingsFieldKind::Enum,
-                        value_display: opt_display(d.harnesses.conflict, worker_fallback),
-                        edit_seed: opt_seed(d.harnesses.conflict),
-                        modified: d.harnesses.conflict != s.harnesses.conflict,
+                        description: "Language for agent messages & reports (e.g. \"ja\", \"en\"); empty inherits ui.language.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: d
+                            .agent_language
+                            .as_deref()
+                            .filter(|v| !v.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("inherit ({})", d.ui.language)),
+                        edit_seed: d.agent_language.clone().unwrap_or_default(),
+                        modified: d.agent_language != s.agent_language,
                         restart_required: false,
                     },
                     SettingsField {
-                        id: SettingsFieldId::HarnessesPrDraft,
-                        key: "pr_draft".into(),
+                        id: SettingsFieldId::UiShowBacklog,
+                        key: "ui.show_backlog".into(),
                         group: None,
-                        description: "Harness override for GitHub PR title & body drafting (default inherits top-level harness).",
-                        kind: SettingsFieldKind::Enum,
-                        value_display: opt_display(d.harnesses.pr_draft, default_label),
-                        edit_seed: opt_seed(d.harnesses.pr_draft),
-                        modified: d.harnesses.pr_draft != s.harnesses.pr_draft,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::HarnessesHeartbeat,
-                        key: "heartbeat".into(),
-                        group: None,
-                        description: "Harness override for Supervisor heartbeat runs (default inherits top-level harness).",
-                        kind: SettingsFieldKind::Enum,
-                        value_display: opt_display(d.harnesses.heartbeat, default_label),
-                        edit_seed: opt_seed(d.harnesses.heartbeat),
-                        modified: d.harnesses.heartbeat != s.harnesses.heartbeat,
+                        description: "Show Backlog issues in Tree and Board on startup (toggle anytime with `b`).",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.ui.show_backlog),
+                        edit_seed: String::new(),
+                        modified: d.ui.show_backlog != s.ui.show_backlog,
                         restart_required: false,
                     },
                 ]
             }
-            SettingsSection::Linear => vec![
-                SettingsField {
-                    id: SettingsFieldId::LinearApiKeyEnv,
-                    key: "api_key_env".into(),
-                    group: None,
-                    description: "Environment variable name holding the Linear API key (default: LINEAR_API_KEY).",
-                    kind: SettingsFieldKind::Text,
-                    value_display: display_text(&d.linear.api_key_env),
-                    edit_seed: d.linear.api_key_env.clone(),
-                    modified: d.linear.api_key_env != s.linear.api_key_env,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::LinearLabel,
-                    key: "label".into(),
-                    group: None,
-                    description: "Optional Linear label filter to scope synced parent issues (e.g. \"kura\").",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.linear.label),
-                    edit_seed: d.linear.label.clone().unwrap_or_default(),
-                    modified: d.linear.label != s.linear.label,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::LinearAssignee,
-                    key: "assignee".into(),
-                    group: None,
-                    description: "Comma-separated assignee filter (\"me\", email, display name, or full name).",
-                    kind: SettingsFieldKind::StringList,
-                    value_display: display_list(&d.linear.assignee),
-                    edit_seed: d.linear.assignee.join(", "),
-                    modified: d.linear.assignee != s.linear.assignee,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::LinearSyncIntervalSecs,
-                    key: "sync_interval_secs".into(),
-                    group: None,
-                    description: "Auto-sync interval in seconds (0 disables periodic auto-sync).",
-                    kind: SettingsFieldKind::U64,
-                    value_display: if d.linear.sync_interval_secs == 0 {
-                        "0 (disabled)".into()
+
+            SettingsSection::Agents => {
+                let mut fields = Vec::with_capacity(HarnessPurpose::ALL.len() * 3);
+                for purpose in HarnessPurpose::ALL {
+                    let role_key = purpose.key();
+                    let resolved_d = d.resolved_role(purpose);
+                    let resolved_s = s.resolved_role(purpose);
+
+                    let explicit_harness_d = d.explicit_role_harness(purpose);
+                    let explicit_harness_s = s.explicit_role_harness(purpose);
+                    let harness_display = match explicit_harness_d {
+                        Some(b) => b.label().to_string(),
+                        None => format!("default ({})", resolved_d.backend.label()),
+                    };
+
+                    let explicit_model_d = d.explicit_role_model(purpose);
+                    let explicit_model_s = s.explicit_role_model(purpose);
+                    let model_display = match &explicit_model_d {
+                        Some(m) if !m.is_empty() => m.clone(),
+                        _ if !resolved_d.model.trim().is_empty() => {
+                            format!("default ({})", resolved_d.model)
+                        }
+                        _ => "(CLI default)".into(),
+                    };
+
+                    let explicit_effort_d = d.explicit_role_effort(purpose);
+                    let explicit_effort_s = s.explicit_role_effort(purpose);
+                    let effort_display = match &explicit_effort_d {
+                        Some(e) => e.clone(),
+                        None => match &resolved_d.effort {
+                            Some(e) => format!("default ({e})"),
+                            None => "(CLI default)".into(),
+                        },
+                    };
+
+                    let (h_desc, m_desc, e_desc) = role_descriptions(purpose);
+
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::AgentHarness(purpose),
+                        key: format!("{role_key}.harness"),
+                        group: Some(purpose.display_name().into()),
+                        description: h_desc,
+                        kind: SettingsFieldKind::Enum,
+                        value_display: harness_display,
+                        edit_seed: explicit_harness_d
+                            .map(|b| b.label())
+                            .unwrap_or("default")
+                            .into(),
+                        modified: explicit_harness_d != explicit_harness_s
+                            || d.agents.get(purpose).harness != s.agents.get(purpose).harness,
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::AgentModel(purpose),
+                        key: format!("{role_key}.model"),
+                        group: None,
+                        description: m_desc,
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: model_display,
+                        edit_seed: explicit_model_d.clone().unwrap_or_default(),
+                        modified: explicit_model_d != explicit_model_s
+                            || resolved_d.model != resolved_s.model,
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::AgentEffort(purpose),
+                        key: format!("{role_key}.effort"),
+                        group: None,
+                        description: e_desc,
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: effort_display,
+                        edit_seed: explicit_effort_d.clone().unwrap_or_default(),
+                        modified: explicit_effort_d != explicit_effort_s
+                            || resolved_d.effort != resolved_s.effort,
+                        restart_required: false,
+                    });
+                }
+                fields
+            }
+
+            SettingsSection::Harnesses => {
+                let harness_group = |title: &str, backend: AgentBackend| {
+                    if d.is_harness_in_use(backend) {
+                        format!("{title}  ● active")
                     } else {
-                        format!("{}s", d.linear.sync_interval_secs)
-                    },
-                    edit_seed: d.linear.sync_interval_secs.to_string(),
-                    modified: d.linear.sync_interval_secs != s.linear.sync_interval_secs,
-                    restart_required: false,
-                },
-            ],
-            SettingsSection::Claude => {
-                let resolved = d.agent_settings_for(AgentBackend::ClaudeCode);
+                        title.to_string()
+                    }
+                };
                 vec![
+                    // Claude Code
                     SettingsField {
                         id: SettingsFieldId::ClaudeBinary,
-                        key: "binary".into(),
-                        group: None,
+                        key: "claude.binary".into(),
+                        group: Some(harness_group("Claude Code [claude]", AgentBackend::ClaudeCode)),
                         description: "Path or binary name for Claude Code CLI.",
                         kind: SettingsFieldKind::Text,
                         value_display: display_text(&d.claude.binary),
@@ -1015,172 +1112,8 @@ impl SettingsState {
                         restart_required: true,
                     },
                     SettingsField {
-                        id: SettingsFieldId::ClaudeParentModel,
-                        key: "parent_model".into(),
-                        group: None,
-                        description: "Model used for Parent Orchestrator one-shot wakes.",
-                        kind: SettingsFieldKind::Text,
-                        value_display: display_text(&d.claude.parent_model),
-                        edit_seed: d.claude.parent_model.clone(),
-                        modified: d.claude.parent_model != s.claude.parent_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudePlannerModel,
-                        key: "planner_model".into(),
-                        group: None,
-                        description: "Optional model for planning & task decomposition wakes (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.claude.planner_model,
-                            "worker_model",
-                            &resolved.planner_model,
-                        ),
-                        edit_seed: d.claude.planner_model.clone().unwrap_or_default(),
-                        modified: d.claude.planner_model != s.claude.planner_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudeWorkerModel,
-                        key: "worker_model".into(),
-                        group: None,
-                        description: "Model used for Sub Worker sessions.",
-                        kind: SettingsFieldKind::Text,
-                        value_display: display_text(&d.claude.worker_model),
-                        edit_seed: d.claude.worker_model.clone(),
-                        modified: d.claude.worker_model != s.claude.worker_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudeReviewModel,
-                        key: "review_model".into(),
-                        group: None,
-                        description: "Optional model for Review Agent runs (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.claude.review_model,
-                            "worker_model",
-                            &resolved.review_model,
-                        ),
-                        edit_seed: d.claude.review_model.clone().unwrap_or_default(),
-                        modified: d.claude.review_model != s.claude.review_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudeConflictModel,
-                        key: "conflict_model".into(),
-                        group: None,
-                        description: "Optional model for merge conflict resolution runs (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.claude.conflict_model,
-                            "worker_model",
-                            &resolved.conflict_model,
-                        ),
-                        edit_seed: d.claude.conflict_model.clone().unwrap_or_default(),
-                        modified: d.claude.conflict_model != s.claude.conflict_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudePrDraftModel,
-                        key: "pr_draft_model".into(),
-                        group: None,
-                        description: "Optional model for PR title & body drafting (defaults to parent_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.claude.pr_draft_model,
-                            "parent_model",
-                            &resolved.pr_draft_model,
-                        ),
-                        edit_seed: d.claude.pr_draft_model.clone().unwrap_or_default(),
-                        modified: d.claude.pr_draft_model != s.claude.pr_draft_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudeParentEffort,
-                        key: "parent_effort".into(),
-                        group: None,
-                        description: "Effort level passed to --effort for Parent Orchestrator (e.g. low, medium, high).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt(&d.claude.parent_effort),
-                        edit_seed: d.claude.parent_effort.clone().unwrap_or_default(),
-                        modified: d.claude.parent_effort != s.claude.parent_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudePlannerEffort,
-                        key: "planner_effort".into(),
-                        group: None,
-                        description: "Optional effort level for planning wakes (defaults to worker_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.claude.planner_effort,
-                            "worker_effort",
-                            &resolved.planner_effort,
-                        ),
-                        edit_seed: d.claude.planner_effort.clone().unwrap_or_default(),
-                        modified: d.claude.planner_effort != s.claude.planner_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudeWorkerEffort,
-                        key: "worker_effort".into(),
-                        group: None,
-                        description: "Optional effort level passed to --effort for Sub Workers.",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt(&d.claude.worker_effort),
-                        edit_seed: d.claude.worker_effort.clone().unwrap_or_default(),
-                        modified: d.claude.worker_effort != s.claude.worker_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudeReviewEffort,
-                        key: "review_effort".into(),
-                        group: None,
-                        description: "Optional effort level for Review Agent runs (defaults to worker_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.claude.review_effort,
-                            "worker_effort",
-                            &resolved.review_effort,
-                        ),
-                        edit_seed: d.claude.review_effort.clone().unwrap_or_default(),
-                        modified: d.claude.review_effort != s.claude.review_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudeConflictEffort,
-                        key: "conflict_effort".into(),
-                        group: None,
-                        description: "Optional effort level for merge conflict resolution runs (defaults to \"low\").",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.claude.conflict_effort,
-                            "low",
-                            &resolved.conflict_effort,
-                        ),
-                        edit_seed: d.claude.conflict_effort.clone().unwrap_or_default(),
-                        modified: d.claude.conflict_effort != s.claude.conflict_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::ClaudePrDraftEffort,
-                        key: "pr_draft_effort".into(),
-                        group: None,
-                        description: "Optional effort level for PR title & body drafting (defaults to parent_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.claude.pr_draft_effort,
-                            "parent_effort",
-                            &resolved.pr_draft_effort,
-                        ),
-                        edit_seed: d.claude.pr_draft_effort.clone().unwrap_or_default(),
-                        modified: d.claude.pr_draft_effort != s.claude.pr_draft_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
                         id: SettingsFieldId::ClaudePermissionMode,
-                        key: "permission_mode".into(),
+                        key: "claude.permission_mode".into(),
                         group: None,
                         description: "Claude CLI --permission-mode for Sub Workers (e.g. acceptEdits, bypassPermissions).",
                         kind: SettingsFieldKind::Text,
@@ -1191,9 +1124,9 @@ impl SettingsState {
                     },
                     SettingsField {
                         id: SettingsFieldId::ClaudeWorkerMaxBudgetUsd,
-                        key: "worker_max_budget_usd".into(),
+                        key: "claude.worker_max_budget_usd".into(),
                         group: None,
-                        description: "Optional per-run USD cap passed to --max-budget-usd for Sub Workers.",
+                        description: "Optional per-run USD cap passed to --max-budget-usd for Claude Sub Workers.",
                         kind: SettingsFieldKind::OptionalF64,
                         value_display: d
                             .claude
@@ -1209,40 +1142,24 @@ impl SettingsState {
                         restart_required: false,
                     },
                     SettingsField {
-                        id: SettingsFieldId::ClaudeParentMaxDecisions,
-                        key: "parent_max_decisions".into(),
-                        group: None,
-                        description: "Max recent Recorded Decisions injected into prompts (0 = unlimited).",
-                        kind: SettingsFieldKind::Usize,
-                        value_display: if d.claude.parent_max_decisions == 0 {
-                            "0 (unlimited)".into()
-                        } else {
-                            d.claude.parent_max_decisions.to_string()
-                        },
-                        edit_seed: d.claude.parent_max_decisions.to_string(),
-                        modified: d.claude.parent_max_decisions != s.claude.parent_max_decisions,
-                        restart_required: false,
-                    },
-                    SettingsField {
                         id: SettingsFieldId::ClaudeSandboxProfile,
-                        key: "sandbox_profile".into(),
+                        key: "claude.sandbox_profile".into(),
                         group: None,
-                        description: "Optional nono profile override for Claude harness.",
+                        description: "Optional nono sandbox profile override for Claude CLI.",
                         kind: SettingsFieldKind::OptionalText,
                         value_display: display_opt(&d.claude.sandbox_profile),
                         edit_seed: d.claude.sandbox_profile.clone().unwrap_or_default(),
                         modified: d.claude.sandbox_profile != s.claude.sandbox_profile,
                         restart_required: false,
                     },
-                ]
-            }
-            SettingsSection::Antigravity => {
-                let resolved = d.agent_settings_for(AgentBackend::Antigravity);
-                vec![
+                    // Antigravity
                     SettingsField {
                         id: SettingsFieldId::AntigravityBinary,
-                        key: "binary".into(),
-                        group: None,
+                        key: "antigravity.binary".into(),
+                        group: Some(harness_group(
+                            "Antigravity [antigravity]",
+                            AgentBackend::Antigravity,
+                        )),
                         description: "Path or binary name for Antigravity CLI.",
                         kind: SettingsFieldKind::Text,
                         value_display: display_text(&d.antigravity.binary),
@@ -1251,172 +1168,8 @@ impl SettingsState {
                         restart_required: true,
                     },
                     SettingsField {
-                        id: SettingsFieldId::AntigravityParentModel,
-                        key: "parent_model".into(),
-                        group: None,
-                        description: "Parent model for Antigravity (empty uses CLI default).",
-                        kind: SettingsFieldKind::Text,
-                        value_display: display_text_or_default(&d.antigravity.parent_model),
-                        edit_seed: d.antigravity.parent_model.clone(),
-                        modified: d.antigravity.parent_model != s.antigravity.parent_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityPlannerModel,
-                        key: "planner_model".into(),
-                        group: None,
-                        description: "Optional model for planning wakes (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.antigravity.planner_model,
-                            "worker_model",
-                            &resolved.planner_model,
-                        ),
-                        edit_seed: d.antigravity.planner_model.clone().unwrap_or_default(),
-                        modified: d.antigravity.planner_model != s.antigravity.planner_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityWorkerModel,
-                        key: "worker_model".into(),
-                        group: None,
-                        description: "Worker model for Antigravity (empty uses CLI default).",
-                        kind: SettingsFieldKind::Text,
-                        value_display: display_text_or_default(&d.antigravity.worker_model),
-                        edit_seed: d.antigravity.worker_model.clone(),
-                        modified: d.antigravity.worker_model != s.antigravity.worker_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityReviewModel,
-                        key: "review_model".into(),
-                        group: None,
-                        description: "Optional model for Review Agent runs (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.antigravity.review_model,
-                            "worker_model",
-                            &resolved.review_model,
-                        ),
-                        edit_seed: d.antigravity.review_model.clone().unwrap_or_default(),
-                        modified: d.antigravity.review_model != s.antigravity.review_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityConflictModel,
-                        key: "conflict_model".into(),
-                        group: None,
-                        description: "Optional model for merge conflict resolution runs (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.antigravity.conflict_model,
-                            "worker_model",
-                            &resolved.conflict_model,
-                        ),
-                        edit_seed: d.antigravity.conflict_model.clone().unwrap_or_default(),
-                        modified: d.antigravity.conflict_model != s.antigravity.conflict_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityPrDraftModel,
-                        key: "pr_draft_model".into(),
-                        group: None,
-                        description: "Optional model for PR title & body drafting (defaults to parent_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.antigravity.pr_draft_model,
-                            "parent_model",
-                            &resolved.pr_draft_model,
-                        ),
-                        edit_seed: d.antigravity.pr_draft_model.clone().unwrap_or_default(),
-                        modified: d.antigravity.pr_draft_model != s.antigravity.pr_draft_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityParentEffort,
-                        key: "parent_effort".into(),
-                        group: None,
-                        description: "Optional effort level passed to --effort for Parent Orchestrator.",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt(&d.antigravity.parent_effort),
-                        edit_seed: d.antigravity.parent_effort.clone().unwrap_or_default(),
-                        modified: d.antigravity.parent_effort != s.antigravity.parent_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityPlannerEffort,
-                        key: "planner_effort".into(),
-                        group: None,
-                        description: "Optional effort level for planning wakes (defaults to worker_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.antigravity.planner_effort,
-                            "worker_effort",
-                            &resolved.planner_effort,
-                        ),
-                        edit_seed: d.antigravity.planner_effort.clone().unwrap_or_default(),
-                        modified: d.antigravity.planner_effort != s.antigravity.planner_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityWorkerEffort,
-                        key: "worker_effort".into(),
-                        group: None,
-                        description: "Optional effort level passed to --effort for Sub Workers.",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt(&d.antigravity.worker_effort),
-                        edit_seed: d.antigravity.worker_effort.clone().unwrap_or_default(),
-                        modified: d.antigravity.worker_effort != s.antigravity.worker_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityReviewEffort,
-                        key: "review_effort".into(),
-                        group: None,
-                        description: "Optional effort level for Review Agent runs (defaults to worker_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.antigravity.review_effort,
-                            "worker_effort",
-                            &resolved.review_effort,
-                        ),
-                        edit_seed: d.antigravity.review_effort.clone().unwrap_or_default(),
-                        modified: d.antigravity.review_effort != s.antigravity.review_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityConflictEffort,
-                        key: "conflict_effort".into(),
-                        group: None,
-                        description: "Optional effort level for merge conflict resolution runs (defaults to \"low\").",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.antigravity.conflict_effort,
-                            "low",
-                            &resolved.conflict_effort,
-                        ),
-                        edit_seed: d.antigravity.conflict_effort.clone().unwrap_or_default(),
-                        modified: d.antigravity.conflict_effort != s.antigravity.conflict_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::AntigravityPrDraftEffort,
-                        key: "pr_draft_effort".into(),
-                        group: None,
-                        description: "Optional effort level for PR title & body drafting (defaults to parent_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.antigravity.pr_draft_effort,
-                            "parent_effort",
-                            &resolved.pr_draft_effort,
-                        ),
-                        edit_seed: d.antigravity.pr_draft_effort.clone().unwrap_or_default(),
-                        modified: d.antigravity.pr_draft_effort != s.antigravity.pr_draft_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
                         id: SettingsFieldId::AntigravityMode,
-                        key: "mode".into(),
+                        key: "antigravity.mode".into(),
                         group: None,
                         description: "Passed to --mode for Sub Workers (accept-edits, auto, plan; empty = CLI default).",
                         kind: SettingsFieldKind::Text,
@@ -1427,7 +1180,7 @@ impl SettingsState {
                     },
                     SettingsField {
                         id: SettingsFieldId::AntigravityDangerouslySkipPermissions,
-                        key: "dangerously_skip_permissions".into(),
+                        key: "antigravity.dangerously_skip_permissions".into(),
                         group: None,
                         description: "Pass --dangerously-skip-permissions to Sub Workers so headless runs can execute commands.",
                         kind: SettingsFieldKind::Bool,
@@ -1439,24 +1192,20 @@ impl SettingsState {
                     },
                     SettingsField {
                         id: SettingsFieldId::AntigravitySandboxProfile,
-                        key: "sandbox_profile".into(),
+                        key: "antigravity.sandbox_profile".into(),
                         group: None,
-                        description: "Optional nono profile override for Antigravity harness.",
+                        description: "Optional nono sandbox profile override for Antigravity CLI.",
                         kind: SettingsFieldKind::OptionalText,
                         value_display: display_opt(&d.antigravity.sandbox_profile),
                         edit_seed: d.antigravity.sandbox_profile.clone().unwrap_or_default(),
                         modified: d.antigravity.sandbox_profile != s.antigravity.sandbox_profile,
                         restart_required: false,
                     },
-                ]
-            }
-            SettingsSection::Codex => {
-                let resolved = d.agent_settings_for(AgentBackend::Codex);
-                vec![
+                    // Codex
                     SettingsField {
                         id: SettingsFieldId::CodexBinary,
-                        key: "binary".into(),
-                        group: None,
+                        key: "codex.binary".into(),
+                        group: Some(harness_group("Codex [codex]", AgentBackend::Codex)),
                         description: "Path or binary name for Codex CLI.",
                         kind: SettingsFieldKind::Text,
                         value_display: display_text(&d.codex.binary),
@@ -1465,172 +1214,8 @@ impl SettingsState {
                         restart_required: true,
                     },
                     SettingsField {
-                        id: SettingsFieldId::CodexParentModel,
-                        key: "parent_model".into(),
-                        group: None,
-                        description: "Parent model for Codex (empty uses ~/.codex/config.toml).",
-                        kind: SettingsFieldKind::Text,
-                        value_display: display_text_or_default(&d.codex.parent_model),
-                        edit_seed: d.codex.parent_model.clone(),
-                        modified: d.codex.parent_model != s.codex.parent_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexPlannerModel,
-                        key: "planner_model".into(),
-                        group: None,
-                        description: "Optional model for planning wakes (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.codex.planner_model,
-                            "worker_model",
-                            &resolved.planner_model,
-                        ),
-                        edit_seed: d.codex.planner_model.clone().unwrap_or_default(),
-                        modified: d.codex.planner_model != s.codex.planner_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexWorkerModel,
-                        key: "worker_model".into(),
-                        group: None,
-                        description: "Worker model for Codex (empty uses ~/.codex/config.toml).",
-                        kind: SettingsFieldKind::Text,
-                        value_display: display_text_or_default(&d.codex.worker_model),
-                        edit_seed: d.codex.worker_model.clone(),
-                        modified: d.codex.worker_model != s.codex.worker_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexReviewModel,
-                        key: "review_model".into(),
-                        group: None,
-                        description: "Optional model for Review Agent runs (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.codex.review_model,
-                            "worker_model",
-                            &resolved.review_model,
-                        ),
-                        edit_seed: d.codex.review_model.clone().unwrap_or_default(),
-                        modified: d.codex.review_model != s.codex.review_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexConflictModel,
-                        key: "conflict_model".into(),
-                        group: None,
-                        description: "Optional model for merge conflict resolution runs (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.codex.conflict_model,
-                            "worker_model",
-                            &resolved.conflict_model,
-                        ),
-                        edit_seed: d.codex.conflict_model.clone().unwrap_or_default(),
-                        modified: d.codex.conflict_model != s.codex.conflict_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexPrDraftModel,
-                        key: "pr_draft_model".into(),
-                        group: None,
-                        description: "Optional model for PR title & body drafting (defaults to parent_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.codex.pr_draft_model,
-                            "parent_model",
-                            &resolved.pr_draft_model,
-                        ),
-                        edit_seed: d.codex.pr_draft_model.clone().unwrap_or_default(),
-                        modified: d.codex.pr_draft_model != s.codex.pr_draft_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexParentEffort,
-                        key: "parent_effort".into(),
-                        group: None,
-                        description: "Optional reasoning effort for Parent Orchestrator.",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt(&d.codex.parent_effort),
-                        edit_seed: d.codex.parent_effort.clone().unwrap_or_default(),
-                        modified: d.codex.parent_effort != s.codex.parent_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexPlannerEffort,
-                        key: "planner_effort".into(),
-                        group: None,
-                        description: "Optional reasoning effort for planning wakes (defaults to worker_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.codex.planner_effort,
-                            "worker_effort",
-                            &resolved.planner_effort,
-                        ),
-                        edit_seed: d.codex.planner_effort.clone().unwrap_or_default(),
-                        modified: d.codex.planner_effort != s.codex.planner_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexWorkerEffort,
-                        key: "worker_effort".into(),
-                        group: None,
-                        description: "Optional reasoning effort for Sub Workers.",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt(&d.codex.worker_effort),
-                        edit_seed: d.codex.worker_effort.clone().unwrap_or_default(),
-                        modified: d.codex.worker_effort != s.codex.worker_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexReviewEffort,
-                        key: "review_effort".into(),
-                        group: None,
-                        description: "Optional reasoning effort for Review Agent runs (defaults to worker_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.codex.review_effort,
-                            "worker_effort",
-                            &resolved.review_effort,
-                        ),
-                        edit_seed: d.codex.review_effort.clone().unwrap_or_default(),
-                        modified: d.codex.review_effort != s.codex.review_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexConflictEffort,
-                        key: "conflict_effort".into(),
-                        group: None,
-                        description: "Optional reasoning effort for merge conflict resolution runs (defaults to \"low\").",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.codex.conflict_effort,
-                            "low",
-                            &resolved.conflict_effort,
-                        ),
-                        edit_seed: d.codex.conflict_effort.clone().unwrap_or_default(),
-                        modified: d.codex.conflict_effort != s.codex.conflict_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::CodexPrDraftEffort,
-                        key: "pr_draft_effort".into(),
-                        group: None,
-                        description: "Optional reasoning effort for PR title & body drafting (defaults to parent_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.codex.pr_draft_effort,
-                            "parent_effort",
-                            &resolved.pr_draft_effort,
-                        ),
-                        edit_seed: d.codex.pr_draft_effort.clone().unwrap_or_default(),
-                        modified: d.codex.pr_draft_effort != s.codex.pr_draft_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
                         id: SettingsFieldId::CodexSandbox,
-                        key: "sandbox".into(),
+                        key: "codex.sandbox".into(),
                         group: None,
                         description: "Codex sandbox_mode for Sub Workers (read-only, workspace-write, danger-full-access).",
                         kind: SettingsFieldKind::Text,
@@ -1641,24 +1226,20 @@ impl SettingsState {
                     },
                     SettingsField {
                         id: SettingsFieldId::CodexSandboxProfile,
-                        key: "sandbox_profile".into(),
+                        key: "codex.sandbox_profile".into(),
                         group: None,
-                        description: "Optional nono profile override for Codex harness.",
+                        description: "Optional nono sandbox profile override for Codex CLI.",
                         kind: SettingsFieldKind::OptionalText,
                         value_display: display_opt(&d.codex.sandbox_profile),
                         edit_seed: d.codex.sandbox_profile.clone().unwrap_or_default(),
                         modified: d.codex.sandbox_profile != s.codex.sandbox_profile,
                         restart_required: false,
                     },
-                ]
-            }
-            SettingsSection::Grok => {
-                let resolved = d.agent_settings_for(AgentBackend::GrokBuild);
-                vec![
+                    // Grok Build
                     SettingsField {
                         id: SettingsFieldId::GrokBinary,
-                        key: "binary".into(),
-                        group: None,
+                        key: "grok.binary".into(),
+                        group: Some(harness_group("Grok Build [grok]", AgentBackend::GrokBuild)),
                         description: "Path or binary name for Grok Build CLI.",
                         kind: SettingsFieldKind::Text,
                         value_display: display_text(&d.grok.binary),
@@ -1667,172 +1248,8 @@ impl SettingsState {
                         restart_required: true,
                     },
                     SettingsField {
-                        id: SettingsFieldId::GrokParentModel,
-                        key: "parent_model".into(),
-                        group: None,
-                        description: "Parent model for Grok Build.",
-                        kind: SettingsFieldKind::Text,
-                        value_display: display_text(&d.grok.parent_model),
-                        edit_seed: d.grok.parent_model.clone(),
-                        modified: d.grok.parent_model != s.grok.parent_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokPlannerModel,
-                        key: "planner_model".into(),
-                        group: None,
-                        description: "Optional model for planning wakes (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.grok.planner_model,
-                            "worker_model",
-                            &resolved.planner_model,
-                        ),
-                        edit_seed: d.grok.planner_model.clone().unwrap_or_default(),
-                        modified: d.grok.planner_model != s.grok.planner_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokWorkerModel,
-                        key: "worker_model".into(),
-                        group: None,
-                        description: "Worker model for Grok Build.",
-                        kind: SettingsFieldKind::Text,
-                        value_display: display_text(&d.grok.worker_model),
-                        edit_seed: d.grok.worker_model.clone(),
-                        modified: d.grok.worker_model != s.grok.worker_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokReviewModel,
-                        key: "review_model".into(),
-                        group: None,
-                        description: "Optional model for Review Agent runs (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.grok.review_model,
-                            "worker_model",
-                            &resolved.review_model,
-                        ),
-                        edit_seed: d.grok.review_model.clone().unwrap_or_default(),
-                        modified: d.grok.review_model != s.grok.review_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokConflictModel,
-                        key: "conflict_model".into(),
-                        group: None,
-                        description: "Optional model for merge conflict resolution runs (defaults to worker_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.grok.conflict_model,
-                            "worker_model",
-                            &resolved.conflict_model,
-                        ),
-                        edit_seed: d.grok.conflict_model.clone().unwrap_or_default(),
-                        modified: d.grok.conflict_model != s.grok.conflict_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokPrDraftModel,
-                        key: "pr_draft_model".into(),
-                        group: None,
-                        description: "Optional model for PR title & body drafting (defaults to parent_model).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.grok.pr_draft_model,
-                            "parent_model",
-                            &resolved.pr_draft_model,
-                        ),
-                        edit_seed: d.grok.pr_draft_model.clone().unwrap_or_default(),
-                        modified: d.grok.pr_draft_model != s.grok.pr_draft_model,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokParentEffort,
-                        key: "parent_effort".into(),
-                        group: None,
-                        description: "Optional effort level passed to --effort for Parent Orchestrator.",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt(&d.grok.parent_effort),
-                        edit_seed: d.grok.parent_effort.clone().unwrap_or_default(),
-                        modified: d.grok.parent_effort != s.grok.parent_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokPlannerEffort,
-                        key: "planner_effort".into(),
-                        group: None,
-                        description: "Optional effort level for planning wakes (defaults to worker_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.grok.planner_effort,
-                            "worker_effort",
-                            &resolved.planner_effort,
-                        ),
-                        edit_seed: d.grok.planner_effort.clone().unwrap_or_default(),
-                        modified: d.grok.planner_effort != s.grok.planner_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokWorkerEffort,
-                        key: "worker_effort".into(),
-                        group: None,
-                        description: "Optional effort level passed to --effort for Sub Workers.",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt(&d.grok.worker_effort),
-                        edit_seed: d.grok.worker_effort.clone().unwrap_or_default(),
-                        modified: d.grok.worker_effort != s.grok.worker_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokReviewEffort,
-                        key: "review_effort".into(),
-                        group: None,
-                        description: "Optional effort level for Review Agent runs (defaults to worker_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.grok.review_effort,
-                            "worker_effort",
-                            &resolved.review_effort,
-                        ),
-                        edit_seed: d.grok.review_effort.clone().unwrap_or_default(),
-                        modified: d.grok.review_effort != s.grok.review_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokConflictEffort,
-                        key: "conflict_effort".into(),
-                        group: None,
-                        description: "Optional effort level for merge conflict resolution runs (defaults to \"low\").",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.grok.conflict_effort,
-                            "low",
-                            &resolved.conflict_effort,
-                        ),
-                        edit_seed: d.grok.conflict_effort.clone().unwrap_or_default(),
-                        modified: d.grok.conflict_effort != s.grok.conflict_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::GrokPrDraftEffort,
-                        key: "pr_draft_effort".into(),
-                        group: None,
-                        description: "Optional effort level for PR title & body drafting (defaults to parent_effort).",
-                        kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.grok.pr_draft_effort,
-                            "parent_effort",
-                            &resolved.pr_draft_effort,
-                        ),
-                        edit_seed: d.grok.pr_draft_effort.clone().unwrap_or_default(),
-                        modified: d.grok.pr_draft_effort != s.grok.pr_draft_effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
                         id: SettingsFieldId::GrokPermissionMode,
-                        key: "permission_mode".into(),
+                        key: "grok.permission_mode".into(),
                         group: None,
                         description: "Permission mode for Grok Build Sub Workers (e.g. acceptEdits, bypassPermissions).",
                         kind: SettingsFieldKind::Text,
@@ -1843,9 +1260,9 @@ impl SettingsState {
                     },
                     SettingsField {
                         id: SettingsFieldId::GrokSandboxProfile,
-                        key: "sandbox_profile".into(),
+                        key: "grok.sandbox_profile".into(),
                         group: None,
-                        description: "Optional nono profile override for Grok harness.",
+                        description: "Optional nono sandbox profile override for Grok CLI.",
                         kind: SettingsFieldKind::OptionalText,
                         value_display: display_opt(&d.grok.sandbox_profile),
                         edit_seed: d.grok.sandbox_profile.clone().unwrap_or_default(),
@@ -1854,361 +1271,566 @@ impl SettingsState {
                     },
                 ]
             }
-            SettingsSection::Review => vec![
+
+            SettingsSection::Review => {
+                let mut fields = vec![
+                    SettingsField {
+                        id: SettingsFieldId::ReviewMode,
+                        key: "mode".into(),
+                        group: Some("Workflow".into()),
+                        description: "Default review mode across repos (auto, github_pr, local).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: d.review.mode.label().into(),
+                        edit_seed: d.review.mode.label().into(),
+                        modified: d.review.mode != s.review.mode,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewPrCreation,
+                        key: "pr_creation".into(),
+                        group: None,
+                        description: "When to push & create GitHub PRs (manual, auto_draft, auto).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: d.review.pr_creation.label().into(),
+                        edit_seed: d.review.pr_creation.label().into(),
+                        modified: d.review.pr_creation != s.review.pr_creation,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewLocalMergeStrategy,
+                        key: "local_merge_strategy".into(),
+                        group: None,
+                        description: "Git strategy for local review approval (merge, squash, ff_only).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: d.review.local_merge_strategy.label().into(),
+                        edit_seed: d.review.local_merge_strategy.label().into(),
+                        modified: d.review.local_merge_strategy != s.review.local_merge_strategy,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewCleanupWorktree,
+                        key: "cleanup_worktree_on_approve".into(),
+                        group: None,
+                        description: "Automatically remove the git worktree after approving & merging.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.review.cleanup_worktree_on_approve),
+                        edit_seed: String::new(),
+                        modified: d.review.cleanup_worktree_on_approve
+                            != s.review.cleanup_worktree_on_approve,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewAutoReview,
+                        key: "auto_review".into(),
+                        group: Some("Automated Review & PR Sync".into()),
+                        description: "Automatically launch a Review Agent when a task moves to In Review.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.review.auto_review),
+                        edit_seed: String::new(),
+                        modified: d.review.auto_review != s.review.auto_review,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewMaxAutoFixRounds,
+                        key: "max_auto_fix_rounds".into(),
+                        group: None,
+                        description: "Max automatic worker fix rounds on Review Agent feedback (0 = report only).",
+                        kind: SettingsFieldKind::U32,
+                        value_display: if d.review.max_auto_fix_rounds == 0 {
+                            "0 (report only)".into()
+                        } else {
+                            d.review.max_auto_fix_rounds.to_string()
+                        },
+                        edit_seed: d.review.max_auto_fix_rounds.to_string(),
+                        modified: d.review.max_auto_fix_rounds != s.review.max_auto_fix_rounds,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewPrPollIntervalSecs,
+                        key: "pr_poll_interval_secs".into(),
+                        group: None,
+                        description: "Interval in seconds for polling GitHub PR status & review feedback (0 = disabled).",
+                        kind: SettingsFieldKind::U64,
+                        value_display: display_secs(d.review.pr_poll_interval_secs),
+                        edit_seed: d.review.pr_poll_interval_secs.to_string(),
+                        modified: d.review.pr_poll_interval_secs != s.review.pr_poll_interval_secs,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewViewerCommand,
+                        key: "viewer_command".into(),
+                        group: Some("External Viewers & rui".into()),
+                        description: "External command for local diff review (e.g. `rui --local`, `lazygit`).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.review.viewer_command),
+                        edit_seed: d.review.viewer_command.clone().unwrap_or_default(),
+                        modified: d.review.viewer_command != s.review.viewer_command,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewPrViewerCommand,
+                        key: "pr_viewer_command".into(),
+                        group: None,
+                        description: "External command for GitHub PR review (placeholders: {pr_url}, {worktree}, ...).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.review.pr_viewer_command),
+                        edit_seed: d.review.pr_viewer_command.clone().unwrap_or_default(),
+                        modified: d.review.pr_viewer_command != s.review.pr_viewer_command,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewRuiEnabled,
+                        key: "rui_enabled".into(),
+                        group: None,
+                        description: "Integrate with a running `rui` instance via its `control.sock`.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.review.rui_enabled),
+                        edit_seed: String::new(),
+                        modified: d.review.rui_enabled != s.review.rui_enabled,
+                        restart_required: false,
+                    },
+                ];
+                if d.review.rui_enabled {
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::ReviewRuiSocketPath,
+                        key: "rui_socket_path".into(),
+                        group: None,
+                        description: "Optional explicit path to `rui` `control.sock` (empty = auto-detected per repo).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: d
+                            .review
+                            .rui_socket_path
+                            .as_deref()
+                            .filter(|v| !v.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "(auto-detect)".into()),
+                        edit_seed: d.review.rui_socket_path.clone().unwrap_or_default(),
+                        modified: d.review.rui_socket_path != s.review.rui_socket_path,
+                        restart_required: false,
+                    });
+                }
+                fields
+            }
+
+            SettingsSection::Heartbeat => vec![
                 SettingsField {
-                    id: SettingsFieldId::ReviewMode,
-                    key: "mode".into(),
-                    group: None,
-                    description: "Default review mode across repos (auto, github_pr, local).",
-                    kind: SettingsFieldKind::Enum,
-                    value_display: d.review.mode.label().into(),
-                    edit_seed: d.review.mode.label().into(),
-                    modified: d.review.mode != s.review.mode,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ReviewPrCreation,
-                    key: "pr_creation".into(),
-                    group: None,
-                    description: "When to push & create GitHub PRs (manual, auto_draft, auto).",
-                    kind: SettingsFieldKind::Enum,
-                    value_display: d.review.pr_creation.label().into(),
-                    edit_seed: d.review.pr_creation.label().into(),
-                    modified: d.review.pr_creation != s.review.pr_creation,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ReviewLocalMergeStrategy,
-                    key: "local_merge_strategy".into(),
-                    group: None,
-                    description: "Git strategy for local review approval (merge, squash, ff_only).",
-                    kind: SettingsFieldKind::Enum,
-                    value_display: d.review.local_merge_strategy.label().into(),
-                    edit_seed: d.review.local_merge_strategy.label().into(),
-                    modified: d.review.local_merge_strategy != s.review.local_merge_strategy,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::ReviewCleanupWorktree,
-                    key: "cleanup_worktree_on_approve".into(),
-                    group: None,
-                    description: "Automatically remove the git worktree after approving & merging.",
+                    id: SettingsFieldId::HeartbeatEnabled,
+                    key: "enabled".into(),
+                    group: Some("Supervisor Heartbeat".into()),
+                    description: "Enable periodic global Supervisor heartbeat runs (harness/model/effort under Agents -> Heartbeat).",
                     kind: SettingsFieldKind::Bool,
-                    value_display: display_bool(d.review.cleanup_worktree_on_approve),
+                    value_display: display_bool(d.heartbeat.enabled),
                     edit_seed: String::new(),
-                    modified: d.review.cleanup_worktree_on_approve
-                        != s.review.cleanup_worktree_on_approve,
+                    modified: d.heartbeat.enabled != s.heartbeat.enabled,
                     restart_required: false,
                 },
                 SettingsField {
-                    id: SettingsFieldId::ReviewViewerCommand,
-                    key: "viewer_command".into(),
+                    id: SettingsFieldId::HeartbeatIntervalSecs,
+                    key: "interval_secs".into(),
                     group: None,
-                    description: "External command for local diff review (e.g. `rui --local`, `lazygit`).",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.review.viewer_command),
-                    edit_seed: d.review.viewer_command.clone().unwrap_or_default(),
-                    modified: d.review.viewer_command != s.review.viewer_command,
+                    description: "Interval in seconds between automatic heartbeat runs (0 disables periodic runs).",
+                    kind: SettingsFieldKind::U64,
+                    value_display: display_secs(d.heartbeat.interval_secs),
+                    edit_seed: d.heartbeat.interval_secs.to_string(),
+                    modified: d.heartbeat.interval_secs != s.heartbeat.interval_secs,
                     restart_required: false,
                 },
                 SettingsField {
-                    id: SettingsFieldId::ReviewPrViewerCommand,
-                    key: "pr_viewer_command".into(),
+                    id: SettingsFieldId::HeartbeatSkipWhenIdle,
+                    key: "skip_when_idle".into(),
                     group: None,
-                    description: "External command for GitHub PR review (placeholders: {pr_url}, {worktree}, ...).",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.review.pr_viewer_command),
-                    edit_seed: d.review.pr_viewer_command.clone().unwrap_or_default(),
-                    modified: d.review.pr_viewer_command != s.review.pr_viewer_command,
+                    description: "Skip automatic heartbeat when no parent, worker, or Inbox item is active.",
+                    kind: SettingsFieldKind::Bool,
+                    value_display: display_bool(d.heartbeat.skip_when_idle),
+                    edit_seed: String::new(),
+                    modified: d.heartbeat.skip_when_idle != s.heartbeat.skip_when_idle,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::HeartbeatAutoStartTodo,
+                    key: "auto_start_todo".into(),
+                    group: None,
+                    description: "Allow Supervisor heartbeat to auto-start Ready (Todo) issues when worker slots are available.",
+                    kind: SettingsFieldKind::Bool,
+                    value_display: display_bool(d.heartbeat.auto_start_todo),
+                    edit_seed: String::new(),
+                    modified: d.heartbeat.auto_start_todo != s.heartbeat.auto_start_todo,
+                    restart_required: false,
+                },
+                SettingsField {
+                    id: SettingsFieldId::HeartbeatMaxHistory,
+                    key: "max_history".into(),
+                    group: None,
+                    description: "Maximum number of recent heartbeat reports retained in state.",
+                    kind: SettingsFieldKind::Usize,
+                    value_display: d.heartbeat.max_history.to_string(),
+                    edit_seed: d.heartbeat.max_history.to_string(),
+                    modified: d.heartbeat.max_history != s.heartbeat.max_history,
                     restart_required: false,
                 },
             ],
-            SettingsSection::Ui => vec![
-                SettingsField {
-                    id: SettingsFieldId::UiShowBacklog,
-                    key: "show_backlog".into(),
-                    group: None,
-                    description: "Show Backlog issues in Tree and Board on startup (toggle anytime with `b`).",
-                    kind: SettingsFieldKind::Bool,
-                    value_display: display_bool(d.ui.show_backlog),
-                    edit_seed: String::new(),
-                    modified: d.ui.show_backlog != s.ui.show_backlog,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::UiLanguage,
-                    key: "language".into(),
-                    group: None,
-                    description: "Display language for the TUI (en, ja). Also used as the fallback for agent_language.",
-                    kind: SettingsFieldKind::Enum,
-                    value_display: format!(
-                        "{} ({})",
-                        d.ui.resolved_language().code(),
-                        d.ui.resolved_language().display_name()
-                    ),
-                    edit_seed: d.ui.language.clone(),
-                    modified: d.ui.language != s.ui.language,
-                    restart_required: false,
-                },
-            ],
-            SettingsSection::Sandbox => vec![
-                SettingsField {
-                    id: SettingsFieldId::SandboxBackend,
-                    key: "backend".into(),
-                    group: None,
-                    description: "Sandbox wrapper around launched agent processes (none, nono, safehouse, hyperlight).",
-                    kind: SettingsFieldKind::Enum,
-                    value_display: d.sandbox.backend.label().into(),
-                    edit_seed: d.sandbox.backend.label().into(),
-                    modified: d.sandbox.backend != s.sandbox.backend,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxBinary,
-                    key: "binary".into(),
-                    group: None,
-                    description: "Custom sandbox tool binary path (empty uses default `nono` / `safehouse` / `hluk`).",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.sandbox.binary),
-                    edit_seed: d.sandbox.binary.clone().unwrap_or_default(),
-                    modified: d.sandbox.binary != s.sandbox.binary,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxProfile,
-                    key: "profile".into(),
-                    group: None,
-                    description: "Default nono profile name or path passed to --profile.",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.sandbox.profile),
-                    edit_seed: d.sandbox.profile.clone().unwrap_or_default(),
-                    modified: d.sandbox.profile != s.sandbox.profile,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxAllowDirs,
-                    key: "allow_dirs".into(),
-                    group: None,
-                    description: "Extra read-write directories allowed in sandbox (comma-separated).",
-                    kind: SettingsFieldKind::StringList,
-                    value_display: display_list(&d.sandbox.allow_dirs),
-                    edit_seed: d.sandbox.allow_dirs.join(", "),
-                    modified: d.sandbox.allow_dirs != s.sandbox.allow_dirs,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxExtraArgs,
-                    key: "extra_args".into(),
-                    group: None,
-                    description: "Extra arguments inserted before `--` in the sandbox command (comma-separated).",
-                    kind: SettingsFieldKind::StringList,
-                    value_display: display_list(&d.sandbox.extra_args),
-                    edit_seed: d.sandbox.extra_args.join(", "),
-                    modified: d.sandbox.extra_args != s.sandbox.extra_args,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxHyperlightRuntime,
-                    key: "hyperlight.runtime".into(),
-                    group: Some("hyperlight-unikraft (hluk)".into()),
-                    description: "Optional guest runtime passed to `hluk --runtime` (e.g. bash, node, python).",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.sandbox.hyperlight.runtime),
-                    edit_seed: d.sandbox.hyperlight.runtime.clone().unwrap_or_default(),
-                    modified: d.sandbox.hyperlight.runtime != s.sandbox.hyperlight.runtime,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxHyperlightInitrd,
-                    key: "hyperlight.initrd".into(),
-                    group: None,
-                    description: "Optional rootfs initrd CPIO path passed to `hluk --initrd` (supports `~/`).",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.sandbox.hyperlight.initrd),
-                    edit_seed: d.sandbox.hyperlight.initrd.clone().unwrap_or_default(),
-                    modified: d.sandbox.hyperlight.initrd != s.sandbox.hyperlight.initrd,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxHyperlightSnapshot,
-                    key: "hyperlight.snapshot".into(),
-                    group: None,
-                    description: "Optional pre-warmed snapshot path; runs `hluk snapshot run <snapshot>`.",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.sandbox.hyperlight.snapshot),
-                    edit_seed: d.sandbox.hyperlight.snapshot.clone().unwrap_or_default(),
-                    modified: d.sandbox.hyperlight.snapshot != s.sandbox.hyperlight.snapshot,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxHyperlightNetwork,
-                    key: "hyperlight.network".into(),
-                    group: None,
-                    description: "Enable outbound guest network via `hluk --net` (default-deny when false).",
-                    kind: SettingsFieldKind::Bool,
-                    value_display: display_bool(d.sandbox.hyperlight.network),
-                    edit_seed: String::new(),
-                    modified: d.sandbox.hyperlight.network != s.sandbox.hyperlight.network,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxHyperlightNetAllow,
-                    key: "hyperlight.net_allow".into(),
-                    group: None,
-                    description: "Outbound host/IP allow-list passed to `hluk --net-allow` (comma-separated).",
-                    kind: SettingsFieldKind::StringList,
-                    value_display: display_list(&d.sandbox.hyperlight.net_allow),
-                    edit_seed: d.sandbox.hyperlight.net_allow.join(", "),
-                    modified: d.sandbox.hyperlight.net_allow != s.sandbox.hyperlight.net_allow,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxHyperlightScratchMb,
-                    key: "hyperlight.scratch_mb".into(),
-                    group: None,
-                    description: "Optional guest scratch memory passed to `hluk --scratch-mb` (e.g. 512 or max).",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.sandbox.hyperlight.scratch_mb),
-                    edit_seed: d.sandbox.hyperlight.scratch_mb.clone().unwrap_or_default(),
-                    modified: d.sandbox.hyperlight.scratch_mb != s.sandbox.hyperlight.scratch_mb,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxHyperlightGuestWorkdir,
-                    key: "hyperlight.guest_workdir".into(),
-                    group: None,
-                    description: "Optional guest mount point for working_dir (empty mounts at same host path).",
-                    kind: SettingsFieldKind::OptionalText,
-                    value_display: display_opt(&d.sandbox.hyperlight.guest_workdir),
-                    edit_seed: d
-                        .sandbox
-                        .hyperlight
-                        .guest_workdir
-                        .clone()
-                        .unwrap_or_default(),
-                    modified: d.sandbox.hyperlight.guest_workdir
-                        != s.sandbox.hyperlight.guest_workdir,
-                    restart_required: false,
-                },
-                SettingsField {
-                    id: SettingsFieldId::SandboxHyperlightEnvPassthrough,
-                    key: "hyperlight.env_passthrough".into(),
-                    group: None,
-                    description: "Host env var names (or KEY=VALUE) forwarded via `hluk --env` (comma-separated).",
-                    kind: SettingsFieldKind::StringList,
-                    value_display: display_list(&d.sandbox.hyperlight.env_passthrough),
-                    edit_seed: d.sandbox.hyperlight.env_passthrough.join(", "),
-                    modified: d.sandbox.hyperlight.env_passthrough
-                        != s.sandbox.hyperlight.env_passthrough,
-                    restart_required: false,
-                },
-            ],
-            SettingsSection::Heartbeat => {
-                let resolved = d.agent_settings_for_purpose(HarnessPurpose::Heartbeat);
+
+            SettingsSection::Knowledge => {
+                let parent_role = d.resolved_role(HarnessPurpose::Parent);
+                let model_display = match d
+                    .knowledge
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(m) => m.to_string(),
+                    None if !parent_role.model.trim().is_empty() => {
+                        format!("default ({})", parent_role.model)
+                    }
+                    None => "(CLI default)".into(),
+                };
+                let effort_display = match d
+                    .knowledge
+                    .effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(e) => e.to_string(),
+                    None => match parent_role.effort.as_deref() {
+                        Some(e) => format!("default ({e})"),
+                        None => "(CLI default)".into(),
+                    },
+                };
+
                 vec![
                     SettingsField {
-                        id: SettingsFieldId::HeartbeatEnabled,
+                        id: SettingsFieldId::KnowledgeEnabled,
                         key: "enabled".into(),
-                        group: None,
-                        description: "Enable periodic automatic Supervisor heartbeat runs across all repositories.",
+                        group: Some("Shared Knowledge".into()),
+                        description: "Enable cross-harness shared knowledge injection and automatic extraction.",
                         kind: SettingsFieldKind::Bool,
-                        value_display: display_bool(d.heartbeat.enabled),
+                        value_display: display_bool(d.knowledge.enabled),
                         edit_seed: String::new(),
-                        modified: d.heartbeat.enabled != s.heartbeat.enabled,
+                        modified: d.knowledge.enabled != s.knowledge.enabled,
                         restart_required: false,
                     },
                     SettingsField {
-                        id: SettingsFieldId::HeartbeatIntervalSecs,
-                        key: "interval_secs".into(),
+                        id: SettingsFieldId::KnowledgeDir,
+                        key: "dir".into(),
                         group: None,
-                        description: "Interval in seconds between automatic heartbeat runs (0 = periodic runs disabled).",
-                        kind: SettingsFieldKind::U64,
-                        value_display: if d.heartbeat.interval_secs == 0 {
-                            "0 (disabled)".into()
-                        } else {
-                            format!("{}s", d.heartbeat.interval_secs)
-                        },
-                        edit_seed: d.heartbeat.interval_secs.to_string(),
-                        modified: d.heartbeat.interval_secs != s.heartbeat.interval_secs,
+                        description: "Directory storing shared Markdown knowledge files (supports `~/`).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.knowledge.dir),
+                        edit_seed: d.knowledge.dir.clone(),
+                        modified: d.knowledge.dir != s.knowledge.dir,
                         restart_required: false,
                     },
                     SettingsField {
-                        id: SettingsFieldId::HeartbeatModel,
+                        id: SettingsFieldId::KnowledgeInjectMaxChars,
+                        key: "inject_max_chars".into(),
+                        group: None,
+                        description: "Maximum characters injected into agent prompts from shared knowledge.",
+                        kind: SettingsFieldKind::Usize,
+                        value_display: d.knowledge.inject_max_chars.to_string(),
+                        edit_seed: d.knowledge.inject_max_chars.to_string(),
+                        modified: d.knowledge.inject_max_chars != s.knowledge.inject_max_chars,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeAutoExtract,
+                        key: "auto_extract".into(),
+                        group: None,
+                        description: "Automatically extract knowledge entries from completed agent runs.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.knowledge.auto_extract),
+                        edit_seed: String::new(),
+                        modified: d.knowledge.auto_extract != s.knowledge.auto_extract,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeConsolidateEnabled,
+                        key: "consolidate_enabled".into(),
+                        group: Some("Consolidation".into()),
+                        description: "Enable periodic background consolidation of inbox knowledge entries.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.knowledge.consolidate_enabled),
+                        edit_seed: String::new(),
+                        modified: d.knowledge.consolidate_enabled
+                            != s.knowledge.consolidate_enabled,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeConsolidateIntervalSecs,
+                        key: "consolidate_interval_secs".into(),
+                        group: None,
+                        description: "Interval in seconds between automatic consolidation runs (default: 86400).",
+                        kind: SettingsFieldKind::U64,
+                        value_display: display_secs(d.knowledge.consolidate_interval_secs),
+                        edit_seed: d.knowledge.consolidate_interval_secs.to_string(),
+                        modified: d.knowledge.consolidate_interval_secs
+                            != s.knowledge.consolidate_interval_secs,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeConsolidateMinEntries,
+                        key: "consolidate_min_entries".into(),
+                        group: None,
+                        description: "Minimum pending inbox entries required before automatic consolidation runs.",
+                        kind: SettingsFieldKind::Usize,
+                        value_display: d.knowledge.consolidate_min_entries.to_string(),
+                        edit_seed: d.knowledge.consolidate_min_entries.to_string(),
+                        modified: d.knowledge.consolidate_min_entries
+                            != s.knowledge.consolidate_min_entries,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::KnowledgeModel,
                         key: "model".into(),
                         group: None,
-                        description: "Optional model override for Supervisor heartbeat (defaults to active heartbeat harness's parent_model).",
+                        description: "Optional model override for knowledge consolidation (defaults to Parent model).",
                         kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_model_fallback(
-                            &d.heartbeat.model,
-                            "parent_model",
-                            &resolved.parent_model,
-                        ),
-                        edit_seed: d.heartbeat.model.clone().unwrap_or_default(),
-                        modified: d.heartbeat.model != s.heartbeat.model,
+                        value_display: model_display,
+                        edit_seed: d.knowledge.model.clone().unwrap_or_default(),
+                        modified: d.knowledge.model != s.knowledge.model,
                         restart_required: false,
                     },
                     SettingsField {
-                        id: SettingsFieldId::HeartbeatEffort,
+                        id: SettingsFieldId::KnowledgeEffort,
                         key: "effort".into(),
                         group: None,
-                        description: "Optional effort override for Supervisor heartbeat (defaults to active heartbeat harness's parent_effort).",
+                        description: "Optional effort override for knowledge consolidation (defaults to Parent effort).",
                         kind: SettingsFieldKind::OptionalText,
-                        value_display: display_opt_effort_fallback(
-                            &d.heartbeat.effort,
-                            "parent_effort",
-                            &resolved.parent_effort,
-                        ),
-                        edit_seed: d.heartbeat.effort.clone().unwrap_or_default(),
-                        modified: d.heartbeat.effort != s.heartbeat.effort,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::HeartbeatSkipWhenIdle,
-                        key: "skip_when_idle".into(),
-                        group: None,
-                        description: "Skip automatic heartbeat runs when no parent, worker, or inbox item is active.",
-                        kind: SettingsFieldKind::Bool,
-                        value_display: display_bool(d.heartbeat.skip_when_idle),
-                        edit_seed: String::new(),
-                        modified: d.heartbeat.skip_when_idle != s.heartbeat.skip_when_idle,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::HeartbeatAutoStartTodo,
-                        key: "auto_start_todo".into(),
-                        group: None,
-                        description: "Allow Supervisor heartbeat to auto-start Ready (Todo) issues when worker slots are available.",
-                        kind: SettingsFieldKind::Bool,
-                        value_display: display_bool(d.heartbeat.auto_start_todo),
-                        edit_seed: String::new(),
-                        modified: d.heartbeat.auto_start_todo != s.heartbeat.auto_start_todo,
-                        restart_required: false,
-                    },
-                    SettingsField {
-                        id: SettingsFieldId::HeartbeatMaxHistory,
-                        key: "max_history".into(),
-                        group: None,
-                        description: "Maximum number of recent heartbeat reports retained in state.",
-                        kind: SettingsFieldKind::Usize,
-                        value_display: d.heartbeat.max_history.to_string(),
-                        edit_seed: d.heartbeat.max_history.to_string(),
-                        modified: d.heartbeat.max_history != s.heartbeat.max_history,
+                        value_display: effort_display,
+                        edit_seed: d.knowledge.effort.clone().unwrap_or_default(),
+                        modified: d.knowledge.effort != s.knowledge.effort,
                         restart_required: false,
                     },
                 ]
             }
+
+            SettingsSection::Linear => {
+                let mut fields = vec![
+                    SettingsField {
+                        id: SettingsFieldId::LinearApiKeyEnv,
+                        key: "api_key_env".into(),
+                        group: Some("Default Workspace [linear]".into()),
+                        description: "Environment variable name holding the Linear API key (default: LINEAR_API_KEY).",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(&d.linear.api_key_env),
+                        edit_seed: d.linear.api_key_env.clone(),
+                        modified: d.linear.api_key_env != s.linear.api_key_env,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::LinearLabel,
+                        key: "label".into(),
+                        group: None,
+                        description: "Optional Linear label filter to scope synced parent issues (e.g. \"kura\").",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.linear.label),
+                        edit_seed: d.linear.label.clone().unwrap_or_default(),
+                        modified: d.linear.label != s.linear.label,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::LinearAssignee,
+                        key: "assignee".into(),
+                        group: None,
+                        description: "Comma-separated assignee filter (\"me\", email, display name, or full name).",
+                        kind: SettingsFieldKind::StringList,
+                        value_display: display_list(&d.linear.assignee),
+                        edit_seed: d.linear.assignee.join(", "),
+                        modified: d.linear.assignee != s.linear.assignee,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::LinearSyncIntervalSecs,
+                        key: "sync_interval_secs".into(),
+                        group: None,
+                        description: "Auto-sync interval in seconds (0 disables periodic auto-sync).",
+                        kind: SettingsFieldKind::U64,
+                        value_display: display_secs(d.linear.sync_interval_secs),
+                        edit_seed: d.linear.sync_interval_secs.to_string(),
+                        modified: d.linear.sync_interval_secs != s.linear.sync_interval_secs,
+                        restart_required: false,
+                    },
+                    // Lifecycle Comments
+                    SettingsField {
+                        id: SettingsFieldId::LinearCommentsEnabled,
+                        key: "comments.enabled".into(),
+                        group: Some("Lifecycle Comments [linear.comments]".into()),
+                        description: "Master switch for automatic lifecycle summary comments posted to Linear issues.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.linear.comments.enabled),
+                        edit_seed: String::new(),
+                        modified: d.linear.comments.enabled != s.linear.comments.enabled,
+                        restart_required: false,
+                    },
+                ];
+
+                if d.linear.comments.enabled {
+                    fields.extend([
+                        SettingsField {
+                            id: SettingsFieldId::LinearCommentsOnWorkerCompleted,
+                            key: "comments.on_worker_completed".into(),
+                            group: None,
+                            description: "Post a summary comment when a Sub Worker finishes implementation.",
+                            kind: SettingsFieldKind::Bool,
+                            value_display: display_bool(d.linear.comments.on_worker_completed),
+                            edit_seed: String::new(),
+                            modified: d.linear.comments.on_worker_completed
+                                != s.linear.comments.on_worker_completed,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::LinearCommentsOnPrCreated,
+                            key: "comments.on_pr_created".into(),
+                            group: None,
+                            description: "Post a comment when a GitHub PR is created.",
+                            kind: SettingsFieldKind::Bool,
+                            value_display: display_bool(d.linear.comments.on_pr_created),
+                            edit_seed: String::new(),
+                            modified: d.linear.comments.on_pr_created
+                                != s.linear.comments.on_pr_created,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::LinearCommentsOnReviewCompleted,
+                            key: "comments.on_review_completed".into(),
+                            group: None,
+                            description: "Post a summary comment when automated AI review completes.",
+                            kind: SettingsFieldKind::Bool,
+                            value_display: display_bool(d.linear.comments.on_review_completed),
+                            edit_seed: String::new(),
+                            modified: d.linear.comments.on_review_completed
+                                != s.linear.comments.on_review_completed,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::LinearCommentsOnApproved,
+                            key: "comments.on_approved".into(),
+                            group: None,
+                            description: "Post a comment when an issue is approved / merged.",
+                            kind: SettingsFieldKind::Bool,
+                            value_display: display_bool(d.linear.comments.on_approved),
+                            edit_seed: String::new(),
+                            modified: d.linear.comments.on_approved
+                                != s.linear.comments.on_approved,
+                            restart_required: false,
+                        },
+                    ]);
+                }
+
+                let default_label_hint = d
+                    .linear
+                    .label
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or("none");
+                let default_assignee_hint = d
+                    .linear
+                    .assignee_filter_display()
+                    .unwrap_or_else(|| "none".into());
+
+                for (idx, (ws_name, ws)) in d.linear.workspaces.iter().enumerate() {
+                    let saved_ws = s.linear.workspaces.get(ws_name);
+                    let group_label = format!("Workspace: {ws_name} [linear.workspaces.{ws_name}]");
+
+                    let label_display = match ws.label.as_deref() {
+                        None => format!("inherit ({default_label_hint})"),
+                        Some(l) if l.trim().is_empty() => "(disabled)".into(),
+                        Some(l) => l.trim().to_string(),
+                    };
+                    let label_seed = match ws.label.as_deref() {
+                        None => String::new(),
+                        Some(l) if l.trim().is_empty() => "none".into(),
+                        Some(l) => l.trim().to_string(),
+                    };
+
+                    let assignee_display = match &ws.assignee {
+                        None => format!("inherit ({default_assignee_hint})"),
+                        Some(vals) if vals.iter().all(|v| v.trim().is_empty()) => {
+                            "(disabled)".into()
+                        }
+                        Some(vals) => display_list(vals),
+                    };
+                    let assignee_seed = match &ws.assignee {
+                        None => String::new(),
+                        Some(vals) if vals.iter().all(|v| v.trim().is_empty()) => "none".into(),
+                        Some(vals) => vals.join(", "),
+                    };
+
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::LinearWorkspaceName(idx),
+                        key: "name".into(),
+                        group: Some(group_label),
+                        description: "Workspace name referenced by [[repos]] linear_workspace.",
+                        kind: SettingsFieldKind::Text,
+                        value_display: display_text(ws_name),
+                        edit_seed: ws_name.clone(),
+                        modified: saved_ws.is_none(),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::LinearWorkspaceApiKeyEnv(idx),
+                        key: "api_key_env".into(),
+                        group: None,
+                        description: "Environment variable name holding this workspace's Linear API key.",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&ws.api_key_env),
+                        edit_seed: ws.api_key_env.clone().unwrap_or_default(),
+                        modified: saved_ws.is_none_or(|sw| sw.api_key_env != ws.api_key_env),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::LinearWorkspaceLabel(idx),
+                        key: "label".into(),
+                        group: None,
+                        description: "Label override for this workspace (empty = inherit [linear].label, \"none\" = disable filter).",
+                        kind: SettingsFieldKind::WorkspaceFilter,
+                        value_display: label_display,
+                        edit_seed: label_seed,
+                        modified: saved_ws.is_none_or(|sw| sw.label != ws.label),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::LinearWorkspaceAssignee(idx),
+                        key: "assignee".into(),
+                        group: None,
+                        description: "Comma-separated assignee override (empty = inherit [linear].assignee, \"none\" = disable filter).",
+                        kind: SettingsFieldKind::WorkspaceFilter,
+                        value_display: assignee_display,
+                        edit_seed: assignee_seed,
+                        modified: saved_ws.is_none_or(|sw| sw.assignee != ws.assignee),
+                        restart_required: false,
+                    });
+                }
+
+                fields
+            }
+
             SettingsSection::Repositories => {
-                let mut fields = Vec::with_capacity(d.repos.len() * REPO_FIELDS_COUNT);
+                let mut fields = Vec::with_capacity(d.repos.len() * 15);
+                let opt_harness_display = |opt: Option<AgentBackend>, fallback: &str| match opt {
+                    Some(b) => b.label().to_string(),
+                    None => format!("inherit ({fallback})"),
+                };
+                let opt_harness_seed = |opt: Option<AgentBackend>| {
+                    opt.map(|b| b.label()).unwrap_or_default().to_string()
+                };
                 for (i, repo) in d.repos.iter().enumerate() {
                     let saved_repo = s.repos.get(i);
                     let group_label = format!("repo #{} — {}", i + 1, repo.name);
-                    let opt_harness_display =
-                        |opt: Option<AgentBackend>, purpose: HarnessPurpose| match opt {
-                            Some(b) => b.label().to_string(),
-                            None => format!("inherit ({})", repo.harness_for(purpose, d).label()),
-                        };
-                    let opt_harness_seed = |opt: Option<AgentBackend>| {
-                        opt.map(|b| b.label().to_string()).unwrap_or_default()
+                    let purpose_fallback = |p: HarnessPurpose| -> &'static str {
+                        match p {
+                            HarnessPurpose::Conflict => repo
+                                .harnesses
+                                .worker
+                                .or(repo.harness)
+                                .unwrap_or_else(|| d.harness_for(HarnessPurpose::Conflict))
+                                .label(),
+                            _ => repo
+                                .harness
+                                .unwrap_or_else(|| d.harness_for(p))
+                                .label(),
+                        }
                     };
                     fields.push(SettingsField {
                         id: SettingsFieldId::RepoId(i),
@@ -2310,12 +1932,9 @@ impl SettingsState {
                         id: SettingsFieldId::RepoHarness(i),
                         key: "harness".into(),
                         group: None,
-                        description: "Per-repository default harness override (inherit uses global harness).",
+                        description: "Per-repository default harness override (inherit uses global harness / [agents.*]).",
                         kind: SettingsFieldKind::Enum,
-                        value_display: repo
-                            .harness
-                            .map(|b| b.label().to_string())
-                            .unwrap_or_else(|| format!("inherit ({})", d.harness.label())),
+                        value_display: opt_harness_display(repo.harness, d.harness.label()),
                         edit_seed: opt_harness_seed(repo.harness),
                         modified: saved_repo.is_none_or(|sr| sr.harness != repo.harness),
                         restart_required: false,
@@ -2324,11 +1943,11 @@ impl SettingsState {
                         id: SettingsFieldId::RepoHarnessesParent(i),
                         key: "harnesses.parent".into(),
                         group: None,
-                        description: "Per-repository harness override for Parent Orchestrator standard wakes.",
+                        description: "Per-repository harness override for Parent Orchestrator wakes.",
                         kind: SettingsFieldKind::Enum,
                         value_display: opt_harness_display(
                             repo.harnesses.parent,
-                            HarnessPurpose::Parent,
+                            purpose_fallback(HarnessPurpose::Parent),
                         ),
                         edit_seed: opt_harness_seed(repo.harnesses.parent),
                         modified: saved_repo
@@ -2339,11 +1958,11 @@ impl SettingsState {
                         id: SettingsFieldId::RepoHarnessesPlanner(i),
                         key: "harnesses.planner".into(),
                         group: None,
-                        description: "Per-repository harness override for task decomposition / planning wakes.",
+                        description: "Per-repository harness override for Planner decomposition wakes.",
                         kind: SettingsFieldKind::Enum,
                         value_display: opt_harness_display(
                             repo.harnesses.planner,
-                            HarnessPurpose::Planner,
+                            purpose_fallback(HarnessPurpose::Planner),
                         ),
                         edit_seed: opt_harness_seed(repo.harnesses.planner),
                         modified: saved_repo
@@ -2354,11 +1973,11 @@ impl SettingsState {
                         id: SettingsFieldId::RepoHarnessesWorker(i),
                         key: "harnesses.worker".into(),
                         group: None,
-                        description: "Per-repository harness override for Sub Workers.",
+                        description: "Per-repository harness override for Sub Worker sessions.",
                         kind: SettingsFieldKind::Enum,
                         value_display: opt_harness_display(
                             repo.harnesses.worker,
-                            HarnessPurpose::Worker,
+                            purpose_fallback(HarnessPurpose::Worker),
                         ),
                         edit_seed: opt_harness_seed(repo.harnesses.worker),
                         modified: saved_repo
@@ -2369,11 +1988,11 @@ impl SettingsState {
                         id: SettingsFieldId::RepoHarnessesReview(i),
                         key: "harnesses.review".into(),
                         group: None,
-                        description: "Per-repository harness override for automated Review Agent runs.",
+                        description: "Per-repository harness override for Review Agent runs.",
                         kind: SettingsFieldKind::Enum,
                         value_display: opt_harness_display(
                             repo.harnesses.review,
-                            HarnessPurpose::Review,
+                            purpose_fallback(HarnessPurpose::Review),
                         ),
                         edit_seed: opt_harness_seed(repo.harnesses.review),
                         modified: saved_repo
@@ -2384,11 +2003,11 @@ impl SettingsState {
                         id: SettingsFieldId::RepoHarnessesConflict(i),
                         key: "harnesses.conflict".into(),
                         group: None,
-                        description: "Per-repository harness override for merge conflict resolution (inherits repo worker/default then global).",
+                        description: "Per-repository harness override for merge conflict resolution.",
                         kind: SettingsFieldKind::Enum,
                         value_display: opt_harness_display(
                             repo.harnesses.conflict,
-                            HarnessPurpose::Conflict,
+                            purpose_fallback(HarnessPurpose::Conflict),
                         ),
                         edit_seed: opt_harness_seed(repo.harnesses.conflict),
                         modified: saved_repo
@@ -2399,11 +2018,11 @@ impl SettingsState {
                         id: SettingsFieldId::RepoHarnessesPrDraft(i),
                         key: "harnesses.pr_draft".into(),
                         group: None,
-                        description: "Per-repository harness override for PR title/description drafting.",
+                        description: "Per-repository harness override for GitHub PR drafting.",
                         kind: SettingsFieldKind::Enum,
                         value_display: opt_harness_display(
                             repo.harnesses.pr_draft,
-                            HarnessPurpose::PrDraft,
+                            purpose_fallback(HarnessPurpose::PrDraft),
                         ),
                         edit_seed: opt_harness_seed(repo.harnesses.pr_draft),
                         modified: saved_repo
@@ -2413,6 +2032,172 @@ impl SettingsState {
                 }
                 fields
             }
+
+            SettingsSection::Sandbox => {
+                let mut fields = vec![SettingsField {
+                    id: SettingsFieldId::SandboxBackend,
+                    key: "backend".into(),
+                    group: Some("General".into()),
+                    description: "Sandbox wrapper around launched agent processes (none, nono, safehouse, hyperlight).",
+                    kind: SettingsFieldKind::Enum,
+                    value_display: d.sandbox.backend.label().into(),
+                    edit_seed: d.sandbox.backend.label().into(),
+                    modified: d.sandbox.backend != s.sandbox.backend,
+                    restart_required: false,
+                }];
+
+                if d.sandbox.backend != SandboxBackendKind::None {
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::SandboxBinary,
+                        key: "binary".into(),
+                        group: None,
+                        description: "Custom sandbox tool binary path (empty uses default `nono` / `safehouse` / `hluk`).",
+                        kind: SettingsFieldKind::OptionalText,
+                        value_display: display_opt(&d.sandbox.binary),
+                        edit_seed: d.sandbox.binary.clone().unwrap_or_default(),
+                        modified: d.sandbox.binary != s.sandbox.binary,
+                        restart_required: false,
+                    });
+                    if d.sandbox.backend == SandboxBackendKind::Nono {
+                        fields.push(SettingsField {
+                            id: SettingsFieldId::SandboxProfile,
+                            key: "profile".into(),
+                            group: None,
+                            description: "Default nono profile name or path passed to --profile (per-CLI sandbox_profile overrides it).",
+                            kind: SettingsFieldKind::OptionalText,
+                            value_display: display_opt(&d.sandbox.profile),
+                            edit_seed: d.sandbox.profile.clone().unwrap_or_default(),
+                            modified: d.sandbox.profile != s.sandbox.profile,
+                            restart_required: false,
+                        });
+                    }
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::SandboxAllowDirs,
+                        key: "allow_dirs".into(),
+                        group: None,
+                        description: "Extra read-write directories allowed in sandbox (comma-separated).",
+                        kind: SettingsFieldKind::StringList,
+                        value_display: display_list(&d.sandbox.allow_dirs),
+                        edit_seed: d.sandbox.allow_dirs.join(", "),
+                        modified: d.sandbox.allow_dirs != s.sandbox.allow_dirs,
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::SandboxExtraArgs,
+                        key: "extra_args".into(),
+                        group: None,
+                        description: "Extra arguments inserted before `--` in the sandbox command (comma-separated).",
+                        kind: SettingsFieldKind::StringList,
+                        value_display: display_list(&d.sandbox.extra_args),
+                        edit_seed: d.sandbox.extra_args.join(", "),
+                        modified: d.sandbox.extra_args != s.sandbox.extra_args,
+                        restart_required: false,
+                    });
+                }
+
+                if d.sandbox.backend == SandboxBackendKind::Hyperlight {
+                    fields.extend([
+                        SettingsField {
+                            id: SettingsFieldId::SandboxHyperlightRuntime,
+                            key: "hyperlight.runtime".into(),
+                            group: Some("hyperlight-unikraft (hluk)".into()),
+                            description: "Optional guest runtime passed to `hluk --runtime` (e.g. bash, node, python).",
+                            kind: SettingsFieldKind::OptionalText,
+                            value_display: display_opt(&d.sandbox.hyperlight.runtime),
+                            edit_seed: d.sandbox.hyperlight.runtime.clone().unwrap_or_default(),
+                            modified: d.sandbox.hyperlight.runtime != s.sandbox.hyperlight.runtime,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::SandboxHyperlightInitrd,
+                            key: "hyperlight.initrd".into(),
+                            group: None,
+                            description: "Optional rootfs initrd CPIO path passed to `hluk --initrd` (supports `~/`).",
+                            kind: SettingsFieldKind::OptionalText,
+                            value_display: display_opt(&d.sandbox.hyperlight.initrd),
+                            edit_seed: d.sandbox.hyperlight.initrd.clone().unwrap_or_default(),
+                            modified: d.sandbox.hyperlight.initrd != s.sandbox.hyperlight.initrd,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::SandboxHyperlightSnapshot,
+                            key: "hyperlight.snapshot".into(),
+                            group: None,
+                            description: "Optional pre-warmed snapshot path; runs `hluk snapshot run <snapshot>`.",
+                            kind: SettingsFieldKind::OptionalText,
+                            value_display: display_opt(&d.sandbox.hyperlight.snapshot),
+                            edit_seed: d.sandbox.hyperlight.snapshot.clone().unwrap_or_default(),
+                            modified: d.sandbox.hyperlight.snapshot != s.sandbox.hyperlight.snapshot,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::SandboxHyperlightNetwork,
+                            key: "hyperlight.network".into(),
+                            group: None,
+                            description: "Enable outbound guest network via `hluk --net` (default-deny when false).",
+                            kind: SettingsFieldKind::Bool,
+                            value_display: display_bool(d.sandbox.hyperlight.network),
+                            edit_seed: String::new(),
+                            modified: d.sandbox.hyperlight.network != s.sandbox.hyperlight.network,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::SandboxHyperlightNetAllow,
+                            key: "hyperlight.net_allow".into(),
+                            group: None,
+                            description: "Outbound host/IP allow-list passed to `hluk --net-allow` (comma-separated).",
+                            kind: SettingsFieldKind::StringList,
+                            value_display: display_list(&d.sandbox.hyperlight.net_allow),
+                            edit_seed: d.sandbox.hyperlight.net_allow.join(", "),
+                            modified: d.sandbox.hyperlight.net_allow != s.sandbox.hyperlight.net_allow,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::SandboxHyperlightScratchMb,
+                            key: "hyperlight.scratch_mb".into(),
+                            group: None,
+                            description: "Optional guest scratch memory passed to `hluk --scratch-mb` (e.g. 512 or max).",
+                            kind: SettingsFieldKind::OptionalText,
+                            value_display: display_opt(&d.sandbox.hyperlight.scratch_mb),
+                            edit_seed: d.sandbox.hyperlight.scratch_mb.clone().unwrap_or_default(),
+                            modified: d.sandbox.hyperlight.scratch_mb != s.sandbox.hyperlight.scratch_mb,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::SandboxHyperlightGuestWorkdir,
+                            key: "hyperlight.guest_workdir".into(),
+                            group: None,
+                            description: "Optional guest mount point for working_dir (empty mounts at same host path).",
+                            kind: SettingsFieldKind::OptionalText,
+                            value_display: display_opt(&d.sandbox.hyperlight.guest_workdir),
+                            edit_seed: d
+                                .sandbox
+                                .hyperlight
+                                .guest_workdir
+                                .clone()
+                                .unwrap_or_default(),
+                            modified: d.sandbox.hyperlight.guest_workdir
+                                != s.sandbox.hyperlight.guest_workdir,
+                            restart_required: false,
+                        },
+                        SettingsField {
+                            id: SettingsFieldId::SandboxHyperlightEnvPassthrough,
+                            key: "hyperlight.env_passthrough".into(),
+                            group: None,
+                            description: "Host env var names (or KEY=VALUE) forwarded via `hluk --env` (comma-separated).",
+                            kind: SettingsFieldKind::StringList,
+                            value_display: display_list(&d.sandbox.hyperlight.env_passthrough),
+                            edit_seed: d.sandbox.hyperlight.env_passthrough.join(", "),
+                            modified: d.sandbox.hyperlight.env_passthrough
+                                != s.sandbox.hyperlight.env_passthrough,
+                            restart_required: false,
+                        },
+                    ]);
+                }
+
+                fields
+            }
+
             SettingsSection::Storage => vec![
                 SettingsField {
                     id: SettingsFieldId::StorageDbPath,
@@ -2463,6 +2248,46 @@ impl SettingsState {
     }
 }
 
+fn role_descriptions(purpose: HarnessPurpose) -> (&'static str, &'static str, &'static str) {
+    match purpose {
+        HarnessPurpose::Parent => (
+            "Harness override for Parent Orchestrator standard wakes (default inherits top-level harness).",
+            "Model override for Parent Orchestrator wakes (empty uses harness parent default).",
+            "Effort override for Parent Orchestrator wakes (empty uses harness default).",
+        ),
+        HarnessPurpose::Planner => (
+            "Harness override for planning & task decomposition wakes (default inherits top-level harness).",
+            "Model override for planning wakes (empty inherits Worker model when same harness).",
+            "Effort override for planning wakes (empty inherits Worker effort when same harness).",
+        ),
+        HarnessPurpose::Worker => (
+            "Harness override for Sub Worker coding sessions (default inherits top-level harness).",
+            "Model override for Sub Worker sessions (empty uses harness worker default).",
+            "Effort override for Sub Worker sessions (empty uses CLI default).",
+        ),
+        HarnessPurpose::Review => (
+            "Harness override for automated Review Agent runs (default inherits top-level harness).",
+            "Model override for Review Agent runs (empty inherits Worker model when same harness).",
+            "Effort override for Review Agent runs (empty inherits Worker effort when same harness).",
+        ),
+        HarnessPurpose::Conflict => (
+            "Harness override for merge conflict resolution (default inherits Worker harness).",
+            "Model override for merge conflict resolution (empty inherits Worker model when same harness).",
+            "Effort override for merge conflict resolution (empty defaults to \"low\").",
+        ),
+        HarnessPurpose::PrDraft => (
+            "Harness override for GitHub PR title & body drafting (default inherits top-level harness).",
+            "Model override for PR drafting (empty inherits Parent model when same harness).",
+            "Effort override for PR drafting (empty inherits Parent effort when same harness).",
+        ),
+        HarnessPurpose::Heartbeat => (
+            "Harness override for global Supervisor heartbeat runs (default inherits top-level harness).",
+            "Model override for Supervisor heartbeat (empty inherits Parent model when same harness).",
+            "Effort override for Supervisor heartbeat (empty inherits Parent effort when same harness).",
+        ),
+    }
+}
+
 fn cycle_optional_harness(current: Option<AgentBackend>, forward: bool) -> Option<AgentBackend> {
     const OPTIONS: [Option<AgentBackend>; 5] = [
         None,
@@ -2495,6 +2320,14 @@ fn display_bool(val: bool) -> String {
     if val { "true".into() } else { "false".into() }
 }
 
+fn display_secs(val: u64) -> String {
+    if val == 0 {
+        "0 (disabled)".into()
+    } else {
+        format!("{val}s")
+    }
+}
+
 fn display_text(val: &str) -> String {
     if val.is_empty() {
         "(empty)".into()
@@ -2515,28 +2348,6 @@ fn display_opt(val: &Option<String>) -> String {
     match val.as_deref() {
         Some(s) if !s.trim().is_empty() => s.trim().to_string(),
         _ => "(unset)".into(),
-    }
-}
-
-fn display_opt_model_fallback(val: &Option<String>, fallback_key: &str, resolved: &str) -> String {
-    match val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
-        None if !resolved.trim().is_empty() => format!("default ({resolved})"),
-        None => format!("inherit ({fallback_key})"),
-    }
-}
-
-fn display_opt_effort_fallback(
-    val: &Option<String>,
-    fallback_key: &str,
-    resolved: &Option<String>,
-) -> String {
-    match val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
-        None => match resolved.as_deref() {
-            Some(r) => format!("default ({r})"),
-            None => format!("inherit ({fallback_key})"),
-        },
     }
 }
 
@@ -2571,7 +2382,12 @@ fn parse_string_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Result<(), String> {
+/// Applies a text edit to `cfg`. Returns `Ok(Some(new_ws_name))` when a Linear workspace was renamed.
+fn apply_text_value(
+    cfg: &mut KuraConfig,
+    id: SettingsFieldId,
+    raw: &str,
+) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     match id {
         SettingsFieldId::MaxConcurrentWorkers => {
@@ -2587,8 +2403,156 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
                 cfg.max_concurrent_workers = Some(n);
             }
         }
+        SettingsFieldId::ParentMaxDecisions => {
+            if trimmed.is_empty() {
+                cfg.parent_max_decisions = None;
+                cfg.claude.parent_max_decisions = 20;
+            } else {
+                let n: usize = trimmed
+                    .parse()
+                    .map_err(|_| "Expected a non-negative integer (0 = unlimited)".to_string())?;
+                cfg.parent_max_decisions = Some(n);
+            }
+        }
         SettingsFieldId::AgentLanguage => {
             cfg.agent_language = parse_optional_string(raw);
+        }
+        SettingsFieldId::AgentModel(purpose) => {
+            let backend = cfg.harness_for(purpose);
+            cfg.agents.get_mut(purpose).model = parse_optional_string(raw);
+            cfg.clear_legacy_role_model(purpose, backend);
+        }
+        SettingsFieldId::AgentEffort(purpose) => {
+            let backend = cfg.harness_for(purpose);
+            cfg.agents.get_mut(purpose).effort = parse_optional_string(raw);
+            cfg.clear_legacy_role_effort(purpose, backend);
+        }
+        SettingsFieldId::ClaudeBinary => {
+            if trimmed.is_empty() {
+                return Err("Binary name cannot be empty".to_string());
+            }
+            cfg.claude.binary = trimmed.to_string();
+        }
+        SettingsFieldId::ClaudePermissionMode => {
+            cfg.claude.permission_mode = trimmed.to_string();
+        }
+        SettingsFieldId::ClaudeWorkerMaxBudgetUsd => {
+            if trimmed.is_empty() {
+                cfg.claude.worker_max_budget_usd = None;
+            } else {
+                let v: f64 = trimmed
+                    .parse()
+                    .map_err(|_| "Expected a positive number in USD (e.g. 5.0)".to_string())?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("Budget must be a positive number (or empty)".to_string());
+                }
+                cfg.claude.worker_max_budget_usd = Some(v);
+            }
+        }
+        SettingsFieldId::ClaudeSandboxProfile => {
+            cfg.claude.sandbox_profile = parse_optional_string(raw);
+        }
+        SettingsFieldId::AntigravityBinary => {
+            if trimmed.is_empty() {
+                return Err("Binary name cannot be empty".to_string());
+            }
+            cfg.antigravity.binary = trimmed.to_string();
+        }
+        SettingsFieldId::AntigravityMode => {
+            cfg.antigravity.mode = trimmed.to_string();
+        }
+        SettingsFieldId::AntigravitySandboxProfile => {
+            cfg.antigravity.sandbox_profile = parse_optional_string(raw);
+        }
+        SettingsFieldId::CodexBinary => {
+            if trimmed.is_empty() {
+                return Err("Binary name cannot be empty".to_string());
+            }
+            cfg.codex.binary = trimmed.to_string();
+        }
+        SettingsFieldId::CodexSandbox => {
+            cfg.codex.sandbox = trimmed.to_string();
+        }
+        SettingsFieldId::CodexSandboxProfile => {
+            cfg.codex.sandbox_profile = parse_optional_string(raw);
+        }
+        SettingsFieldId::GrokBinary => {
+            if trimmed.is_empty() {
+                return Err("Binary name cannot be empty".to_string());
+            }
+            cfg.grok.binary = trimmed.to_string();
+        }
+        SettingsFieldId::GrokPermissionMode => {
+            cfg.grok.permission_mode = trimmed.to_string();
+        }
+        SettingsFieldId::GrokSandboxProfile => {
+            cfg.grok.sandbox_profile = parse_optional_string(raw);
+        }
+        SettingsFieldId::ReviewMaxAutoFixRounds => {
+            let n: u32 = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer (0 = report only)".to_string())?;
+            cfg.review.max_auto_fix_rounds = n;
+        }
+        SettingsFieldId::ReviewPrPollIntervalSecs => {
+            let secs: u64 = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer in seconds (e.g. 60)".to_string())?;
+            cfg.review.pr_poll_interval_secs = secs;
+        }
+        SettingsFieldId::ReviewViewerCommand => {
+            cfg.review.viewer_command = parse_optional_string(raw);
+        }
+        SettingsFieldId::ReviewPrViewerCommand => {
+            cfg.review.pr_viewer_command = parse_optional_string(raw);
+        }
+        SettingsFieldId::ReviewRuiSocketPath => {
+            cfg.review.rui_socket_path = parse_optional_string(raw);
+        }
+        SettingsFieldId::HeartbeatIntervalSecs => {
+            let secs: u64 = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer in seconds (e.g. 300)".to_string())?;
+            cfg.heartbeat.interval_secs = secs;
+        }
+        SettingsFieldId::HeartbeatMaxHistory => {
+            let n: usize = trimmed
+                .parse()
+                .map_err(|_| "Expected a positive integer (e.g. 20)".to_string())?;
+            if n == 0 {
+                return Err("max_history must be at least 1".to_string());
+            }
+            cfg.heartbeat.max_history = n;
+        }
+        SettingsFieldId::KnowledgeDir => {
+            if trimmed.is_empty() {
+                return Err("Knowledge dir cannot be empty".to_string());
+            }
+            cfg.knowledge.dir = trimmed.to_string();
+        }
+        SettingsFieldId::KnowledgeInjectMaxChars => {
+            let n: usize = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer (e.g. 8000)".to_string())?;
+            cfg.knowledge.inject_max_chars = n;
+        }
+        SettingsFieldId::KnowledgeConsolidateIntervalSecs => {
+            let secs: u64 = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer in seconds (e.g. 86400)".to_string())?;
+            cfg.knowledge.consolidate_interval_secs = secs;
+        }
+        SettingsFieldId::KnowledgeConsolidateMinEntries => {
+            let n: usize = trimmed
+                .parse()
+                .map_err(|_| "Expected a non-negative integer (e.g. 3)".to_string())?;
+            cfg.knowledge.consolidate_min_entries = n;
+        }
+        SettingsFieldId::KnowledgeModel => {
+            cfg.knowledge.model = parse_optional_string(raw);
+        }
+        SettingsFieldId::KnowledgeEffort => {
+            cfg.knowledge.effort = parse_optional_string(raw);
         }
         SettingsFieldId::LinearApiKeyEnv => {
             if trimmed.is_empty() {
@@ -2608,273 +2572,49 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
                 .map_err(|_| "Expected a non-negative integer in seconds (e.g. 60)".to_string())?;
             cfg.linear.sync_interval_secs = secs;
         }
-        SettingsFieldId::ClaudeBinary => {
+        SettingsFieldId::LinearWorkspaceName(idx) => {
             if trimmed.is_empty() {
-                return Err("Binary name cannot be empty".to_string());
+                return Err("Workspace name cannot be empty".to_string());
             }
-            cfg.claude.binary = trimmed.to_string();
-        }
-        SettingsFieldId::ClaudeParentModel => {
-            cfg.claude.parent_model = trimmed.to_string();
-        }
-        SettingsFieldId::ClaudePlannerModel => {
-            cfg.claude.planner_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudeWorkerModel => {
-            cfg.claude.worker_model = trimmed.to_string();
-        }
-        SettingsFieldId::ClaudeReviewModel => {
-            cfg.claude.review_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudeConflictModel => {
-            cfg.claude.conflict_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudePrDraftModel => {
-            cfg.claude.pr_draft_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudePermissionMode => {
-            cfg.claude.permission_mode = trimmed.to_string();
-        }
-        SettingsFieldId::ClaudeParentEffort => {
-            cfg.claude.parent_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudePlannerEffort => {
-            cfg.claude.planner_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudeWorkerEffort => {
-            cfg.claude.worker_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudeReviewEffort => {
-            cfg.claude.review_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudeConflictEffort => {
-            cfg.claude.conflict_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudePrDraftEffort => {
-            cfg.claude.pr_draft_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::ClaudeWorkerMaxBudgetUsd => {
-            if trimmed.is_empty() {
-                cfg.claude.worker_max_budget_usd = None;
-            } else {
-                let v: f64 = trimmed
-                    .parse()
-                    .map_err(|_| "Expected a positive number in USD (e.g. 5.0)".to_string())?;
-                if !v.is_finite() || v <= 0.0 {
-                    return Err("Budget must be a positive number (or empty)".to_string());
+            let Some(old_name) = cfg.linear.workspaces.keys().nth(idx).cloned() else {
+                return Ok(None);
+            };
+            if trimmed != old_name {
+                if cfg.linear.workspaces.contains_key(trimmed) {
+                    return Err(format!("Workspace `{trimmed}` already exists"));
                 }
-                cfg.claude.worker_max_budget_usd = Some(v);
+                if let Some(ws) = cfg.linear.workspaces.remove(&old_name) {
+                    cfg.linear.workspaces.insert(trimmed.to_string(), ws);
+                }
+                return Ok(Some(trimmed.to_string()));
             }
         }
-        SettingsFieldId::ClaudeParentMaxDecisions => {
-            let n: usize = trimmed
-                .parse()
-                .map_err(|_| "Expected a non-negative integer (0 = unlimited)".to_string())?;
-            cfg.claude.parent_max_decisions = n;
-        }
-        SettingsFieldId::ClaudeSandboxProfile => {
-            cfg.claude.sandbox_profile = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityBinary => {
-            if trimmed.is_empty() {
-                return Err("Binary name cannot be empty".to_string());
+        SettingsFieldId::LinearWorkspaceApiKeyEnv(idx) => {
+            if let Some((_, ws)) = cfg.linear.workspaces.iter_mut().nth(idx) {
+                ws.api_key_env = parse_optional_string(raw);
             }
-            cfg.antigravity.binary = trimmed.to_string();
         }
-        SettingsFieldId::AntigravityParentModel => {
-            cfg.antigravity.parent_model = trimmed.to_string();
-        }
-        SettingsFieldId::AntigravityPlannerModel => {
-            cfg.antigravity.planner_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityWorkerModel => {
-            cfg.antigravity.worker_model = trimmed.to_string();
-        }
-        SettingsFieldId::AntigravityReviewModel => {
-            cfg.antigravity.review_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityConflictModel => {
-            cfg.antigravity.conflict_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityPrDraftModel => {
-            cfg.antigravity.pr_draft_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityParentEffort => {
-            cfg.antigravity.parent_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityPlannerEffort => {
-            cfg.antigravity.planner_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityWorkerEffort => {
-            cfg.antigravity.worker_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityReviewEffort => {
-            cfg.antigravity.review_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityConflictEffort => {
-            cfg.antigravity.conflict_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityPrDraftEffort => {
-            cfg.antigravity.pr_draft_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::AntigravityMode => {
-            cfg.antigravity.mode = trimmed.to_string();
-        }
-        SettingsFieldId::AntigravitySandboxProfile => {
-            cfg.antigravity.sandbox_profile = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexBinary => {
-            if trimmed.is_empty() {
-                return Err("Binary name cannot be empty".to_string());
+        SettingsFieldId::LinearWorkspaceLabel(idx) => {
+            if let Some((_, ws)) = cfg.linear.workspaces.iter_mut().nth(idx) {
+                ws.label = if trimmed.is_empty() {
+                    None
+                } else if trimmed.eq_ignore_ascii_case("none") || trimmed == "-" {
+                    Some(String::new())
+                } else {
+                    Some(trimmed.to_string())
+                };
             }
-            cfg.codex.binary = trimmed.to_string();
         }
-        SettingsFieldId::CodexParentModel => {
-            cfg.codex.parent_model = trimmed.to_string();
-        }
-        SettingsFieldId::CodexPlannerModel => {
-            cfg.codex.planner_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexWorkerModel => {
-            cfg.codex.worker_model = trimmed.to_string();
-        }
-        SettingsFieldId::CodexReviewModel => {
-            cfg.codex.review_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexConflictModel => {
-            cfg.codex.conflict_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexPrDraftModel => {
-            cfg.codex.pr_draft_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexParentEffort => {
-            cfg.codex.parent_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexPlannerEffort => {
-            cfg.codex.planner_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexWorkerEffort => {
-            cfg.codex.worker_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexReviewEffort => {
-            cfg.codex.review_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexConflictEffort => {
-            cfg.codex.conflict_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexPrDraftEffort => {
-            cfg.codex.pr_draft_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::CodexSandbox => {
-            cfg.codex.sandbox = trimmed.to_string();
-        }
-        SettingsFieldId::CodexSandboxProfile => {
-            cfg.codex.sandbox_profile = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokBinary => {
-            if trimmed.is_empty() {
-                return Err("Binary name cannot be empty".to_string());
+        SettingsFieldId::LinearWorkspaceAssignee(idx) => {
+            if let Some((_, ws)) = cfg.linear.workspaces.iter_mut().nth(idx) {
+                ws.assignee = if trimmed.is_empty() {
+                    None
+                } else if trimmed.eq_ignore_ascii_case("none") || trimmed == "-" {
+                    Some(Vec::new())
+                } else {
+                    Some(parse_string_list(raw))
+                };
             }
-            cfg.grok.binary = trimmed.to_string();
-        }
-        SettingsFieldId::GrokParentModel => {
-            cfg.grok.parent_model = trimmed.to_string();
-        }
-        SettingsFieldId::GrokPlannerModel => {
-            cfg.grok.planner_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokWorkerModel => {
-            cfg.grok.worker_model = trimmed.to_string();
-        }
-        SettingsFieldId::GrokReviewModel => {
-            cfg.grok.review_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokConflictModel => {
-            cfg.grok.conflict_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokPrDraftModel => {
-            cfg.grok.pr_draft_model = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokParentEffort => {
-            cfg.grok.parent_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokPlannerEffort => {
-            cfg.grok.planner_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokWorkerEffort => {
-            cfg.grok.worker_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokReviewEffort => {
-            cfg.grok.review_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokConflictEffort => {
-            cfg.grok.conflict_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokPrDraftEffort => {
-            cfg.grok.pr_draft_effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::GrokPermissionMode => {
-            cfg.grok.permission_mode = trimmed.to_string();
-        }
-        SettingsFieldId::GrokSandboxProfile => {
-            cfg.grok.sandbox_profile = parse_optional_string(raw);
-        }
-        SettingsFieldId::ReviewViewerCommand => {
-            cfg.review.viewer_command = parse_optional_string(raw);
-        }
-        SettingsFieldId::ReviewPrViewerCommand => {
-            cfg.review.pr_viewer_command = parse_optional_string(raw);
-        }
-        SettingsFieldId::SandboxBinary => {
-            cfg.sandbox.binary = parse_optional_string(raw);
-        }
-        SettingsFieldId::SandboxProfile => {
-            cfg.sandbox.profile = parse_optional_string(raw);
-        }
-        SettingsFieldId::SandboxAllowDirs => {
-            cfg.sandbox.allow_dirs = parse_string_list(raw);
-        }
-        SettingsFieldId::SandboxExtraArgs => {
-            cfg.sandbox.extra_args = parse_string_list(raw);
-        }
-        SettingsFieldId::SandboxHyperlightRuntime => {
-            cfg.sandbox.hyperlight.runtime = parse_optional_string(raw);
-        }
-        SettingsFieldId::SandboxHyperlightInitrd => {
-            cfg.sandbox.hyperlight.initrd = parse_optional_string(raw);
-        }
-        SettingsFieldId::SandboxHyperlightSnapshot => {
-            cfg.sandbox.hyperlight.snapshot = parse_optional_string(raw);
-        }
-        SettingsFieldId::SandboxHyperlightNetAllow => {
-            cfg.sandbox.hyperlight.net_allow = parse_string_list(raw);
-        }
-        SettingsFieldId::SandboxHyperlightScratchMb => {
-            cfg.sandbox.hyperlight.scratch_mb = parse_optional_string(raw);
-        }
-        SettingsFieldId::SandboxHyperlightGuestWorkdir => {
-            cfg.sandbox.hyperlight.guest_workdir = parse_optional_string(raw);
-        }
-        SettingsFieldId::SandboxHyperlightEnvPassthrough => {
-            cfg.sandbox.hyperlight.env_passthrough = parse_string_list(raw);
-        }
-        SettingsFieldId::HeartbeatIntervalSecs => {
-            let secs: u64 = trimmed
-                .parse()
-                .map_err(|_| "Expected a non-negative integer in seconds (e.g. 300)".to_string())?;
-            cfg.heartbeat.interval_secs = secs;
-        }
-        SettingsFieldId::HeartbeatModel => {
-            cfg.heartbeat.model = parse_optional_string(raw);
-        }
-        SettingsFieldId::HeartbeatEffort => {
-            cfg.heartbeat.effort = parse_optional_string(raw);
-        }
-        SettingsFieldId::HeartbeatMaxHistory => {
-            let n: usize = trimmed
-                .parse()
-                .map_err(|_| "Expected a non-negative integer (e.g. 20)".to_string())?;
-            cfg.heartbeat.max_history = n;
         }
         SettingsFieldId::RepoId(idx) => {
             if trimmed.is_empty() {
@@ -2926,6 +2666,39 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
                 repo.linear_label = parse_optional_string(raw);
             }
         }
+        SettingsFieldId::SandboxBinary => {
+            cfg.sandbox.binary = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxProfile => {
+            cfg.sandbox.profile = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxAllowDirs => {
+            cfg.sandbox.allow_dirs = parse_string_list(raw);
+        }
+        SettingsFieldId::SandboxExtraArgs => {
+            cfg.sandbox.extra_args = parse_string_list(raw);
+        }
+        SettingsFieldId::SandboxHyperlightRuntime => {
+            cfg.sandbox.hyperlight.runtime = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightInitrd => {
+            cfg.sandbox.hyperlight.initrd = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightSnapshot => {
+            cfg.sandbox.hyperlight.snapshot = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightNetAllow => {
+            cfg.sandbox.hyperlight.net_allow = parse_string_list(raw);
+        }
+        SettingsFieldId::SandboxHyperlightScratchMb => {
+            cfg.sandbox.hyperlight.scratch_mb = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightGuestWorkdir => {
+            cfg.sandbox.hyperlight.guest_workdir = parse_optional_string(raw);
+        }
+        SettingsFieldId::SandboxHyperlightEnvPassthrough => {
+            cfg.sandbox.hyperlight.env_passthrough = parse_string_list(raw);
+        }
         SettingsFieldId::StorageDbPath => {
             if trimmed.is_empty() {
                 return Err("db_path cannot be empty".to_string());
@@ -2951,25 +2724,29 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
             cfg.storage.daemon_log_path = trimmed.to_string();
         }
         SettingsFieldId::Harness
-        | SettingsFieldId::HarnessesParent
-        | SettingsFieldId::HarnessesPlanner
-        | SettingsFieldId::HarnessesWorker
-        | SettingsFieldId::HarnessesReview
-        | SettingsFieldId::HarnessesConflict
-        | SettingsFieldId::HarnessesPrDraft
-        | SettingsFieldId::HarnessesHeartbeat
+        | SettingsFieldId::UiLanguage
+        | SettingsFieldId::UiShowBacklog
+        | SettingsFieldId::AgentHarness(_)
         | SettingsFieldId::AntigravityDangerouslySkipPermissions
         | SettingsFieldId::ReviewMode
         | SettingsFieldId::ReviewPrCreation
         | SettingsFieldId::ReviewLocalMergeStrategy
         | SettingsFieldId::ReviewCleanupWorktree
-        | SettingsFieldId::UiShowBacklog
-        | SettingsFieldId::UiLanguage
-        | SettingsFieldId::SandboxBackend
-        | SettingsFieldId::SandboxHyperlightNetwork
+        | SettingsFieldId::ReviewAutoReview
+        | SettingsFieldId::ReviewRuiEnabled
         | SettingsFieldId::HeartbeatEnabled
         | SettingsFieldId::HeartbeatSkipWhenIdle
         | SettingsFieldId::HeartbeatAutoStartTodo
+        | SettingsFieldId::KnowledgeEnabled
+        | SettingsFieldId::KnowledgeAutoExtract
+        | SettingsFieldId::KnowledgeConsolidateEnabled
+        | SettingsFieldId::LinearCommentsEnabled
+        | SettingsFieldId::LinearCommentsOnWorkerCompleted
+        | SettingsFieldId::LinearCommentsOnPrCreated
+        | SettingsFieldId::LinearCommentsOnReviewCompleted
+        | SettingsFieldId::LinearCommentsOnApproved
+        | SettingsFieldId::SandboxBackend
+        | SettingsFieldId::SandboxHyperlightNetwork
         | SettingsFieldId::RepoReviewMode(_)
         | SettingsFieldId::RepoHarness(_)
         | SettingsFieldId::RepoHarnessesParent(_)
@@ -2979,17 +2756,16 @@ fn apply_text_value(cfg: &mut KuraConfig, id: SettingsFieldId, raw: &str) -> Res
         | SettingsFieldId::RepoHarnessesConflict(_)
         | SettingsFieldId::RepoHarnessesPrDraft(_) => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn toggle_cycle_edit_and_save_workflow() {
+    fn temp_config_path(prefix: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "kura-settings-state-{}",
+            "{prefix}-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2998,12 +2774,41 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.toml");
         KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+        (dir, cfg_path)
+    }
+
+    fn select_section(state: &mut SettingsState, section: SettingsSection) {
+        let idx = SettingsSection::ALL
+            .iter()
+            .position(|s| *s == section)
+            .unwrap();
+        state.select_section(idx);
+        assert_eq!(state.current_section(), section);
+    }
+
+    fn edit_field_by_key(state: &mut SettingsState, key: &str, new_value: &str) {
+        let fields = state.current_fields();
+        let idx = fields
+            .iter()
+            .position(|f| f.key == key)
+            .unwrap_or_else(|| panic!("missing field `{key}` in {:?}", state.current_section()));
+        state.field_idx = idx;
+        state.activate_selected();
+        assert!(state.is_editing(), "field `{key}` should enter text edit mode");
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str(new_value);
+        assert!(state.commit_edit(), "failed to commit `{key}` = `{new_value}`");
+    }
+
+    #[test]
+    fn toggle_cycle_edit_and_save_workflow() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-state");
         let initial = KuraConfig::load(&cfg_path).unwrap();
 
         let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
         assert!(!state.is_dirty());
 
-        // Cycle harness from ClaudeCode -> Antigravity (hot-reloaded without daemon restart)
+        // Cycle harness from ClaudeCode -> Antigravity
         state.activate_selected();
         assert_eq!(state.draft.harness, AgentBackend::Antigravity);
         assert!(state.is_dirty());
@@ -3024,6 +2829,10 @@ mod tests {
         assert!(!state.is_editing());
         assert_eq!(state.draft.max_concurrent_workers, Some(6));
 
+        // Edit parent_max_decisions in General (moved out of [claude])
+        edit_field_by_key(&mut state, "parent_max_decisions", "15");
+        assert_eq!(state.draft.parent_max_decisions, Some(15));
+
         // Save to disk & verify reload matches
         let outcome = state.save_to_disk().unwrap();
         assert!(outcome.persisted_to_disk);
@@ -3033,6 +2842,7 @@ mod tests {
         let reloaded = KuraConfig::load(&cfg_path).unwrap();
         assert_eq!(reloaded.harness, AgentBackend::Antigravity);
         assert_eq!(reloaded.max_concurrent_workers, Some(6));
+        assert_eq!(reloaded.parent_max_decisions(), 15);
 
         // Add & delete repo
         state.add_repo();
@@ -3045,176 +2855,324 @@ mod tests {
     }
 
     #[test]
-    fn harnesses_section_cycles_saves_and_hot_reloads() {
-        let dir = std::env::temp_dir().join(format!(
-            "kura-settings-harnesses-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("config.toml");
-        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+    fn agents_section_edits_all_seven_roles_and_persists_cleanly() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-agents");
         let initial = KuraConfig::load(&cfg_path).unwrap();
-
         let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
-        let harnesses_idx = SettingsSection::ALL
-            .iter()
-            .position(|s| *s == SettingsSection::Harnesses)
-            .unwrap();
-        state.select_section(harnesses_idx);
-        assert_eq!(state.current_section(), SettingsSection::Harnesses);
-        assert_eq!(state.current_section().table_hint(), "[harnesses]");
 
+        select_section(&mut state, SettingsSection::Agents);
         let fields = state.current_fields();
-        assert_eq!(fields.len(), 7);
-        assert_eq!(fields[0].key, "parent");
-        assert_eq!(fields[0].value_display, "default (claude-code)");
-        assert_eq!(fields[3].key, "review");
-        assert_eq!(fields[4].key, "conflict");
-        assert_eq!(fields[5].key, "pr_draft");
-        assert_eq!(fields[6].key, "heartbeat");
-        assert_eq!(fields[6].value_display, "default (claude-code)");
-        assert!(!fields[6].restart_required);
+        assert_eq!(fields.len(), HarnessPurpose::ALL.len() * 3);
 
-        // Cycle `parent`: None -> ClaudeCode -> Antigravity
-        state.activate_selected();
-        assert_eq!(state.draft.harnesses.parent, Some(AgentBackend::ClaudeCode));
-        state.activate_selected();
-        assert_eq!(
-            state.draft.harnesses.parent,
-            Some(AgentBackend::Antigravity)
-        );
-        assert!(state.section_is_dirty(SettingsSection::Harnesses));
-        assert!(state.restart_required_changes().is_empty());
+        // Check conflict effort default display
+        let conflict_effort = fields
+            .iter()
+            .find(|f| f.key == "conflict.effort")
+            .expect("conflict.effort field");
+        assert_eq!(conflict_effort.value_display, "default (low)");
 
-        // Move to `review` (idx 3) and cycle to Codex (None -> ClaudeCode -> Antigravity -> Codex)
-        state.field_idx = 3;
-        state.activate_selected();
-        state.activate_selected();
-        state.activate_selected();
-        assert_eq!(state.draft.harnesses.review, Some(AgentBackend::Codex));
-
-        // Move to `conflict` (idx 4) and cycle to GrokBuild (4 steps)
-        state.field_idx = 4;
-        for _ in 0..4 {
-            state.activate_selected();
-        }
-        assert_eq!(
-            state.draft.harnesses.conflict,
-            Some(AgentBackend::GrokBuild)
-        );
-
-        // Move to `heartbeat` (idx 6) and cycle to Codex (3 steps)
-        state.field_idx = 6;
+        // Cycle worker.harness: None -> ClaudeCode -> Antigravity -> Codex (3 presses)
+        let worker_harness_idx = fields
+            .iter()
+            .position(|f| f.key == "worker.harness")
+            .unwrap();
+        state.field_idx = worker_harness_idx;
         for _ in 0..3 {
             state.activate_selected();
         }
-        assert_eq!(state.draft.harnesses.heartbeat, Some(AgentBackend::Codex));
-        assert_eq!(state.current_fields()[6].value_display, "codex");
-        assert!(state.current_fields()[6].modified);
+        assert_eq!(state.draft.agents.worker.harness, Some(AgentBackend::Codex));
 
-        let outcome = state.save_to_disk().unwrap();
-        assert!(outcome.persisted_to_disk);
-        assert!(outcome.restart_notes.is_empty());
-        assert!(!state.is_dirty());
+        // Edit worker.model and worker.effort
+        edit_field_by_key(&mut state, "worker.model", "gpt-6.2-pro");
+        edit_field_by_key(&mut state, "worker.effort", "high");
+
+        // Edit heartbeat.model & heartbeat.effort (unified from [heartbeat])
+        edit_field_by_key(&mut state, "heartbeat.model", "haiku");
+        edit_field_by_key(&mut state, "heartbeat.effort", "low");
+
+        assert!(state.section_is_dirty(SettingsSection::Agents));
+        state.save_to_disk().unwrap();
 
         let reloaded = KuraConfig::load(&cfg_path).unwrap();
-        assert_eq!(reloaded.harnesses.parent, Some(AgentBackend::Antigravity));
-        assert_eq!(reloaded.harnesses.review, Some(AgentBackend::Codex));
-        assert_eq!(reloaded.harnesses.conflict, Some(AgentBackend::GrokBuild));
-        assert_eq!(reloaded.harnesses.heartbeat, Some(AgentBackend::Codex));
-        assert_eq!(reloaded.harnesses.worker, None);
-        assert_eq!(reloaded.harnesses.planner, None);
-        assert_eq!(reloaded.harnesses.pr_draft, None);
+        let worker = reloaded.resolved_role(HarnessPurpose::Worker);
+        assert_eq!(worker.backend, AgentBackend::Codex);
+        assert_eq!(worker.model, "gpt-6.2-pro");
+        assert_eq!(worker.effort.as_deref(), Some("high"));
 
-        // Cycle `heartbeat` through GrokBuild back to None (default) and verify save clears it
-        state.activate_selected();
-        assert_eq!(
-            state.draft.harnesses.heartbeat,
-            Some(AgentBackend::GrokBuild)
-        );
-        state.activate_selected();
-        assert_eq!(state.draft.harnesses.heartbeat, None);
-        assert_eq!(
-            state.current_fields()[6].value_display,
-            "default (claude-code)"
-        );
-        state.save_to_disk().unwrap();
-        let reloaded_hb = KuraConfig::load(&cfg_path).unwrap();
-        assert_eq!(reloaded_hb.harnesses.heartbeat, None);
-
-        // Cycle `conflict` once more wraps back to None (default)
-        state.field_idx = 4;
-        state.activate_selected();
-        assert_eq!(state.draft.harnesses.conflict, None);
-        state.save_to_disk().unwrap();
-        let reloaded2 = KuraConfig::load(&cfg_path).unwrap();
-        assert_eq!(reloaded2.harnesses.conflict, None);
+        let heartbeat = reloaded.resolved_role(HarnessPurpose::Heartbeat);
+        assert_eq!(heartbeat.backend, AgentBackend::ClaudeCode);
+        assert_eq!(heartbeat.model, "haiku");
+        assert_eq!(heartbeat.effort.as_deref(), Some("low"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn sandbox_section_cycles_to_hyperlight_and_persists_options() {
-        let dir = std::env::temp_dir().join(format!(
-            "kura-settings-hyperlight-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("config.toml");
-        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
+    fn harnesses_section_contains_only_cli_runtime_settings() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-harnesses-cli");
         let initial = KuraConfig::load(&cfg_path).unwrap();
-
         let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
-        let sandbox_idx = SettingsSection::ALL
-            .iter()
-            .position(|s| *s == SettingsSection::Sandbox)
-            .unwrap();
-        state.select_section(sandbox_idx);
-        assert_eq!(state.current_section(), SettingsSection::Sandbox);
 
-        // Cycle backend: None -> Nono -> Safehouse -> Hyperlight
+        select_section(&mut state, SettingsSection::Harnesses);
+        let keys: Vec<String> = state.current_fields().into_iter().map(|f| f.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "claude.binary",
+                "claude.permission_mode",
+                "claude.worker_max_budget_usd",
+                "claude.sandbox_profile",
+                "antigravity.binary",
+                "antigravity.mode",
+                "antigravity.dangerously_skip_permissions",
+                "antigravity.sandbox_profile",
+                "codex.binary",
+                "codex.sandbox",
+                "codex.sandbox_profile",
+                "grok.binary",
+                "grok.permission_mode",
+                "grok.sandbox_profile",
+            ]
+        );
+        // Active badge is shown on Claude Code by default
+        let fields = state.current_fields();
+        assert!(fields[0].group.as_deref().unwrap().contains("● active"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_heartbeat_and_knowledge_sections_expose_and_persist_all_fields() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-review-hb-kn");
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        // Review section
+        select_section(&mut state, SettingsSection::Review);
+        let auto_review_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "auto_review")
+            .unwrap();
+        state.field_idx = auto_review_idx;
+        state.activate_selected();
+        assert!(!state.draft.review.auto_review);
+
+        edit_field_by_key(&mut state, "max_auto_fix_rounds", "5");
+        edit_field_by_key(&mut state, "pr_poll_interval_secs", "120");
+        edit_field_by_key(&mut state, "rui_socket_path", "~/custom/rui.sock");
+
+        let rui_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "rui_enabled")
+            .unwrap();
+        state.field_idx = rui_idx;
+        state.activate_selected();
+        assert!(!state.draft.review.rui_enabled);
+        assert!(
+            state
+                .current_fields()
+                .iter()
+                .all(|f| f.key != "rui_socket_path")
+        );
+
+        // Heartbeat section (including auto_start_todo)
+        select_section(&mut state, SettingsSection::Heartbeat);
+        state.field_idx = 0; // enabled
+        state.activate_selected();
+        assert!(state.draft.heartbeat.enabled);
+        edit_field_by_key(&mut state, "interval_secs", "180");
+        let auto_start_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "auto_start_todo")
+            .unwrap();
+        state.field_idx = auto_start_idx;
+        state.activate_selected();
+        assert!(state.draft.heartbeat.auto_start_todo);
+        edit_field_by_key(&mut state, "max_history", "35");
+
+        // Knowledge section
+        select_section(&mut state, SettingsSection::Knowledge);
+        edit_field_by_key(&mut state, "inject_max_chars", "12000");
+        edit_field_by_key(&mut state, "consolidate_min_entries", "5");
+        edit_field_by_key(&mut state, "model", "opus");
+
+        state.save_to_disk().unwrap();
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert!(!reloaded.review.auto_review);
+        assert_eq!(reloaded.review.max_auto_fix_rounds, 5);
+        assert_eq!(reloaded.review.pr_poll_interval_secs, 120);
+        assert!(!reloaded.review.rui_enabled);
+        assert_eq!(
+            reloaded.review.rui_socket_path.as_deref(),
+            Some("~/custom/rui.sock")
+        );
+        assert!(reloaded.heartbeat.enabled);
+        assert_eq!(reloaded.heartbeat.interval_secs, 180);
+        assert!(reloaded.heartbeat.auto_start_todo);
+        assert_eq!(reloaded.heartbeat.max_history, 35);
+        assert_eq!(reloaded.knowledge.inject_max_chars, 12000);
+        assert_eq!(reloaded.knowledge.consolidate_min_entries, 5);
+        assert_eq!(reloaded.knowledge.model.as_deref(), Some("opus"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linear_section_edits_comments_and_workspaces() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-linear-ws");
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        select_section(&mut state, SettingsSection::Linear);
+        // Toggle comments.on_approved off
+        let on_approved_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "comments.on_approved")
+            .unwrap();
+        state.field_idx = on_approved_idx;
+        state.activate_selected();
+        assert!(!state.draft.linear.comments.on_approved);
+
+        let added = state.add_linear_workspace();
+        assert_eq!(added, "workspace-1");
+        assert_eq!(state.current_section(), SettingsSection::Linear);
+        assert_eq!(state.draft.linear.workspaces.len(), 1);
+
+        // Rename workspace-1 -> work
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("work");
+        assert!(state.commit_edit());
+        assert!(state.draft.linear.workspaces.contains_key("work"));
+
+        // Edit label to "none" and assignee to "me, alice"
+        state.move_down(); // api_key_env
+        state.move_down(); // label
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state.editing.as_mut().unwrap().input.insert_str("none");
+        assert!(state.commit_edit());
+
+        state.move_down(); // assignee
+        state.activate_selected();
+        state.editing.as_mut().unwrap().input.clear();
+        state
+            .editing
+            .as_mut()
+            .unwrap()
+            .input
+            .insert_str("me, alice");
+        assert!(state.commit_edit());
+
+        state.save_to_disk().unwrap();
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert!(!reloaded.linear.comments.on_approved);
+        let work = reloaded.linear.workspaces.get("work").expect("work workspace");
+        assert_eq!(work.label.as_deref(), Some(""));
+        assert_eq!(
+            work.assignee.as_deref(),
+            Some(&["me".to_string(), "alice".to_string()][..])
+        );
+
+        let deleted = state.delete_selected_linear_workspace();
+        assert_eq!(deleted.as_deref(), Some("work"));
+        assert!(state.draft.linear.workspaces.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repositories_section_edits_per_repo_harnesses_and_persists() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-repo-harnesses");
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        select_section(&mut state, SettingsSection::Repositories);
+        let harness_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "harness")
+            .unwrap();
+        state.field_idx = harness_idx;
+        // None -> ClaudeCode -> Antigravity -> Codex
         for _ in 0..3 {
             state.activate_selected();
         }
-        assert_eq!(state.draft.sandbox.backend, SandboxBackendKind::Hyperlight);
+        assert_eq!(state.draft.repos[0].harness, Some(AgentBackend::Codex));
 
-        // Edit hyperlight.initrd (field idx 6)
-        state.field_idx = 6;
+        let review_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "harnesses.review")
+            .unwrap();
+        state.field_idx = review_idx;
+        state.activate_selected(); // ClaudeCode
+        assert_eq!(
+            state.draft.repos[0].harnesses.review,
+            Some(AgentBackend::ClaudeCode)
+        );
+
+        state.save_to_disk().unwrap();
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.repos[0].harness, Some(AgentBackend::Codex));
+        assert_eq!(
+            reloaded.repos[0].harnesses.review,
+            Some(AgentBackend::ClaudeCode)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_section_shows_fields_contextually_by_backend() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-sandbox");
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        select_section(&mut state, SettingsSection::Sandbox);
+
+        // Backend = None -> only `backend` field is shown
+        assert_eq!(state.current_fields().len(), 1);
+
+        // Cycle to Nono -> shows backend, binary, profile, allow_dirs, extra_args (5 fields)
         state.activate_selected();
-        state
-            .editing
-            .as_mut()
-            .unwrap()
-            .input
-            .insert_str("~/vm/rootfs.cpio");
-        assert!(state.commit_edit());
+        assert_eq!(state.draft.sandbox.backend, SandboxBackendKind::Nono);
+        let nono_keys: Vec<String> = state.current_fields().into_iter().map(|f| f.key).collect();
+        assert_eq!(
+            nono_keys,
+            vec!["backend", "binary", "profile", "allow_dirs", "extra_args"]
+        );
 
-        // Toggle hyperlight.network (field idx 8)
-        state.field_idx = 8;
+        // Cycle to Safehouse -> hides nono-only `profile` (4 fields)
+        state.activate_selected();
+        assert_eq!(state.draft.sandbox.backend, SandboxBackendKind::Safehouse);
+        assert!(state.current_fields().iter().all(|f| f.key != "profile"));
+
+        // Cycle to Hyperlight -> reveals hyperlight.* fields
+        state.activate_selected();
+        assert_eq!(state.draft.sandbox.backend, SandboxBackendKind::Hyperlight);
+        edit_field_by_key(&mut state, "hyperlight.initrd", "~/vm/rootfs.cpio");
+        edit_field_by_key(
+            &mut state,
+            "hyperlight.net_allow",
+            "api.anthropic.com, github.com",
+        );
+
+        let net_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "hyperlight.network")
+            .unwrap();
+        state.field_idx = net_idx;
         state.activate_selected();
         assert!(state.draft.sandbox.hyperlight.network);
 
-        // Edit hyperlight.net_allow (field idx 9)
-        state.field_idx = 9;
-        state.activate_selected();
-        state
-            .editing
-            .as_mut()
-            .unwrap()
-            .input
-            .insert_str("api.anthropic.com, github.com");
-        assert!(state.commit_edit());
-
         let outcome = state.save_to_disk().unwrap();
         assert!(outcome.persisted_to_disk);
-        assert!(outcome.restart_notes.is_empty());
-
         let reloaded = KuraConfig::load(&cfg_path).unwrap();
         assert_eq!(reloaded.sandbox.backend, SandboxBackendKind::Hyperlight);
         assert_eq!(
@@ -3226,457 +3184,6 @@ mod tests {
             reloaded.sandbox.hyperlight.net_allow,
             ["api.anthropic.com", "github.com"]
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn all_four_harness_sections_expose_edit_and_save_all_six_models_and_efforts() {
-        let dir = std::env::temp_dir().join(format!(
-            "kura-settings-harness-models-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("config.toml");
-        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
-        let initial = KuraConfig::load(&cfg_path).unwrap();
-
-        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
-
-        let expected_keys = [
-            "parent_model",
-            "planner_model",
-            "worker_model",
-            "review_model",
-            "conflict_model",
-            "pr_draft_model",
-            "parent_effort",
-            "planner_effort",
-            "worker_effort",
-            "review_effort",
-            "conflict_effort",
-            "pr_draft_effort",
-        ];
-
-        for (section, prefix) in [
-            (SettingsSection::Claude, "c"),
-            (SettingsSection::Antigravity, "a"),
-            (SettingsSection::Codex, "x"),
-            (SettingsSection::Grok, "g"),
-        ] {
-            let section_idx = SettingsSection::ALL
-                .iter()
-                .position(|s| *s == section)
-                .unwrap();
-            state.select_section(section_idx);
-            let fields = state.current_fields();
-
-            // Verify unset fallback hints are displayed for optional fields.
-            let conflict_effort_field = fields
-                .iter()
-                .find(|f| f.key == "conflict_effort")
-                .expect("conflict_effort field");
-            assert_eq!(conflict_effort_field.value_display, "default (low)");
-
-            for key in expected_keys {
-                let idx = fields
-                    .iter()
-                    .position(|f| f.key == key)
-                    .unwrap_or_else(|| panic!("{section:?} missing field {key}"));
-                state.field_idx = idx;
-                state.activate_selected();
-                assert!(state.is_editing(), "{section:?}.{key} should be editable");
-                let val = format!("{prefix}-{key}");
-                state.editing.as_mut().unwrap().input.clear();
-                state.editing.as_mut().unwrap().input.insert_str(&val);
-                assert!(state.commit_edit(), "{section:?}.{key} commit failed");
-            }
-            assert!(state.section_is_dirty(section));
-        }
-
-        let outcome = state.save_to_disk().unwrap();
-        assert!(outcome.persisted_to_disk);
-        assert!(outcome.restart_notes.is_empty());
-        assert!(!state.is_dirty());
-
-        let reloaded = KuraConfig::load(&cfg_path).unwrap();
-        for (backend, prefix) in [
-            (AgentBackend::ClaudeCode, "c"),
-            (AgentBackend::Antigravity, "a"),
-            (AgentBackend::Codex, "x"),
-            (AgentBackend::GrokBuild, "g"),
-        ] {
-            let s = reloaded.agent_settings_for(backend);
-            assert_eq!(s.parent_model, format!("{prefix}-parent_model"));
-            assert_eq!(s.planner_model, format!("{prefix}-planner_model"));
-            assert_eq!(s.worker_model, format!("{prefix}-worker_model"));
-            assert_eq!(s.review_model, format!("{prefix}-review_model"));
-            assert_eq!(s.conflict_model, format!("{prefix}-conflict_model"));
-            assert_eq!(s.pr_draft_model, format!("{prefix}-pr_draft_model"));
-            assert_eq!(
-                s.parent_effort.as_deref(),
-                Some(format!("{prefix}-parent_effort").as_str())
-            );
-            assert_eq!(
-                s.planner_effort.as_deref(),
-                Some(format!("{prefix}-planner_effort").as_str())
-            );
-            assert_eq!(
-                s.worker_effort.as_deref(),
-                Some(format!("{prefix}-worker_effort").as_str())
-            );
-            assert_eq!(
-                s.review_effort.as_deref(),
-                Some(format!("{prefix}-review_effort").as_str())
-            );
-            assert_eq!(
-                s.conflict_effort.as_deref(),
-                Some(format!("{prefix}-conflict_effort").as_str())
-            );
-            assert_eq!(
-                s.pr_draft_effort.as_deref(),
-                Some(format!("{prefix}-pr_draft_effort").as_str())
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn repositories_section_edits_displays_inheritance_and_saves_repo_harnesses() {
-        let dir = std::env::temp_dir().join(format!(
-            "kura-settings-repo-harnesses-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("config.toml");
-        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
-        let mut initial = KuraConfig::load(&cfg_path).unwrap();
-        initial.harness = AgentBackend::ClaudeCode;
-        initial.harnesses.review = Some(AgentBackend::GrokBuild);
-        initial.save_preserving_comments(&cfg_path).unwrap();
-
-        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
-        let repo_section_idx = SettingsSection::ALL
-            .iter()
-            .position(|s| *s == SettingsSection::Repositories)
-            .unwrap();
-        state.select_section(repo_section_idx);
-
-        let fields = state.current_fields();
-        assert_eq!(fields.len(), REPO_FIELDS_COUNT);
-        let find_display = |fs: &[SettingsField], key: &str| -> String {
-            fs.iter()
-                .find(|f| f.key == key)
-                .unwrap_or_else(|| panic!("missing field {key}"))
-                .value_display
-                .clone()
-        };
-
-        // Initial inherited display reflects global harness and [harnesses].review.
-        assert_eq!(find_display(&fields, "harness"), "inherit (claude-code)");
-        assert_eq!(
-            find_display(&fields, "harnesses.parent"),
-            "inherit (claude-code)"
-        );
-        assert_eq!(
-            find_display(&fields, "harnesses.review"),
-            "inherit (grok-build)"
-        );
-        assert_eq!(
-            find_display(&fields, "harnesses.conflict"),
-            "inherit (claude-code)"
-        );
-
-        // Cycle repo.harness: None -> ClaudeCode -> Antigravity -> Codex
-        let harness_idx = fields.iter().position(|f| f.key == "harness").unwrap();
-        state.field_idx = harness_idx;
-        for _ in 0..3 {
-            state.activate_selected();
-        }
-        assert_eq!(state.draft.repos[0].harness, Some(AgentBackend::Codex));
-
-        // Unset repo.harnesses.* now inherit from repo.harness (codex), overriding global [harnesses].review.
-        let fields_after = state.current_fields();
-        assert_eq!(find_display(&fields_after, "harness"), "codex");
-        assert_eq!(
-            find_display(&fields_after, "harnesses.review"),
-            "inherit (codex)"
-        );
-        assert_eq!(
-            find_display(&fields_after, "harnesses.conflict"),
-            "inherit (codex)"
-        );
-
-        // Cycle repo.harnesses.worker: None -> ClaudeCode -> Antigravity
-        let worker_idx = fields_after
-            .iter()
-            .position(|f| f.key == "harnesses.worker")
-            .unwrap();
-        state.field_idx = worker_idx;
-        state.activate_selected();
-        state.activate_selected();
-        assert_eq!(
-            state.draft.repos[0].harnesses.worker,
-            Some(AgentBackend::Antigravity)
-        );
-        // Unset harnesses.conflict inherits from repo.harnesses.worker.
-        let fields_worker = state.current_fields();
-        assert_eq!(
-            find_display(&fields_worker, "harnesses.conflict"),
-            "inherit (antigravity)"
-        );
-
-        // Cycle repo.harnesses.pr_draft: None -> ClaudeCode
-        let pr_draft_idx = fields_worker
-            .iter()
-            .position(|f| f.key == "harnesses.pr_draft")
-            .unwrap();
-        state.field_idx = pr_draft_idx;
-        state.activate_selected();
-        assert_eq!(
-            state.draft.repos[0].harnesses.pr_draft,
-            Some(AgentBackend::ClaudeCode)
-        );
-
-        // Save to disk (no daemon restart required) and verify roundtrip.
-        let outcome = state.save_to_disk().unwrap();
-        assert!(outcome.persisted_to_disk);
-        assert!(outcome.restart_notes.is_empty());
-        assert!(!state.is_dirty());
-
-        let reloaded = KuraConfig::load(&cfg_path).unwrap();
-        assert_eq!(reloaded.repos[0].harness, Some(AgentBackend::Codex));
-        assert_eq!(
-            reloaded.repos[0].harnesses.worker,
-            Some(AgentBackend::Antigravity)
-        );
-        assert_eq!(
-            reloaded.repos[0].harnesses.pr_draft,
-            Some(AgentBackend::ClaudeCode)
-        );
-
-        // add_repo jumps to the first field (RepoId(1)) of the newly added repository.
-        state.add_repo();
-        assert_eq!(state.draft.repos.len(), 2);
-        assert_eq!(
-            state.selected_field().unwrap().id,
-            SettingsFieldId::RepoId(1)
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn heartbeat_section_displays_fallbacks_validates_edits_and_persists_preserving_comments() {
-        let dir = std::env::temp_dir().join(format!(
-            "kura-settings-heartbeat-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("config.toml");
-        KuraConfig::write_starter_config(&cfg_path, std::path::Path::new("/tmp/sample")).unwrap();
-        let starter = std::fs::read_to_string(&cfg_path).unwrap();
-        let with_comment = starter.replacen(
-            "[heartbeat]\n",
-            "[heartbeat]\n# Keep custom heartbeat comment\n",
-            1,
-        );
-        std::fs::write(&cfg_path, &with_comment).unwrap();
-        let initial = KuraConfig::load(&cfg_path).unwrap();
-
-        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
-
-        // Verify section placement (after Sandbox, before Repositories) and metadata.
-        let sandbox_idx = SettingsSection::ALL
-            .iter()
-            .position(|s| *s == SettingsSection::Sandbox)
-            .unwrap();
-        let heartbeat_idx = SettingsSection::ALL
-            .iter()
-            .position(|s| *s == SettingsSection::Heartbeat)
-            .unwrap();
-        let repos_idx = SettingsSection::ALL
-            .iter()
-            .position(|s| *s == SettingsSection::Repositories)
-            .unwrap();
-        assert_eq!(heartbeat_idx, sandbox_idx + 1);
-        assert_eq!(repos_idx, heartbeat_idx + 1);
-
-        state.select_section(heartbeat_idx);
-        assert_eq!(state.current_section(), SettingsSection::Heartbeat);
-        assert_eq!(state.current_section().title(), "Heartbeat");
-        assert_eq!(state.current_section().table_hint(), "[heartbeat]");
-
-        let fields = state.current_fields();
-        let keys: Vec<&str> = fields.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec![
-                "enabled",
-                "interval_secs",
-                "model",
-                "effort",
-                "skip_when_idle",
-                "auto_start_todo",
-                "max_history",
-            ]
-        );
-        assert!(fields.iter().all(|f| !f.restart_required));
-
-        // Verify default values and fallback display for model / effort.
-        let default_settings = state
-            .draft
-            .agent_settings_for_purpose(HarnessPurpose::Heartbeat);
-        assert_eq!(fields[0].value_display, "false");
-        assert_eq!(fields[1].value_display, "300s");
-        assert_eq!(
-            fields[2].value_display,
-            format!("default ({})", default_settings.parent_model)
-        );
-        assert_eq!(
-            fields[3].value_display,
-            match default_settings.parent_effort.as_deref() {
-                Some(effort) => format!("default ({effort})"),
-                None => "inherit (parent_effort)".to_string(),
-            }
-        );
-        assert_eq!(fields[4].value_display, "true");
-        assert_eq!(fields[5].value_display, "false");
-        assert_eq!(fields[6].value_display, "20");
-
-        // When active heartbeat harness has no parent_effort, effort displays inherit hint.
-        state.draft.claude.parent_effort = None;
-        assert_eq!(
-            state.current_fields()[3].value_display,
-            "inherit (parent_effort)"
-        );
-
-        // Fallback follows active heartbeat harness's parent_model / parent_effort.
-        state.draft.harnesses.heartbeat = Some(AgentBackend::Codex);
-        state.draft.codex.parent_model = "gpt-5.4".into();
-        state.draft.codex.parent_effort = Some("high".into());
-        let fields_codex = state.current_fields();
-        assert_eq!(fields_codex[2].value_display, "default (gpt-5.4)");
-        assert_eq!(fields_codex[3].value_display, "default (high)");
-
-        // Toggle bool fields: enabled (0), skip_when_idle (4), auto_start_todo (5).
-        state.field_idx = 0;
-        state.activate_selected();
-        assert!(state.draft.heartbeat.enabled);
-
-        state.field_idx = 4;
-        state.activate_selected();
-        assert!(!state.draft.heartbeat.skip_when_idle);
-
-        state.field_idx = 5;
-        state.activate_selected();
-        assert!(state.draft.heartbeat.auto_start_todo);
-
-        // Edit interval_secs (1): reject invalid, accept 0 ("0 (disabled)"), then set 600 ("600s").
-        state.field_idx = 1;
-        state.activate_selected();
-        state.editing.as_mut().unwrap().input.clear();
-        state.editing.as_mut().unwrap().input.insert_str("-10");
-        assert!(!state.commit_edit());
-        assert!(state.editing.as_ref().unwrap().error.is_some());
-
-        state.editing.as_mut().unwrap().input.clear();
-        state.editing.as_mut().unwrap().input.insert_str("0");
-        assert!(state.commit_edit());
-        assert_eq!(state.draft.heartbeat.interval_secs, 0);
-        assert_eq!(state.current_fields()[1].value_display, "0 (disabled)");
-
-        state.activate_selected();
-        state.editing.as_mut().unwrap().input.clear();
-        state.editing.as_mut().unwrap().input.insert_str("600");
-        assert!(state.commit_edit());
-        assert_eq!(state.draft.heartbeat.interval_secs, 600);
-        assert_eq!(state.current_fields()[1].value_display, "600s");
-
-        // Edit model (2) and effort (3).
-        state.field_idx = 2;
-        state.activate_selected();
-        state.editing.as_mut().unwrap().input.clear();
-        state.editing.as_mut().unwrap().input.insert_str("o3-mini");
-        assert!(state.commit_edit());
-        assert_eq!(state.draft.heartbeat.model.as_deref(), Some("o3-mini"));
-        assert_eq!(state.current_fields()[2].value_display, "o3-mini");
-
-        state.field_idx = 3;
-        state.activate_selected();
-        state.editing.as_mut().unwrap().input.clear();
-        state.editing.as_mut().unwrap().input.insert_str("low");
-        assert!(state.commit_edit());
-        assert_eq!(state.draft.heartbeat.effort.as_deref(), Some("low"));
-        assert_eq!(state.current_fields()[3].value_display, "low");
-
-        // Edit max_history (6): reject invalid, accept 50.
-        state.field_idx = 6;
-        state.activate_selected();
-        state.editing.as_mut().unwrap().input.clear();
-        state.editing.as_mut().unwrap().input.insert_str("abc");
-        assert!(!state.commit_edit());
-        assert!(state.editing.as_ref().unwrap().error.is_some());
-
-        state.editing.as_mut().unwrap().input.clear();
-        state.editing.as_mut().unwrap().input.insert_str("50");
-        assert!(state.commit_edit());
-        assert_eq!(state.draft.heartbeat.max_history, 50);
-        assert_eq!(state.current_fields()[6].value_display, "50");
-
-        assert!(state.section_is_dirty(SettingsSection::Heartbeat));
-        assert!(state.restart_required_changes().is_empty());
-
-        // Save to disk preserving comments and verify reload matches.
-        let outcome = state.save_to_disk().unwrap();
-        assert!(outcome.persisted_to_disk);
-        assert!(outcome.restart_notes.is_empty());
-        assert!(!state.is_dirty());
-
-        let written = std::fs::read_to_string(&cfg_path).unwrap();
-        assert!(written.contains("# Keep custom heartbeat comment"));
-
-        let reloaded = KuraConfig::load(&cfg_path).unwrap();
-        assert!(reloaded.heartbeat.enabled);
-        assert_eq!(reloaded.heartbeat.interval_secs, 600);
-        assert_eq!(reloaded.heartbeat.model.as_deref(), Some("o3-mini"));
-        assert_eq!(reloaded.heartbeat.effort.as_deref(), Some("low"));
-        assert!(!reloaded.heartbeat.skip_when_idle);
-        assert!(reloaded.heartbeat.auto_start_todo);
-        assert_eq!(reloaded.heartbeat.max_history, 50);
-
-        // Clearing model and effort with empty string removes overrides and restores fallbacks.
-        state.field_idx = 2;
-        state.activate_selected();
-        state.editing.as_mut().unwrap().input.clear();
-        assert!(state.commit_edit());
-        assert_eq!(state.draft.heartbeat.model, None);
-        assert_eq!(state.current_fields()[2].value_display, "default (gpt-5.4)");
-
-        state.field_idx = 3;
-        state.activate_selected();
-        state.editing.as_mut().unwrap().input.clear();
-        assert!(state.commit_edit());
-        assert_eq!(state.draft.heartbeat.effort, None);
-        assert_eq!(state.current_fields()[3].value_display, "default (high)");
-
-        let outcome2 = state.save_to_disk().unwrap();
-        assert!(outcome2.persisted_to_disk);
-        assert!(outcome2.restart_notes.is_empty());
-
-        let reloaded2 = KuraConfig::load(&cfg_path).unwrap();
-        assert_eq!(reloaded2.heartbeat.model, None);
-        assert_eq!(reloaded2.heartbeat.effort, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

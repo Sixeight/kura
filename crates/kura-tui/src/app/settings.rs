@@ -99,24 +99,44 @@ impl App {
         }
     }
 
-    pub fn add_settings_repo(&mut self) {
+    pub fn add_settings_item(&mut self) {
         if self.view != ViewMode::Settings {
             return;
         }
-        self.settings.add_repo();
-        self.set_toast("Added new repository draft — press S to save");
+        match self.settings.current_section() {
+            SettingsSection::Linear => {
+                let name = self.settings.add_linear_workspace();
+                self.set_toast(format!(
+                    "Added Linear workspace `{name}` draft — press S to save"
+                ));
+            }
+            _ => {
+                self.settings.add_repo();
+                self.set_toast("Added new repository draft — press S to save");
+            }
+        }
     }
 
-    pub fn delete_selected_settings_repo(&mut self) {
-        if self.view != ViewMode::Settings
-            || self.settings.current_section() != SettingsSection::Repositories
-        {
+    pub fn delete_selected_settings_item(&mut self) {
+        if self.view != ViewMode::Settings {
             return;
         }
-        if let Some(name) = self.settings.delete_selected_repo() {
-            self.set_toast(format!(
-                "Removed repo `{name}` from draft — press S to save"
-            ));
+        match self.settings.current_section() {
+            SettingsSection::Repositories => {
+                if let Some(name) = self.settings.delete_selected_repo() {
+                    self.set_toast(format!(
+                        "Removed repo `{name}` from draft — press S to save"
+                    ));
+                }
+            }
+            SettingsSection::Linear => {
+                if let Some(name) = self.settings.delete_selected_linear_workspace() {
+                    self.set_toast(format!(
+                        "Removed Linear workspace `{name}` from draft — press S to save"
+                    ));
+                }
+            }
+            _ => {}
         }
     }
 

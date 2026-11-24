@@ -134,19 +134,23 @@ fn starter_config_lists_default_models_for_codex_and_antigravity() {
     let content = fs::read_to_string(&path).unwrap();
     let _ = fs::remove_dir_all(&dir);
 
-    assert!(content.contains(r#"# parent_model = "gemini-4-neon-medium""#));
-    assert!(content.contains(r#"# worker_model = "gemini-4-neon-high""#));
-    assert!(content.contains(r#"# parent_model = "gpt-6.2-sol""#));
-    assert!(content.contains(r#"# worker_model = "gpt-6.2-astra""#));
+    assert!(content.contains("gemini-4-neon-medium"));
+    assert!(content.contains("gemini-4-neon-high"));
+    assert!(content.contains("gpt-6.2-sol"));
+    assert!(content.contains("gpt-6.2-astra"));
+    assert!(content.contains("# [agents.parent]"));
+    assert!(content.contains("# [agents.worker]"));
+    assert!(content.contains("# [agents.heartbeat]"));
 
     // Top-level `max_concurrent_workers` must appear before the first `[section]`.
     let max_workers_pos = content.find("max_concurrent_workers = 3").unwrap();
-    let first_section_pos = content.find("[linear]").unwrap();
+    let first_section_pos = content.find("\n[").unwrap();
     assert!(max_workers_pos < first_section_pos);
     let parsed: KuraConfig = toml::from_str(&content).unwrap();
     assert_eq!(parsed.max_concurrent_workers, Some(3));
     assert_eq!(parsed.claude.max_concurrent_workers, None);
     assert_eq!(parsed.max_concurrent_workers(), 3);
+    assert_eq!(parsed.parent_max_decisions(), 20);
     assert!(parsed.ui.show_backlog);
     assert_eq!(parsed.ui.language, "en");
     assert_eq!(parsed.agent_language, None);
