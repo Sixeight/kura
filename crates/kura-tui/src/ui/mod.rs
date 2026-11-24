@@ -14,10 +14,10 @@ mod usage_view;
 mod tests;
 
 pub use helpers::{
-    format_activity_age, format_elapsed, format_tokens, format_usd, human_summary_text,
-    latest_activity_text, parent_state_color, phase_color, phase_stepper_spans, progress_bar,
-    session_status_color, sparkline_str, spinner_char, status_color, tool_call_count,
-    truncate_chars,
+    format_activity_age, format_elapsed, format_local_datetime, format_local_hm, format_local_hms,
+    format_local_md_hm, format_tokens, format_usd, human_summary_text, latest_activity_text,
+    parent_state_color, phase_color, phase_stepper_spans, progress_bar, session_status_color,
+    sparkline_str, spinner_char, status_color, tool_call_count, truncate_chars,
 };
 pub(crate) use helpers::{push_hit, sticky_scroll};
 

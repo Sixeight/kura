@@ -1,10 +1,10 @@
 use super::centered_rect;
 use crate::app::{App, HeartbeatModal};
-use crate::ui::format_tokens;
 use crate::ui::markdown::{
     render_markdown_nonblocking as render_markdown,
     render_markdown_prefixed_nonblocking as render_markdown_prefixed,
 };
+use crate::ui::{format_local_datetime, format_local_hms, format_tokens};
 use kura_core::HeartbeatState;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -57,11 +57,11 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
 
     let last_beat_str = hb
         .last_beat_at
-        .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .map(format_local_datetime)
         .unwrap_or_else(|| t.modal_heartbeat_never().to_string());
     let next_beat_str = hb
         .next_beat_at
-        .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .map(format_local_datetime)
         .unwrap_or_else(|| "-".to_string());
 
     let mut lines = vec![
@@ -216,7 +216,7 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
             };
             let prefix = vec![
                 Span::styled(
-                    format!("{} ", report.timestamp.format("%H:%M:%S")),
+                    format!("{} ", format_local_hms(report.timestamp)),
                     Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled(

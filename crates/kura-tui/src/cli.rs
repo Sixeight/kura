@@ -1,4 +1,5 @@
 use crate::backend::KuraBackend;
+use crate::ui::format_local_datetime;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use kura_core::{
@@ -319,7 +320,7 @@ pub(crate) fn handle_daemon_command(config_path: &Path, action: DaemonAction) ->
                     let hb = &status.state.heartbeat;
                     let hb_last = hb
                         .last_beat_at
-                        .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                        .map(format_local_datetime)
                         .unwrap_or_else(|| "never".into());
                     println!(
                         "  heartbeat:       {} ({}), beats: {}, last: {}",
@@ -331,7 +332,7 @@ pub(crate) fn handle_daemon_command(config_path: &Path, action: DaemonAction) ->
                     let kn = &status.state.knowledge;
                     let kn_last = kn
                         .last_consolidated_at
-                        .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                        .map(format_local_datetime)
                         .unwrap_or_else(|| "never".into());
                     println!(
                         "  knowledge:       {} ({}), runs: {}, pending: {}, last: {}",
@@ -701,11 +702,11 @@ pub(crate) fn handle_heartbeat_command(config_path: &Path, action: HeartbeatActi
             let hb = &status.state.heartbeat;
             let last_beat = hb
                 .last_beat_at
-                .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .map(format_local_datetime)
                 .unwrap_or_else(|| "never".into());
             let next_beat = hb
                 .next_beat_at
-                .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .map(format_local_datetime)
                 .unwrap_or_else(|| "-".into());
             println!(
                 "heartbeat:       {} ({})",
@@ -774,11 +775,11 @@ pub(crate) fn format_knowledge_status(
     if let Some(kn) = daemon_knowledge {
         let last_run = kn
             .last_consolidated_at
-            .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            .map(format_local_datetime)
             .unwrap_or_else(|| "never".into());
         let next_run = kn
             .next_consolidation_at
-            .map(|ts| ts.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            .map(format_local_datetime)
             .unwrap_or_else(|| "-".into());
         lines.push(format!(
             "consolidation:   {} ({})",
