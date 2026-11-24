@@ -1,6 +1,7 @@
 mod attach;
 mod browser;
 mod pr_viewer;
+mod tree_sort;
 mod ui_config;
 
 use super::*;

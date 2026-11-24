@@ -208,7 +208,7 @@ impl App {
             return;
         }
         let key = issue.key.clone();
-        match self.backend.dispatch(Command::MoveIssueToTodo { issue_id }) {
+        match self.dispatch_command(Command::MoveIssueToTodo { issue_id }) {
             Ok(()) => self.set_toast(t.toast_moved_to_todo(&key)),
             Err(e) => self.set_toast(t.toast_error(e)),
         }
@@ -280,7 +280,7 @@ impl App {
             });
             let key = issue.key.clone();
             let is_demo = self.backend.is_demo();
-            match self.backend.dispatch(Command::StartSubIssue { issue_id }) {
+            match self.dispatch_command(Command::StartSubIssue { issue_id }) {
                 Ok(()) => {
                     if parent_awake && !is_demo {
                         self.set_toast(format!(
@@ -306,7 +306,7 @@ impl App {
             self.set_toast(t.toast_parent_already_started());
             return;
         }
-        match self.backend.dispatch(Command::StartParentIssue {
+        match self.dispatch_command(Command::StartParentIssue {
             issue_id: parent_id,
         }) {
             Ok(()) => self.set_toast(t.toast_parent_started()),
@@ -340,7 +340,7 @@ impl App {
             return;
         }
         let key = issue.key.clone();
-        match self.backend.dispatch(Command::RunReview { issue_id }) {
+        match self.dispatch_command(Command::RunReview { issue_id }) {
             Ok(()) => self.set_toast(format!("Started AI review agent for {key}")),
             Err(e) => self.set_toast(format!("Review error: {e}")),
         }
@@ -351,7 +351,7 @@ impl App {
         let Some(parent_id) = self.selected_parent_id() else {
             return;
         };
-        let res = self.backend.dispatch(Command::WakeParent {
+        let res = self.dispatch_command(Command::WakeParent {
             issue_id: parent_id,
             reason: "Manual wake requested by operator".into(),
         });
@@ -370,7 +370,7 @@ impl App {
             .issue_by_id(&parent_id)
             .map(|i| i.key.clone())
             .unwrap_or_else(|| parent_id.0.clone());
-        match self.backend.dispatch(Command::DecomposeParentIssue {
+        match self.dispatch_command(Command::DecomposeParentIssue {
             issue_id: parent_id,
         }) {
             Ok(()) => self.set_toast(format!(
@@ -390,7 +390,7 @@ impl App {
             .issue_by_id(&parent_id)
             .map(|i| i.key.clone())
             .unwrap_or_else(|| parent_id.0.clone());
-        match self.backend.dispatch(Command::RefineParentIssue {
+        match self.dispatch_command(Command::RefineParentIssue {
             issue_id: parent_id,
         }) {
             Ok(()) => self.set_toast(t.toast_refining_spec(&key)),
@@ -510,7 +510,7 @@ impl App {
         }
         self.view = ViewMode::Tree;
         if let Some(idx) = pos {
-            self.tree_idx = idx;
+            self.set_tree_idx(idx);
         }
         self.diff_scroll = 0;
         self.logs_scroll_from_bottom.set(0);
@@ -697,12 +697,8 @@ impl App {
             return;
         };
 
-        match self
-            .backend
-            .dispatch(Command::DismissAttention { attention_id })
-        {
+        match self.dispatch_command(Command::DismissAttention { attention_id }) {
             Ok(()) => {
-                self.clamp_selections();
                 self.set_toast("Attention dismissed");
             }
             Err(e) => self.set_toast(format!("Error: {e}")),

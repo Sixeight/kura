@@ -12,7 +12,8 @@ fn issue_header_shows_linear_state_priority_assignee_and_labels() {
     assert!(!buffer_rows(&terminal).iter().any(|r| r.contains("Linear:")));
 
     // CORE-101 carries Linear fields in the demo data
-    app.move_down();
+    let core101 = issue_id_by_key(&app, "CORE-101");
+    app.select_issue_in_tree(&core101);
     terminal.draw(|f| render(f, &app)).unwrap();
     let rows = buffer_rows(&terminal);
     let row = rows
@@ -413,16 +414,17 @@ fn tree_adds_blank_line_between_parents_but_not_sub_issues() {
     };
 
     // Parent -> Sub and Sub -> Sub stay compact without blank lines.
+    // Under CORE-100, WaitingHuman (CORE-102) sorts before InReview (CORE-101).
     let core_100 = line_of("CORE-100");
-    let core_101 = line_of("CORE-101");
+    let core_102 = line_of("CORE-102");
     assert_eq!(
-        core_101,
+        core_102,
         core_100 + 1,
         "no blank line expected between parent and sub:\n{screen}"
     );
     assert_eq!(
-        line_of("CORE-102"),
-        core_101 + 1,
+        line_of("CORE-101"),
+        core_102 + 1,
         "no blank line expected between sub rows:\n{screen}"
     );
 
