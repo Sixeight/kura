@@ -116,29 +116,27 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             lines.push(Line::from(""));
 
             for (idx, action) in actions.iter().enumerate() {
-                let (label, shortcut, accent) = match action {
-                    ReviewMenuAction::ViewDiff => (t.review_menu_view_diff(), "d", Color::Cyan),
+                let (label, accent) = match action {
+                    ReviewMenuAction::ViewDiff => (t.review_menu_view_diff(), Color::Cyan),
                     ReviewMenuAction::OpenViewer => (
                         if issue.pr_url.is_some() {
                             t.review_menu_open_pr()
                         } else {
                             t.review_menu_open_viewer()
                         },
-                        "v",
                         Color::Cyan,
                     ),
                     ReviewMenuAction::ResolveConflicts => {
-                        (t.review_menu_resolve_conflicts(), "M", Color::Yellow)
+                        (t.review_menu_resolve_conflicts(), Color::Yellow)
                     }
-                    ReviewMenuAction::CreatePr => (t.review_menu_create_pr(), "P", Color::Cyan),
-                    ReviewMenuAction::RunReview => {
-                        (t.review_menu_run_review(), "V", Color::Magenta)
-                    }
+                    ReviewMenuAction::CreatePr => (t.review_menu_create_pr(), Color::Cyan),
+                    ReviewMenuAction::RunReview => (t.review_menu_run_review(), Color::Magenta),
                     ReviewMenuAction::RequestChanges => {
-                        (t.review_menu_request_changes(), "C", Color::Yellow)
+                        (t.review_menu_request_changes(), Color::Yellow)
                     }
-                    ReviewMenuAction::Approve => (t.review_menu_approve(), "A", Color::Green),
+                    ReviewMenuAction::Approve => (t.review_menu_approve(), Color::Green),
                 };
+                let shortcut = action.shortcut_key();
 
                 if *selected_option == idx {
                     lines.push(Line::from(vec![

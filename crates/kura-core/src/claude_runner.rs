@@ -176,6 +176,7 @@ pub const HEARTBEAT_DECISION_SCHEMA: &str = r#"{
     "pause_workers": { "type": "array", "items": { "type": "string" } },
     "resume_workers": { "type": "array", "items": { "type": "string" } },
     "reorder_queue": { "type": "array", "items": { "type": "string" } },
+    "start_issues": { "type": "array", "items": { "type": "string" } },
     "attention_request": {
       "type": ["object", "null"],
       "additionalProperties": false,
@@ -216,6 +217,8 @@ pub struct HeartbeatDecisionOutput {
     pub resume_workers: Vec<String>,
     #[serde(default)]
     pub reorder_queue: Vec<String>,
+    #[serde(default)]
+    pub start_issues: Vec<String>,
     #[serde(default)]
     pub attention_request: Option<AttentionPayload>,
 }

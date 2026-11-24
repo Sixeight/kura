@@ -44,6 +44,10 @@ impl KuraEngine {
                 mutated = true;
                 self.supervisor_mcp_update_parent_status(&arguments)
             }
+            "kura_supervisor_start_issue" => {
+                mutated = true;
+                self.supervisor_mcp_start_issue(&arguments)
+            }
             other => bail!("Unknown supervisor MCP tool: {other}"),
         }?;
 
@@ -245,6 +249,50 @@ impl KuraEngine {
             })
             .collect();
 
+        let startable_ready_issues: Vec<serde_json::Value> = self
+            .startable_ready_issues()
+            .into_iter()
+            .map(|issue| {
+                let repo_name = self
+                    .state
+                    .repo_by_id(&issue.repo_id)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("?");
+                let (kind, parent_id, parent_key) = match &issue.kind {
+                    IssueKind::Parent => ("parent", None, None),
+                    IssueKind::Sub { parent_id } => (
+                        "sub",
+                        Some(parent_id.0.as_str()),
+                        self.state.issue_by_id(parent_id).map(|p| p.key.as_str()),
+                    ),
+                };
+                let priority = issue.linear_fields.as_ref().map(|f| f.priority);
+                let priority_label = issue
+                    .linear_fields
+                    .as_ref()
+                    .and_then(LinearFields::priority_label);
+                let labels: Vec<&str> = issue
+                    .linear_fields
+                    .as_ref()
+                    .map(|f| f.labels.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "id": issue.id.0,
+                    "key": issue.key,
+                    "kind": kind,
+                    "parent_id": parent_id,
+                    "parent_key": parent_key,
+                    "repo_id": issue.repo_id.0,
+                    "repo_name": repo_name,
+                    "title": issue.title,
+                    "priority": priority,
+                    "priority_label": priority_label,
+                    "labels": labels,
+                    "has_description": !issue.description.trim().is_empty(),
+                })
+            })
+            .collect();
+
         let event_start = self.state.events.len().saturating_sub(20);
         let recent_events: Vec<serde_json::Value> = self.state.events[event_start..]
             .iter()
@@ -266,12 +314,15 @@ impl KuraEngine {
             "capacity": {
                 "running_workers": self.running_worker_count(),
                 "max_concurrent_workers": self.max_concurrent_workers(),
+                "available_worker_slots": self.available_worker_slots(),
                 "queued_workers": queued_workers,
             },
+            "startable_ready_issues": startable_ready_issues,
             "pending_attentions": pending_attentions,
             "pending_reviews": pending_reviews,
             "recent_events": recent_events,
             "heartbeat": {
+                "auto_start_todo": self.heartbeat_auto_start_todo_enabled(),
                 "beat_count": hb.beat_count,
                 "total_tokens": hb.total_tokens,
                 "last_beat_at": hb.last_beat_at,
@@ -756,5 +807,31 @@ impl KuraEngine {
             archive_guard_error.as_deref(),
         )?;
         Ok(self.apply_supervisor_parent_status_update(&parent.id, &updated))
+    }
+
+    fn supervisor_mcp_start_issue(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let key = args
+            .get("issue_key")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter `issue_key`"))?;
+        let reason = args
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let started = self.supervisor_start_ready_issue(key, reason)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "issue_id": started.id.0,
+            "issue_key": started.key,
+            "kind": if started.is_parent() { "parent" } else { "sub" },
+            "reason": reason,
+        }))
     }
 }

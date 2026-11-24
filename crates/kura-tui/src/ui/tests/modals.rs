@@ -91,7 +91,8 @@ fn renders_all_views_and_modals_without_panic() {
     }
 
     // Select CORE-101 (Sub Issue InReview with existing PR) and test Diff tab & review modals
-    app.move_down();
+    let core101 = issue_id_by_key(&app, "CORE-101");
+    app.select_issue_in_tree(&core101);
     app.detail_tab = DetailTab::Diff;
     app.ensure_diff_loaded();
     terminal.draw(|f| render(f, &app)).unwrap();
@@ -112,7 +113,8 @@ fn renders_all_views_and_modals_without_panic() {
     terminal.draw(|f| render(f, &app)).unwrap();
 
     // Select CORE-102 (no PR yet) -> CreatePr opens, and Approve warns & defaults safely to Cancel (index 2)
-    app.move_down();
+    let core102 = issue_id_by_key(&app, "CORE-102");
+    app.select_issue_in_tree(&core102);
     app.open_create_pr_modal();
     assert!(matches!(
         app.review_modal,
@@ -130,7 +132,7 @@ fn renders_all_views_and_modals_without_panic() {
         })
     ));
     terminal.draw(|f| render(f, &app)).unwrap();
-    app.move_up();
+    app.select_issue_in_tree(&core101);
 
     app.open_request_changes_modal();
     assert!(app.review_modal.is_some());

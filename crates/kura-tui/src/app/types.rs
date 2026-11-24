@@ -431,6 +431,20 @@ pub enum ReviewMenuAction {
     Approve,
 }
 
+impl ReviewMenuAction {
+    pub const fn shortcut_key(self) -> char {
+        match self {
+            Self::ViewDiff => 'd',
+            Self::OpenViewer => 'v',
+            Self::ResolveConflicts => 'M',
+            Self::CreatePr => 'P',
+            Self::RunReview => 'V',
+            Self::RequestChanges => 'C',
+            Self::Approve => 'A',
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ReviewModal {
     Menu {
