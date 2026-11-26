@@ -5,6 +5,7 @@ mod heartbeat;
 mod knowledge;
 mod linear;
 mod persistence;
+mod prompts;
 mod repo_harnesses;
 mod review;
 mod sandbox;
