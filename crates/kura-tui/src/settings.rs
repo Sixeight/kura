@@ -2721,9 +2721,7 @@ fn apply_text_value(
             }
         }
         SettingsFieldId::RepoLinearTeam(idx) => {
-            if trimmed.is_empty() {
-                return Err("Linear team key cannot be empty".to_string());
-            }
+            // An empty team key syncs every team in the workspace.
             if let Some(repo) = cfg.repos.get_mut(idx) {
                 repo.linear_team = trimmed.to_string();
             }

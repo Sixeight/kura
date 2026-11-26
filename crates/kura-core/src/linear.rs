@@ -9,12 +9,14 @@ use std::time::Duration;
 const LINEAR_GRAPHQL_URL: &str = "https://api.linear.app/graphql";
 
 const SYNC_QUERY: &str = r#"
-query KuraSyncIssues($filter: IssueFilter!) {
+query KuraSyncIssues($filter: IssueFilter!, $after: String) {
   issues(
     first: 50
+    after: $after
     filter: $filter
     orderBy: updatedAt
   ) {
+    pageInfo { hasNextPage endCursor }
     nodes {
       id
       identifier
@@ -334,10 +336,26 @@ impl LinearClient {
         team_keys.dedup();
 
         let filter = build_sync_filter(&team_keys, label, assignees);
+        let mut nodes = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.fetch_sync_page(&filter, after.as_deref())?;
+            nodes.extend(page.nodes);
+            match page.page_info.end_cursor {
+                Some(cursor) if page.page_info.has_next_page => after = Some(cursor),
+                _ => break,
+            }
+        }
+
+        Ok(convert_nodes_to_issues(nodes, repos))
+    }
+
+    fn fetch_sync_page(&self, filter: &Value, after: Option<&str>) -> Result<IssueConnection> {
         let payload = json!({
             "query": SYNC_QUERY,
             "variables": {
                 "filter": filter,
+                "after": after,
             }
         });
 
@@ -372,7 +390,7 @@ impl LinearClient {
             .data
             .context("Linear GraphQL response contained no data")?;
 
-        Ok(convert_nodes_to_issues(data.issues.nodes, repos))
+        Ok(data.issues)
     }
 
     pub fn post_comment(&self, issue_id: &str, comment_body: &str) -> Result<()> {
@@ -765,8 +783,18 @@ struct SyncData {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct IssueConnection {
     nodes: Vec<LinearParentNode>,
+    #[serde(default)]
+    page_info: PageInfo,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -854,7 +882,10 @@ struct LabelNode {
 fn build_sync_filter(team_keys: &[String], label: Option<&str>, assignees: &[&str]) -> Value {
     let mut filter = Map::new();
     filter.insert("parent".into(), json!({ "null": true }));
-    filter.insert("team".into(), json!({ "key": { "in": team_keys } }));
+    // A repository without a team key covers every team in its workspace.
+    if team_keys.iter().all(|k| !k.trim().is_empty()) {
+        filter.insert("team".into(), json!({ "key": { "in": team_keys } }));
+    }
     filter.insert(
         "state".into(),
         json!({ "type": { "nin": ["completed", "canceled"] } }),
@@ -974,7 +1005,8 @@ fn find_repo_by_label(labels: &[String], repos: &[RepoConfig]) -> Option<RepoId>
 /// Route an issue to a configured repository:
 /// 1. Exact match on `repo.linear_label` in issue labels
 /// 2. Match on `repo.linear_team`
-/// 3. Fallback to the first configured repository
+/// 3. A repository without `linear_team`, which covers every team
+/// 4. Fallback to the first configured repository
 fn resolve_repo_id(team_key: &str, labels: &[String], repos: &[RepoConfig]) -> RepoId {
     if let Some(id) = find_repo_by_label(labels, repos) {
         return id;
@@ -986,7 +1018,9 @@ fn resolve_repo_id(team_key: &str, labels: &[String], repos: &[RepoConfig]) -> R
     }
     RepoId(
         repos
-            .first()
+            .iter()
+            .find(|r| r.linear_team.trim().is_empty())
+            .or_else(|| repos.first())
             .map(|r| r.id.clone())
             .unwrap_or_else(|| "default".into()),
     )
@@ -2091,6 +2125,47 @@ mod tests {
         assert_eq!(SYNC_QUERY.matches("state { name type }").count(), 2);
         assert_eq!(SYNC_QUERY.matches("priority").count(), 2);
         assert_eq!(SYNC_QUERY.matches("assignee { name }").count(), 2);
+    }
+
+    #[test]
+    fn sync_filter_without_team_key_spans_all_teams() {
+        let filter = build_sync_filter(&["".into()], None, &["me"]);
+        assert!(filter.get("team").is_none());
+
+        let mixed = build_sync_filter(&["  ".into(), "SIX".into()], None, &[]);
+        assert!(mixed.get("team").is_none());
+    }
+
+    #[test]
+    fn issues_without_label_or_team_match_route_to_repo_without_team() {
+        let repos = vec![
+            RepoConfig {
+                id: "api".into(),
+                linear_team: "CORE".into(),
+                ..Default::default()
+            },
+            RepoConfig {
+                id: "app".into(),
+                linear_team: "".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(resolve_repo_id("TDA", &[], &repos), RepoId("app".into()));
+        assert_eq!(resolve_repo_id("CORE", &[], &repos), RepoId("api".into()));
+    }
+
+    #[test]
+    fn sync_query_pages_through_all_issues() {
+        assert!(SYNC_QUERY.contains("after: $after"));
+        assert!(SYNC_QUERY.contains("pageInfo { hasNextPage endCursor }"));
+
+        let body: GraphQlResponse = serde_json::from_str(
+            r#"{"data":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}}"#,
+        )
+        .unwrap();
+        let page = body.data.unwrap().issues.page_info;
+        assert!(page.has_next_page);
+        assert_eq!(page.end_cursor.as_deref(), Some("c1"));
     }
 
     #[test]

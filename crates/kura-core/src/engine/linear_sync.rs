@@ -469,7 +469,10 @@ impl KuraEngine {
             } else {
                 let is_parent = incoming.is_parent();
                 let issue_id = incoming.id.clone();
-                if incoming.status == IssueStatus::InProgress {
+                // A parent first seen already In Progress is not started, so adding a workspace
+                // does not launch every in-flight issue at once. A sub only wakes a parent
+                // that is already orchestrated.
+                if !is_parent && incoming.status == IssueStatus::InProgress {
                     moved_to_in_progress.push((issue_id.clone(), None));
                 }
                 self.state.issues.push(incoming);
@@ -566,7 +569,8 @@ impl KuraEngine {
         );
     }
 
-    /// Linear で In Progress に移された、または新規同期時点で既に In Progress の issue の実装を始める。
+    /// Linear で In Progress に移された issue の実装を始める。
+    /// 初めて同期した時点で既に In Progress の親は起動しない（workspace を足したときの一斉起動を防ぐ）。
     /// 親は未着手 (Idle) なら起動する。sub は親を起こして dispatch の判断を任せる。
     /// 親を先に処理し、同じ同期で起動した親の sub では起こし直さない（起動時のプロンプトに含まれるため）。
     pub(super) fn start_issues_moved_to_in_progress(
