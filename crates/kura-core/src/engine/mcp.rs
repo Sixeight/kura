@@ -51,10 +51,6 @@ impl KuraEngine {
                 mutated = true;
                 self.mcp_create_pr(&parent, &arguments)
             }
-            "kura_approve_issue" => {
-                mutated = true;
-                self.mcp_approve_issue(&parent, &arguments)
-            }
             "kura_linear_get_issue" => self.mcp_linear_get_issue(&parent, &arguments),
             "kura_linear_create_sub_issue" => {
                 mutated = true;
@@ -603,22 +599,6 @@ impl KuraEngine {
             "issue_key": target.key,
             "draft": draft,
             "message": "Pull request creation/push initiated",
-        }))
-    }
-
-    pub(super) fn mcp_approve_issue(
-        &mut self,
-        parent: &Issue,
-        args: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        let allow_parent = !self.state.has_sub_issues(&parent.id);
-        let key = args.get("issue_key").and_then(serde_json::Value::as_str);
-        let target = self.resolve_scoped_issue(parent, key, allow_parent)?;
-        self.approve_issue(&target.id)?;
-        Ok(serde_json::json!({
-            "ok": true,
-            "issue_key": target.key,
-            "message": "Issue approval/merge initiated",
         }))
     }
 
