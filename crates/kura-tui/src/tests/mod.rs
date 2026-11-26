@@ -6,6 +6,7 @@ mod knowledge;
 mod review_menu;
 mod search;
 mod shortcuts;
+mod version;
 
 use crate::app::{self, App};
 use crate::cli::*;
