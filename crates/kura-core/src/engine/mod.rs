@@ -21,7 +21,8 @@ use crate::claude_runner::{
 use crate::codex_runner::CodexRunner;
 use crate::command::Command;
 use crate::config::{
-    HarnessPurpose, KuraConfig, PrCreationMode, RepoConfig, ReviewMode, format_language_for_prompt,
+    HarnessPurpose, KuraConfig, PrCreationMode, PromptRole, RepoConfig, ReviewMode,
+    append_custom_instructions, format_language_for_prompt,
 };
 use crate::linear::{
     CreateParentIssueInput, CreateSubIssueInput, LinearClient, LinearUpdatedIssue, UpdateIssueInput,
@@ -742,6 +743,31 @@ impl KuraEngine {
             },
             EngineMode::Demo => 0,
         }
+    }
+
+    pub(super) fn resolve_custom_prompt(
+        &self,
+        repo_id: &RepoId,
+        role: PromptRole,
+    ) -> Result<Option<String>> {
+        let EngineMode::Live {
+            config,
+            config_watcher,
+            ..
+        } = &self.mode
+        else {
+            return Ok(None);
+        };
+        let config_dir = config_watcher.as_ref().and_then(|w| {
+            w.path.parent().map(|p| {
+                if p.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    p
+                }
+            })
+        });
+        config.resolve_custom_prompt(repo_id, role, config_dir)
     }
 
     fn live_with_runners(

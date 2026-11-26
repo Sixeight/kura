@@ -539,6 +539,12 @@ impl KuraEngine {
             }
         }
 
+        let custom_prompt = self.resolve_custom_prompt(&parent.repo_id, PromptRole::Parent)?;
+        let parent_sys = append_custom_instructions(
+            parent_system_prompt(backend, &agent_language),
+            custom_prompt.as_deref(),
+        );
+
         let exe_path = resolve_current_exe_for_mcp();
         let mcp_config_json = build_parent_mcp_config_json(&exe_path, parent_id, &socket_path);
 
@@ -550,7 +556,7 @@ impl KuraEngine {
             repo_dir: working_dir.clone(),
             working_dir,
             prompt,
-            append_system_prompt: Some(parent_system_prompt(backend, &agent_language)),
+            append_system_prompt: Some(parent_sys),
             model: model.clone(),
             permission_mode,
             one_shot: true,

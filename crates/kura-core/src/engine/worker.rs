@@ -134,6 +134,7 @@ impl KuraEngine {
             ),
             EngineMode::Demo => return Ok(()),
         };
+        let custom_prompt = self.resolve_custom_prompt(&sub.repo_id, PromptRole::Worker)?;
         let conflict_context_update = match &resume {
             Some(
                 WorkerResumePrompt::ResolveConflicts {
@@ -205,7 +206,10 @@ impl KuraEngine {
         )?;
         let wt_str = wt_path.to_string_lossy().to_string();
 
-        let worker_sys = worker_system_prompt(&sub.key, &agent_language);
+        let worker_sys = append_custom_instructions(
+            worker_system_prompt(&sub.key, &agent_language),
+            custom_prompt.as_deref(),
+        );
 
         let shared_knowledge = self
             .format_shared_knowledge_prompt_section(Some(&sub.repo_id.0))
