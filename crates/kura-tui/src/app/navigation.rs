@@ -10,7 +10,7 @@ fn tree_issue_sort_rank(state: &StateSnapshot, issue: &kura_core::Issue) -> u8 {
     {
         return 0;
     }
-    if status == IssueStatus::InReview {
+    if status == IssueStatus::InReview && !issue.review_muted {
         return 1;
     }
     if status == IssueStatus::InProgress || parent_state == Some(ParentState::Awake) {
@@ -19,12 +19,9 @@ fn tree_issue_sort_rank(state: &StateSnapshot, issue: &kura_core::Issue) -> u8 {
     match status {
         IssueStatus::Ready => 3,
         IssueStatus::Backlog => 4,
-        IssueStatus::Done => 5,
+        IssueStatus::Done | IssueStatus::InReview => 5,
         IssueStatus::Archived => 6,
-        IssueStatus::WaitingHuman
-        | IssueStatus::Failed
-        | IssueStatus::InReview
-        | IssueStatus::InProgress => unreachable!(),
+        IssueStatus::WaitingHuman | IssueStatus::Failed | IssueStatus::InProgress => unreachable!(),
     }
 }
 

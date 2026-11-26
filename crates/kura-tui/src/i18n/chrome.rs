@@ -128,6 +128,14 @@ impl Text {
         self.pick("dismiss", "消去")
     }
 
+    pub const fn action_mute(self) -> &'static str {
+        self.pick("mute", "ミュート")
+    }
+
+    pub const fn action_unmute(self) -> &'static str {
+        self.pick("unmute", "ミュート解除")
+    }
+
     pub const fn action_start(self) -> &'static str {
         self.pick("start", "開始")
     }

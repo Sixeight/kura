@@ -484,6 +484,14 @@ impl Text {
         self.pick("Run AI review", "AI レビュー実行")
     }
 
+    pub const fn wk_mute_review(self) -> &'static str {
+        self.pick("Mute review request", "レビュー依頼をミュート")
+    }
+
+    pub const fn wk_unmute_review(self) -> &'static str {
+        self.pick("Unmute review request", "レビューミュートを解除")
+    }
+
     pub const fn wk_start_issue(self) -> &'static str {
         self.pick("Start issue", "イシューを開始")
     }
@@ -614,7 +622,7 @@ impl Text {
                     ("d", "Open Diff tab"),
                     ("v", "Open PR / external review viewer"),
                     ("t", "Attach to worker session"),
-                    ("x", "Dismiss pending attention notification"),
+                    ("x", "Dismiss pending attention / mute review"),
                     ("R", "Sync Linear issues"),
                 ],
             },
@@ -628,6 +636,7 @@ impl Text {
                     ("r m", "Resolve merge conflicts"),
                     ("r v", "Open PR / external review viewer"),
                     ("r d", "Inspect Diff tab"),
+                    ("r x", "Mute / unmute review request"),
                 ],
             },
             HelpSection {
@@ -720,7 +729,7 @@ impl Text {
                     ("d", "差分タブを開く"),
                     ("v", "PR / 外部レビュービューアを開く"),
                     ("t", "ワーカーのエージェントセッションに接続"),
-                    ("x", "確認待ち通知を消去"),
+                    ("x", "確認待ち通知を消去 / レビュー依頼をミュート"),
                     ("R", "Linear イシューを同期"),
                 ],
             },
@@ -734,6 +743,7 @@ impl Text {
                     ("r m", "ワーカーにマージコンフリクト解消を依頼"),
                     ("r v", "PR / 外部レビュービューアを開く"),
                     ("r d", "差分タブを確認"),
+                    ("r x", "レビュー依頼をミュート・解除"),
                 ],
             },
             HelpSection {

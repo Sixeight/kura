@@ -359,6 +359,7 @@ fn review_menu_reflects_origin_conflict_on_open_and_on_background_worker_complet
             }),
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         }],
         sessions: vec![AgentSession {
             id: SessionId("sess-88".into()),

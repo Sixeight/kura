@@ -42,7 +42,8 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         || actions.create_pr
         || actions.run_review
         || actions.request_changes
-        || actions.resolve_conflicts;
+        || actions.resolve_conflicts
+        || actions.toggle_mute_review;
     let review_highlight = if actions.resolve_conflicts {
         Some(Color::Yellow)
     } else if actions.approve {
@@ -65,6 +66,27 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 pairs.push(("x", t.action_dismiss(), None));
             } else if actions.open_review_menu {
                 pairs.push(("⏎", t.action_review_menu(), Some(Color::Cyan)));
+                if actions.toggle_mute_review {
+                    pairs.push((
+                        "x",
+                        if actions.review_muted {
+                            t.action_unmute()
+                        } else {
+                            t.action_mute()
+                        },
+                        None,
+                    ));
+                }
+            } else if actions.toggle_mute_review {
+                pairs.push((
+                    "x",
+                    if actions.review_muted {
+                        t.action_unmute()
+                    } else {
+                        t.action_mute()
+                    },
+                    None,
+                ));
             }
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));
@@ -125,6 +147,27 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 pairs.push(("x", t.action_dismiss(), None));
             } else if actions.open_review_menu {
                 pairs.push(("⏎", t.action_review_menu(), Some(Color::Cyan)));
+                if actions.toggle_mute_review {
+                    pairs.push((
+                        "x",
+                        if actions.review_muted {
+                            t.action_unmute()
+                        } else {
+                            t.action_mute()
+                        },
+                        None,
+                    ));
+                }
+            } else if actions.toggle_mute_review {
+                pairs.push((
+                    "x",
+                    if actions.review_muted {
+                        t.action_unmute()
+                    } else {
+                        t.action_mute()
+                    },
+                    None,
+                ));
             }
             if actions.view_diff {
                 pairs.push(("d", t.action_diff(), None));
@@ -166,6 +209,27 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 pairs.push(("x", t.action_dismiss(), None));
             } else if actions.open_review_menu {
                 pairs.push(("⏎", t.action_review_menu(), Some(Color::Cyan)));
+                if actions.toggle_mute_review {
+                    pairs.push((
+                        "x",
+                        if actions.review_muted {
+                            t.action_unmute()
+                        } else {
+                            t.action_mute()
+                        },
+                        None,
+                    ));
+                }
+            } else if actions.toggle_mute_review {
+                pairs.push((
+                    "x",
+                    if actions.review_muted {
+                        t.action_unmute()
+                    } else {
+                        t.action_mute()
+                    },
+                    None,
+                ));
             }
             if actions.start_parent {
                 pairs.push(("s", t.action_start(), Some(Color::Green)));

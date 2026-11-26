@@ -118,6 +118,7 @@ fn engine_launches_all_six_purposes_with_repo_specific_harnesses() {
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     };
 
     let mut store = SqliteStore::open_in_memory().unwrap();
@@ -139,6 +140,7 @@ fn engine_launches_all_six_purposes_with_repo_specific_harnesses() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 api_sub.clone(),
                 Issue {
@@ -157,6 +159,7 @@ fn engine_launches_all_six_purposes_with_repo_specific_harnesses() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             sessions: vec![AgentSession {
@@ -332,6 +335,7 @@ fn worker_override_takes_precedence_over_repo_harness_and_resume_keeps_original_
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub2.clone(),
@@ -349,6 +353,7 @@ fn worker_override_takes_precedence_over_repo_harness_and_resume_keeps_original_
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             sessions: vec![AgentSession {
@@ -477,6 +482,7 @@ fn hot_reload_updates_repo_harnesses_without_daemon_restart() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub2.clone(),
@@ -494,6 +500,7 @@ fn hot_reload_updates_repo_harnesses_without_daemon_restart() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             ..Default::default()

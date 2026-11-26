@@ -149,7 +149,9 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                     Color::Magenta,
                 )
             } else if issue.status == IssueStatus::InReview {
-                if has_conflicts {
+                if issue.review_muted {
+                    (t.board_badge_muted().into(), Color::DarkGray)
+                } else if has_conflicts {
                     (t.board_badge_conflict().into(), Color::Red)
                 } else if let Some(pr) = &issue.pr_url {
                     let pr_label = format_pr_label(pr);

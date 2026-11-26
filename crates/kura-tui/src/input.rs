@@ -174,7 +174,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('t') if app.view != app::ViewMode::Settings => app.attach_selected_worker(),
         KeyCode::Char('x') if app.view != app::ViewMode::Settings => {
-            app.dismiss_attention_for_selection()
+            app.dismiss_or_toggle_mute_for_selection()
         }
         _ => {}
     }

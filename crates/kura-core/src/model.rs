@@ -191,6 +191,8 @@ pub struct Issue {
     pub agent_review: Option<AgentReview>,
     #[serde(default)]
     pub linear_fields: Option<LinearFields>,
+    #[serde(default)]
+    pub review_muted: bool,
 }
 
 impl Issue {
@@ -1224,6 +1226,7 @@ impl StateSnapshot {
             .iter()
             .filter(|issue| {
                 issue.status == IssueStatus::InReview
+                    && !issue.review_muted
                     && !self.has_running_review(&issue.id)
                     && !self.is_issue_archived(issue)
                     && !self.has_sub_issues(&issue.id)
@@ -1305,6 +1308,7 @@ mod tests {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         }
     }
 
@@ -1464,6 +1468,37 @@ mod tests {
             IssueStatus::InReview
         );
         assert_eq!(snapshot.pending_reviews(None).len(), 1);
+    }
+
+    #[test]
+    fn pending_reviews_excludes_muted_issues() {
+        let mut muted = make_issue(
+            "s-muted",
+            "ENG-10",
+            "r1",
+            IssueKind::Parent,
+            IssueStatus::InReview,
+        );
+        muted.review_muted = true;
+        let active = make_issue(
+            "s-active",
+            "ENG-11",
+            "r1",
+            IssueKind::Parent,
+            IssueStatus::InReview,
+        );
+
+        let snapshot = StateSnapshot {
+            issues: vec![muted, active],
+            ..Default::default()
+        };
+
+        let keys: Vec<&str> = snapshot
+            .pending_reviews(None)
+            .into_iter()
+            .map(|i| i.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["ENG-11"]);
     }
 
     #[test]

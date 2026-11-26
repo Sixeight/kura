@@ -175,6 +175,7 @@ fn live_engine_rejects_approve_create_pr_and_run_review_when_origin_base_conflic
                 auto_fix_limit_reached: false,
             }),
             linear_fields: None,
+            review_muted: false,
         }],
         sessions: vec![AgentSession {
             id: SessionId("sess-88".into()),

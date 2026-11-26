@@ -69,6 +69,7 @@ linear_team = "ENG"
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             }],
             ..Default::default()
         })
@@ -225,6 +226,7 @@ linear_team = "ENG"
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: running_parent.clone(),
@@ -240,6 +242,7 @@ linear_team = "ENG"
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub_issue.clone(),
@@ -257,6 +260,7 @@ linear_team = "ENG"
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             ..Default::default()

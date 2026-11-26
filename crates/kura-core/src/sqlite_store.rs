@@ -62,6 +62,7 @@ impl SqliteStore {
                 review_json TEXT,
                 agent_review_json TEXT,
                 linear_fields_json TEXT,
+                review_muted INTEGER NOT NULL DEFAULT 0,
                 sort_order INTEGER NOT NULL
             );
 
@@ -209,6 +210,12 @@ impl SqliteStore {
                 conn.execute(&format!("ALTER TABLE issues ADD COLUMN {col} TEXT"), [])?;
             }
         }
+        if !issue_cols.iter().any(|c| c == "review_muted") {
+            conn.execute(
+                "ALTER TABLE issues ADD COLUMN review_muted INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
 
         // Backwards-compatible migrations for existing DBs
         let session_cols: Vec<String> = {
@@ -263,7 +270,7 @@ impl StateStore for SqliteStore {
             let mut stmt = conn.prepare(
                 "SELECT id, issue_key, title, description, repo_id, parent_id,
                         status_json, linear_url, branch_name, pr_url, review_json,
-                        agent_review_json, linear_fields_json
+                        agent_review_json, linear_fields_json, review_muted
                  FROM issues ORDER BY sort_order ASC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -283,6 +290,7 @@ impl StateStore for SqliteStore {
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, Option<String>>(11)?,
                     row.get::<_, Option<String>>(12)?,
+                    row.get::<_, i64>(13)?,
                 ))
             })?;
             for r in rows {
@@ -300,6 +308,7 @@ impl StateStore for SqliteStore {
                     review_json,
                     agent_review_json,
                     linear_fields_json,
+                    review_muted,
                 ) = r?;
                 let kind = match parent_id {
                     Some(pid) => IssueKind::Sub {
@@ -329,6 +338,7 @@ impl StateStore for SqliteStore {
                     review_summary,
                     agent_review,
                     linear_fields,
+                    review_muted: review_muted != 0,
                 });
             }
         }
@@ -834,8 +844,8 @@ impl StateStore for SqliteStore {
                 "INSERT INTO issues (
                     id, issue_key, title, description, repo_id, parent_id,
                     status_json, linear_url, branch_name, pr_url, review_json,
-                    agent_review_json, linear_fields_json, sort_order
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    agent_review_json, linear_fields_json, review_muted, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for (idx, issue) in state.issues.iter().enumerate() {
                 let parent_id = issue.parent_id().map(|p| p.0.as_str());
@@ -868,6 +878,7 @@ impl StateStore for SqliteStore {
                     review_json,
                     agent_review_json,
                     linear_fields_json,
+                    i64::from(issue.review_muted),
                     idx as i64,
                 ])?;
             }
@@ -1413,5 +1424,46 @@ mod tests {
         let loaded = store.load().unwrap();
 
         assert_eq!(loaded.knowledge, snapshot.knowledge);
+    }
+
+    #[test]
+    fn sqlite_store_round_trips_review_muted_and_migrates_legacy_issues_table() {
+        // Legacy DB without `review_muted` column
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE issues (
+                id TEXT PRIMARY KEY,
+                issue_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                repo_id TEXT NOT NULL,
+                parent_id TEXT,
+                status_json TEXT NOT NULL,
+                linear_url TEXT NOT NULL,
+                branch_name TEXT,
+                pr_url TEXT,
+                review_json TEXT,
+                agent_review_json TEXT,
+                linear_fields_json TEXT,
+                sort_order INTEGER NOT NULL
+            );
+            INSERT INTO issues VALUES (
+                'i-1', 'SIX-89', 'Mute reviews', '', 'r-1', NULL,
+                '\"InReview\"', 'https://linear.app/sixeight/issue/SIX-89',
+                NULL, NULL, NULL, NULL, NULL, 0
+            );",
+        )
+        .unwrap();
+
+        let mut store = SqliteStore::init(conn).unwrap();
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.issues.len(), 1);
+        assert!(!loaded.issues[0].review_muted);
+
+        loaded.issues[0].review_muted = true;
+        store.save(&loaded).unwrap();
+
+        let reloaded = store.load().unwrap();
+        assert!(reloaded.issues[0].review_muted);
     }
 }

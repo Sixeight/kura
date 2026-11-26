@@ -144,6 +144,7 @@ fn setup_pr_poll_fixture(
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub_id.clone(),
@@ -161,6 +162,7 @@ fn setup_pr_poll_fixture(
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             parent_contexts: vec![ParentContext {

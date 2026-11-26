@@ -427,6 +427,9 @@ impl KuraEngine {
                 {
                     existing.status = incoming.status;
                 }
+                if existing.status != IssueStatus::InReview {
+                    existing.review_muted = false;
+                }
                 if existing.branch_name.is_none() {
                     existing.branch_name = incoming.branch_name.take();
                 }
@@ -506,6 +509,7 @@ impl KuraEngine {
                 synced_repo_ids.is_none_or(|synced| synced.contains(&existing.repo_id));
             if repo_was_synced && !fetched_ids.contains(&existing.id) && !existing.is_archived() {
                 existing.status = IssueStatus::Archived;
+                existing.review_muted = false;
                 archived_issue_ids.push(existing.id.clone());
                 if existing.is_parent() {
                     archived_parent_ids.push(existing.id.clone());
@@ -761,6 +765,9 @@ impl KuraEngine {
                     );
                 if should_update_status {
                     existing.status = updated.status;
+                }
+                if existing.status != IssueStatus::InReview {
+                    existing.review_muted = false;
                 }
                 (existing.is_parent(), existing.status, should_update_status)
             })

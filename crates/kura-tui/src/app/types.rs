@@ -485,6 +485,7 @@ pub enum ActionKind {
     RequestChanges,
     ResolveConflicts,
     ApproveMerge,
+    ToggleMuteReview,
     // Open / Tools
     OpenInLinear,
     OpenWorkerConfig,
@@ -647,6 +648,8 @@ pub struct AvailableActions {
     pub request_changes: bool,
     pub resolve_conflicts: bool,
     pub approve: bool,
+    pub toggle_mute_review: bool,
+    pub review_muted: bool,
     pub move_to_todo: bool,
     pub has_pr: bool,
     pub has_linear_url: bool,

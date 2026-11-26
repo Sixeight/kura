@@ -90,6 +90,7 @@ fn make_issue(
         review_summary: None,
         agent_review: None,
         linear_fields,
+        review_muted: false,
     }
 }
 

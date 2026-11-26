@@ -327,6 +327,7 @@ mod tests {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         }
     }
 

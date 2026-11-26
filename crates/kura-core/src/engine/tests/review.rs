@@ -164,6 +164,7 @@ fn live_review_lifecycle_auto_commits_diffs_requests_changes_and_approves_locall
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub_id.clone(),
@@ -181,6 +182,7 @@ fn live_review_lifecycle_auto_commits_diffs_requests_changes_and_approves_locall
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             ..Default::default()
@@ -498,6 +500,7 @@ fn resolve_conflicts_resumes_worker_and_unblocks_local_approve() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub_id.clone(),
@@ -515,6 +518,7 @@ fn resolve_conflicts_resumes_worker_and_unblocks_local_approve() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             ..Default::default()
@@ -736,6 +740,7 @@ fn resolve_conflicts_without_prior_session_forces_low_effort() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub_id.clone(),
@@ -753,6 +758,7 @@ fn resolve_conflicts_without_prior_session_forces_low_effort() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             ..Default::default()
@@ -899,6 +905,7 @@ mod childless_parent {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 }],
                 ..Default::default()
             })
@@ -1157,6 +1164,7 @@ fn parent_agent_drafts_pr_with_repo_conventions_in_english() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub_id.clone(),
@@ -1174,6 +1182,7 @@ fn parent_agent_drafts_pr_with_repo_conventions_in_english() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             parent_contexts: vec![ParentContext {
@@ -1461,6 +1470,7 @@ fn auto_review_triggers_on_in_review_and_auto_fixes_until_approved() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             },
             Issue {
                 id: IssueId("s1".into()),
@@ -1478,6 +1488,7 @@ fn auto_review_triggers_on_in_review_and_auto_fixes_until_approved() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             },
         ],
         parent_contexts: vec![ParentContext {
@@ -1726,6 +1737,7 @@ fn auto_review_stops_at_max_auto_fix_rounds_and_waits_for_human() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: IssueId("s1".into()),
@@ -1743,6 +1755,7 @@ fn auto_review_stops_at_max_auto_fix_rounds_and_waits_for_human() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             parent_contexts: vec![ParentContext {
@@ -1940,6 +1953,7 @@ fn auto_review_disabled_skips_auto_launch_and_manual_run_review_works() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: IssueId("s1".into()),
@@ -1957,6 +1971,7 @@ fn auto_review_disabled_skips_auto_launch_and_manual_run_review_works() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             parent_contexts: vec![ParentContext {

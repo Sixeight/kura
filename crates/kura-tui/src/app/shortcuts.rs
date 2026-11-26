@@ -162,6 +162,19 @@ impl App {
                         accent: ActionAccent::Primary,
                         action: ActionKind::ViewDiff,
                     },
+                    WhichKeyEntry {
+                        key: 'x',
+                        label: if actions.review_muted {
+                            t.wk_unmute_review()
+                        } else {
+                            t.wk_mute_review()
+                        }
+                        .into(),
+                        detail: None,
+                        enabled: actions.toggle_mute_review,
+                        accent: ActionAccent::Default,
+                        action: ActionKind::ToggleMuteReview,
+                    },
                 ]
             }
             KeyPrefix::Agent => {
@@ -515,6 +528,21 @@ impl App {
                 accent: ActionAccent::Primary,
             });
         }
+        if actions.toggle_mute_review {
+            items.push(ActionMenuItem {
+                category: ActionCategory::Review,
+                kind: ActionKind::ToggleMuteReview,
+                shortcut: "x / r x",
+                label: if actions.review_muted {
+                    t.wk_unmute_review()
+                } else {
+                    t.wk_mute_review()
+                }
+                .into(),
+                detail: None,
+                accent: ActionAccent::Default,
+            });
+        }
 
         // 3) Agent & Issue actions
         if actions.start_parent {
@@ -764,6 +792,7 @@ impl App {
             ActionKind::RequestChanges => self.open_request_changes_modal(),
             ActionKind::ResolveConflicts => self.open_resolve_conflicts_modal(),
             ActionKind::ApproveMerge => self.open_approve_modal(),
+            ActionKind::ToggleMuteReview => self.toggle_mute_review_for_selection(),
             ActionKind::OpenInLinear => self.open_selected_in_linear(),
             ActionKind::OpenWorkerConfig => self.open_worker_config_modal(),
             ActionKind::OpenHeartbeat => self.open_heartbeat_modal(),

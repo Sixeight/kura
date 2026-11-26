@@ -123,6 +123,7 @@ fn live_engine_parent_decision_and_sqlite_persistence() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             }],
             ..Default::default()
         })
@@ -224,6 +225,7 @@ linear_team = "ENG"
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             }],
             ..Default::default()
         })
@@ -385,6 +387,7 @@ linear_team = "ENG"
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: parent_with_sub_id.clone(),
@@ -400,6 +403,7 @@ linear_team = "ENG"
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub_id,
@@ -417,6 +421,7 @@ linear_team = "ENG"
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             ..Default::default()

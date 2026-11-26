@@ -100,6 +100,7 @@ fn parent_launch_spec_enables_mcp_and_readonly_codebase_tools() {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         }],
         ..Default::default()
     };
@@ -253,6 +254,7 @@ fn mcp_enforces_scope_and_messages_wakes_child_workers() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             },
             Issue {
                 id: IssueId("s-1".into()),
@@ -270,6 +272,7 @@ fn mcp_enforces_scope_and_messages_wakes_child_workers() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             },
             Issue {
                 id: IssueId("p-2".into()),
@@ -285,6 +288,7 @@ fn mcp_enforces_scope_and_messages_wakes_child_workers() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             },
             Issue {
                 id: IssueId("s-2".into()),
@@ -302,6 +306,7 @@ fn mcp_enforces_scope_and_messages_wakes_child_workers() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             },
         ],
         sessions: vec![AgentSession {
