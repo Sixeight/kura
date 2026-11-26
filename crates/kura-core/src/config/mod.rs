@@ -2,6 +2,7 @@ mod agents;
 mod heartbeat;
 mod knowledge;
 mod linear;
+mod prompts;
 mod review;
 mod sandbox;
 mod ui;
@@ -17,6 +18,9 @@ pub use heartbeat::HeartbeatConfig;
 pub use knowledge::KnowledgeConfig;
 pub use linear::{
     LinearCommentsConfig, LinearConfig, LinearWorkspaceConfig, ResolvedLinearWorkspace,
+};
+pub use prompts::{
+    PromptRole, PromptsConfig, append_custom_instructions, resolve_prompt_file_path,
 };
 pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
 pub use sandbox::{HyperlightConfig, SandboxBackendKind, SandboxConfig};
@@ -75,6 +79,9 @@ pub struct KuraConfig {
     pub heartbeat: HeartbeatConfig,
     #[serde(default)]
     pub knowledge: KnowledgeConfig,
+    /// Global custom system prompt instructions for Parent Orchestrator and Sub-Issue Worker (`[prompts]`).
+    #[serde(default)]
+    pub prompts: PromptsConfig,
     #[serde(default)]
     pub repos: Vec<RepoConfig>,
 }
@@ -125,6 +132,9 @@ pub struct RepoConfig {
     /// Optional per-repository per-purpose harness overrides (`[repos.harnesses]`).
     #[serde(default)]
     pub harnesses: RepoHarnessesConfig,
+    /// Optional per-repository custom prompt overrides (`[repos.prompts]`).
+    #[serde(default)]
+    pub prompts: PromptsConfig,
 }
 
 impl Default for RepoConfig {
@@ -140,6 +150,7 @@ impl Default for RepoConfig {
             review_mode: None,
             harness: None,
             harnesses: RepoHarnessesConfig::default(),
+            prompts: PromptsConfig::default(),
         }
     }
 }
@@ -1030,6 +1041,35 @@ impl KuraConfig {
         self.knowledge.resolved_dir()
     }
 
+    /// Resolve effective custom prompt instructions for `role` and `repo_id`.
+    /// Repository-level `[repos.prompts]` overrides global `[prompts]` independently per role.
+    pub fn resolve_custom_prompt(
+        &self,
+        repo_id: &RepoId,
+        role: PromptRole,
+        config_dir: Option<&Path>,
+    ) -> Result<Option<String>> {
+        if let Some(repo) = self.repos.iter().find(|r| r.id == repo_id.0)
+            && repo.prompts.has_override_for(role)
+        {
+            let repo_dir = expand_tilde(&repo.path);
+            return repo.prompts.resolve_role(role, &repo_dir);
+        }
+
+        let default_config_path;
+        let global_base_dir = match config_dir {
+            Some(dir) => dir,
+            None => {
+                default_config_path = Self::default_config_path();
+                default_config_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            }
+        };
+        self.prompts.resolve_role(role, global_base_dir)
+    }
+
     pub fn repositories(&self) -> Vec<Repository> {
         self.repos.iter().map(RepoConfig::to_repository).collect()
     }
@@ -1666,6 +1706,18 @@ impl KuraConfig {
             set_opt_string(t, "effort", &self.knowledge.effort);
         }
 
+        // [prompts]
+        if doc.contains_key("prompts") || !self.prompts.is_empty() {
+            let t = ensure_table(doc, "prompts");
+            set_opt_string(t, "parent", &self.prompts.parent);
+            set_opt_string(t, "parent_file", &self.prompts.parent_file);
+            set_opt_string(t, "worker", &self.prompts.worker);
+            set_opt_string(t, "worker_file", &self.prompts.worker_file);
+            if t.is_empty() && self.prompts.is_empty() {
+                doc.remove("prompts");
+            }
+        }
+
         // [[repos]]
         let repos_changed = existing_cfg.is_none_or(|c| c.repos != self.repos);
         if repos_changed {
@@ -1701,6 +1753,15 @@ impl KuraConfig {
                         set_opt_harness(&mut sub, "conflict", repo.harnesses.conflict);
                         set_opt_harness(&mut sub, "pr_draft", repo.harnesses.pr_draft);
                         t["harnesses"] = Item::Table(sub);
+                    }
+                    if !repo.prompts.is_empty() {
+                        let mut sub = Table::new();
+                        sub.set_implicit(false);
+                        set_opt_string(&mut sub, "parent", &repo.prompts.parent);
+                        set_opt_string(&mut sub, "parent_file", &repo.prompts.parent_file);
+                        set_opt_string(&mut sub, "worker", &repo.prompts.worker);
+                        set_opt_string(&mut sub, "worker_file", &repo.prompts.worker_file);
+                        t["prompts"] = Item::Table(sub);
                     }
                     arr.push(t);
                 }
@@ -1943,6 +2004,14 @@ backend = "none"
 # guest_workdir = "/workspace" # optional guest mount point for working_dir (default: same as host path)
 # env_passthrough = ["ANTHROPIC_API_KEY"]         # host env vars forwarded via --env
 
+# Optional: append custom instructions to built-in Parent / Worker system prompts.
+# Relative `*_file` paths resolve against this config file's directory; `~/` expands to home.
+# [prompts]
+# parent = "Prefer small, focused sub-issues."
+# parent_file = "~/.config/kura/parent.md"
+# worker = "Always run unit tests before committing."
+# worker_file = "~/.config/kura/worker.md"
+
 [storage]
 db_path = "~/.local/share/kura/kura.db"
 worktree_root = "~/.local/share/kura/worktrees"
@@ -1962,6 +2031,13 @@ linear_team = "ENG"
 # [repos.harnesses]
 # review = "claude-code"
 # pr_draft = "claude-code"
+# Optional: override global `[prompts]` per role for this repo (use "" to disable global).
+# Relative `*_file` paths resolve against the repository root.
+# [repos.prompts]
+# parent = "..."
+# parent_file = ".kura/parent-prompt.md"
+# worker = "..."
+# worker_file = ".kura/worker-prompt.md"
 "#
         );
 
