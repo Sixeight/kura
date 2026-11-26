@@ -50,6 +50,7 @@ fn make_issue(id: &str, key: &str, repo_id: &str, kind: IssueKind, status: Issue
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     }
 }
 
