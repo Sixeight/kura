@@ -33,7 +33,9 @@ use crate::linear_comment::{
     format_pr_created_comment, format_review_completed_comment, format_worker_completed_comment,
 };
 use crate::linear_status::{
-    StateChange, StatusPushJob, StatusPushResult, StatusPusher, is_pushed_to_linear,
+    ExplicitLinearState, LinearIssueStates, StateChange, StatusPushJob, StatusPushResult,
+    StatusPushRollback, StatusPusher, classify_linear_state, default_state_name_for_status,
+    demo_workflow_states, is_pushed_to_linear, resolve_workflow_state_choice,
 };
 use crate::mcp::{
     build_parent_mcp_config_json, build_supervisor_mcp_config_json, resolve_current_exe_for_mcp,
@@ -587,6 +589,22 @@ pub enum PreparedIssueDiff {
     Collect(Box<IssueDiffJob>),
 }
 
+pub struct LinearStatesJob {
+    client: LinearClient,
+    issue_id: IssueId,
+}
+
+impl LinearStatesJob {
+    pub fn run(self) -> Result<LinearIssueStates> {
+        self.client.fetch_issue_workflow_states(&self.issue_id.0)
+    }
+}
+
+pub enum PreparedLinearStates {
+    Ready(Box<LinearIssueStates>),
+    Fetch(Box<LinearStatesJob>),
+}
+
 const MAX_CONFLICT_SAME_REASON_FAILURES: u32 = 2;
 
 #[derive(Debug, Clone)]
@@ -1055,6 +1073,15 @@ impl KuraEngine {
             }
             Command::MoveIssueToTodo { issue_id } => {
                 self.move_issue_to_todo(&issue_id)?;
+                Ok(true)
+            }
+            Command::SetLinearStatus {
+                issue_id,
+                state_name,
+                state_id,
+                state_type,
+            } => {
+                self.set_linear_status(&issue_id, state_name, state_id, state_type)?;
                 Ok(true)
             }
             Command::DiscardWorktree { issue_id } => {

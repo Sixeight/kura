@@ -1,6 +1,8 @@
 use crate::command::Command;
 use crate::config::KuraConfig;
-use crate::engine::{IssueDiffJob, KuraEngine, PreparedIssueDiff};
+use crate::engine::{
+    IssueDiffJob, KuraEngine, LinearStatesJob, PreparedIssueDiff, PreparedLinearStates,
+};
 use crate::ipc::{IPC_PROTOCOL_VERSION, IpcClient, IpcRequest, IpcResponse};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, OpenOptions};
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant};
 enum DaemonReply {
     Response(IpcResponse),
     CollectDiff(Box<IssueDiffJob>),
+    FetchLinearStates(Box<LinearStatesJob>),
 }
 
 struct IncomingMessage {
@@ -134,6 +137,16 @@ pub fn run_daemon_with_engine(mut engine: KuraEngine, socket_path: &Path) -> Res
                     };
                     let _ = incoming.reply_tx.send(reply);
                 }
+                IpcRequest::GetLinearStates { issue_id } => {
+                    let reply = match engine.prepare_linear_states(&issue_id) {
+                        Ok(PreparedLinearStates::Ready(states)) => {
+                            DaemonReply::Response(IpcResponse::LinearStates(states))
+                        }
+                        Ok(PreparedLinearStates::Fetch(job)) => DaemonReply::FetchLinearStates(job),
+                        Err(e) => DaemonReply::Response(IpcResponse::Error(format!("{e:#}"))),
+                    };
+                    let _ = incoming.reply_tx.send(reply);
+                }
                 IpcRequest::Dispatch(cmd) => {
                     let resp = match engine.dispatch(cmd) {
                         Ok(()) => IpcResponse::Ok,
@@ -202,6 +215,9 @@ fn handle_connection(mut stream: UnixStream, tx: mpsc::Sender<IncomingMessage>) 
             ) {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                 Duration::from_secs(30)
+            } else if matches!(req, IpcRequest::GetLinearStates { .. }) {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                Duration::from_secs(15)
             } else {
                 Duration::from_secs(5)
             };
@@ -211,6 +227,10 @@ fn handle_connection(mut stream: UnixStream, tx: mpsc::Sender<IncomingMessage>) 
                     Ok(DaemonReply::Response(resp)) => resp,
                     Ok(DaemonReply::CollectDiff(job)) => match job.run() {
                         Ok(diff) => IpcResponse::IssueDiff(Box::new(diff)),
+                        Err(e) => IpcResponse::Error(format!("{e:#}")),
+                    },
+                    Ok(DaemonReply::FetchLinearStates(job)) => match job.run() {
+                        Ok(states) => IpcResponse::LinearStates(Box::new(states)),
                         Err(e) => IpcResponse::Error(format!("{e:#}")),
                     },
                     Err(_) => IpcResponse::Error("Daemon request timed out".into()),
@@ -331,6 +351,10 @@ mod tests {
         assert!(!att.is_pending());
 
         let first_parent_id = updated.state.parent_issues(None)[0].id.clone();
+        let linear_states = client.fetch_linear_states(&first_parent_id).unwrap();
+        assert_eq!(linear_states.issue_id, first_parent_id);
+        assert!(!linear_states.states.is_empty());
+
         let ctx = client
             .mcp_call(&first_parent_id, "kura_get_context", serde_json::json!({}))
             .unwrap();

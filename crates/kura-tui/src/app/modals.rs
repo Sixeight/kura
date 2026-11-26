@@ -62,6 +62,56 @@ impl App {
         }
     }
 
+    pub(super) fn handle_linear_status_modal_key(&mut self, key: KeyEvent) {
+        let (len, loading) = match &self.modal {
+            Some(ActiveModal::LinearStatus(modal)) => (modal.states.len(), modal.loading),
+            _ => return,
+        };
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.modal = None;
+            }
+            KeyCode::Char('r') => {
+                self.reload_linear_status_modal();
+            }
+            KeyCode::Char('j') | KeyCode::Down if !loading && len > 0 => {
+                if let Some(ActiveModal::LinearStatus(modal)) = &mut self.modal {
+                    modal.selected = (modal.selected + 1) % len;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up if !loading && len > 0 => {
+                if let Some(ActiveModal::LinearStatus(modal)) = &mut self.modal {
+                    modal.selected = (modal.selected + len - 1) % len;
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Home if !loading && len > 0 => {
+                if let Some(ActiveModal::LinearStatus(modal)) = &mut self.modal {
+                    modal.selected = 0;
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End if !loading && len > 0 => {
+                if let Some(ActiveModal::LinearStatus(modal)) = &mut self.modal {
+                    modal.selected = len - 1;
+                }
+            }
+            KeyCode::Char(c) if !loading && c.is_ascii_digit() && c != '0' => {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < len {
+                    self.apply_linear_status_selection(idx);
+                }
+            }
+            KeyCode::Enter if !loading && len > 0 => {
+                let selected = match &self.modal {
+                    Some(ActiveModal::LinearStatus(modal)) => modal.selected,
+                    _ => return,
+                };
+                self.apply_linear_status_selection(selected);
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_modal_key(&mut self, key: KeyEvent) {
         match self.modal {
             Some(ActiveModal::Attention(_)) => self.handle_attention_modal_key(key),
@@ -70,6 +120,7 @@ impl App {
             Some(ActiveModal::Notifications(_)) => self.handle_notifications_modal_key(key),
             Some(ActiveModal::Heartbeat(_)) => self.handle_heartbeat_modal_key(key),
             Some(ActiveModal::ActionMenu(_)) => self.handle_action_menu_key(key),
+            Some(ActiveModal::LinearStatus(_)) => self.handle_linear_status_modal_key(key),
             None => {}
         }
     }

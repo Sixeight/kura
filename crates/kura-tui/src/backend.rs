@@ -1,7 +1,7 @@
 use anyhow::Result;
 use kura_core::{
     Command, DaemonStatusPoll, IPC_PROTOCOL_VERSION, IpcClient, IssueDiff, IssueId, KuraEngine,
-    StateSnapshot,
+    LinearIssueStates, StateSnapshot,
 };
 use std::sync::mpsc;
 use std::thread;
@@ -171,6 +171,13 @@ impl KuraBackend {
         match self {
             Self::Local(engine) => engine.get_issue_diff(issue_id),
             Self::Daemon { client, .. } => client.fetch_issue_diff(issue_id),
+        }
+    }
+
+    pub fn fetch_linear_states(&self, issue_id: &IssueId) -> Result<LinearIssueStates> {
+        match self {
+            Self::Local(engine) => engine.get_linear_states(issue_id),
+            Self::Daemon { client, .. } => client.fetch_linear_states(issue_id),
         }
     }
 
