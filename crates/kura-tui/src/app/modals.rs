@@ -396,8 +396,7 @@ impl App {
                     return;
                 };
                 match key.code {
-                    KeyCode::Down
-                    | KeyCode::Char('n')
+                    KeyCode::Down | KeyCode::Char('n')
                         if key.code == KeyCode::Down
                             || key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {
@@ -412,8 +411,7 @@ impl App {
                             modal.field = modal.field.next();
                         }
                     }
-                    KeyCode::Up
-                    | KeyCode::Char('p')
+                    KeyCode::Up | KeyCode::Char('p')
                         if key.code == KeyCode::Up
                             || key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {

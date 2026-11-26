@@ -312,12 +312,20 @@ impl KuraConfig {
         }
     }
 
-    fn legacy_optional_model(&self, backend: AgentBackend, purpose: HarnessPurpose) -> &Option<String> {
+    fn legacy_optional_model(
+        &self,
+        backend: AgentBackend,
+        purpose: HarnessPurpose,
+    ) -> &Option<String> {
         match (backend, purpose) {
             (AgentBackend::Antigravity, HarnessPurpose::Planner) => &self.antigravity.planner_model,
             (AgentBackend::Antigravity, HarnessPurpose::Review) => &self.antigravity.review_model,
-            (AgentBackend::Antigravity, HarnessPurpose::Conflict) => &self.antigravity.conflict_model,
-            (AgentBackend::Antigravity, HarnessPurpose::PrDraft) => &self.antigravity.pr_draft_model,
+            (AgentBackend::Antigravity, HarnessPurpose::Conflict) => {
+                &self.antigravity.conflict_model
+            }
+            (AgentBackend::Antigravity, HarnessPurpose::PrDraft) => {
+                &self.antigravity.pr_draft_model
+            }
             (AgentBackend::Codex, HarnessPurpose::Planner) => &self.codex.planner_model,
             (AgentBackend::Codex, HarnessPurpose::Review) => &self.codex.review_model,
             (AgentBackend::Codex, HarnessPurpose::Conflict) => &self.codex.conflict_model,
@@ -345,7 +353,9 @@ impl KuraConfig {
     fn legacy_effort(&self, backend: AgentBackend, purpose: HarnessPurpose) -> &Option<String> {
         match (backend, purpose) {
             (AgentBackend::Antigravity, HarnessPurpose::Parent) => &self.antigravity.parent_effort,
-            (AgentBackend::Antigravity, HarnessPurpose::Planner) => &self.antigravity.planner_effort,
+            (AgentBackend::Antigravity, HarnessPurpose::Planner) => {
+                &self.antigravity.planner_effort
+            }
             (AgentBackend::Antigravity, HarnessPurpose::Worker) => &self.antigravity.worker_effort,
             (AgentBackend::Antigravity, HarnessPurpose::Review) => &self.antigravity.review_effort,
             (AgentBackend::Antigravity, HarnessPurpose::Conflict) => {
@@ -391,15 +401,17 @@ impl KuraConfig {
     /// True if `purpose` has an explicit model override (either in `[agents.<role>].model` or in the
     /// legacy table for `backend`).
     pub fn has_explicit_role_model(&self, purpose: HarnessPurpose, backend: AgentBackend) -> bool {
-        let non_empty = |opt: &Option<String>| {
-            opt.as_deref().is_some_and(|s| !s.trim().is_empty())
-        };
+        let non_empty = |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
         if non_empty(&self.agents.get(purpose).model) {
             return true;
         }
         match purpose {
-            HarnessPurpose::Parent => self.legacy_parent_model(backend) != default_parent_model_for(backend),
-            HarnessPurpose::Worker => self.legacy_worker_model(backend) != default_worker_model_for(backend),
+            HarnessPurpose::Parent => {
+                self.legacy_parent_model(backend) != default_parent_model_for(backend)
+            }
+            HarnessPurpose::Worker => {
+                self.legacy_worker_model(backend) != default_worker_model_for(backend)
+            }
             HarnessPurpose::Heartbeat => non_empty(&self.heartbeat.model),
             _ => non_empty(self.legacy_optional_model(backend, purpose)),
         }
@@ -626,7 +638,11 @@ impl KuraConfig {
         }
     }
 
-    fn resolve_role_effort(&self, purpose: HarnessPurpose, backend: AgentBackend) -> Option<String> {
+    fn resolve_role_effort(
+        &self,
+        purpose: HarnessPurpose,
+        backend: AgentBackend,
+    ) -> Option<String> {
         if let Some(e) = normalize_effort(&self.agents.get(purpose).effort) {
             return Some(e);
         }
@@ -657,7 +673,8 @@ impl KuraConfig {
                     .or_else(|| Some("low".to_string()))
             }
             HarnessPurpose::PrDraft => {
-                if let Some(e) = normalize_effort(self.legacy_effort(backend, HarnessPurpose::PrDraft))
+                if let Some(e) =
+                    normalize_effort(self.legacy_effort(backend, HarnessPurpose::PrDraft))
                 {
                     return Some(e);
                 }
@@ -1392,9 +1409,19 @@ impl KuraConfig {
             set_opt_string(t, "sandbox_profile", &self.claude.sandbox_profile);
 
             // Legacy fields (only persisted when explicitly customized & not superseded)
-            set_legacy_string(t, "parent_model", &self.claude.parent_model, &default_parent_model());
+            set_legacy_string(
+                t,
+                "parent_model",
+                &self.claude.parent_model,
+                &default_parent_model(),
+            );
             set_opt_string(t, "planner_model", &self.claude.planner_model);
-            set_legacy_string(t, "worker_model", &self.claude.worker_model, &default_worker_model());
+            set_legacy_string(
+                t,
+                "worker_model",
+                &self.claude.worker_model,
+                &default_worker_model(),
+            );
             set_opt_string(t, "review_model", &self.claude.review_model);
             set_opt_string(t, "conflict_model", &self.claude.conflict_model);
             set_opt_string(t, "pr_draft_model", &self.claude.pr_draft_model);

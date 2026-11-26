@@ -287,12 +287,16 @@ mod tests {
     #[test]
     fn initial_state_shows_all_models_and_preselects_current_value() {
         let cat = sample_catalog();
-        let picker = ModelPickerState::new(AgentBackend::ClaudeCode, "claude-sonnet-5-5", Some(&cat));
+        let picker =
+            ModelPickerState::new(AgentBackend::ClaudeCode, "claude-sonnet-5-5", Some(&cat));
         let items = picker.items("claude-sonnet-5-5", Some(&cat));
         assert_eq!(items.len(), 3); // Default + 2 catalog models
         assert_eq!(picker.selected_idx, 2);
         assert_eq!(
-            picker.selected_item("claude-sonnet-5-5", Some(&cat)).unwrap().value(),
+            picker
+                .selected_item("claude-sonnet-5-5", Some(&cat))
+                .unwrap()
+                .value(),
             "claude-sonnet-5-5"
         );
     }

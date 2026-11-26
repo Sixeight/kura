@@ -32,7 +32,10 @@ impl App {
     pub fn save_settings(&mut self) {
         if self.settings.is_editing() {
             let catalog_ref = &self.model_catalogs;
-            if !self.settings.commit_edit_with_catalog(|b| catalog_ref.get(b)) {
+            if !self
+                .settings
+                .commit_edit_with_catalog(|b| catalog_ref.get(b))
+            {
                 return;
             }
         }
@@ -109,8 +112,7 @@ impl App {
                 return;
             }
             match key.code {
-                KeyCode::Down
-                | KeyCode::Char('n')
+                KeyCode::Down | KeyCode::Char('n')
                     if key.code == KeyCode::Down
                         || key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
@@ -123,10 +125,8 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Up
-                | KeyCode::Char('p')
-                    if key.code == KeyCode::Up
-                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                KeyCode::Up | KeyCode::Char('p')
+                    if key.code == KeyCode::Up || key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
                     if let Some(edit) = self.settings.editing.as_mut()
                         && let Some(picker) = edit.picker.as_mut()
