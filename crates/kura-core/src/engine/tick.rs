@@ -152,6 +152,9 @@ impl KuraEngine {
         }
         if self.state.tick_count.is_multiple_of(20) {
             self.spawn_live_worktree_summary_probes();
+            if self.reap_dead_external_sessions() {
+                changed = true;
+            }
         }
         // 6) Periodic Supervisor heartbeat check
         if self.maybe_tick_live_heartbeat() {
@@ -481,6 +484,7 @@ impl KuraEngine {
                             error,
                         );
                     }
+                    SessionRole::External => {}
                 }
             }
         }

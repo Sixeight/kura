@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// Bumped whenever `Command` / `IpcRequest` / `IpcResponse` gains breaking or new variants
 /// so a newly built CLI/TUI can detect an older resident daemon.
-pub const IPC_PROTOCOL_VERSION: u32 = 14;
+pub const IPC_PROTOCOL_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -212,7 +212,11 @@ impl IpcClient {
     }
 
     pub fn dispatch(&self, cmd: Command) -> Result<()> {
-        match self.send(&IpcRequest::Dispatch(cmd))? {
+        self.dispatch_with_timeout(cmd, Duration::from_secs(5))
+    }
+
+    pub fn dispatch_with_timeout(&self, cmd: Command, timeout: Duration) -> Result<()> {
+        match self.send_with_timeout(&IpcRequest::Dispatch(cmd), timeout)? {
             IpcResponse::Ok => Ok(()),
             IpcResponse::Error(msg) => {
                 if msg.contains("unknown variant") {

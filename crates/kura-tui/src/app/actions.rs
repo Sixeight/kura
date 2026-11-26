@@ -75,6 +75,25 @@ impl App {
             return actions;
         }
 
+        if self.view == ViewMode::Monitor
+            && let Some(sess) = self.selected_monitor_session()
+            && sess.is_external()
+        {
+            let has_pane = self
+                .state()
+                .external_meta(&sess.id)
+                .is_some_and(|m| m.rex_block_id.is_some() || m.tmux_pane.is_some());
+            let can_resume = sess.external_session_id.is_some()
+                && sess
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).exists());
+            actions.attach_worker = self.backend.is_demo() || has_pane || can_resume;
+            if sess.issue_id.0.is_empty() || state.issue_by_id(&sess.issue_id).is_none() {
+                return actions;
+            }
+        }
+
         let Some(issue_id) = self.selected_issue_id() else {
             return actions;
         };
@@ -583,9 +602,60 @@ impl App {
         }
     }
 
+    /// Focuses the live terminal pane (Rex block or tmux pane) running an external session,
+    /// falling back to `claude --resume` if the session has ended or no pane can be focused.
+    pub fn focus_or_attach_external_session(&mut self, session: &AgentSession) {
+        let t = self.t();
+        let label = self.state().session_display_key(session);
+        if self.backend.is_demo() {
+            let cmd = format!("{} --resume", self.agent_binaries.claude);
+            self.set_toast(t.toast_demo_attach_cmd(&cmd));
+            return;
+        }
+
+        let is_live = matches!(
+            session.status,
+            SessionStatus::Running | SessionStatus::WaitingHuman | SessionStatus::Paused
+        );
+        if is_live && let Some(meta) = self.state().external_meta(&session.id).cloned() {
+            if let Some(block_id) = meta.rex_block_id.as_deref()
+                && let Some(rex_sid) = meta
+                    .rex_session_id
+                    .clone()
+                    .or_else(crate::rex_pane::current_session_id)
+                && crate::rex_pane::focus_block(&rex_sid, block_id).is_ok()
+            {
+                self.set_toast(t.toast_focused_external_pane(&label));
+                return;
+            }
+            if let Some(tmux_pane) = meta.tmux_pane.as_deref()
+                && crate::rex_pane::focus_tmux_pane(tmux_pane).is_ok()
+            {
+                self.set_toast(t.toast_focused_external_pane(&label));
+                return;
+            }
+        }
+
+        match plan_attach_with_text(session, &label, &self.agent_binaries, t) {
+            Ok(plan) => {
+                self.pending_viewer = Some(plan.launch);
+            }
+            Err(msg) => {
+                self.set_toast(msg);
+            }
+        }
+    }
+
     /// Opens the selected worker's agent session interactively,
     /// pausing the headless worker first if it is running.
     pub fn attach_selected_worker(&mut self) {
+        if self.view == ViewMode::Monitor
+            && let Some(sess) = self.selected_monitor_session().cloned()
+            && sess.is_external()
+        {
+            self.focus_or_attach_external_session(&sess);
+            return;
+        }
         let t = self.t();
         let Some(issue_id) = self.selected_issue_id() else {
             return;
@@ -598,6 +668,14 @@ impl App {
             .latest_worker_session_for_issue(&issue_id)
             .cloned()
         else {
+            if let Some(ext) = self
+                .state()
+                .latest_external_session_for_issue(&issue_id)
+                .cloned()
+            {
+                self.focus_or_attach_external_session(&ext);
+                return;
+            }
             self.set_toast(t.toast_no_worker_to_attach(&issue_key));
             return;
         };
@@ -886,6 +964,23 @@ impl App {
     }
 
     pub fn dismiss_or_toggle_mute_for_selection(&mut self) {
+        if self.view == ViewMode::Monitor
+            && let Some(sess) = self.selected_monitor_session().cloned()
+            && sess.is_external()
+        {
+            let label = self.state().session_display_key(&sess);
+            let t = self.t();
+            match self.dispatch_command(Command::DismissExternalSession {
+                session_id: sess.id,
+            }) {
+                Ok(()) => {
+                    self.clamp_selections();
+                    self.set_toast(t.toast_dismissed_external_session(&label));
+                }
+                Err(e) => self.set_toast(t.toast_error(e)),
+            }
+            return;
+        }
         if self.view == ViewMode::Inbox {
             match self.selected_inbox_item() {
                 Some(InboxItem::Attention(_)) => {

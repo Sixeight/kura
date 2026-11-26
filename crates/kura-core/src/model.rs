@@ -289,7 +289,7 @@ pub struct ParentContext {
     pub awake_ticks_remaining: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +299,7 @@ pub enum SessionRole {
     Reviewer,
     Supervisor,
     Knowledge,
+    External,
 }
 
 impl SessionRole {
@@ -309,6 +310,7 @@ impl SessionRole {
             Self::Reviewer => "Reviewer",
             Self::Supervisor => "Supervisor",
             Self::Knowledge => "Knowledge",
+            Self::External => "External",
         }
     }
 }
@@ -667,6 +669,10 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
+    pub fn is_external(&self) -> bool {
+        self.role == SessionRole::External
+    }
+
     pub fn display_model(&self) -> &str {
         let trimmed = self.model.trim();
         if trimmed.is_empty() {
@@ -1049,6 +1055,110 @@ pub struct StateSnapshot {
     pub pr_poll_states: Vec<PrPollState>,
     #[serde(default)]
     pub pending_pr_feedback_attentions: Vec<PendingPrFeedbackAttention>,
+    #[serde(default)]
+    pub external_session_meta: Vec<ExternalSessionMeta>,
+}
+
+/// Metadata specific to an externally launched agent session (e.g. a standalone `claude` CLI
+/// reported via Claude Code hooks). Stored alongside `StateSnapshot.sessions` so existing
+/// managed session structs stay minimal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSessionMeta {
+    pub session_id: SessionId,
+    /// Human-readable source identifier (e.g. `"claude-code"`).
+    #[serde(default)]
+    pub source: String,
+    /// Working directory where the external agent is running.
+    #[serde(default)]
+    pub cwd: String,
+    /// Git branch name observed for `cwd`, if inside a git repository.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Path to the external agent's transcript JSONL file, when available.
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+    /// OS process ID of the external agent process, used for liveness checks when `SessionEnd`
+    /// is missed (e.g. terminal window closed abruptly).
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Rex terminal block ID (`REX_BLOCK`), if the external agent runs inside Rex.
+    #[serde(default)]
+    pub rex_block_id: Option<String>,
+    /// Rex session ID resolved at hook time, if running inside Rex.
+    #[serde(default)]
+    pub rex_session_id: Option<String>,
+    /// tmux pane ID (`TMUX_PANE`), if the external agent runs inside tmux.
+    #[serde(default)]
+    pub tmux_pane: Option<String>,
+    /// Short summary of the latest operator prompt sent to the external agent.
+    #[serde(default)]
+    pub prompt_summary: Option<String>,
+    /// True when the external session finished its last turn and is idle at the input prompt
+    /// (distinguished from `WaitingHuman`, which means actively blocked on permission/question).
+    #[serde(default)]
+    pub idle: bool,
+}
+
+impl ExternalSessionMeta {
+    /// Short display label derived from the working directory basename.
+    pub fn dir_name(&self) -> &str {
+        std::path::Path::new(&self.cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("external")
+    }
+}
+
+/// Lifecycle event reported by an external agent hook (e.g. Claude Code hooks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalHookEventKind {
+    SessionStart,
+    UserPromptSubmit,
+    PreToolUse,
+    PostToolUse,
+    PermissionRequest,
+    Notification,
+    Stop,
+    SessionEnd,
+}
+
+/// Normalized payload sent from `kura hook <harness>` to the kura daemon over `kura.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalHookPayload {
+    pub backend: AgentBackend,
+    pub external_session_id: String,
+    pub event: ExternalHookEventKind,
+    pub cwd: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub git_common_dir: Option<String>,
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub tool_summary: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub notification_type: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub rex_block_id: Option<String>,
+    #[serde(default)]
+    pub rex_session_id: Option<String>,
+    #[serde(default)]
+    pub tmux_pane: Option<String>,
+    #[serde(default)]
+    pub token_usage: Option<TokenUsage>,
 }
 
 impl StateSnapshot {
@@ -1196,6 +1306,78 @@ impl StateSnapshot {
 
     pub fn latest_session_for_issue(&self, issue_id: &IssueId) -> Option<&AgentSession> {
         self.sessions.iter().rev().find(|s| &s.issue_id == issue_id)
+    }
+
+    pub fn external_meta(&self, session_id: &SessionId) -> Option<&ExternalSessionMeta> {
+        self.external_session_meta
+            .iter()
+            .find(|m| &m.session_id == session_id)
+    }
+
+    pub fn is_external_session_idle(&self, session: &AgentSession) -> bool {
+        session.is_external()
+            && session.status == SessionStatus::Paused
+            && self.external_meta(&session.id).is_some_and(|m| m.idle)
+    }
+
+    pub fn latest_external_session_for_issue(&self, issue_id: &IssueId) -> Option<&AgentSession> {
+        if issue_id.0.is_empty() {
+            return None;
+        }
+        self.sessions
+            .iter()
+            .rev()
+            .find(|s| &s.issue_id == issue_id && s.role == SessionRole::External)
+    }
+
+    pub fn active_external_session_for_issue(&self, issue_id: &IssueId) -> Option<&AgentSession> {
+        if issue_id.0.is_empty() {
+            return None;
+        }
+        self.sessions.iter().rev().find(|s| {
+            &s.issue_id == issue_id
+                && s.role == SessionRole::External
+                && matches!(
+                    s.status,
+                    SessionStatus::Running | SessionStatus::WaitingHuman | SessionStatus::Paused
+                )
+        })
+    }
+
+    /// Display key for a session in tables/cards (Linear issue key, `SUPERVISOR`, or `EXT:<branch|dir>`).
+    pub fn session_display_key(&self, session: &AgentSession) -> String {
+        if let Some(issue) = self.issue_by_id(&session.issue_id) {
+            return issue.key.clone();
+        }
+        if session.role == SessionRole::External {
+            if let Some(meta) = self.external_meta(&session.id) {
+                return format!("EXT:{}", meta.dir_name());
+            }
+            return "EXT".into();
+        }
+        if session.role == SessionRole::Supervisor || session.issue_id.0.is_empty() {
+            return "SUPERVISOR".into();
+        }
+        "?".into()
+    }
+
+    /// Display repository name for a session, falling back to external directory name when unconfigured.
+    pub fn session_display_repo(&self, session: &AgentSession) -> String {
+        if let Some(repo) = self.repo_by_id(&session.repo_id) {
+            return repo.name.clone();
+        }
+        if session.role == SessionRole::External {
+            if let Some(meta) = self.external_meta(&session.id) {
+                return meta.dir_name().to_string();
+            }
+            if let Some(stripped) = session.repo_id.0.strip_prefix("external:")
+                && !stripped.is_empty()
+            {
+                return stripped.to_string();
+            }
+            return "external".into();
+        }
+        "?".into()
     }
 
     pub fn pending_attentions(&self, repo_filter: Option<&RepoId>) -> Vec<&AttentionRequest> {

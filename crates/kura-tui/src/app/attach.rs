@@ -94,10 +94,11 @@ pub fn plan_attach_with_text(
         AgentBackend::Codex => vec!["resume".into(), external_id],
         AgentBackend::Simulated => unreachable!("handled above"),
     };
-    let pause_first = session.status == SessionStatus::Running;
+    let is_external = session.is_external();
+    let pause_first = !is_external && session.status == SessionStatus::Running;
     let resume_session_on_exit = pause_first.then(|| session.id.clone());
-    let exit_note =
-        (session.status == SessionStatus::Paused).then(|| t.attach_exit_note_paused().to_string());
+    let exit_note = (!is_external && session.status == SessionStatus::Paused)
+        .then(|| t.attach_exit_note_paused().to_string());
     Ok(AttachPlan {
         pause_first,
         launch: ExternalViewerLaunch {

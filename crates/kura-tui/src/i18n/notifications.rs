@@ -21,4 +21,11 @@ impl Text {
             Language::Ja => format!("判断待ち: {title}"),
         }
     }
+
+    pub fn notif_external_needs_attention(self, detail: &str) -> String {
+        match self.lang {
+            Language::En => format!("external claude waiting: {detail}"),
+            Language::Ja => format!("外部 claude 確認待ち: {detail}"),
+        }
+    }
 }

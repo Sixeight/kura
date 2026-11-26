@@ -1,5 +1,6 @@
 mod conflict_guards;
 mod conflict_resolution;
+mod external;
 mod harnesses;
 mod heartbeat;
 mod heartbeat_auto_start;

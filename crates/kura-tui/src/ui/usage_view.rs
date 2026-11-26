@@ -558,7 +558,14 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
     let mut sess_list: Vec<_> = state
         .sessions
         .iter()
-        .filter(|s| s.issue_id == row.issue_id)
+        .filter(|s| {
+            s.issue_id == row.issue_id
+                || row
+                    .issue_id
+                    .0
+                    .strip_prefix("external:")
+                    .is_some_and(|sid| s.id.0 == sid)
+        })
         .collect();
     sess_list.sort_by(|a, b| {
         b.effective_total_tokens()
@@ -627,6 +634,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
                 SessionRole::Reviewer => Color::Green,
                 SessionRole::Supervisor => Color::Yellow,
                 SessionRole::Knowledge => Color::Blue,
+                SessionRole::External => Color::LightMagenta,
             };
             let model_cell = match s.display_effort() {
                 "-" => s.display_model().to_string(),

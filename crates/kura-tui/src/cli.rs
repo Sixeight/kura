@@ -3,10 +3,12 @@ use crate::ui::format_local_datetime;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use kura_core::{
-    AgentBackend, Command, IPC_PROTOCOL_VERSION, InboxEntry, IpcClient, IssueId, KnowledgeContext,
-    KnowledgeScope, KnowledgeStore, KuraConfig, Language, ParentState, SessionId, SessionRole,
-    SessionStatus, StateSnapshot, run_daemon_from_config_path, spawn_detached_daemon,
-    validate_repo_id,
+    AgentBackend, Command, IPC_PROTOCOL_VERSION, InboxEntry, IpcClient, IssueId, KURA_MANAGED_ENV,
+    KnowledgeContext, KnowledgeScope, KnowledgeStore, KuraConfig, Language, ParentState, SessionId,
+    SessionRole, SessionStatus, StateSnapshot, binary_in_path, collect_hook_env,
+    default_claude_settings_path, inspect_claude_hooks, install_claude_hooks,
+    parse_claude_hook_json, resolve_claude_hook_command, run_daemon_from_config_path,
+    spawn_detached_daemon, uninstall_claude_hooks, validate_repo_id,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -72,6 +74,16 @@ pub(crate) enum CliCommand {
     Knowledge {
         #[command(subcommand)]
         action: Option<KnowledgeAction>,
+    },
+    /// Ingest a lifecycle hook event from an external agent (reads hook JSON from stdin)
+    Hook {
+        #[command(subcommand)]
+        harness: HookHarness,
+    },
+    /// Install, inspect, or remove external agent hooks (e.g. ~/.claude/settings.json)
+    Hooks {
+        #[command(subcommand)]
+        action: Option<HooksAction>,
     },
     /// Run the stdio MCP server for Parent Orchestrator or global Supervisor tool calls (used internally by kura)
     Mcp {
@@ -139,6 +151,34 @@ pub(crate) enum KnowledgeAction {
     Enable,
     /// Disable periodic automatic knowledge consolidation (via running daemon)
     Disable,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum HookHarness {
+    /// Handle a Claude Code hook event JSON on stdin and report it to the kura daemon
+    Claude,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum HooksAction {
+    /// Show hook installation status for an external agent (default: claude)
+    Status {
+        /// Target agent harness (currently: claude)
+        #[arg(default_value = "claude")]
+        harness: String,
+    },
+    /// Install kura hooks into the agent's global settings (e.g. ~/.claude/settings.json)
+    Install {
+        /// Target agent harness (currently: claude)
+        #[arg(default_value = "claude")]
+        harness: String,
+    },
+    /// Remove kura hooks from the agent's global settings (keeps all other hooks)
+    Uninstall {
+        /// Target agent harness (currently: claude)
+        #[arg(default_value = "claude")]
+        harness: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -317,8 +357,25 @@ pub(crate) fn handle_daemon_command(config_path: &Path, action: DaemonAction) ->
                         ws.compact_label(),
                         if ws.overridden { "override" } else { "config" }
                     );
+                    let external_active = status
+                        .state
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            s.role == SessionRole::External
+                                && matches!(
+                                    s.status,
+                                    SessionStatus::Running
+                                        | SessionStatus::WaitingHuman
+                                        | SessionStatus::Paused
+                                )
+                        })
+                        .count();
                     println!("  issues synced:   {}", status.state.issues.len());
                     println!("  running workers: {workers}");
+                    if external_active > 0 {
+                        println!("  external agents: {external_active}");
+                    }
                     println!("  needs human:     {pending}");
                     println!("  in review:       {reviews}");
                     let hb = &status.state.heartbeat;
@@ -384,7 +441,7 @@ impl ActiveSessions {
                         parents.push((sess.issue_id.clone(), key));
                     }
                 }
-                SessionRole::Knowledge => {}
+                SessionRole::Knowledge | SessionRole::External => {}
             }
         }
 
@@ -1021,6 +1078,143 @@ pub(crate) fn handle_knowledge_command(config_path: &Path, action: KnowledgeActi
             })?;
             client.dispatch(Command::SetKnowledgeConsolidationEnabled { enabled: false })?;
             println!("Disabled periodic knowledge consolidation.");
+            Ok(())
+        }
+    }
+}
+
+/// Handles `kura hook claude`: reads Claude Code hook JSON from stdin and forwards it to the
+/// resident kura daemon over `kura.sock`. Always exits cleanly (`Ok(())`) when running inside a
+/// kura-managed agent or when the kura daemon is stopped, so standalone `claude` is never blocked.
+pub(crate) fn handle_hook_command(config_path: &Path, harness: HookHarness) -> Result<()> {
+    match harness {
+        HookHarness::Claude => {
+            if std::env::var_os(KURA_MANAGED_ENV).is_some() {
+                return Ok(());
+            }
+
+            let mut raw = String::new();
+            if std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw).is_err()
+                || raw.trim().is_empty()
+            {
+                return Ok(());
+            }
+
+            let socket_path = KuraConfig::load(config_path)
+                .map(|c| c.socket_path())
+                .unwrap_or_else(|_| KuraConfig::default_socket_path());
+            if !socket_path.exists() {
+                return Ok(());
+            }
+
+            // Peek cwd and event name to decide whether to resolve Rex session metadata.
+            let peek: Option<serde_json::Value> = serde_json::from_str(raw.trim()).ok();
+            let event_name = peek
+                .as_ref()
+                .and_then(|v| v.get("hook_event_name"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let resolve_terminal_session = matches!(
+                event_name,
+                "SessionStart" | "UserPromptSubmit" | "PermissionRequest" | "Notification"
+            );
+            let cwd = peek
+                .as_ref()
+                .and_then(|v| v.get("cwd"))
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+
+            let env = collect_hook_env(&cwd, resolve_terminal_session);
+            let Ok(Some(payload)) = parse_claude_hook_json(&raw, &env) else {
+                return Ok(());
+            };
+
+            let client = IpcClient::new(&socket_path);
+            let _ = client.dispatch_with_timeout(
+                Command::ReportExternalHook(Box::new(payload)),
+                Duration::from_millis(250),
+            );
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn handle_hooks_command(action: HooksAction) -> Result<()> {
+    let validate_harness = |harness: &str| -> Result<()> {
+        match harness.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Ok(()),
+            other => anyhow::bail!(
+                "Unsupported hook harness `{other}`. Currently supported: `claude`."
+            ),
+        }
+    };
+
+    let settings_path = default_claude_settings_path();
+    match action {
+        HooksAction::Status { harness } => {
+            validate_harness(&harness)?;
+            let status = inspect_claude_hooks(&settings_path)?;
+            println!("Claude Code hooks ({})", status.settings_path.display());
+            println!(
+                "  status:    {}",
+                if status.is_fully_installed() {
+                    "installed"
+                } else if status.installed_events.is_empty() {
+                    "not installed"
+                } else {
+                    "partially installed"
+                }
+            );
+            if !status.commands.is_empty() {
+                println!("  command:   {}", status.commands.join(", "));
+            }
+            println!(
+                "  installed: {} ({})",
+                status.installed_events.len(),
+                if status.installed_events.is_empty() {
+                    "-".into()
+                } else {
+                    status.installed_events.join(", ")
+                }
+            );
+            if !status.missing_events.is_empty() {
+                println!("  missing:   {}", status.missing_events.join(", "));
+                println!("\nRun `kura hooks install claude` to enable tracking of external `claude` sessions.");
+            }
+            Ok(())
+        }
+        HooksAction::Install { harness } => {
+            validate_harness(&harness)?;
+            let current_exe = std::env::current_exe().ok();
+            let command =
+                resolve_claude_hook_command(current_exe.as_deref(), binary_in_path("kura"));
+            let res = install_claude_hooks(&settings_path, &command)?;
+            println!("Installed kura hooks in {}", res.settings_path.display());
+            println!("  command: {}", res.command);
+            if !res.added_events.is_empty() {
+                println!("  added:   {}", res.added_events.join(", "));
+            }
+            if !res.updated_events.is_empty() {
+                println!("  updated: {}", res.updated_events.join(", "));
+            }
+            println!(
+                "\nStandalone `claude` sessions will now appear in `kura` (Monitor `6`, Inbox `2`, and linked Tree issues) while the kura daemon is running."
+            );
+            Ok(())
+        }
+        HooksAction::Uninstall { harness } => {
+            validate_harness(&harness)?;
+            let removed = uninstall_claude_hooks(&settings_path)?;
+            if removed == 0 {
+                println!("No kura hooks found in {}", settings_path.display());
+            } else {
+                println!(
+                    "Removed {removed} kura hook entries from {}",
+                    settings_path.display()
+                );
+            }
             Ok(())
         }
     }

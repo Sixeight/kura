@@ -1272,26 +1272,17 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .filter(|s| !state.is_issue_id_archived(&s.issue_id) && rf.is_none_or(|f| &s.repo_id == f))
         .map(|s| {
-            let key = state
-                .issue_by_id(&s.issue_id)
-                .map(|i| i.key.clone())
-                .unwrap_or_else(|| {
-                    if s.role == SessionRole::Supervisor || s.issue_id.0.is_empty() {
-                        "SUPERVISOR".into()
-                    } else {
-                        "?".into()
-                    }
-                });
-            let repo = state
-                .repo_by_id(&s.repo_id)
-                .map(|r| r.name.clone())
-                .unwrap_or_else(|| {
-                    if s.role == SessionRole::Supervisor {
-                        t.supervisor_global_scope().into()
-                    } else {
-                        "?".into()
-                    }
-                });
+            let key = state.session_display_key(s);
+            let repo = if s.role == SessionRole::Supervisor {
+                t.supervisor_global_scope().into()
+            } else {
+                state.session_display_repo(s)
+            };
+            let status_label = if state.is_external_session_idle(s) {
+                t.session_status_idle()
+            } else {
+                t.session_status(s.status)
+            };
             let effort = s.display_effort();
             let effort_style = if effort == "-" {
                 Style::default().fg(Color::DarkGray)
@@ -1318,7 +1309,7 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
                 Cell::from(s.backend.short_label()).style(Style::default().fg(Color::Magenta)),
                 Cell::from(s.display_model()),
                 Cell::from(effort).style(effort_style),
-                Cell::from(t.session_status(s.status))
+                Cell::from(status_label)
                     .style(Style::default().fg(session_status_color(s.status))),
                 Cell::from(format!("{:>3}%", s.progress_pct)),
                 Cell::from(elapsed).style(Style::default().fg(Color::DarkGray)),

@@ -266,11 +266,9 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
 
         let is_selected = idx == selected;
         let issue = state.issue_by_id(&sess.issue_id);
-        let key = issue.map(|i| i.key.as_str()).unwrap_or("?");
-        let repo = state
-            .repo_by_id(&sess.repo_id)
-            .map(|r| r.name.as_str())
-            .unwrap_or("?");
+        let ext_meta = state.external_meta(&sess.id);
+        let key = state.session_display_key(sess);
+        let repo = state.session_display_repo(sess);
         let s_color = session_status_color(sess.status);
         let elapsed = if sess.status == SessionStatus::Running {
             format_elapsed(sess.started_at, now)
@@ -288,6 +286,8 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
         };
         let glyph = if sess.status == SessionStatus::Running {
             spinner_char(state.tick_count)
+        } else if state.is_external_session_idle(sess) {
+            "◦"
         } else {
             match sess.status {
                 SessionStatus::Completed => "✓",
@@ -298,21 +298,44 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
             }
         };
 
-        let line1 = Line::from(vec![
+        let mut line1_spans = vec![
             pointer,
             Span::styled(format!("{glyph} "), Style::default().fg(s_color)),
-            Span::styled(
-                format!("{key}  "),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(repo.to_string(), Style::default().fg(Color::Cyan)),
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
+        ];
+        if sess.is_external() {
+            line1_spans.push(Span::styled(
+                "[EXT] ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        line1_spans.push(Span::styled(
+            format!("{key}  "),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        line1_spans.push(Span::styled(repo, Style::default().fg(Color::Cyan)));
+        if let Some(branch) = ext_meta.and_then(|m| m.branch.as_deref()) {
+            line1_spans.push(Span::styled(
+                format!(" ({branch})"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        line1_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        if state.is_external_session_idle(sess) {
+            line1_spans.push(Span::styled(
+                t.session_status_idle(),
+                Style::default().fg(Color::Magenta),
+            ));
+        } else {
+            line1_spans.push(Span::styled(
                 t.session_phase(sess.progress.phase),
                 Style::default()
                     .fg(phase_color(sess.progress.phase))
                     .add_modifier(Modifier::BOLD),
-            ),
+            ));
+        }
+        line1_spans.extend([
             Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
             Span::raw(elapsed),
             Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
@@ -321,6 +344,7 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
                 format_tokens(sess.effective_total_tokens())
             )),
         ]);
+        let line1 = Line::from(line1_spans);
 
         // Line 2: Phase stepper + progress bar (compact bar on narrow cards)
         let line2 = if compact_card {
@@ -368,7 +392,10 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
                 Span::styled("  ▸ ", Style::default().fg(Color::Cyan)),
                 Span::raw(truncate_chars(summary, max_summary)),
             ])
-        } else if let Some(title) = issue.map(|i| i.title.as_str()) {
+        } else if let Some(title) = issue
+            .map(|i| i.title.as_str())
+            .or_else(|| ext_meta.and_then(|m| m.prompt_summary.as_deref()))
+        {
             Line::from(vec![
                 Span::raw("  "),
                 Span::styled(
@@ -527,10 +554,7 @@ fn render_right_panel(frame: &mut Frame, app: &App, area: Rect) {
         String,
     )> = Vec::new();
     for sess in &sessions {
-        let key = state
-            .issue_by_id(&sess.issue_id)
-            .map(|i| i.key.clone())
-            .unwrap_or_else(|| "?".into());
+        let key = state.session_display_key(sess);
         for ms in &sess.progress.milestones {
             milestones.push((ms.timestamp, key.clone(), ms.phase, ms.label.clone()));
         }

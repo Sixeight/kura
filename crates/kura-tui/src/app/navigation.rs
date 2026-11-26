@@ -333,16 +333,21 @@ impl App {
         list
     }
 
+    pub fn selected_monitor_session(&self) -> Option<&kura_core::AgentSession> {
+        self.monitor_sessions().get(self.monitor_idx).copied()
+    }
+
     pub fn open_selected_monitor_issue(&mut self) {
-        if let Some(issue_id) = self
-            .monitor_sessions()
-            .get(self.monitor_idx)
-            .map(|s| s.issue_id.clone())
-        {
-            self.select_issue_in_tree(&issue_id);
+        let Some(sess) = self.selected_monitor_session().cloned() else {
+            return;
+        };
+        if !sess.issue_id.0.is_empty() && self.state().issue_by_id(&sess.issue_id).is_some() {
+            self.select_issue_in_tree(&sess.issue_id);
             if self.is_compact() {
                 self.compact_tree_detail = true;
             }
+        } else if sess.is_external() {
+            self.focus_or_attach_external_session(&sess);
         }
     }
 

@@ -196,6 +196,12 @@ impl SqliteStore {
                 event_ids_json TEXT NOT NULL,
                 formatted_feedback TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS external_session_meta (
+                session_id TEXT PRIMARY KEY,
+                meta_json TEXT NOT NULL,
+                sort_order INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -799,6 +805,20 @@ impl StateStore for SqliteStore {
             }
         }
 
+        let mut external_session_meta = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT meta_json FROM external_session_meta ORDER BY sort_order ASC",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                let raw = r?;
+                if let Ok(meta) = serde_json::from_str::<ExternalSessionMeta>(&raw) {
+                    external_session_meta.push(meta);
+                }
+            }
+        }
+
         Ok(StateSnapshot {
             repos,
             issues,
@@ -813,6 +833,7 @@ impl StateStore for SqliteStore {
             inbox_priorities,
             pr_poll_states,
             pending_pr_feedback_attentions,
+            external_session_meta,
         })
     }
 
@@ -1130,6 +1151,21 @@ impl StateStore for SqliteStore {
                     item.pr_url,
                     serde_json::to_string(&item.event_ids)?,
                     item.formatted_feedback,
+                ])?;
+            }
+        }
+
+        tx.execute("DELETE FROM external_session_meta", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO external_session_meta (session_id, meta_json, sort_order)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (idx, meta) in state.external_session_meta.iter().enumerate() {
+                stmt.execute(params![
+                    meta.session_id.0,
+                    serde_json::to_string(meta)?,
+                    idx as i64,
                 ])?;
             }
         }

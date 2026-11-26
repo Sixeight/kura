@@ -20,6 +20,14 @@ impl Text {
         self.pick("muted  ", "ミュート  ")
     }
 
+    pub const fn badge_external(self) -> &'static str {
+        self.pick("ext  ", "外部  ")
+    }
+
+    pub const fn badge_external_waiting(self) -> &'static str {
+        self.pick("ext!  ", "外部要確認  ")
+    }
+
     pub const fn status_review_muted(self) -> &'static str {
         self.pick("review muted", "レビューミュート中")
     }

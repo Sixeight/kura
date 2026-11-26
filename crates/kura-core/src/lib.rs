@@ -6,6 +6,7 @@ pub mod config;
 pub mod daemon;
 pub mod desktop_notification;
 pub mod engine;
+pub mod external_hook;
 pub mod grok_runner;
 pub mod ipc;
 pub mod knowledge;
@@ -40,6 +41,13 @@ pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon}
 pub use engine::{
     KNOWLEDGE_CONSOLIDATION_SCHEMA, KnowledgeConsolidationOutput, KuraEngine, RepoKnowledgeOutput,
 };
+pub use external_hook::{
+    CLAUDE_HOOK_EVENTS, ClaudeHookEnv, ClaudeHooksInstallResult, ClaudeHooksStatus,
+    ClaudeTranscriptSummary, KURA_CLAUDE_HOOK_SUBCOMMAND, collect_hook_env,
+    default_claude_settings_path, inspect_claude_hooks, install_claude_hooks,
+    parse_claude_hook_json, read_claude_transcript_summary, resolve_claude_hook_command,
+    summarize_claude_tool_call, uninstall_claude_hooks,
+};
 pub use ipc::{DaemonStatus, DaemonStatusPoll, IPC_PROTOCOL_VERSION, IpcClient};
 pub use knowledge::{
     ConsolidationResult, ConsolidationUpdate, InboxEntry, KnowledgeScope, KnowledgeStore,
@@ -72,8 +80,8 @@ pub use rui::{
 };
 pub use runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
 pub use sandbox::{
-    HarnessDiagnosis, SandboxBackend, SandboxDiagnosis, SandboxProfileSource, build_sandbox,
-    diagnose_harnesses, diagnose_sandbox,
+    HarnessDiagnosis, KURA_MANAGED_ENV, SandboxBackend, SandboxDiagnosis, SandboxProfileSource,
+    build_sandbox, diagnose_harnesses, diagnose_sandbox,
 };
 pub use sqlite_store::SqliteStore;
 pub use store::{InMemoryStore, StateStore};

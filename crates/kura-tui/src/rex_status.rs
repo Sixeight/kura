@@ -145,6 +145,49 @@ impl RexStatus {
             };
             records.insert(id, (issue.key.clone(), record));
         }
+
+        // Include active external agent sessions (e.g. standalone `claude` via hooks) so
+        // waiting/working states surface on kura's Rex tab as well.
+        for sess in &state.sessions {
+            if !sess.is_external() {
+                continue;
+            }
+            let (record_state, kind, msg) = match sess.status {
+                kura_core::SessionStatus::WaitingHuman => (
+                    State::Blocked,
+                    Some(BlockedKind::Permission),
+                    sess.progress
+                        .blocker_note
+                        .clone()
+                        .unwrap_or_else(|| "Approval needed".into()),
+                ),
+                kura_core::SessionStatus::Running => (
+                    State::Working,
+                    None,
+                    sess.progress
+                        .current_summary
+                        .clone()
+                        .or_else(|| {
+                            state
+                                .external_meta(&sess.id)
+                                .and_then(|m| m.prompt_summary.clone())
+                        })
+                        .unwrap_or_else(|| "External agent working".into()),
+                ),
+                _ => continue,
+            };
+            let label = state.session_display_key(sess);
+            let Some(id) = record_id(&format!("ext-{}", sess.id.0)) else {
+                continue;
+            };
+            let record = Record {
+                state: record_state,
+                kind,
+                title: Some(label.clone()),
+                msg: Some(msg),
+            };
+            records.insert(id, (label, record));
+        }
         records
     }
 

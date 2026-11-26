@@ -250,24 +250,53 @@ impl App {
             if !self.usage_include_archived && state.is_issue_id_archived(&sess.issue_id) {
                 continue;
             }
-            let (issue_key, title, status, repo_id) = match state.issue_by_id(&sess.issue_id) {
-                Some(i) => (i.key.clone(), i.title.clone(), i.status, i.repo_id.clone()),
-                None => (
-                    sess.issue_id.0.clone(),
-                    String::new(),
-                    IssueStatus::Done,
-                    sess.repo_id.clone(),
-                ),
-            };
+            let (row_issue_id, issue_key, title, status, repo_id) =
+                match state.issue_by_id(&sess.issue_id) {
+                    Some(i) => (
+                        sess.issue_id.clone(),
+                        i.key.clone(),
+                        i.title.clone(),
+                        i.status,
+                        i.repo_id.clone(),
+                    ),
+                    None if sess.is_external() => {
+                        let key = state.session_display_key(sess);
+                        let meta = state.external_meta(&sess.id);
+                        let title = meta
+                            .and_then(|m| m.prompt_summary.clone())
+                            .or_else(|| meta.and_then(|m| m.branch.clone()))
+                            .unwrap_or_else(|| "External session".into());
+                        let status = match sess.status {
+                            SessionStatus::Running => IssueStatus::InProgress,
+                            SessionStatus::WaitingHuman => IssueStatus::WaitingHuman,
+                            SessionStatus::Failed => IssueStatus::Failed,
+                            _ => IssueStatus::Done,
+                        };
+                        (
+                            IssueId(format!("external:{}", sess.id.0)),
+                            key,
+                            title,
+                            status,
+                            sess.repo_id.clone(),
+                        )
+                    }
+                    None => (
+                        sess.issue_id.clone(),
+                        sess.issue_id.0.clone(),
+                        String::new(),
+                        IssueStatus::Done,
+                        sess.repo_id.clone(),
+                    ),
+                };
             let repo_name = state
                 .repo_by_id(&repo_id)
                 .map(|r| r.name.clone())
-                .unwrap_or_else(|| repo_id.0.clone());
+                .unwrap_or_else(|| state.session_display_repo(sess));
 
             let entry = by_issue
-                .entry(sess.issue_id.clone())
+                .entry(row_issue_id.clone())
                 .or_insert_with(|| IssueUsageRow {
-                    issue_id: sess.issue_id.clone(),
+                    issue_id: row_issue_id,
                     issue_key,
                     title,
                     repo_name,
@@ -286,7 +315,7 @@ impl App {
             entry.cost_usd += sess.effective_cost_usd();
             entry.usage.add_assign(&sess.token_usage);
             match sess.role {
-                SessionRole::SubWorker => {
+                SessionRole::SubWorker | SessionRole::External => {
                     entry.worker_tokens = entry.worker_tokens.saturating_add(tok);
                     entry.worker_sessions += 1;
                 }

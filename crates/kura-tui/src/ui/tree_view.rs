@@ -205,6 +205,23 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                             Style::default().fg(Color::DarkGray),
                         ),
                     ];
+                    if let Some(ext) = state.active_external_session_for_issue(&issue.id) {
+                        if ext.status == SessionStatus::WaitingHuman {
+                            spans.push(Span::styled(
+                                t.badge_external_waiting(),
+                                Style::default()
+                                    .fg(Color::Yellow)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        } else {
+                            spans.push(Span::styled(
+                                t.badge_external(),
+                                Style::default()
+                                    .fg(Color::Magenta)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                    }
                     if !compact && let Some(badge) = linear_status_badge(issue) {
                         spans.push(badge);
                     }
@@ -398,6 +415,24 @@ fn push_issue_status_badges(
     t: Text,
     compact: bool,
 ) {
+    if let Some(ext) = state.active_external_session_for_issue(&issue.id) {
+        if ext.status == SessionStatus::WaitingHuman {
+            spans.push(Span::styled(
+                t.badge_external_waiting(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                t.badge_external(),
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+
     if state.pending_attention_for_issue(&issue.id).is_some() {
         spans.push(Span::styled(
             if compact { "! " } else { t.badge_human() },

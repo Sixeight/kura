@@ -1,4 +1,4 @@
-use crate::model::{AgentBackend, AttentionId, IssueId, SessionId};
+use crate::model::{AgentBackend, AttentionId, ExternalHookPayload, IssueId, SessionId};
 use serde::{Deserialize, Serialize};
 
 /// UI 層から kura-core に対して発行できる操作コマンド。
@@ -73,6 +73,10 @@ pub enum Command {
     SetKnowledgeConsolidationEnabled { enabled: bool },
     /// 待機中 Worker キューの優先順位を変更する
     ReorderWorkerQueue { issue_ids: Vec<IssueId> },
+    /// 外部エージェント（ターミナル直叩きの claude 等）のフックイベントを取り込む
+    ReportExternalHook(Box<ExternalHookPayload>),
+    /// 外部エージェントのセッションを kura の一覧から取り除く
+    DismissExternalSession { session_id: SessionId },
     /// バックグラウンドイベントを処理し、デモモードでは 1 ステップ進める
     Tick,
 }

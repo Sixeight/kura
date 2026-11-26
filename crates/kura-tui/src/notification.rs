@@ -99,6 +99,29 @@ impl NotificationTracker {
             ));
         }
 
+        // External sessions (e.g. standalone `claude` via hooks) raise WaitingHuman without
+        // creating an AttentionRequest, so surface transitions into WaitingHuman directly.
+        for sess in &state.sessions {
+            if !sess.is_external() || sess.status != SessionStatus::WaitingHuman {
+                continue;
+            }
+            let was_waiting =
+                self.session_status.get(&sess.id) == Some(&SessionStatus::WaitingHuman);
+            if was_waiting {
+                continue;
+            }
+            let detail = sess
+                .progress
+                .blocker_note
+                .as_deref()
+                .unwrap_or("approval required");
+            attentions.push(notification(
+                NotificationLevel::Attention,
+                state.session_display_key(sess),
+                text.notif_external_needs_attention(detail),
+            ));
+        }
+
         let mut transitions = Vec::new();
         for issue in &state.issues {
             let Some(prev) = self.issue_status.get(&issue.id) else {

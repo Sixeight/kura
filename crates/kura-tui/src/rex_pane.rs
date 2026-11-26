@@ -121,6 +121,75 @@ fn parse_first_block_id(stdout: &[u8]) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Focuses an existing Rex block in `session_id` (making its window active if needed).
+pub fn focus_block(session_id: &str, block_id: &str) -> Result<(), String> {
+    let payload = json!({
+        "session_id": session_id,
+        "block_id": block_id,
+    })
+    .to_string();
+    let output = ProcessCommand::new("rex")
+        .args([
+            "api",
+            "call",
+            "--autostart=false",
+            "--session",
+            session_id,
+            "session.focus_block",
+        ])
+        .arg(&payload)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run `rex`: {e}"))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if stderr.is_empty() {
+        Err(format!("`rex api call` exited with {}", output.status))
+    } else {
+        Err(stderr)
+    }
+}
+
+/// Focuses an existing tmux pane (switching window/client if needed).
+pub fn focus_tmux_pane(pane_id: &str) -> Result<(), String> {
+    let _ = ProcessCommand::new("tmux")
+        .args(["switch-client", "-t", pane_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = ProcessCommand::new("tmux")
+        .args(["select-window", "-t", pane_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let output = ProcessCommand::new("tmux")
+        .args(["select-pane", "-t", pane_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run `tmux`: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("`tmux select-pane` exited with {}", output.status)
+        } else {
+            stderr
+        })
+    }
+}
+
 /// Waits in a background thread for a Rex terminal block's process to exit (or for the block to close),
 /// then invokes `on_exit`. If spawning `rex wait` fails, `on_exit` is not called.
 pub fn spawn_wait_for_block(

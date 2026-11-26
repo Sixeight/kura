@@ -65,6 +65,20 @@ impl Text {
         }
     }
 
+    pub fn toast_focused_external_pane(self, label: &str) -> String {
+        match self.lang {
+            Language::En => format!("Focused external pane ({label})"),
+            Language::Ja => format!("外部セッションのペインへ移動しました ({label})"),
+        }
+    }
+
+    pub fn toast_dismissed_external_session(self, label: &str) -> String {
+        match self.lang {
+            Language::En => format!("Dismissed external session ({label})"),
+            Language::Ja => format!("外部セッションを一覧から消去しました ({label})"),
+        }
+    }
+
     pub const fn toast_select_issue_for_linear_status(self) -> &'static str {
         self.pick(
             "Select an issue to change its Linear status",

@@ -72,6 +72,10 @@ impl Text {
         }
     }
 
+    pub const fn session_status_idle(self) -> &'static str {
+        self.pick("Idle", "入力待ち")
+    }
+
     pub const fn session_role(self, role: SessionRole) -> &'static str {
         match role {
             SessionRole::ParentOrchestrator => self.pick("Parent", "親"),
@@ -79,6 +83,7 @@ impl Text {
             SessionRole::Reviewer => self.pick("Reviewer", "レビュアー"),
             SessionRole::Supervisor => self.pick("Supervisor", "統括"),
             SessionRole::Knowledge => self.pick("Knowledge", "知見"),
+            SessionRole::External => self.pick("External", "外部"),
         }
     }
 

@@ -9,6 +9,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+/// Environment variable set on every agent process spawned by `kura` so external hooks
+/// (such as `kura hook claude` in `~/.claude/settings.json`) can ignore kura-managed sessions.
+pub const KURA_MANAGED_ENV: &str = "KURA_MANAGED";
+
 /// A program and its arguments, before or after sandbox wrapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandLine {
@@ -704,6 +708,7 @@ impl AgentSandbox {
         let wrapped = self.backend.wrap(inner, &ctx);
         let mut cmd = Command::new(&wrapped.program);
         cmd.args(&wrapped.args)
+            .env(KURA_MANAGED_ENV, "1")
             .process_group(0)
             .current_dir(&spec.working_dir)
             .stdin(Stdio::null())

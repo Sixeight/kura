@@ -1,3 +1,4 @@
+mod external;
 mod heartbeat;
 mod knowledge;
 mod linear_sync;
@@ -797,9 +798,10 @@ impl KuraEngine {
         let mut state = store.load()?;
         state.repos = config.repositories();
 
-        // Any session left `Running` from a previous crashed process is marked `Paused` on startup
+        // Any managed session left `Running` from a previous crashed process is marked `Paused` on startup.
+        // External sessions keep their live status if their process is still alive (reaped below otherwise).
         for sess in &mut state.sessions {
-            if sess.status == SessionStatus::Running {
+            if sess.status == SessionStatus::Running && sess.role != SessionRole::External {
                 sess.status = SessionStatus::Paused;
             }
         }
@@ -885,6 +887,9 @@ impl KuraEngine {
             active_knowledge_inboxes: Vec::new(),
         };
         engine.sync_worker_settings_snapshot();
+        if engine.reap_dead_external_sessions() {
+            let _ = engine.persist_state();
+        }
 
         // Trigger initial Linear sync automatically if API key is present
         if engine.has_linear_client() {
@@ -955,7 +960,7 @@ impl KuraEngine {
         }
 
         for sess in &mut self.state.sessions {
-            if sess.status == SessionStatus::Running {
+            if sess.status == SessionStatus::Running && sess.role != SessionRole::External {
                 sess.status = SessionStatus::Paused;
             }
         }
@@ -1118,6 +1123,11 @@ impl KuraEngine {
             }
             Command::ReorderWorkerQueue { issue_ids } => {
                 self.reorder_worker_queue(&issue_ids);
+                Ok(true)
+            }
+            Command::ReportExternalHook(payload) => Ok(self.apply_external_hook(*payload)),
+            Command::DismissExternalSession { session_id } => {
+                self.dismiss_external_session(&session_id)?;
                 Ok(true)
             }
             Command::Tick => Ok(self.tick()),
