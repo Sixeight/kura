@@ -12,7 +12,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
-#[command(name = "kura", about = "Linear-driven multi-agent control center")]
+#[command(
+    name = "kura",
+    about = "Linear-driven multi-agent control center",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (built ", env!("KURA_BUILD_TIME"), ")")
+)]
 pub(crate) struct Cli {
     /// Path to config.toml (defaults to ~/.config/kura/config.toml)
     #[arg(short, long, env = "KURA_CONFIG")]
