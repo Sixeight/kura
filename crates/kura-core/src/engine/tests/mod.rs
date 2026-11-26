@@ -8,6 +8,7 @@ mod knowledge;
 mod linear;
 mod linear_comments;
 mod linear_status_change;
+mod linear_tracked_sync;
 mod mcp;
 mod parent;
 mod parent_status;

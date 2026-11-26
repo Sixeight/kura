@@ -4,9 +4,11 @@ use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::time::Duration;
 
 const LINEAR_GRAPHQL_URL: &str = "https://api.linear.app/graphql";
+const TRACKED_SYNC_BATCH_SIZE: usize = 50;
 
 const SYNC_QUERY: &str = r#"
 query KuraSyncIssues($filter: IssueFilter!, $after: String) {
@@ -44,6 +46,40 @@ query KuraSyncIssues($filter: IssueFilter!, $after: String) {
           labels { nodes { name } }
         }
       }
+    }
+  }
+}
+"#;
+
+const TRACKED_SYNC_QUERY: &str = r#"
+query KuraSyncTrackedIssues($filter: IssueFilter!, $after: String) {
+  issues(
+    first: 50
+    after: $after
+    includeArchived: true
+    filter: $filter
+    orderBy: updatedAt
+  ) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id
+      identifier
+      title
+      description
+      url
+      branchName
+      priority
+      archivedAt
+      trashed
+      parent {
+        id
+        team { key }
+        labels { nodes { name } }
+      }
+      assignee { name }
+      team { key }
+      state { name type }
+      labels { nodes { name } }
     }
   }
 }
@@ -302,13 +338,27 @@ pub struct LinearUpdatedIssue {
 #[derive(Clone)]
 pub struct LinearClient {
     api_key: String,
+    endpoint: String,
     http: Client,
 }
 
 impl LinearClient {
     pub fn new(api_key: String) -> Result<Self> {
+        Self::build(api_key, LINEAR_GRAPHQL_URL.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_endpoint(api_key: String, endpoint: String) -> Result<Self> {
+        Self::build(api_key, endpoint)
+    }
+
+    fn build(api_key: String, endpoint: String) -> Result<Self> {
         let http = Client::builder().timeout(Duration::from_secs(20)).build()?;
-        Ok(Self { api_key, http })
+        Ok(Self {
+            api_key,
+            endpoint,
+            http,
+        })
     }
 
     #[cfg(test)]
@@ -326,6 +376,19 @@ impl LinearClient {
         repos: &[RepoConfig],
         label: Option<&str>,
         assignees: &[&str],
+    ) -> Result<Vec<Issue>> {
+        self.fetch_issues_for_workspace_with_tracked(repos, label, assignees, &[])
+    }
+
+    /// Fetch open parent issues (and their children) matching the workspace filter, plus the
+    /// current Linear state of any already-synced `tracked_issue_ids` omitted from the open query
+    /// (for example because they moved to a completed/canceled state on Linear).
+    pub fn fetch_issues_for_workspace_with_tracked(
+        &self,
+        repos: &[RepoConfig],
+        label: Option<&str>,
+        assignees: &[&str],
+        tracked_issue_ids: &[String],
     ) -> Result<Vec<Issue>> {
         if repos.is_empty() {
             bail!("No repositories configured in config.toml");
@@ -347,7 +410,44 @@ impl LinearClient {
             }
         }
 
-        Ok(convert_nodes_to_issues(nodes, repos))
+        let mut issues = convert_nodes_to_issues(nodes, repos);
+        let mut fetched_ids: HashSet<String> = issues.iter().map(|i| i.id.0.clone()).collect();
+        let open_parent_ids: HashSet<String> = issues
+            .iter()
+            .filter(|i| i.is_parent())
+            .map(|i| i.id.0.clone())
+            .collect();
+
+        let mut seen_missing = HashSet::new();
+        let missing_ids: Vec<&str> = tracked_issue_ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !fetched_ids.contains(*id) && seen_missing.insert(*id))
+            .collect();
+
+        if !missing_ids.is_empty() {
+            let mut tracked_nodes = Vec::new();
+            for chunk in missing_ids.chunks(TRACKED_SYNC_BATCH_SIZE) {
+                let id_filter = build_tracked_sync_filter(chunk);
+                let mut after: Option<String> = None;
+                loop {
+                    let page = self.fetch_tracked_sync_page(&id_filter, after.as_deref())?;
+                    tracked_nodes.extend(page.nodes);
+                    match page.page_info.end_cursor {
+                        Some(cursor) if page.page_info.has_next_page => after = Some(cursor),
+                        _ => break,
+                    }
+                }
+            }
+            for issue in convert_tracked_nodes_to_issues(tracked_nodes, repos, &open_parent_ids) {
+                if fetched_ids.insert(issue.id.0.clone()) {
+                    issues.push(issue);
+                }
+            }
+        }
+
+        Ok(issues)
     }
 
     fn fetch_sync_page(&self, filter: &Value, after: Option<&str>) -> Result<IssueConnection> {
@@ -361,7 +461,7 @@ impl LinearClient {
 
         let resp = self
             .http
-            .post(LINEAR_GRAPHQL_URL)
+            .post(&self.endpoint)
             .header("Authorization", &self.api_key)
             .json(&payload)
             .send()
@@ -371,6 +471,53 @@ impl LinearClient {
         let body: GraphQlResponse = resp
             .json()
             .context("Failed to decode Linear GraphQL response")?;
+
+        if !status.is_success() {
+            bail!("Linear API returned HTTP {status}");
+        }
+        if let Some(errors) = body.errors
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .into_iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("Linear GraphQL error: {msg}");
+        }
+
+        let data = body
+            .data
+            .context("Linear GraphQL response contained no data")?;
+
+        Ok(data.issues)
+    }
+
+    fn fetch_tracked_sync_page(
+        &self,
+        filter: &Value,
+        after: Option<&str>,
+    ) -> Result<TrackedIssueConnection> {
+        let payload = json!({
+            "query": TRACKED_SYNC_QUERY,
+            "variables": {
+                "filter": filter,
+                "after": after,
+            }
+        });
+
+        let resp = self
+            .http
+            .post(&self.endpoint)
+            .header("Authorization", &self.api_key)
+            .json(&payload)
+            .send()
+            .context("Failed to call Linear GraphQL API")?;
+
+        let status = resp.status();
+        let body: TrackedGraphQlResponse = resp
+            .json()
+            .context("Failed to decode Linear tracked-issues GraphQL response")?;
 
         if !status.is_success() {
             bail!("Linear API returned HTTP {status}");
@@ -580,7 +727,7 @@ impl LinearClient {
     fn execute_graphql(&self, payload: &Value, op_name: &str) -> Result<Value> {
         let resp = self
             .http
-            .post(LINEAR_GRAPHQL_URL)
+            .post(&self.endpoint)
             .header("Authorization", &self.api_key)
             .json(payload)
             .send()
@@ -619,7 +766,7 @@ impl LinearClient {
         let payload = json!({ "query": query, "variables": variables });
         let resp = self
             .http
-            .post(LINEAR_GRAPHQL_URL)
+            .post(&self.endpoint)
             .header("Authorization", &self.api_key)
             .json(&payload)
             .send()
@@ -649,7 +796,7 @@ impl LinearClient {
         let payload = json!({ "query": DIAGNOSE_QUERY });
         let resp = self
             .http
-            .post(LINEAR_GRAPHQL_URL)
+            .post(&self.endpoint)
             .header("Authorization", &self.api_key)
             .json(&payload)
             .send()
@@ -764,6 +911,55 @@ struct DiagnoseStateNode {
 struct GraphQlResponse {
     data: Option<SyncData>,
     errors: Option<Vec<GraphQlError>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackedGraphQlResponse {
+    data: Option<TrackedSyncData>,
+    errors: Option<Vec<GraphQlError>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackedSyncData {
+    issues: TrackedIssueConnection,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrackedIssueConnection {
+    nodes: Vec<LinearTrackedNode>,
+    #[serde(default)]
+    page_info: PageInfo,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinearTrackedNode {
+    id: String,
+    identifier: String,
+    title: String,
+    description: Option<String>,
+    url: String,
+    branch_name: Option<String>,
+    #[serde(default)]
+    priority: f64,
+    #[serde(default)]
+    archived_at: Option<String>,
+    #[serde(default)]
+    trashed: Option<bool>,
+    #[serde(default)]
+    parent: Option<LinearTrackedParentRef>,
+    assignee: Option<LinearUser>,
+    team: LinearTeam,
+    state: LinearState,
+    labels: LabelConnection,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearTrackedParentRef {
+    id: String,
+    team: LinearTeam,
+    labels: LabelConnection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -902,6 +1098,12 @@ fn build_sync_filter(team_keys: &[String], label: Option<&str>, assignees: &[&st
     Value::Object(filter)
 }
 
+fn build_tracked_sync_filter(issue_ids: &[&str]) -> Value {
+    json!({
+        "id": { "in": issue_ids }
+    })
+}
+
 fn build_assignee_filter(assignees: &[&str]) -> Option<Value> {
     let mut clauses = Vec::new();
     for raw in assignees {
@@ -989,6 +1191,81 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
                 review_muted: false,
             });
         }
+    }
+    out
+}
+
+fn convert_tracked_nodes_to_issues(
+    nodes: Vec<LinearTrackedNode>,
+    repos: &[RepoConfig],
+    open_parent_ids: &HashSet<String>,
+) -> Vec<Issue> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let labels: Vec<String> = node.labels.nodes.into_iter().map(|l| l.name).collect();
+        let (kind, repo_id, in_open_scope) = match node.parent {
+            Some(parent) => {
+                let parent_labels: Vec<String> =
+                    parent.labels.nodes.into_iter().map(|l| l.name).collect();
+                let parent_repo = resolve_repo_id(&parent.team.key, &parent_labels, repos);
+                let child_repo = find_repo_by_label(&labels, repos).unwrap_or_else(|| {
+                    if node.team.key.eq_ignore_ascii_case(&parent.team.key) {
+                        parent_repo
+                    } else {
+                        resolve_repo_id(&node.team.key, &labels, repos)
+                    }
+                });
+                let open = open_parent_ids.contains(&parent.id);
+                (
+                    IssueKind::Sub {
+                        parent_id: IssueId(parent.id),
+                    },
+                    child_repo,
+                    open,
+                )
+            }
+            None => (
+                IssueKind::Parent,
+                resolve_repo_id(&node.team.key, &labels, repos),
+                false,
+            ),
+        };
+
+        let raw_status = if node.archived_at.is_some() || node.trashed.unwrap_or(false) {
+            IssueStatus::Archived
+        } else {
+            map_linear_state(&node.state.state_type, &node.state.name)
+        };
+        // A tracked parent omitted from the open sync query is either completed/canceled/archived
+        // or no longer matches the workspace filter. A tracked sub-issue stays active only when
+        // its parent was returned as open in this sync (e.g. a parent with >30 children).
+        let status = if raw_status.is_archived() || !in_open_scope {
+            IssueStatus::Archived
+        } else {
+            raw_status
+        };
+
+        out.push(Issue {
+            id: IssueId(node.id),
+            key: node.identifier,
+            title: node.title,
+            description: node.description.unwrap_or_default(),
+            repo_id,
+            kind,
+            status,
+            linear_url: node.url,
+            branch_name: node.branch_name.filter(|s| !s.is_empty()),
+            pr_url: None,
+            review_summary: None,
+            agent_review: None,
+            linear_fields: Some(linear_fields(
+                &node.state,
+                node.priority,
+                node.assignee,
+                &labels,
+            )),
+            review_muted: false,
+        });
     }
     out
 }
@@ -2450,5 +2727,422 @@ mod tests {
         // Custom completed state is allowed when archive guard is None
         let gql = build_issue_update_gql_input(&released_input, Some(&detail), None).unwrap();
         assert_eq!(gql["stateId"], json!("st-released"));
+    }
+
+    fn spawn_mock_linear_server(
+        responses: Vec<Value>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded);
+        let handle = std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break 0;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body_json: Value =
+                    serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+                recorded_clone.lock().unwrap().push(body_json);
+
+                let resp_body = serde_json::to_string(&response).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{addr}/graphql"), recorded, handle)
+    }
+
+    #[test]
+    fn tracked_sync_fetches_completed_and_canceled_issues_omitted_from_open_query() {
+        let repos = vec![
+            RepoConfig {
+                id: "api".into(),
+                name: "api".into(),
+                path: "/tmp/api".into(),
+                default_branch: "main".into(),
+                linear_team: "CORE".into(),
+                linear_label: Some("repo:api".into()),
+                ..Default::default()
+            },
+            RepoConfig {
+                id: "web".into(),
+                name: "web".into(),
+                path: "/tmp/web".into(),
+                default_branch: "main".into(),
+                linear_team: "CORE".into(),
+                linear_label: Some("repo:web".into()),
+                ..Default::default()
+            },
+        ];
+
+        // 1st response: open query returns only p-open (and its first child c-open)
+        let open_resp = json!({
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "id": "p-open",
+                        "identifier": "CORE-1",
+                        "title": "Open parent",
+                        "description": null,
+                        "url": "https://linear.app/x/CORE-1",
+                        "branchName": null,
+                        "priority": 2,
+                        "assignee": { "name": "Alice" },
+                        "team": { "key": "CORE" },
+                        "state": { "name": "In Progress", "type": "started" },
+                        "labels": { "nodes": [{ "name": "repo:api" }] },
+                        "children": { "nodes": [] }
+                    }]
+                }
+            }
+        });
+
+        // 2nd response: tracked by-ID query returns completed parent, its canceled sub,
+        // an open sub of p-open (beyond first 30 children), and a trashed issue
+        let tracked_resp = json!({
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [
+                        {
+                            "id": "p-done",
+                            "identifier": "CORE-2",
+                            "title": "Finished parent (updated)",
+                            "description": "Shipped",
+                            "url": "https://linear.app/x/CORE-2",
+                            "branchName": "feat/core-2",
+                            "priority": 1,
+                            "archivedAt": null,
+                            "trashed": false,
+                            "parent": null,
+                            "assignee": { "name": "Bob" },
+                            "team": { "key": "CORE" },
+                            "state": { "name": "Done", "type": "completed" },
+                            "labels": { "nodes": [{ "name": "repo:api" }] }
+                        },
+                        {
+                            "id": "s-canceled",
+                            "identifier": "CORE-3",
+                            "title": "Dropped sub",
+                            "description": null,
+                            "url": "https://linear.app/x/CORE-3",
+                            "branchName": null,
+                            "priority": 0,
+                            "archivedAt": null,
+                            "trashed": false,
+                            "parent": {
+                                "id": "p-done",
+                                "team": { "key": "CORE" },
+                                "labels": { "nodes": [{ "name": "repo:api" }] }
+                            },
+                            "assignee": null,
+                            "team": { "key": "CORE" },
+                            "state": { "name": "Canceled", "type": "canceled" },
+                            "labels": { "nodes": [{ "name": "repo:web" }] }
+                        },
+                        {
+                            "id": "s-overflow",
+                            "identifier": "CORE-31",
+                            "title": "31st sub of open parent",
+                            "description": null,
+                            "url": "https://linear.app/x/CORE-31",
+                            "branchName": null,
+                            "priority": 3,
+                            "archivedAt": null,
+                            "trashed": false,
+                            "parent": {
+                                "id": "p-open",
+                                "team": { "key": "CORE" },
+                                "labels": { "nodes": [{ "name": "repo:api" }] }
+                            },
+                            "assignee": { "name": "Alice" },
+                            "team": { "key": "CORE" },
+                            "state": { "name": "In Review", "type": "started" },
+                            "labels": { "nodes": [] }
+                        },
+                        {
+                            "id": "p-trashed",
+                            "identifier": "CORE-4",
+                            "title": "Trashed while started",
+                            "description": null,
+                            "url": "https://linear.app/x/CORE-4",
+                            "branchName": null,
+                            "priority": 0,
+                            "archivedAt": "2026-11-26T00:00:00Z",
+                            "trashed": true,
+                            "parent": null,
+                            "assignee": null,
+                            "team": { "key": "CORE" },
+                            "state": { "name": "In Progress", "type": "started" },
+                            "labels": { "nodes": [] }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let (endpoint, recorded, handle) = spawn_mock_linear_server(vec![open_resp, tracked_resp]);
+        let client = LinearClient::with_endpoint("test-key".into(), endpoint).unwrap();
+
+        let tracked_ids = vec![
+            "p-open".into(),
+            "p-done".into(),
+            "s-canceled".into(),
+            "s-overflow".into(),
+            "p-trashed".into(),
+        ];
+        let issues = client
+            .fetch_issues_for_workspace_with_tracked(&repos, None, &[], &tracked_ids)
+            .unwrap();
+        handle.join().unwrap();
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        // Second request must query only the missing tracked IDs with includeArchived: true
+        assert!(
+            requests[1]["query"]
+                .as_str()
+                .unwrap()
+                .contains("includeArchived: true")
+        );
+        assert_eq!(
+            requests[1]["variables"]["filter"],
+            json!({ "id": { "in": ["p-done", "s-canceled", "s-overflow", "p-trashed"] } })
+        );
+
+        let by_id = |id: &str| issues.iter().find(|i| i.id.0 == id).unwrap();
+
+        let p_done = by_id("p-done");
+        assert_eq!(p_done.status, IssueStatus::Archived);
+        assert_eq!(p_done.title, "Finished parent (updated)");
+        assert_eq!(p_done.description, "Shipped");
+        assert_eq!(
+            p_done.linear_fields,
+            Some(LinearFields {
+                state_name: "Done".into(),
+                priority: 1,
+                assignee: Some("Bob".into()),
+                labels: vec!["repo:api".into()],
+            })
+        );
+
+        let s_canceled = by_id("s-canceled");
+        assert_eq!(s_canceled.status, IssueStatus::Archived);
+        assert_eq!(s_canceled.repo_id, RepoId("web".into()));
+        assert_eq!(s_canceled.parent_id(), Some(&IssueId("p-done".into())));
+        assert_eq!(
+            s_canceled
+                .linear_fields
+                .as_ref()
+                .map(|f| f.state_name.as_str()),
+            Some("Canceled")
+        );
+
+        // Sub-issue of an open parent stays active with its current status and inherits parent repo
+        let s_overflow = by_id("s-overflow");
+        assert_eq!(s_overflow.status, IssueStatus::InReview);
+        assert_eq!(s_overflow.repo_id, RepoId("api".into()));
+        assert_eq!(s_overflow.parent_id(), Some(&IssueId("p-open".into())));
+
+        // Archived/trashed issue in Linear maps to Archived even if workflow state is started
+        let p_trashed = by_id("p-trashed");
+        assert_eq!(p_trashed.status, IssueStatus::Archived);
+        assert_eq!(
+            p_trashed
+                .linear_fields
+                .as_ref()
+                .map(|f| f.state_name.as_str()),
+            Some("In Progress")
+        );
+    }
+
+    #[test]
+    fn tracked_sync_skips_extra_request_when_all_tracked_ids_returned_by_open_query() {
+        let repos = vec![RepoConfig {
+            id: "api".into(),
+            linear_team: "CORE".into(),
+            ..Default::default()
+        }];
+        let open_resp = json!({
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "id": "p-1",
+                        "identifier": "CORE-1",
+                        "title": "Open",
+                        "description": null,
+                        "url": "https://linear.app/x/CORE-1",
+                        "branchName": null,
+                        "priority": 0,
+                        "assignee": null,
+                        "team": { "key": "CORE" },
+                        "state": { "name": "Todo", "type": "unstarted" },
+                        "labels": { "nodes": [] },
+                        "children": { "nodes": [] }
+                    }]
+                }
+            }
+        });
+        let (endpoint, recorded, handle) = spawn_mock_linear_server(vec![open_resp]);
+        let client = LinearClient::with_endpoint("test-key".into(), endpoint).unwrap();
+
+        let issues = client
+            .fetch_issues_for_workspace_with_tracked(&repos, None, &[], &["p-1".into()])
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(issues.len(), 1);
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tracked_sync_archives_open_parent_that_dropped_out_of_workspace_filter_while_updating_fields()
+     {
+        let repos = vec![RepoConfig {
+            id: "api".into(),
+            linear_team: "CORE".into(),
+            ..Default::default()
+        }];
+        let open_resp = json!({
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": []
+                }
+            }
+        });
+        let tracked_resp = json!({
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "id": "p-reassigned",
+                        "identifier": "CORE-9",
+                        "title": "Reassigned issue",
+                        "description": null,
+                        "url": "https://linear.app/x/CORE-9",
+                        "branchName": null,
+                        "priority": 2,
+                        "archivedAt": null,
+                        "trashed": false,
+                        "parent": null,
+                        "assignee": { "name": "SomeoneElse" },
+                        "team": { "key": "CORE" },
+                        "state": { "name": "In Progress", "type": "started" },
+                        "labels": { "nodes": [] }
+                    }]
+                }
+            }
+        });
+        let (endpoint, _recorded, handle) = spawn_mock_linear_server(vec![open_resp, tracked_resp]);
+        let client = LinearClient::with_endpoint("test-key".into(), endpoint).unwrap();
+
+        let issues = client
+            .fetch_issues_for_workspace_with_tracked(
+                &repos,
+                Some("kura"),
+                &["me"],
+                &["p-reassigned".into()],
+            )
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].status, IssueStatus::Archived);
+        assert_eq!(
+            issues[0].linear_fields,
+            Some(LinearFields {
+                state_name: "In Progress".into(),
+                priority: 2,
+                assignee: Some("SomeoneElse".into()),
+                labels: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn tracked_sync_batches_more_than_50_missing_ids() {
+        let repos = vec![RepoConfig {
+            id: "api".into(),
+            linear_team: "CORE".into(),
+            ..Default::default()
+        }];
+        let empty_page = json!({
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": []
+                }
+            }
+        });
+        let (endpoint, recorded, handle) =
+            spawn_mock_linear_server(vec![empty_page.clone(), empty_page.clone(), empty_page]);
+        let client = LinearClient::with_endpoint("test-key".into(), endpoint).unwrap();
+
+        let tracked_ids: Vec<String> = (0..55).map(|i| format!("id-{i:02}")).collect();
+        let issues = client
+            .fetch_issues_for_workspace_with_tracked(&repos, None, &[], &tracked_ids)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert!(issues.is_empty());
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[1]["variables"]["filter"]["id"]["in"]
+                .as_array()
+                .unwrap()
+                .len(),
+            50
+        );
+        assert_eq!(
+            requests[2]["variables"]["filter"]["id"]["in"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
     }
 }

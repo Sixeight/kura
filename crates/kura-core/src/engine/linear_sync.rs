@@ -609,6 +609,16 @@ impl KuraEngine {
     }
 
     pub(super) fn trigger_linear_sync(&mut self) -> Result<()> {
+        let mut tracked_by_repo: HashMap<RepoId, Vec<String>> = HashMap::new();
+        for issue in &self.state.issues {
+            if !self.state.is_issue_archived(issue) {
+                tracked_by_repo
+                    .entry(issue.repo_id.clone())
+                    .or_default()
+                    .push(issue.id.0.clone());
+            }
+        }
+
         let EngineMode::Live {
             config,
             linear,
@@ -678,10 +688,18 @@ impl KuraEngine {
                     continue;
                 };
                 let assignees = ws.normalized_assignees();
-                match client.fetch_issues_for_workspace(
+                let mut tracked_ids: Vec<String> = ws_repos
+                    .iter()
+                    .filter_map(|repo| tracked_by_repo.get(&RepoId(repo.id.clone())))
+                    .flat_map(|ids| ids.iter().cloned())
+                    .collect();
+                tracked_ids.sort();
+                tracked_ids.dedup();
+                match client.fetch_issues_for_workspace_with_tracked(
                     &ws_repos,
                     ws.normalized_label(),
                     &assignees,
+                    &tracked_ids,
                 ) {
                     Ok(ws_issues) => {
                         outcome.issues.extend(ws_issues);
@@ -819,9 +837,10 @@ impl KuraEngine {
             }
         }
 
-        // Completed/canceled parent issues are excluded from the Linear sync query so they are
-        // not fetched endlessly. Any previously synced issue no longer returned by Linear is
-        // transitioned to Archived so it drops out of active views.
+        // Tracked issues omitted from the open sync query are fetched individually by ID during
+        // Linear sync so completed/canceled/updated fields are reflected. Any previously synced
+        // issue still absent from `fetched` (e.g. permanently deleted in Linear) is transitioned
+        // to Archived so it drops out of active views.
         let mut archived_parent_ids = Vec::new();
         let mut archived_issue_ids = Vec::new();
         for existing in &mut self.state.issues {
