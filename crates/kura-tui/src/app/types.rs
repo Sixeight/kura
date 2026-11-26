@@ -411,6 +411,39 @@ impl WorkerConfigModal {
 }
 
 #[derive(Debug, Clone)]
+pub struct LinearStatusModal {
+    pub issue_id: IssueId,
+    pub issue_key: String,
+    pub issue_title: String,
+    pub current_state_id: Option<String>,
+    pub current_state_name: String,
+    pub states: Vec<kura_core::WorkflowState>,
+    pub selected: usize,
+    pub scroll: Cell<usize>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl LinearStatusModal {
+    pub fn is_current_state(&self, state: &kura_core::WorkflowState) -> bool {
+        if let Some(cur_id) = self.current_state_id.as_deref() {
+            state.id == cur_id
+        } else {
+            !self.current_state_name.is_empty()
+                && state.name.eq_ignore_ascii_case(&self.current_state_name)
+        }
+    }
+
+    pub fn select_current(&mut self) {
+        if let Some(pos) = self.states.iter().position(|s| self.is_current_state(s)) {
+            self.selected = pos;
+        } else {
+            self.selected = 0;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ActiveModal {
     Attention(AttentionModal),
     ParentMessage(ParentMessageModal),
@@ -418,6 +451,7 @@ pub enum ActiveModal {
     Notifications(NotificationsModal),
     Heartbeat(HeartbeatModal),
     ActionMenu(ActionMenuModal),
+    LinearStatus(LinearStatusModal),
 }
 
 /// Active two-stroke shortcut prefix shown in the which-key popup.
@@ -476,6 +510,7 @@ pub enum ActionKind {
     TogglePause,
     AttachWorker,
     MoveToTodo,
+    ChangeLinearStatus,
     FoldParent,
     // Review
     ViewDiff,
@@ -651,6 +686,7 @@ pub struct AvailableActions {
     pub toggle_mute_review: bool,
     pub review_muted: bool,
     pub move_to_todo: bool,
+    pub change_linear_status: bool,
     pub has_pr: bool,
     pub has_linear_url: bool,
 }

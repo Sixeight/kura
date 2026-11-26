@@ -57,6 +57,8 @@ impl KuraEngine {
                 issue_id: issue_id.0,
                 issue_key,
                 desired,
+                explicit: None,
+                rollback: None,
             });
         }
     }
@@ -70,17 +72,37 @@ impl KuraEngine {
         for r in results {
             let message = match r.outcome {
                 Ok(StateChange::Update { state_name, .. }) => {
-                    if let Some(fields) = self
+                    let matched_id = self
                         .state
                         .issues
-                        .iter_mut()
+                        .iter()
                         .find(|i| {
                             (!r.issue_id.is_empty() && i.id.0 == r.issue_id)
                                 || (r.issue_id.is_empty() && i.key == r.issue_key)
                         })
-                        .and_then(|i| i.linear_fields.as_mut())
-                    {
-                        fields.state_name = state_name.clone();
+                        .map(|i| i.id.clone());
+                    if let Some(target_id) = matched_id {
+                        if let Some(state_type) = r.resolved_state_type.as_deref() {
+                            let next_status = classify_linear_state(state_type, &state_name);
+                            self.apply_manual_linear_status_locally(
+                                &target_id,
+                                &state_name,
+                                next_status,
+                                "Issue archived via Linear status change",
+                            );
+                        } else if let Some(issue) =
+                            self.state.issues.iter_mut().find(|i| i.id == target_id)
+                        {
+                            match issue.linear_fields.as_mut() {
+                                Some(fields) => fields.state_name = state_name.clone(),
+                                None => {
+                                    issue.linear_fields = Some(LinearFields {
+                                        state_name: state_name.clone(),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
                     }
                     format!("Linear status of {} -> {state_name}", r.issue_key)
                 }
@@ -90,16 +112,314 @@ impl KuraEngine {
                     r.issue_key,
                     r.desired.label()
                 ),
-                Err(err) => format!(
-                    "Failed to update Linear status of {} to {}: {err}",
-                    r.issue_key,
-                    r.desired.label()
-                ),
+                Err(err) => {
+                    if let Some(rb) = r.rollback {
+                        self.rollback_manual_linear_status(&IssueId(r.issue_id.clone()), rb);
+                    }
+                    let target_label = r
+                        .explicit_state_name
+                        .as_deref()
+                        .unwrap_or_else(|| r.desired.label());
+                    format!(
+                        "Failed to update Linear status of {} to {target_label}: {err}",
+                        r.issue_key,
+                    )
+                }
             };
             self.push_event(None, Some(r.issue_key), message);
             changed = true;
         }
         changed
+    }
+
+    pub fn prepare_linear_states(&self, issue_id: &IssueId) -> Result<PreparedLinearStates> {
+        let Some(issue) = self.state.issue_by_id(issue_id) else {
+            bail!("Issue not found");
+        };
+        if self.is_demo() {
+            let states = demo_workflow_states();
+            let current_name = issue
+                .linear_fields
+                .as_ref()
+                .map(|f| f.state_name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_state_name_for_status(issue.status))
+                .to_string();
+            let current_id = states
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(&current_name))
+                .map(|s| s.id.clone());
+            return Ok(PreparedLinearStates::Ready(Box::new(LinearIssueStates {
+                issue_id: issue.id.clone(),
+                current_state_id: current_id,
+                current_state_name: current_name,
+                states,
+            })));
+        }
+        let (client, _) = self.linear_client_and_workspace_repos(&issue.repo_id)?;
+        Ok(PreparedLinearStates::Fetch(Box::new(LinearStatesJob {
+            client,
+            issue_id: issue.id.clone(),
+        })))
+    }
+
+    pub fn get_linear_states(&self, issue_id: &IssueId) -> Result<LinearIssueStates> {
+        match self.prepare_linear_states(issue_id)? {
+            PreparedLinearStates::Ready(states) => Ok(*states),
+            PreparedLinearStates::Fetch(job) => job.run(),
+        }
+    }
+
+    pub(super) fn set_linear_status(
+        &mut self,
+        issue_id: &IssueId,
+        state_name: String,
+        state_id: Option<String>,
+        state_type: Option<String>,
+    ) -> Result<()> {
+        let state_name = state_name.trim().to_string();
+        if state_name.is_empty() {
+            bail!("Linear status name cannot be empty");
+        }
+        let state_id = state_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let state_type = state_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let Some(target) = self.state.issue_by_id(issue_id).cloned() else {
+            bail!("Issue not found");
+        };
+
+        let known_target_status = state_type
+            .as_deref()
+            .map(|ty| classify_linear_state(ty, &state_name));
+        let archive_guard_error = if let Some(status) = known_target_status {
+            if status.is_archived() {
+                let blockers = self.active_workers_blocking_archive(&target);
+                if !blockers.is_empty() {
+                    let details = blockers
+                        .iter()
+                        .map(|(key, s)| format!("{key} ({})", s.label()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    bail!(
+                        "Cannot move {} to a completed/canceled state while active worker(s) exist: {details}",
+                        target.key
+                    );
+                }
+            }
+            None
+        } else {
+            self.check_archive_guard_for_state_name(&target, Some(&state_name))?
+        };
+
+        if self.is_demo() {
+            let demo_states = demo_workflow_states();
+            let (resolved_name, resolved_status) = match known_target_status {
+                Some(status) => (state_name, status),
+                None => {
+                    let resolved = resolve_workflow_state_choice(
+                        &demo_states,
+                        state_id.as_deref(),
+                        &state_name,
+                    )?;
+                    if resolved.classify().is_archived()
+                        && let Some(err) = archive_guard_error
+                    {
+                        bail!("{err}");
+                    }
+                    (resolved.name.clone(), resolved.classify())
+                }
+            };
+            self.apply_manual_linear_status_locally(
+                issue_id,
+                &resolved_name,
+                resolved_status,
+                "Issue archived via Linear status change",
+            );
+            self.push_event(
+                Some(target.repo_id),
+                Some(target.key.clone()),
+                format!("Linear status of {} -> {resolved_name}", target.key),
+            );
+            return Ok(());
+        }
+
+        let (client, _) = self.linear_client_and_workspace_repos(&target.repo_id)?;
+        if self.linear_status.pusher.is_none() {
+            bail!("Linear status pusher is unavailable");
+        }
+
+        let previous_status = target.status;
+        let previous_state_name = target.linear_fields.as_ref().map(|f| f.state_name.clone());
+        let previous_parent_state = target
+            .is_parent()
+            .then(|| self.state.parent_context(issue_id).map(|c| c.state))
+            .flatten();
+
+        let (desired_status, rollback) = if let Some(next_status) = known_target_status {
+            self.apply_manual_linear_status_locally(
+                issue_id,
+                &state_name,
+                next_status,
+                "Issue archived via Linear status change",
+            );
+            (
+                next_status,
+                Some(StatusPushRollback {
+                    expected_status: next_status,
+                    previous_status,
+                    previous_state_name,
+                    previous_parent_state,
+                }),
+            )
+        } else {
+            (previous_status, None)
+        };
+
+        if let Some(pusher) = &self.linear_status.pusher {
+            let _ = pusher.jobs.send(StatusPushJob {
+                client,
+                issue_id: issue_id.0.clone(),
+                issue_key: target.key.clone(),
+                desired: desired_status,
+                explicit: Some(ExplicitLinearState {
+                    state_id,
+                    state_name: state_name.clone(),
+                    archive_guard_error,
+                }),
+                rollback,
+            });
+        }
+        self.push_event(
+            Some(target.repo_id),
+            Some(target.key.clone()),
+            format!(
+                "Updating Linear status of {} -> {state_name}...",
+                target.key
+            ),
+        );
+        Ok(())
+    }
+
+    pub(super) fn apply_manual_linear_status_locally(
+        &mut self,
+        target_id: &IssueId,
+        state_name: &str,
+        next_status: IssueStatus,
+        resolve_reason: &str,
+    ) {
+        let Some(is_parent) = self
+            .state
+            .issues
+            .iter_mut()
+            .find(|i| &i.id == target_id)
+            .map(|existing| {
+                existing.status = next_status;
+                if existing.status != IssueStatus::InReview {
+                    existing.review_muted = false;
+                }
+                match existing.linear_fields.as_mut() {
+                    Some(fields) => fields.state_name = state_name.to_string(),
+                    None => {
+                        existing.linear_fields = Some(LinearFields {
+                            state_name: state_name.to_string(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                existing.is_parent()
+            })
+        else {
+            return;
+        };
+
+        self.linear_status
+            .baseline
+            .insert(target_id.clone(), next_status);
+
+        if next_status.is_archived() {
+            self.resolve_pending_attentions_for_issue(target_id, None, resolve_reason);
+            if is_parent
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| &c.issue_id == target_id)
+            {
+                ctx.state = ParentState::Completed;
+            }
+        } else if is_parent {
+            match self
+                .state
+                .parent_contexts
+                .iter_mut()
+                .find(|c| &c.issue_id == target_id)
+            {
+                Some(ctx) => {
+                    if ctx.state == ParentState::Completed {
+                        ctx.state = ParentState::Idle;
+                    }
+                }
+                None => {
+                    self.state.parent_contexts.push(ParentContext {
+                        issue_id: target_id.clone(),
+                        state: ParentState::Idle,
+                        summary: "Synced from Linear. Press [s] to wake Parent Orchestrator."
+                            .into(),
+                        plan: vec![],
+                        decisions: vec![],
+                        messages: vec![],
+                        wake_count: 0,
+                        total_tokens: 0,
+                        last_woke_reason: None,
+                        last_woke_at: None,
+                        awake_ticks_remaining: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    fn rollback_manual_linear_status(&mut self, target_id: &IssueId, rb: StatusPushRollback) {
+        let mut rolled_back = false;
+        if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == target_id)
+            && issue.status == rb.expected_status
+        {
+            issue.status = rb.previous_status;
+            match (issue.linear_fields.as_mut(), rb.previous_state_name) {
+                (Some(fields), Some(prev)) => fields.state_name = prev,
+                (Some(fields), None) => fields.state_name.clear(),
+                (None, Some(prev)) => {
+                    issue.linear_fields = Some(LinearFields {
+                        state_name: prev,
+                        ..Default::default()
+                    });
+                }
+                (None, None) => {}
+            }
+            rolled_back = true;
+        }
+        if rolled_back {
+            self.linear_status
+                .baseline
+                .insert(target_id.clone(), rb.previous_status);
+            if let Some(prev_parent_state) = rb.previous_parent_state
+                && let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| &c.issue_id == target_id)
+            {
+                ctx.state = prev_parent_state;
+            }
+        }
     }
 
     /// ライフサイクルイベント完了時のサマリコメントを非同期キューへ投入する。

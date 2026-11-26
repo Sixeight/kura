@@ -181,6 +181,13 @@ impl App {
                 let pause_label = actions
                     .toggle_pause_label
                     .unwrap_or_else(|| t.wk_pause_resume());
+                let linear_state_detail = self
+                    .selected_issue_id()
+                    .and_then(|id| self.state().issue_by_id(&id))
+                    .and_then(|i| i.linear_fields.as_ref())
+                    .map(|f| f.state_name.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 vec![
                     WhichKeyEntry {
                         key: 's',
@@ -245,6 +252,14 @@ impl App {
                         enabled: actions.move_to_todo,
                         accent: ActionAccent::Warning,
                         action: ActionKind::MoveToTodo,
+                    },
+                    WhichKeyEntry {
+                        key: 'l',
+                        label: t.wk_change_linear_status().into(),
+                        detail: linear_state_detail,
+                        enabled: actions.change_linear_status,
+                        accent: ActionAccent::Primary,
+                        action: ActionKind::ChangeLinearStatus,
                     },
                 ]
             }
@@ -575,6 +590,23 @@ impl App {
                 accent: ActionAccent::Warning,
             });
         }
+        if actions.change_linear_status {
+            let linear_state_detail = self
+                .selected_issue_id()
+                .and_then(|id| self.state().issue_by_id(&id))
+                .and_then(|i| i.linear_fields.as_ref())
+                .map(|f| f.state_name.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            items.push(ActionMenuItem {
+                category: ActionCategory::Agent,
+                kind: ActionKind::ChangeLinearStatus,
+                shortcut: "a l",
+                label: t.wk_change_linear_status().into(),
+                detail: linear_state_detail,
+                accent: ActionAccent::Primary,
+            });
+        }
         if actions.message_parent {
             items.push(ActionMenuItem {
                 category: ActionCategory::Agent,
@@ -784,6 +816,7 @@ impl App {
             ActionKind::TogglePause => self.toggle_pause_selected_session(),
             ActionKind::AttachWorker => self.attach_selected_worker(),
             ActionKind::MoveToTodo => self.move_selected_issue_to_todo(),
+            ActionKind::ChangeLinearStatus => self.open_linear_status_modal(),
             ActionKind::FoldParent => self.toggle_fold_selected_parent(),
             ActionKind::ViewDiff => self.open_diff_for_selection(),
             ActionKind::OpenViewer => self.open_external_viewer(),

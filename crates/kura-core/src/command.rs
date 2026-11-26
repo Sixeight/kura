@@ -44,6 +44,15 @@ pub enum Command {
     SetReviewMuted { issue_id: IssueId, muted: bool },
     /// Backlog の Issue を Ready にし、Linear の state も Todo に変える
     MoveIssueToTodo { issue_id: IssueId },
+    /// Issue の Linear ワークフローステータスを指定した状態に変更する
+    SetLinearStatus {
+        issue_id: IssueId,
+        state_name: String,
+        #[serde(default)]
+        state_id: Option<String>,
+        #[serde(default)]
+        state_type: Option<String>,
+    },
     /// Sub Issue の worktree / ブランチを破棄して Ready に戻す
     DiscardWorktree { issue_id: IssueId },
     /// config.toml を書き換えずに Sub Worker のハーネス・モデル・effort をランタイム上書きする

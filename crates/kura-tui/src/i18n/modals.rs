@@ -67,6 +67,39 @@ impl Text {
         self.pick(" close", " 閉じる")
     }
 
+    pub const fn hint_reload(self) -> &'static str {
+        self.pick(" reload   ", " 再取得   ")
+    }
+
+    pub const fn modal_linear_status_title(self) -> &'static str {
+        self.pick(" Linear Status ", " Linear ステータス変更 ")
+    }
+
+    pub const fn modal_linear_status_current_label(self) -> &'static str {
+        self.pick("Current: ", "現在: ")
+    }
+
+    pub const fn modal_linear_status_loading(self) -> &'static str {
+        self.pick(
+            "Loading Linear workflow states...",
+            "Linear のワークフローステータスを取得中...",
+        )
+    }
+
+    pub const fn modal_linear_status_retry_hint(self) -> &'static str {
+        self.pick(
+            "Press [r] to retry or [esc] to close.",
+            "[r] で再試行、[esc] で閉じます。",
+        )
+    }
+
+    pub const fn modal_linear_status_empty(self) -> &'static str {
+        self.pick(
+            "No Linear workflow states found for this team.",
+            "このチームの Linear ワークフローステータスが見つかりませんでした。",
+        )
+    }
+
     pub fn modal_parent_message_title(self, key: &str) -> String {
         match self.lang {
             Language::En => format!(" Message Parent Agent — {key} "),
@@ -524,6 +557,10 @@ impl Text {
         self.pick("Move Backlog to Todo", "Backlog を Todo へ移動")
     }
 
+    pub const fn wk_change_linear_status(self) -> &'static str {
+        self.pick("Change Linear status", "Linear ステータスを変更")
+    }
+
     pub const fn wk_fold_parent(self) -> &'static str {
         self.pick("Fold / unfold parent", "親グループを開閉")
     }
@@ -650,6 +687,7 @@ impl Text {
                     ("a p", "Pause / resume selected worker"),
                     ("a a", "Attach to worker session"),
                     ("a t", "Move Backlog issue to Todo"),
+                    ("a l", "Change Linear status"),
                 ],
             },
             HelpSection {
@@ -760,6 +798,7 @@ impl Text {
                     ("a p", "選択中のワーカーを一時停止・再開"),
                     ("a a", "ワーカーのエージェントセッションに接続"),
                     ("a t", "Backlog イシューを Todo へ移動"),
+                    ("a l", "Linear ステータスを変更"),
                 ],
             },
             HelpSection {

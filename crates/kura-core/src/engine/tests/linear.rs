@@ -329,6 +329,9 @@ fn linear_status_push_result_updates_shown_linear_state_name() {
             issue_id: "issue-core-101".into(),
             issue_key: "CORE-101".into(),
             desired: IssueStatus::Done,
+            explicit_state_name: None,
+            resolved_state_type: None,
+            rollback: None,
             outcome: Ok(StateChange::Update {
                 state_id: "s-done".into(),
                 state_name: "Done".into(),

@@ -16,9 +16,9 @@ pub use attach::{AgentBinaries, plan_attach_with_text};
 pub use types::{
     ActionAccent, ActionCategory, ActionKind, ActionMenuItem, ActionMenuModal, ActiveModal,
     AttentionModal, AvailableActions, DetailTab, ExternalViewerLaunch, HeartbeatModal, InboxItem,
-    IssueUsageRow, KeyPrefix, NotificationsModal, ParentMessageModal, ReviewMenuAction,
-    ReviewModal, TextInput, TreeRow, UsageSortMode, ViewMode, WhichKeyEntry, WorkerConfigField,
-    WorkerConfigModal,
+    IssueUsageRow, KeyPrefix, LinearStatusModal, NotificationsModal, ParentMessageModal,
+    ReviewMenuAction, ReviewModal, TextInput, TreeRow, UsageSortMode, ViewMode, WhichKeyEntry,
+    WorkerConfigField, WorkerConfigModal,
 };
 
 use crate::backend::KuraBackend;
@@ -181,6 +181,57 @@ impl DiffWorker {
     }
 }
 
+struct LinearStatesFetchJob {
+    issue_id: IssueId,
+    generation: u64,
+}
+
+struct LinearStatesFetchResult {
+    issue_id: IssueId,
+    generation: u64,
+    result: Result<kura_core::LinearIssueStates, String>,
+}
+
+struct LinearStatesWorker {
+    req_tx: mpsc::Sender<LinearStatesFetchJob>,
+    res_rx: mpsc::Receiver<LinearStatesFetchResult>,
+    next_generation: u64,
+    in_flight: Option<(IssueId, u64)>,
+}
+
+impl LinearStatesWorker {
+    fn spawn(client: kura_core::IpcClient) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<LinearStatesFetchJob>();
+        let (res_tx, res_rx) = mpsc::channel::<LinearStatesFetchResult>();
+        thread::spawn(move || {
+            while let Ok(mut job) = req_rx.recv() {
+                while let Ok(newer) = req_rx.try_recv() {
+                    job = newer;
+                }
+                let result = client
+                    .fetch_linear_states(&job.issue_id)
+                    .map_err(|e| format!("{e:#}"));
+                if res_tx
+                    .send(LinearStatesFetchResult {
+                        issue_id: job.issue_id,
+                        generation: job.generation,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            req_tx,
+            res_rx,
+            next_generation: 0,
+            in_flight: None,
+        }
+    }
+}
+
 pub struct App {
     pub backend: KuraBackend,
     pub review_config: ReviewConfig,
@@ -228,6 +279,8 @@ pub struct App {
     conflict_worker: Option<ConflictWorker>,
     /// Background worker for non-blocking daemon `GetIssueDiff` fetches.
     diff_worker: Option<DiffWorker>,
+    /// Background worker for non-blocking daemon `GetLinearStates` fetches.
+    linear_states_worker: Option<LinearStatesWorker>,
     pub pending_viewer: Option<ExternalViewerLaunch>,
     /// Set when the user presses `e` in Settings to open `config.toml` in `$EDITOR`.
     pub pending_config_editor: Option<PathBuf>,
@@ -278,6 +331,7 @@ impl App {
     ) -> Self {
         let (attach_resume_tx, attach_resume_rx) = mpsc::channel();
         let diff_worker = backend.ipc_client().map(DiffWorker::spawn);
+        let linear_states_worker = backend.ipc_client().map(LinearStatesWorker::spawn);
         let conflict_worker = (!backend.is_demo()).then(ConflictWorker::spawn);
         let mut app = Self {
             backend,
@@ -316,6 +370,7 @@ impl App {
             github_remote_cache: RefCell::new(HashMap::new()),
             conflict_worker,
             diff_worker,
+            linear_states_worker,
             pending_viewer: None,
             pending_config_editor: None,
             settings: SettingsState::new(None, KuraConfig::default()),
@@ -491,6 +546,46 @@ impl App {
         true
     }
 
+    fn drain_linear_states_results(&mut self) -> bool {
+        let mut latest: Option<LinearStatesFetchResult> = None;
+        if let Some(worker) = self.linear_states_worker.as_mut() {
+            while let Ok(res) = worker.res_rx.try_recv() {
+                if worker
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|(_, generation)| *generation == res.generation)
+                {
+                    worker.in_flight = None;
+                    latest = Some(res);
+                }
+            }
+        }
+        let Some(res) = latest else {
+            return false;
+        };
+        let Some(ActiveModal::LinearStatus(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.issue_id != res.issue_id {
+            return false;
+        }
+        modal.loading = false;
+        match res.result {
+            Ok(loaded) => {
+                modal.current_state_id = loaded.current_state_id;
+                modal.current_state_name = loaded.current_state_name;
+                modal.states = loaded.states;
+                modal.error = None;
+                modal.select_current();
+                modal.scroll.set(0);
+            }
+            Err(err) => {
+                modal.error = Some(err);
+            }
+        }
+        true
+    }
+
     pub fn ensure_models_loaded(&mut self, backend: AgentBackend) {
         let binary = self.agent_binaries.binary_for(backend).to_string();
         self.model_catalogs.ensure_loaded(backend, &binary);
@@ -533,6 +628,7 @@ impl App {
         let attach_changed = self.drain_attach_resumes();
         let conflict_changed = self.drain_conflict_results();
         let diff_changed = self.drain_diff_results();
+        let linear_states_changed = self.drain_linear_states_results();
         let models_changed = self.drain_model_catalog_results();
 
         if state_changed {
@@ -545,7 +641,12 @@ impl App {
             self.clamp_selections();
         }
 
-        state_changed || attach_changed || conflict_changed || diff_changed || models_changed
+        state_changed
+            || attach_changed
+            || conflict_changed
+            || diff_changed
+            || linear_states_changed
+            || models_changed
     }
 
     /// Returns `true` when any background worker has an in-flight request whose completion should
@@ -561,11 +662,19 @@ impl App {
                 .diff_worker
                 .as_ref()
                 .is_some_and(|w| w.in_flight.is_some())
+            || self
+                .linear_states_worker
+                .as_ref()
+                .is_some_and(|w| w.in_flight.is_some())
     }
 
     /// Returns `true` when spinners or transient banners are visible on screen and need periodic redraws.
     pub fn has_active_animation(&self) -> bool {
-        if self.backend.is_syncing() || self.toast.is_some() || !self.notifications.is_empty() {
+        if self.backend.is_syncing()
+            || self.toast.is_some()
+            || !self.notifications.is_empty()
+            || matches!(&self.modal, Some(ActiveModal::LinearStatus(m)) if m.loading)
+        {
             return true;
         }
         let state = self.state();
@@ -602,6 +711,7 @@ impl App {
         let attach_changed = self.drain_attach_resumes();
         let conflict_changed = self.drain_conflict_results();
         let diff_changed = self.drain_diff_results();
+        let linear_states_changed = self.drain_linear_states_results();
         let models_changed = self.drain_model_catalog_results();
 
         if state_changed || self.backend.is_demo() {
@@ -622,6 +732,7 @@ impl App {
             || attach_changed
             || conflict_changed
             || diff_changed
+            || linear_states_changed
             || models_changed
             || self.has_active_animation()
     }

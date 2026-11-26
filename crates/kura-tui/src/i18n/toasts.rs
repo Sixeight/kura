@@ -65,6 +65,27 @@ impl Text {
         }
     }
 
+    pub const fn toast_select_issue_for_linear_status(self) -> &'static str {
+        self.pick(
+            "Select an issue to change its Linear status",
+            "Linear ステータスを変更するイシューを選択してください",
+        )
+    }
+
+    pub fn toast_linear_status_changed(self, key: &str, state_name: &str) -> String {
+        match self.lang {
+            Language::En => format!("Changed {key} Linear status to \"{state_name}\""),
+            Language::Ja => format!("{key} の Linear ステータスを「{state_name}」に変更しました"),
+        }
+    }
+
+    pub fn toast_linear_status_unchanged(self, key: &str, state_name: &str) -> String {
+        match self.lang {
+            Language::En => format!("{key} is already \"{state_name}\""),
+            Language::Ja => format!("{key} はすでに「{state_name}」です"),
+        }
+    }
+
     pub const fn toast_demo_linear_sync_skipped(self) -> &'static str {
         self.pick(
             "Demo mode: Linear sync skipped",

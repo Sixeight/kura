@@ -1,4 +1,5 @@
 use crate::command::Command;
+use crate::linear_status::LinearIssueStates;
 use crate::model::{IssueDiff, IssueId, StateSnapshot};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 /// Bumped whenever `Command` / `IpcRequest` / `IpcResponse` gains breaking or new variants
 /// so a newly built CLI/TUI can detect an older resident daemon.
-pub const IPC_PROTOCOL_VERSION: u32 = 13;
+pub const IPC_PROTOCOL_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -18,6 +19,9 @@ pub enum IpcRequest {
         since_version: u64,
     },
     GetIssueDiff {
+        issue_id: IssueId,
+    },
+    GetLinearStates {
         issue_id: IssueId,
     },
     Dispatch(Command),
@@ -60,6 +64,7 @@ pub enum IpcResponse {
         state_version: u64,
     },
     IssueDiff(Box<IssueDiff>),
+    LinearStates(Box<LinearIssueStates>),
     McpResult(serde_json::Value),
     Ok,
     Error(String),
@@ -182,6 +187,26 @@ impl IpcClient {
         })? {
             IpcResponse::IssueDiff(diff) => Ok(*diff),
             IpcResponse::Error(msg) => bail!("{msg}"),
+            other => bail!("Unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub fn fetch_linear_states(&self, issue_id: &IssueId) -> Result<LinearIssueStates> {
+        match self.send_with_timeout(
+            &IpcRequest::GetLinearStates {
+                issue_id: issue_id.clone(),
+            },
+            Duration::from_secs(15),
+        )? {
+            IpcResponse::LinearStates(states) => Ok(*states),
+            IpcResponse::Error(msg) => {
+                if msg.contains("unknown variant") || msg.contains("Malformed IPC request") {
+                    bail!(
+                        "Running kura daemon is outdated and does not support Linear status fetching. Run `kura daemon restart` (or `--force` if workers are active) to upgrade."
+                    );
+                }
+                bail!("{msg}")
+            }
             other => bail!("Unexpected daemon response: {other:?}"),
         }
     }

@@ -3,6 +3,7 @@ mod conflict_actions;
 mod heartbeat;
 mod keybindings;
 mod knowledge;
+mod linear_status;
 mod review_menu;
 mod review_mute;
 mod search;
@@ -93,6 +94,10 @@ pub(super) fn shortcut_screens() -> Vec<(&'static str, App)> {
         custom_input: app::TextInput::new(),
     }));
     screens.push(("decision modal", app));
+
+    let mut app = App::new(KuraEngine::with_demo_data());
+    app.open_linear_status_modal();
+    screens.push(("linear status modal", app));
 
     screens
 }

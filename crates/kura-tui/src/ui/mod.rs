@@ -105,6 +105,9 @@ pub fn render(frame: &mut Frame, app: &App) {
             ActiveModal::ActionMenu(menu_modal) => {
                 modal::render_action_menu_modal(frame, app, menu_modal);
             }
+            ActiveModal::LinearStatus(status_modal) => {
+                modal::render_linear_status_modal(frame, app, status_modal);
+            }
         }
     } else if let Some(rev_modal) = &app.review_modal {
         modal::render_review_modal(frame, app, rev_modal);

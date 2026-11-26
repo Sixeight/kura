@@ -46,6 +46,7 @@ pub use knowledge::{
     validate_repo_id,
 };
 pub use linear::LinearClient;
+pub use linear_status::{LinearIssueStates, WorkflowState};
 pub use mcp::{
     build_parent_mcp_config_json, build_supervisor_mcp_config_json, mcp_tool_definitions,
     run_mcp_server, run_supervisor_mcp_server, supervisor_mcp_tool_definitions,

@@ -12,12 +12,14 @@ impl App {
                     actions.resolve_attention = true;
                     actions.message_parent = self.selected_parent_id().is_some();
                     actions.decompose_parent = self.selected_parent_id().is_some();
-                    actions.has_linear_url = state
+                    let att_issue = state
                         .attentions
                         .iter()
                         .find(|a| a.id == att_id)
-                        .and_then(|a| state.issue_by_id(&a.issue_id))
-                        .is_some_and(|i| !i.linear_url.trim().is_empty());
+                        .and_then(|a| state.issue_by_id(&a.issue_id));
+                    actions.change_linear_status = att_issue.is_some();
+                    actions.has_linear_url =
+                        att_issue.is_some_and(|i| !i.linear_url.trim().is_empty());
                 }
                 Some(InboxItem::Review(issue_id)) => {
                     if let Some(issue) = state.issue_by_id(&issue_id) {
@@ -33,6 +35,7 @@ impl App {
                         actions.open_review_menu = !has_pending_attention;
                         actions.has_pr = issue.pr_url.is_some();
                         actions.has_linear_url = !issue.linear_url.trim().is_empty();
+                        actions.change_linear_status = true;
                         actions.message_parent = self.selected_parent_id().is_some();
                         actions.decompose_parent = self.selected_parent_id().is_some();
                         actions.attach_worker = worker_sess.is_some_and(|s| {
@@ -92,6 +95,7 @@ impl App {
         actions.has_pr = issue.pr_url.is_some();
         actions.has_linear_url = !issue.linear_url.trim().is_empty();
         actions.move_to_todo = issue.status == IssueStatus::Backlog;
+        actions.change_linear_status = true;
         actions.resolve_attention = state.pending_attention_for_issue(&issue_id).is_some();
         actions.open_review_menu = matches!(self.view, ViewMode::Tree | ViewMode::Board)
             && !actions.resolve_attention
@@ -231,6 +235,130 @@ impl App {
         let key = issue.key.clone();
         match self.dispatch_command(Command::MoveIssueToTodo { issue_id }) {
             Ok(()) => self.set_toast(t.toast_moved_to_todo(&key)),
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
+    pub fn open_linear_status_modal(&mut self) {
+        let t = self.t();
+        let Some(issue_id) = self.selected_issue_id() else {
+            self.set_toast(t.toast_select_issue_for_linear_status());
+            return;
+        };
+        let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
+            self.set_toast(t.toast_select_issue_for_linear_status());
+            return;
+        };
+        let current_state_name = issue
+            .linear_fields
+            .as_ref()
+            .map(|f| f.state_name.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                kura_core::linear_status::default_state_name_for_status(issue.status)
+            })
+            .to_string();
+
+        let modal = LinearStatusModal {
+            issue_id: issue.id.clone(),
+            issue_key: issue.key,
+            issue_title: issue.title,
+            current_state_id: None,
+            current_state_name,
+            states: Vec::new(),
+            selected: 0,
+            scroll: Cell::new(0),
+            loading: true,
+            error: None,
+        };
+        self.modal = Some(ActiveModal::LinearStatus(modal));
+        self.request_linear_states_for_modal(issue.id);
+    }
+
+    pub fn reload_linear_status_modal(&mut self) {
+        let issue_id = match self.modal.as_mut() {
+            Some(ActiveModal::LinearStatus(modal)) => {
+                modal.loading = true;
+                modal.error = None;
+                modal.issue_id.clone()
+            }
+            _ => return,
+        };
+        self.request_linear_states_for_modal(issue_id);
+    }
+
+    fn request_linear_states_for_modal(&mut self, issue_id: IssueId) {
+        if let Some(worker) = self.linear_states_worker.as_mut() {
+            worker.next_generation = worker.next_generation.wrapping_add(1);
+            let generation = worker.next_generation;
+            worker.in_flight = Some((issue_id.clone(), generation));
+            if worker
+                .req_tx
+                .send(LinearStatesFetchJob {
+                    issue_id,
+                    generation,
+                })
+                .is_err()
+            {
+                worker.in_flight = None;
+                if let Some(ActiveModal::LinearStatus(modal)) = self.modal.as_mut() {
+                    modal.loading = false;
+                    modal.error = Some("Linear states worker is unavailable".into());
+                }
+            }
+            return;
+        }
+
+        let res = self.backend.fetch_linear_states(&issue_id);
+        if let Some(ActiveModal::LinearStatus(modal)) = self.modal.as_mut() {
+            modal.loading = false;
+            match res {
+                Ok(loaded) => {
+                    modal.current_state_id = loaded.current_state_id;
+                    modal.current_state_name = loaded.current_state_name;
+                    modal.states = loaded.states;
+                    modal.error = None;
+                    modal.select_current();
+                    modal.scroll.set(0);
+                }
+                Err(err) => {
+                    modal.error = Some(format!("{err:#}"));
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_linear_status_selection(&mut self, idx: usize) {
+        let chosen = match &self.modal {
+            Some(ActiveModal::LinearStatus(modal)) if !modal.loading => {
+                modal.states.get(idx).cloned().map(|state| {
+                    (
+                        modal.issue_id.clone(),
+                        modal.issue_key.clone(),
+                        modal.is_current_state(&state),
+                        state,
+                    )
+                })
+            }
+            _ => None,
+        };
+        let Some((issue_id, issue_key, is_current, state)) = chosen else {
+            return;
+        };
+        self.modal = None;
+        let t = self.t();
+        if is_current {
+            self.set_toast(t.toast_linear_status_unchanged(&issue_key, &state.name));
+            return;
+        }
+        let state_name = state.name.clone();
+        match self.dispatch_command(Command::SetLinearStatus {
+            issue_id,
+            state_name: state.name,
+            state_id: Some(state.id),
+            state_type: Some(state.state_type),
+        }) {
+            Ok(()) => self.set_toast(t.toast_linear_status_changed(&issue_key, &state_name)),
             Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
