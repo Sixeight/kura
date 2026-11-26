@@ -378,6 +378,27 @@ fn mcp_enforces_scope_and_messages_wakes_child_workers() {
             .is_err()
     );
 
+    // Merging is the operator's decision: the Parent cannot approve a sub-issue
+    let approve_err = engine
+        .handle_mcp_call(
+            &IssueId("p-1".into()),
+            "kura_approve_issue",
+            serde_json::json!({ "issue_key": "ENG-11" }),
+        )
+        .unwrap_err();
+    assert!(
+        approve_err.to_string().contains("Unknown MCP tool"),
+        "{approve_err}"
+    );
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("s-1".into()))
+            .unwrap()
+            .status,
+        IssueStatus::WaitingHuman
+    );
+
     // Messaging a WaitingHuman worker wakes it via --resume and resolves its pending attention
     let msg_res = engine
         .handle_mcp_call(

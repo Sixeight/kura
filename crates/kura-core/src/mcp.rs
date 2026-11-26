@@ -183,21 +183,6 @@ pub fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "kura_approve_issue",
-            "description": "Approve and merge a reviewed sub-issue (GitHub PR or local branch) and clean up its worktree.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "issue_key": {
-                        "type": "string",
-                        "description": "Issue key (e.g. CORE-101) to approve and merge."
-                    }
-                },
-                "required": ["issue_key"],
-                "additionalProperties": false
-            }
-        },
-        {
             "name": "kura_linear_get_issue",
             "description": "Fetch live details from Linear for this parent issue or one of its sub-issues, including full description, priority, workflow state, available team workflow states, available labels, assignee, and recent comments.",
             "inputSchema": {
@@ -815,8 +800,9 @@ mod tests {
         let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
         let list_resp = handle_jsonrpc_message(&list_req, |_, _| Ok(json!({}))).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert!(tools.len() >= 15);
+        assert!(tools.len() >= 14);
         assert!(tools.iter().any(|t| t["name"] == "kura_message_worker"));
+        assert!(!tools.iter().any(|t| t["name"] == "kura_approve_issue"));
         assert!(
             tools
                 .iter()

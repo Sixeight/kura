@@ -205,7 +205,7 @@ fn parent_system_prompt(backend: AgentBackend, agent_language: &str) -> String {
              You have read-only codebase tools (`Read`, `Grep`, `Glob`) across the configured \
              repositories and active worktrees, plus `mcp__kura__*` tools to inspect worker \
              logs/diffs, control child workers (dispatch, message/wake, pause, resume, request \
-             changes, discard worktree, create PR, approve), and read/create/update/comment on \
+             changes, discard worktree, create PR), and read/create/update/comment on \
              this Linear parent issue and its sub-issues. \
              Use your tools when inspecting code, creating/editing Linear sub-issues, or \
              messaging/managing child workers improves accuracy. Workers already dispatched or \
@@ -223,7 +223,7 @@ fn parent_system_prompt(backend: AgentBackend, agent_language: &str) -> String {
              `kura_get_worker_logs`, `kura_get_issue_diff`, `kura_dispatch_worker`, \
              `kura_message_worker`, `kura_pause_worker`, `kura_resume_worker`, \
              `kura_request_changes`, `kura_discard_worktree`, `kura_create_pr`, \
-             `kura_approve_issue`, `kura_linear_*`) to inspect worker logs/diffs, control child \
+             `kura_linear_*`) to inspect worker logs/diffs, control child \
              workers, and read/create/update/comment on this Linear parent issue and its \
              sub-issues. \
              Use your tools when inspecting code, creating/editing Linear sub-issues, or \

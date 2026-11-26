@@ -97,7 +97,7 @@ Long-lived orchestrator sessions quickly exhaust API rate limits and accumulate 
    ```
    This gives the parent read-only codebase visibility (`Read`, `Grep`, `Glob`) across configured repositories and active worktrees, plus scoped `mcp__kura__*` tools (bridged over `kura.sock` via `IpcRequest::McpCall`) to:
    - Inspect context, worker logs, and git diffs (`kura_get_context`, `kura_get_worker_logs`, `kura_get_issue_diff`)
-   - Control child workers (`kura_dispatch_worker`, `kura_message_worker`, `kura_pause_worker`, `kura_resume_worker`, `kura_request_changes`, `kura_discard_worktree`, `kura_create_pr`, `kura_approve_issue`)
+   - Control child workers (`kura_dispatch_worker`, `kura_message_worker`, `kura_pause_worker`, `kura_resume_worker`, `kura_request_changes`, `kura_discard_worktree`, `kura_create_pr`)
    - Read and edit this Linear parent issue and its sub-issues (`kura_linear_get_issue`, `kura_linear_create_sub_issue`, `kura_linear_update_issue`, `kura_linear_add_comment`)
    All MCP operations are strictly scoped inside `KuraEngine` to the bound `parent_issue_id` and its direct sub-issues.
 4. The parent returns a validated JSON object (`ParentDecisionOutput`):
