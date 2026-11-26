@@ -92,6 +92,7 @@ fn sample_issue(id: &str, key: &str, status: IssueStatus) -> Issue {
         }),
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     }
 }
 

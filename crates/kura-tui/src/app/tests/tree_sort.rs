@@ -29,6 +29,7 @@ fn make_parent(id: &str, key: &str, repo: &str, status: IssueStatus) -> Issue {
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     }
 }
 
@@ -49,6 +50,7 @@ fn make_sub(id: &str, key: &str, parent_id: &str, repo: &str, status: IssueStatu
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     }
 }
 

@@ -384,6 +384,7 @@ fn linear_sync_archives_completed_issues_and_reopens_cleanly() {
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     };
 
     // 1) Syncing Archived overrides local InProgress / InReview / WaitingHuman
@@ -608,6 +609,7 @@ mod linear_status_auto_start {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         }
     }
 

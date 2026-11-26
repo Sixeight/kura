@@ -156,6 +156,7 @@ fn worker_launch_failure_raises_blocker_and_retry_recovers() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub_id.clone(),
@@ -173,6 +174,7 @@ fn worker_launch_failure_raises_blocker_and_retry_recovers() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             ..Default::default()
@@ -333,6 +335,7 @@ fn send_parent_message_live_queues_when_awake_and_delivers_in_followup_wake() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             }],
             ..Default::default()
         })
@@ -550,6 +553,7 @@ fn shutdown_and_resume_worker_uses_claude_resume_and_handles_missing_external_id
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub1_id.clone(),
@@ -567,6 +571,7 @@ fn shutdown_and_resume_worker_uses_claude_resume_and_handles_missing_external_id
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub2_id.clone(),
@@ -584,6 +589,7 @@ fn shutdown_and_resume_worker_uses_claude_resume_and_handles_missing_external_id
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             sessions: vec![
@@ -779,6 +785,7 @@ fn pausing_running_worker_ignores_exit_of_killed_process() {
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     });
     engine.state.sessions.push(AgentSession {
         id: sid.clone(),

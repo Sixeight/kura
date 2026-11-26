@@ -35,6 +35,10 @@ impl Text {
         self.pick("  review", "  レビュー")
     }
 
+    pub const fn board_badge_muted(self) -> &'static str {
+        self.pick("  muted", "  ミュート")
+    }
+
     pub const fn board_badge_paused(self) -> &'static str {
         self.pick("  paused", "  一時停止")
     }

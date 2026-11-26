@@ -12,6 +12,7 @@ mod parent_status;
 mod pr_poll;
 mod repo_harnesses;
 mod review;
+mod review_mute;
 mod rui;
 mod sandbox_reload;
 mod spec_refinement;
@@ -79,6 +80,7 @@ pub(super) fn linear_test_issue(id: &str, status: IssueStatus) -> Issue {
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     }
 }
 
@@ -197,6 +199,7 @@ pub(super) fn worker_queue_fixture(name: &str) -> QueueFixture {
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     };
     let sub = || IssueKind::Sub {
         parent_id: IssueId("p-1".into()),

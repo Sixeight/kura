@@ -2502,4 +2502,29 @@ impl KuraEngine {
             }
         }
     }
+
+    pub(super) fn set_review_muted(&mut self, issue_id: &IssueId, muted: bool) -> Result<()> {
+        if muted && self.state.has_sub_issues(issue_id) {
+            bail!("Cannot mute review on a container parent issue");
+        }
+        let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) else {
+            bail!("Issue not found");
+        };
+        if muted && issue.status != IssueStatus::InReview {
+            bail!("Issue {} is not in review", issue.key);
+        }
+        if issue.review_muted == muted {
+            return Ok(());
+        }
+        issue.review_muted = muted;
+        let repo_id = issue.repo_id.clone();
+        let key = issue.key.clone();
+        let message = if muted {
+            format!("Muted review request for {key}")
+        } else {
+            format!("Unmuted review request for {key}")
+        };
+        self.push_event(Some(repo_id), Some(key), message);
+        Ok(())
+    }
 }

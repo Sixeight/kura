@@ -111,6 +111,7 @@ fn two_sub_issues_snapshot(cfg: &KuraConfig) -> StateSnapshot {
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     };
     let sub = || IssueKind::Sub {
         parent_id: IssueId("p-1".into()),

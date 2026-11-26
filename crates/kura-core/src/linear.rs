@@ -951,6 +951,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
                 parent.assignee,
                 &parent_labels,
             )),
+            review_muted: false,
         });
 
         for child in parent.children.nodes {
@@ -985,6 +986,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
                     child.assignee,
                     &child_labels,
                 )),
+                review_muted: false,
             });
         }
     }
@@ -1431,6 +1433,7 @@ fn parse_created_sub_issue(
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     })
 }
 
@@ -1704,6 +1707,7 @@ fn parse_created_parent_issue(
             assignee,
             labels,
         }),
+        review_muted: false,
     })
 }
 

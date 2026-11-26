@@ -317,6 +317,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 fn is_waiting_human_review(state: &StateSnapshot, issue: &Issue) -> bool {
     !state.has_sub_issues(&issue.id)
         && issue.status == IssueStatus::InReview
+        && !issue.review_muted
         && !state.has_running_review(&issue.id)
 }
 
@@ -346,12 +347,19 @@ fn push_issue_status_badges(
                 .add_modifier(Modifier::BOLD),
         ));
     } else if issue.status == IssueStatus::InReview {
-        spans.push(Span::styled(
-            t.badge_human(),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
+        if issue.review_muted {
+            spans.push(Span::styled(
+                t.badge_muted(),
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else {
+            spans.push(Span::styled(
+                t.badge_human(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         if let Some(review) = &issue.agent_review {
             let (badge, color) = match review.verdict {
                 kura_core::ReviewVerdict::Approved => ("AI ✓  ", Color::Green),
@@ -521,27 +529,38 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         t.issue_kind_sub()
     };
 
+    let mut header_spans = vec![
+        Span::styled(
+            format!("{} ", issue.status.icon()),
+            Style::default().fg(status_color(issue.status)),
+        ),
+        Span::styled(
+            format!("{}  ", issue.key),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            t.issue_status(issue.status),
+            Style::default()
+                .fg(status_color(issue.status))
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if issue.review_muted {
+        header_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        header_spans.push(Span::styled(
+            t.status_review_muted(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    header_spans.extend([
+        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(kind_label, Style::default().fg(Color::DarkGray)),
+        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(repo_name, Style::default().fg(Color::Cyan)),
+    ]);
+
     let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!("{} ", issue.status.icon()),
-                Style::default().fg(status_color(issue.status)),
-            ),
-            Span::styled(
-                format!("{}  ", issue.key),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                t.issue_status(issue.status),
-                Style::default()
-                    .fg(status_color(issue.status))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(kind_label, Style::default().fg(Color::DarkGray)),
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(repo_name, Style::default().fg(Color::Cyan)),
-        ]),
+        Line::from(header_spans),
         Line::from(Span::styled(
             issue.title.clone(),
             Style::default().add_modifier(Modifier::BOLD),
@@ -684,6 +703,8 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             Color::Red
         } else if reviewing {
             Color::Magenta
+        } else if issue.review_muted {
+            Color::DarkGray
         } else {
             Color::Green
         };
@@ -694,6 +715,8 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                     t.merge_conflict_banner()
                 } else if reviewing {
                     "◈ AI REVIEWING"
+                } else if issue.review_muted {
+                    t.review_muted_banner()
                 } else {
                     t.ready_for_review()
                 },
@@ -771,6 +794,17 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                     t.btn_approve()
                 },
                 Color::Green,
+            ));
+        }
+        if actions.toggle_mute_review {
+            action_items.push((
+                "x",
+                if actions.review_muted {
+                    t.btn_unmute_review()
+                } else {
+                    t.btn_mute_review()
+                },
+                Color::DarkGray,
             ));
         }
         if !action_items.is_empty() {

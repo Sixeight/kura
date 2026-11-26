@@ -1253,6 +1253,7 @@ mod tests {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         };
         let diff = collect_issue_diff(
             &dummy_issue,
@@ -1554,6 +1555,7 @@ mod tests {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         };
         let diff = collect_issue_diff(
             &dummy_issue,

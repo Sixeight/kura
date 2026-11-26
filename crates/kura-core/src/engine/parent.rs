@@ -105,6 +105,7 @@ impl KuraEngine {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             });
             self.state.issues.push(Issue {
                 id: second_sub_id,
@@ -122,6 +123,7 @@ impl KuraEngine {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             });
             let worker_sid = SessionId(self.next_id("worker"));
             self.state.sessions.push(AgentSession {

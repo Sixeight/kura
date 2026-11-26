@@ -92,6 +92,7 @@ fn parent_standard_and_planner_use_distinct_purpose_harnesses_and_mcp_prompt() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             }],
             ..Default::default()
         })
@@ -190,6 +191,7 @@ fn worker_uses_harnesses_worker_and_runtime_override_takes_precedence() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub2_id.clone(),
@@ -207,6 +209,7 @@ fn worker_uses_harnesses_worker_and_runtime_override_takes_precedence() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             ..Default::default()
@@ -307,6 +310,7 @@ fn review_and_pr_draft_use_purpose_harnesses() {
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     };
 
     let mut store = SqliteStore::open_in_memory().unwrap();
@@ -417,6 +421,7 @@ fn resolve_conflicts_starts_fresh_session_when_conflict_harness_differs_from_wor
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             }],
             sessions: vec![AgentSession {
                 id: SessionId("w-orig".into()),
@@ -518,6 +523,7 @@ fn resolve_conflicts_resumes_existing_session_when_conflict_harness_matches() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             }],
             sessions: vec![AgentSession {
                 id: SessionId("w-codex".into()),
@@ -679,6 +685,7 @@ fn all_six_purposes_pass_configured_model_and_effort_to_agent_launch_spec() {
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     };
 
     let mut store = SqliteStore::open_in_memory().unwrap();
@@ -700,6 +707,7 @@ fn all_six_purposes_pass_configured_model_and_effort_to_agent_launch_spec() {
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 sub_issue.clone(),
             ],

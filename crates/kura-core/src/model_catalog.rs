@@ -249,7 +249,11 @@ pub fn parse_claude_model_catalog_json(raw: &str) -> Option<(u64, Vec<ModelOptio
 fn append_claude_aliases(models: &mut Vec<ModelOption>) {
     let existing: HashSet<String> = models.iter().map(|m| m.id.clone()).collect();
     let aliases = [
-        ("opus", "Opus (latest alias)", "Always resolves to the latest Opus model"),
+        (
+            "opus",
+            "Opus (latest alias)",
+            "Always resolves to the latest Opus model",
+        ),
         (
             "sonnet",
             "Sonnet (latest alias)",
@@ -524,7 +528,9 @@ pub fn parse_openai_models_api_json(raw: &str) -> Vec<ModelOption> {
         rows.push((created, id.to_string()));
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    rows.into_iter().map(|(_, id)| ModelOption::new(id)).collect()
+    rows.into_iter()
+        .map(|(_, id)| ModelOption::new(id))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -637,7 +643,10 @@ pub fn parse_grok_models_cache_json(raw: &str) -> Vec<ModelOption> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let order = entry.get("order").and_then(Value::as_i64).unwrap_or(i64::MAX);
+        let order = entry
+            .get("order")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
         entries.push((
             order,
             id.clone(),
@@ -697,11 +706,7 @@ pub fn parse_grok_models_cli_output(output: &str) -> (Option<String>, Vec<ModelO
             continue;
         };
         let is_default_bullet = trimmed.starts_with("* ") || rest.contains("(default)");
-        let id = rest
-            .split_whitespace()
-            .next()
-            .map(str::trim)
-            .unwrap_or("");
+        let id = rest.split_whitespace().next().map(str::trim).unwrap_or("");
         if id.is_empty() || !seen.insert(id.to_string()) {
             continue;
         }
@@ -757,7 +762,10 @@ fn fetch_xai_models_api() -> Option<Vec<ModelOption>> {
         rows.push((created, id.to_string()));
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let models: Vec<ModelOption> = rows.into_iter().map(|(_, id)| ModelOption::new(id)).collect();
+    let models: Vec<ModelOption> = rows
+        .into_iter()
+        .map(|(_, id)| ModelOption::new(id))
+        .collect();
     (!models.is_empty()).then_some(models)
 }
 
@@ -774,13 +782,12 @@ fn discover_antigravity_models(binary: &str) -> ModelCatalog {
     let configured_model = load_antigravity_configured_model();
 
     if !cli_models.is_empty() {
-        if let Some(cfg_model) = configured_model {
-            if let Some(existing) = cli_models
-                .iter_mut()
-                .find(|m| m.id == cfg_model || m.display_name.as_deref() == Some(cfg_model.as_str()))
-            {
-                existing.is_default = true;
-            }
+        if let Some(cfg_model) = configured_model
+            && let Some(existing) = cli_models.iter_mut().find(|m| {
+                m.id == cfg_model || m.display_name.as_deref() == Some(cfg_model.as_str())
+            })
+        {
+            existing.is_default = true;
         }
         return ModelCatalog {
             backend: AgentBackend::Antigravity,
@@ -1205,7 +1212,8 @@ mod tests {
 
     #[test]
     fn parses_antigravity_cli_output_and_ignores_signin_error() {
-        let err_out = "Fetching available models...\nError: Please sign in to view available models.\n";
+        let err_out =
+            "Fetching available models...\nError: Please sign in to view available models.\n";
         assert!(parse_antigravity_models_cli_output(err_out).is_empty());
 
         let text_out = "Fetching available models...\nAvailable models:\n  * gemini-4-neon (default)  Fast everyday model\n  - gemini-4-pro — Complex reasoning\n";
@@ -1213,7 +1221,10 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gemini-4-neon");
         assert!(models[0].is_default);
-        assert_eq!(models[0].description.as_deref(), Some("Fast everyday model"));
+        assert_eq!(
+            models[0].description.as_deref(),
+            Some("Fast everyday model")
+        );
         assert_eq!(models[1].id, "gemini-4-pro");
         assert_eq!(models[1].description.as_deref(), Some("Complex reasoning"));
 
@@ -1226,7 +1237,8 @@ mod tests {
 
     #[test]
     fn parses_provider_api_responses() {
-        let anthropic = r#"{"data": [{"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"}]}"#;
+        let anthropic =
+            r#"{"data": [{"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"}]}"#;
         let a_models = parse_anthropic_models_api_json(anthropic);
         assert_eq!(a_models.len(), 1);
         assert_eq!(a_models[0].id, "claude-opus-5-5");

@@ -370,6 +370,7 @@ fn heartbeat_finished_applies_structured_output_priorities_attention_notes_and_f
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     };
     let att_pending = AttentionRequest {
         id: AttentionId("att-live".into()),
@@ -847,6 +848,7 @@ linear_label = "repo:api"
         review_summary: None,
         agent_review: None,
         linear_fields: None,
+        review_muted: false,
     };
     let resp = engine.register_created_parent_issue(created_issue);
     assert_eq!(resp["ok"], true);

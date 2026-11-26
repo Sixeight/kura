@@ -70,8 +70,14 @@ fn settings_model_picker_lists_and_selects_latest_models() {
 
     terminal.draw(|f| render(f, &app)).unwrap();
     let text = screen_text(&terminal);
-    assert!(text.contains("claude-opus-5-5"), "missing opus option:\n{text}");
-    assert!(text.contains("claude-sonnet-5-5"), "missing sonnet option:\n{text}");
+    assert!(
+        text.contains("claude-opus-5-5"),
+        "missing opus option:\n{text}"
+    );
+    assert!(
+        text.contains("claude-sonnet-5-5"),
+        "missing sonnet option:\n{text}"
+    );
     assert!(text.contains("CLI cache"), "missing source badge:\n{text}");
 
     // Index 0 is (default), index 1 is claude-opus-5-5
@@ -143,8 +149,14 @@ fn worker_config_modal_selects_model_from_harness_catalog() {
 
     terminal.draw(|f| render(f, &app)).unwrap();
     let modal_text = screen_text(&terminal);
-    assert!(modal_text.contains("gpt-6.2-sol"), "missing codex model:\n{modal_text}");
-    assert!(modal_text.contains("gpt-6.2-astra"), "missing codex model:\n{modal_text}");
+    assert!(
+        modal_text.contains("gpt-6.2-sol"),
+        "missing codex model:\n{modal_text}"
+    );
+    assert!(
+        modal_text.contains("gpt-6.2-astra"),
+        "missing codex model:\n{modal_text}"
+    );
 
     // Index 0 is (default), Down -> gpt-6.2-sol, Down -> gpt-6.2-astra
     app.handle_modal_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));

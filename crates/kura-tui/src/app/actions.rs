@@ -63,6 +63,8 @@ impl App {
                         actions.request_changes = true;
                         actions.resolve_conflicts = has_conflicts;
                         actions.approve = !has_conflicts;
+                        actions.toggle_mute_review = true;
+                        actions.review_muted = issue.review_muted;
                     }
                 }
                 None => {}
@@ -205,6 +207,10 @@ impl App {
                 actions.approve = !has_conflicts
                     && (issue.status == IssueStatus::InReview || has_worktree_or_branch);
             }
+
+            actions.toggle_mute_review =
+                issue.status == IssueStatus::InReview || issue.review_muted;
+            actions.review_muted = issue.review_muted;
         }
 
         actions
@@ -733,6 +739,102 @@ impl App {
         }
     }
 
+    pub fn dismiss_or_toggle_mute_for_selection(&mut self) {
+        if self.view == ViewMode::Inbox {
+            match self.selected_inbox_item() {
+                Some(InboxItem::Attention(_)) => {
+                    self.dismiss_attention_for_selection();
+                    return;
+                }
+                Some(InboxItem::Review(issue_id)) => {
+                    if self
+                        .state()
+                        .pending_attention_for_issue(&issue_id)
+                        .is_some()
+                    {
+                        self.dismiss_attention_for_selection();
+                    } else {
+                        self.set_review_muted_for_issue(issue_id, true);
+                    }
+                    return;
+                }
+                None => {
+                    self.dismiss_attention_for_selection();
+                    return;
+                }
+            }
+        }
+
+        if let Some(issue_id) = self.selected_issue_id() {
+            let state = self.state();
+            if state.pending_attention_for_issue(&issue_id).is_some() {
+                self.dismiss_attention_for_selection();
+                return;
+            }
+            if let Some(issue) = state.issue_by_id(&issue_id)
+                && !state.has_sub_issues(&issue.id)
+                && (issue.status == IssueStatus::InReview || issue.review_muted)
+            {
+                let next_muted = !issue.review_muted;
+                self.set_review_muted_for_issue(issue_id, next_muted);
+                return;
+            }
+        }
+
+        self.dismiss_attention_for_selection();
+    }
+
+    pub fn toggle_mute_review_for_selection(&mut self) {
+        let target = match self.view {
+            ViewMode::Inbox => match self.selected_inbox_item() {
+                Some(InboxItem::Review(issue_id)) => Some(issue_id),
+                _ => None,
+            },
+            ViewMode::Tree | ViewMode::Board => self.selected_issue_id(),
+            ViewMode::Usage | ViewMode::Monitor | ViewMode::Settings => None,
+        };
+        let Some(issue_id) = target else {
+            let msg = self.t().toast_no_review_to_mute();
+            self.set_toast(msg);
+            return;
+        };
+        let state = self.state();
+        let Some(issue) = state.issue_by_id(&issue_id) else {
+            let msg = self.t().toast_no_review_to_mute();
+            self.set_toast(msg);
+            return;
+        };
+        if state.has_sub_issues(&issue.id)
+            || (issue.status != IssueStatus::InReview && !issue.review_muted)
+        {
+            let msg = self.t().toast_no_review_to_mute();
+            self.set_toast(msg);
+            return;
+        }
+        let next_muted = !issue.review_muted;
+        self.set_review_muted_for_issue(issue_id, next_muted);
+    }
+
+    fn set_review_muted_for_issue(&mut self, issue_id: IssueId, muted: bool) {
+        let key = self
+            .state()
+            .issue_by_id(&issue_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| issue_id.0.clone());
+        let t = self.t();
+        match self.dispatch_command(Command::SetReviewMuted { issue_id, muted }) {
+            Ok(()) => {
+                let msg = if muted {
+                    t.toast_review_muted(&key)
+                } else {
+                    t.toast_review_unmuted(&key)
+                };
+                self.set_toast(msg);
+            }
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
     pub fn open_parent_message_modal(&mut self) {
         let Some(parent_id) = self.selected_parent_id() else {
             let msg = self.t().toast_select_issue_to_message_parent();
@@ -748,8 +850,10 @@ impl App {
         let harness = self.backend.state().worker_settings.harness;
         self.ensure_models_loaded(harness);
         let catalog = self.model_catalogs.get(harness);
-        let modal =
-            WorkerConfigModal::from_state_with_catalog(&self.backend.state().worker_settings, catalog);
+        let modal = WorkerConfigModal::from_state_with_catalog(
+            &self.backend.state().worker_settings,
+            catalog,
+        );
         self.modal = Some(ActiveModal::WorkerConfig(modal));
     }
 

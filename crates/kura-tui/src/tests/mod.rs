@@ -4,6 +4,7 @@ mod heartbeat;
 mod keybindings;
 mod knowledge;
 mod review_menu;
+mod review_mute;
 mod search;
 mod shortcuts;
 mod version;

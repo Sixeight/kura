@@ -73,6 +73,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         Issue {
             id: p1_s1.clone(),
@@ -117,6 +118,7 @@ pub fn demo_snapshot() -> StateSnapshot {
                 assignee: Some("Alice".into()),
                 labels: vec!["backend".into(), "auth".into()],
             }),
+            review_muted: false,
         },
         Issue {
             id: p1_s2.clone(),
@@ -132,6 +134,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         Issue {
             id: p1_s3.clone(),
@@ -147,6 +150,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         Issue {
             id: p1_s4.clone(),
@@ -162,6 +166,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         // --- Parent 2 ---
         Issue {
@@ -178,6 +183,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         Issue {
             id: p2_s1.clone(),
@@ -193,6 +199,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         Issue {
             id: p2_s2.clone(),
@@ -208,6 +215,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         Issue {
             id: p2_s3.clone(),
@@ -223,6 +231,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         // --- Parent 3 (Idle / Ready to launch!) ---
         Issue {
@@ -239,6 +248,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         Issue {
             id: p3_s1.clone(),
@@ -254,6 +264,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         Issue {
             id: p3_s2.clone(),
@@ -269,6 +280,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         // --- Parent 4 (no sub-issues) ---
         Issue {
@@ -285,6 +297,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         // --- Parent 5 (Backlog) ---
         Issue {
@@ -301,6 +314,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
         Issue {
             id: p5_s1.clone(),
@@ -316,6 +330,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             review_summary: None,
             agent_review: None,
             linear_fields: None,
+            review_muted: false,
         },
     ];
 

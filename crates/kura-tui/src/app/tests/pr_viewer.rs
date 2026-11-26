@@ -390,6 +390,7 @@ fn open_external_viewer_sends_open_pr_to_running_rui_and_sets_toast() {
                 review_summary: None,
                 agent_review: None,
                 linear_fields: None,
+                review_muted: false,
             }],
             ..Default::default()
         })

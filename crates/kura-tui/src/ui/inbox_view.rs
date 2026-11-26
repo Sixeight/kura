@@ -812,6 +812,9 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
     } else if actions.open_review_menu {
         action_items.push(("⏎", t.btn_review_menu(), Color::Cyan));
     }
+    if actions.toggle_mute_review && !actions.resolve_attention {
+        action_items.push(("x", t.btn_mute_review(), Color::DarkGray));
+    }
     if actions.view_diff {
         action_items.push(("d", t.btn_diff(), Color::Cyan));
     }

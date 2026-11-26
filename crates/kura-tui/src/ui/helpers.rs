@@ -26,6 +26,7 @@ pub(crate) fn sticky_scroll(prev: usize, selected: usize, visible: usize, len: u
 }
 
 /// Renders a scrollable list of selectable model options for a [`ModelPickerState`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_model_picker_list(
     frame: &mut Frame,
     area: Rect,

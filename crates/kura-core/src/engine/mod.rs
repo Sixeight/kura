@@ -931,8 +931,17 @@ impl KuraEngine {
         let _ = self.persist_state();
     }
 
+    pub(super) fn clear_review_muted_for_non_in_review(&mut self) {
+        for issue in &mut self.state.issues {
+            if issue.status != IssueStatus::InReview && issue.review_muted {
+                issue.review_muted = false;
+            }
+        }
+    }
+
     pub fn dispatch(&mut self, cmd: Command) -> Result<()> {
         let result = self.apply_command(cmd);
+        self.clear_review_muted_for_non_in_review();
         self.push_status_changes_to_linear();
         let dirty = result?;
         if dirty {
@@ -1012,6 +1021,10 @@ impl KuraEngine {
             }
             Command::ApproveIssue { issue_id } => {
                 self.approve_issue(&issue_id)?;
+                Ok(true)
+            }
+            Command::SetReviewMuted { issue_id, muted } => {
+                self.set_review_muted(&issue_id, muted)?;
                 Ok(true)
             }
             Command::MoveIssueToTodo { issue_id } => {

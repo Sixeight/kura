@@ -289,6 +289,27 @@ impl Text {
         }
     }
 
+    pub fn toast_review_muted(self, key: &str) -> String {
+        match self.lang {
+            Language::En => format!("Muted review request for {key}"),
+            Language::Ja => format!("{key} のレビュー依頼をミュートしました"),
+        }
+    }
+
+    pub fn toast_review_unmuted(self, key: &str) -> String {
+        match self.lang {
+            Language::En => format!("Unmuted review request for {key}"),
+            Language::Ja => format!("{key} のレビューミュートを解除しました"),
+        }
+    }
+
+    pub const fn toast_no_review_to_mute(self) -> &'static str {
+        self.pick(
+            "Select an In Review issue to mute or unmute",
+            "ミュート／解除するレビュー待ちイシューを選択してください",
+        )
+    }
+
     pub fn toast_cannot_approve_conflict(self, key: &str, preview: &str) -> String {
         match self.lang {
             Language::En => {

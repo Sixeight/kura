@@ -16,6 +16,14 @@ impl Text {
         self.pick("paused  ", "一時停止  ")
     }
 
+    pub const fn badge_muted(self) -> &'static str {
+        self.pick("muted  ", "ミュート  ")
+    }
+
+    pub const fn status_review_muted(self) -> &'static str {
+        self.pick("review muted", "レビューミュート中")
+    }
+
     pub const fn no_matching_tasks(self) -> &'static str {
         self.pick(
             "No tasks match the current filter.",
@@ -47,6 +55,10 @@ impl Text {
 
     pub const fn ready_for_review(self) -> &'static str {
         self.pick("◈ READY FOR REVIEW", "◈ レビュー待ち")
+    }
+
+    pub const fn review_muted_banner(self) -> &'static str {
+        self.pick("◈ REVIEW MUTED", "◈ レビューミュート中")
     }
 
     pub const fn merge_conflict_banner(self) -> &'static str {
@@ -134,6 +146,14 @@ impl Text {
 
     pub const fn btn_approve(self) -> &'static str {
         self.pick("Approve", "承認")
+    }
+
+    pub const fn btn_mute_review(self) -> &'static str {
+        self.pick("Mute", "ミュート")
+    }
+
+    pub const fn btn_unmute_review(self) -> &'static str {
+        self.pick("Unmute", "ミュート解除")
     }
 
     pub const fn worker_report(self) -> &'static str {

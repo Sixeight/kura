@@ -501,7 +501,10 @@ impl SettingsState {
         self.activate_selected_with_catalog(|_| None);
     }
 
-    pub fn activate_selected_with_catalog<'a, F>(&mut self, lookup_catalog: F) -> Option<AgentBackend>
+    pub fn activate_selected_with_catalog<'a, F>(
+        &mut self,
+        lookup_catalog: F,
+    ) -> Option<AgentBackend>
     where
         F: FnOnce(AgentBackend) -> Option<&'a ModelCatalog>,
     {
@@ -509,9 +512,7 @@ impl SettingsState {
             self.focus_fields();
             return None;
         }
-        let Some(field) = self.selected_field() else {
-            return None;
-        };
+        let field = self.selected_field()?;
         match field.kind {
             SettingsFieldKind::Bool => {
                 self.toggle_bool(field.id);
@@ -988,7 +989,9 @@ impl SettingsState {
                 let decisions_seed = d
                     .parent_max_decisions
                     .map(|n| n.to_string())
-                    .or_else(|| (effective_decisions != 20).then(|| effective_decisions.to_string()))
+                    .or_else(|| {
+                        (effective_decisions != 20).then(|| effective_decisions.to_string())
+                    })
                     .unwrap_or_default();
 
                 vec![
@@ -1170,7 +1173,10 @@ impl SettingsState {
                     SettingsField {
                         id: SettingsFieldId::ClaudeBinary,
                         key: "claude.binary".into(),
-                        group: Some(harness_group("Claude Code [claude]", AgentBackend::ClaudeCode)),
+                        group: Some(harness_group(
+                            "Claude Code [claude]",
+                            AgentBackend::ClaudeCode,
+                        )),
                         description: "Path or binary name for Claude Code CLI.",
                         kind: SettingsFieldKind::Text,
                         value_display: display_text(&d.claude.binary),
@@ -1893,10 +1899,7 @@ impl SettingsState {
                                 .or(repo.harness)
                                 .unwrap_or_else(|| d.harness_for(HarnessPurpose::Conflict))
                                 .label(),
-                            _ => repo
-                                .harness
-                                .unwrap_or_else(|| d.harness_for(p))
-                                .label(),
+                            _ => repo.harness.unwrap_or_else(|| d.harness_for(p)).label(),
                         }
                     };
                     fields.push(SettingsField {
@@ -2604,9 +2607,9 @@ fn apply_text_value(
             cfg.knowledge.inject_max_chars = n;
         }
         SettingsFieldId::KnowledgeConsolidateIntervalSecs => {
-            let secs: u64 = trimmed
-                .parse()
-                .map_err(|_| "Expected a non-negative integer in seconds (e.g. 86400)".to_string())?;
+            let secs: u64 = trimmed.parse().map_err(|_| {
+                "Expected a non-negative integer in seconds (e.g. 86400)".to_string()
+            })?;
             cfg.knowledge.consolidate_interval_secs = secs;
         }
         SettingsFieldId::KnowledgeConsolidateMinEntries => {
@@ -2859,10 +2862,16 @@ mod tests {
             .unwrap_or_else(|| panic!("missing field `{key}` in {:?}", state.current_section()));
         state.field_idx = idx;
         state.activate_selected();
-        assert!(state.is_editing(), "field `{key}` should enter text edit mode");
+        assert!(
+            state.is_editing(),
+            "field `{key}` should enter text edit mode"
+        );
         state.editing.as_mut().unwrap().input.clear();
         state.editing.as_mut().unwrap().input.insert_str(new_value);
-        assert!(state.commit_edit(), "failed to commit `{key}` = `{new_value}`");
+        assert!(
+            state.commit_edit(),
+            "failed to commit `{key}` = `{new_value}`"
+        );
     }
 
     #[test]
@@ -3136,7 +3145,11 @@ mod tests {
         state.save_to_disk().unwrap();
         let reloaded = KuraConfig::load(&cfg_path).unwrap();
         assert!(!reloaded.linear.comments.on_approved);
-        let work = reloaded.linear.workspaces.get("work").expect("work workspace");
+        let work = reloaded
+            .linear
+            .workspaces
+            .get("work")
+            .expect("work workspace");
         assert_eq!(work.label.as_deref(), Some(""));
         assert_eq!(
             work.assignee.as_deref(),

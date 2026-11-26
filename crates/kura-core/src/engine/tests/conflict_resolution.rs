@@ -211,6 +211,7 @@ fn make_conflict_engine(
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
                 Issue {
                     id: sub_id.clone(),
@@ -228,6 +229,7 @@ fn make_conflict_engine(
                     review_summary: None,
                     agent_review: None,
                     linear_fields: None,
+                    review_muted: false,
                 },
             ],
             sessions,
