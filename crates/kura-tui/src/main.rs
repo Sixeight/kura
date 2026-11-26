@@ -33,6 +33,7 @@ mod model_picker;
 mod mouse;
 mod notification;
 mod rex_pane;
+mod rex_resume;
 mod rex_status;
 mod settings;
 mod ui;
@@ -49,6 +50,7 @@ use cli::{
 };
 use doctor::run_doctor;
 use input::handle_key;
+use rex_resume::RexResume;
 use rex_status::RexStatus;
 
 fn main() -> Result<()> {
@@ -188,6 +190,11 @@ fn main() -> Result<()> {
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend)?;
 
+    let rex_resume = RexResume::from_env(
+        cli.demo,
+        rex_resume::build_current_argv(active_config_path.as_deref(), cli.lang),
+    );
+
     let mut app =
         App::with_backend_and_config(backend, review_config, repo_review_modes, ui_config);
     app.agent_binaries = agent_binaries;
@@ -196,7 +203,7 @@ fn main() -> Result<()> {
         app.set_toast(app.t().toast_outdated_daemon());
     }
 
-    let run_result = run_loop(&mut terminal, &mut app);
+    let run_result = run_loop(&mut terminal, &mut app, rex_resume.as_ref());
 
     restore_terminal()?;
     terminal.show_cursor()?;
@@ -222,7 +229,11 @@ fn restore_terminal() -> Result<()> {
     Ok(())
 }
 
-fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+fn run_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    rex_resume: Option<&RexResume>,
+) -> Result<()> {
     let tick_rate = Duration::from_millis(250);
     let mut last_tick = Instant::now();
     // Demo data must not reach the terminal's status records (and Rex notifications).
@@ -230,6 +241,10 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
     let mut hyperlinks = hyperlink::HyperlinkWriter::default();
     // Mouse capture reports every pointer move; those alone do not warrant a redraw.
     let mut needs_draw = true;
+
+    if let Some(resume) = rex_resume {
+        write_terminal_reports(terminal, &[resume.register()]);
+    }
 
     loop {
         if app.drain_async_updates() || ui::take_markdown_dirty() {
@@ -272,6 +287,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
                 if let Some(rex) = rex_status.as_mut() {
                     rex.invalidate();
                 }
+                if let Some(resume) = rex_resume {
+                    write_terminal_reports(terminal, &[resume.register()]);
+                }
             }
             needs_draw = true;
             continue;
@@ -282,6 +300,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
             hyperlinks.reset();
             if let Some(rex) = rex_status.as_mut() {
                 rex.invalidate();
+            }
+            if let Some(resume) = rex_resume {
+                write_terminal_reports(terminal, &[resume.register()]);
             }
             needs_draw = true;
             continue;
@@ -313,6 +334,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App
                         if app.should_quit {
                             if let Some(rex) = rex_status.as_mut() {
                                 write_terminal_reports(terminal, &rex.shutdown());
+                            }
+                            if let Some(resume) = rex_resume {
+                                write_terminal_reports(terminal, &[resume.clear()]);
                             }
                             return Ok(());
                         }
