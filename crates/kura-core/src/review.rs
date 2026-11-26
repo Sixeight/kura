@@ -227,12 +227,15 @@ pub fn ensure_worktree_committed(
 }
 
 pub fn resolve_base_ref(worktree_path: &Path, default_branch: &str) -> String {
-    if crate::worktree::git_commit_exists(worktree_path, default_branch) {
-        return default_branch.to_string();
-    }
-    let origin_ref = format!("origin/{default_branch}");
+    let local_branch = default_branch
+        .strip_prefix("origin/")
+        .unwrap_or(default_branch);
+    let origin_ref = format!("origin/{local_branch}");
     if crate::worktree::git_commit_exists(worktree_path, &origin_ref) {
         return origin_ref;
+    }
+    if crate::worktree::git_commit_exists(worktree_path, local_branch) {
+        return local_branch.to_string();
     }
     "HEAD".to_string()
 }
@@ -1580,6 +1583,73 @@ mod tests {
         assert_eq!(merged.len(), 2, "got: {merged:?}");
         assert!(merged.contains(&"README.md".to_string()));
         assert!(merged.contains(&"shared.txt".to_string()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_base_ref_prefers_origin_over_stale_local_default_branch() {
+        let base = std::env::temp_dir().join(format!(
+            "kura-review-origin-base-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bare = base.join("origin.git");
+        let repo = base.join("repo");
+        let other = base.join("other");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@kura.dev"]);
+        run_git(&repo, &["config", "user.name", "Kura Test"]);
+        fs::write(repo.join("README.md"), "initial\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "Initial commit"]);
+        run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+
+        // Advance origin/main without advancing local main
+        run_git(
+            &base,
+            &["clone", bare.to_str().unwrap(), other.to_str().unwrap()],
+        );
+        run_git(&other, &["config", "user.email", "other@kura.dev"]);
+        run_git(&other, &["config", "user.name", "Other"]);
+        fs::write(other.join("upstream.txt"), "upstream change\n").unwrap();
+        run_git(&other, &["add", "."]);
+        run_git(&other, &["commit", "-m", "Upstream commit on origin/main"]);
+        run_git(&other, &["push", "origin", "main"]);
+
+        // ensure_worktree fetches origin/main and branches from it
+        let (wt, _branch) = ensure_worktree(&repo, "main", &wt_root, "kura", "SIX-101").unwrap();
+        fs::write(wt.join("worker.txt"), "worker change\n").unwrap();
+        ensure_worktree_committed(&wt, "SIX-101", "Add worker file").unwrap();
+
+        assert_eq!(resolve_base_ref(&wt, "main"), "origin/main");
+        let summary = collect_review_summary(&wt, "main").unwrap();
+        assert_eq!(summary.base_branch, "origin/main");
+        assert_eq!(summary.commits_ahead, 1);
+        assert_eq!(summary.files_changed, 1);
 
         let _ = fs::remove_dir_all(&base);
     }
