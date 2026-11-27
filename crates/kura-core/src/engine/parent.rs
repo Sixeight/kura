@@ -541,9 +541,16 @@ impl KuraEngine {
             }
         }
 
+        let purpose = mode.harness_purpose();
+        let skill = self.resolve_skill(&parent.repo_id, purpose);
         let custom_prompt = self.resolve_custom_prompt(&parent.repo_id, PromptRole::Parent)?;
         let parent_sys = append_custom_instructions(
-            parent_system_prompt(backend, &agent_language),
+            append_skill_instructions(
+                parent_system_prompt(backend, &agent_language),
+                skill.as_deref(),
+                purpose,
+                backend,
+            ),
             custom_prompt.as_deref(),
         );
 
@@ -576,6 +583,7 @@ impl KuraEngine {
             permission_prompts: Some("none".into()),
             effort: parent_effort.clone(),
             max_budget_usd: None,
+            skill: skill.clone(),
         };
 
         if let EngineMode::Live {
@@ -598,12 +606,20 @@ impl KuraEngine {
             }
         }
 
+        let skill_suffix = skill
+            .as_deref()
+            .map(|s| format!(" [skill: {s}]"))
+            .unwrap_or_default();
         let log_message = match mode {
-            ParentWakeMode::Standard => format!("One-shot parent wake: {reason}"),
-            ParentWakeMode::AutoPlan => format!("One-shot parent planning wake: {reason}"),
-            ParentWakeMode::ForcePlan => format!("One-shot parent decompose wake: {reason}"),
+            ParentWakeMode::Standard => format!("One-shot parent wake{skill_suffix}: {reason}"),
+            ParentWakeMode::AutoPlan => {
+                format!("One-shot parent planning wake{skill_suffix}: {reason}")
+            }
+            ParentWakeMode::ForcePlan => {
+                format!("One-shot parent decompose wake{skill_suffix}: {reason}")
+            }
             ParentWakeMode::RefineSpec => {
-                format!("One-shot parent spec refinement wake: {reason}")
+                format!("One-shot parent spec refinement wake{skill_suffix}: {reason}")
             }
         };
 
@@ -720,6 +736,12 @@ impl KuraEngine {
         let repo_id = parent.map(|p| p.repo_id.0.as_str());
         if let Some(knowledge) = self.format_shared_knowledge_prompt_section(repo_id) {
             out.push_str(&knowledge);
+            out.push_str("\n\n");
+        }
+        if let Some(p) = parent
+            && let Some(skills_section) = self.format_repo_skills_prompt_section(&p.repo_id)
+        {
+            out.push_str(&skills_section);
             out.push_str("\n\n");
         }
         out.push_str("Sub-Issues:\n");

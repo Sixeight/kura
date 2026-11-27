@@ -206,8 +206,24 @@ impl KuraEngine {
         )?;
         let wt_str = wt_path.to_string_lossy().to_string();
 
+        let skill_purpose = if is_conflict_resolution {
+            HarnessPurpose::Conflict
+        } else {
+            HarnessPurpose::Worker
+        };
+        let skill = self.resolve_skill(&sub.repo_id, skill_purpose);
+        let skill_suffix = skill
+            .as_deref()
+            .map(|s| format!(" (skill: {s})"))
+            .unwrap_or_default();
+
         let worker_sys = append_custom_instructions(
-            worker_system_prompt(&sub.key, &agent_language),
+            append_skill_instructions(
+                worker_system_prompt(&sub.key, &agent_language),
+                skill.as_deref(),
+                skill_purpose,
+                backend,
+            ),
             custom_prompt.as_deref(),
         );
 
@@ -344,7 +360,7 @@ impl KuraEngine {
                             timestamp: now,
                             level: LogLevel::Info,
                             message: format!(
-                                "Spawned {} conflict resolver in worktree {wt_str}",
+                                "Spawned {} conflict resolver{skill_suffix} in worktree {wt_str}",
                                 backend.label()
                             ),
                         }],
@@ -396,7 +412,10 @@ impl KuraEngine {
                     logs: vec![LogEntry {
                         timestamp: now,
                         level: LogLevel::Info,
-                        message: format!("Spawned {} worker in worktree {wt_str}", backend.label()),
+                        message: format!(
+                            "Spawned {} worker{skill_suffix} in worktree {wt_str}",
+                            backend.label()
+                        ),
                     }],
                     final_report: None,
                     progress: SessionProgress::default(),
@@ -432,6 +451,7 @@ impl KuraEngine {
             permission_prompts: None,
             effort: effort.clone(),
             max_budget_usd: worker_max_budget_usd,
+            skill,
         };
 
         if let EngineMode::Live {
@@ -1686,7 +1706,10 @@ impl KuraEngine {
                 let (pr_creation, review_tx) = match &self.mode {
                     EngineMode::Live {
                         config, review_tx, ..
-                    } => (config.review.pr_creation, Some(review_tx.clone())),
+                    } => (
+                        config.effective_pr_creation(repo_id),
+                        Some(review_tx.clone()),
+                    ),
                     EngineMode::Demo => (PrCreationMode::Manual, None),
                 };
 
@@ -1735,7 +1758,7 @@ impl KuraEngine {
 
             // Automatically launch Review Agent when configured and there are changes to review.
             let auto_review = match &self.mode {
-                EngineMode::Live { config, .. } => config.review.auto_review,
+                EngineMode::Live { config, .. } => config.effective_auto_review(repo_id),
                 EngineMode::Demo => false,
             };
             if auto_review

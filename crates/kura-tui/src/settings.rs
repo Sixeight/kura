@@ -4,6 +4,7 @@ use anyhow::Result;
 use kura_core::{
     AgentBackend, HarnessPurpose, KuraConfig, LinearWorkspaceConfig, LocalMergeStrategy,
     ModelCatalog, PrCreationMode, RepoConfig, ReviewMode, ReviewOwner, SandboxBackendKind,
+    normalize_skill_name,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -119,10 +120,11 @@ pub enum SettingsFieldId {
     AgentLanguage,
     UiShowBacklog,
 
-    // Agents (role-based: [agents.<role>])
+    // Agents (role-based: [agents.<role>] & [skills])
     AgentHarness(HarnessPurpose),
     AgentModel(HarnessPurpose),
     AgentEffort(HarnessPurpose),
+    AgentSkill(HarnessPurpose),
 
     // Harnesses (CLI-level runtime settings)
     ClaudeBinary,
@@ -200,6 +202,8 @@ pub enum SettingsFieldId {
     RepoLinearLabel(usize),
     RepoReviewMode(usize),
     RepoReviewOwner(usize),
+    RepoPrCreation(usize),
+    RepoAutoReview(usize),
     RepoHarness(usize),
     RepoHarnessesParent(usize),
     RepoHarnessesPlanner(usize),
@@ -207,6 +211,7 @@ pub enum SettingsFieldId {
     RepoHarnessesReview(usize),
     RepoHarnessesConflict(usize),
     RepoHarnessesPrDraft(usize),
+    RepoSkill(usize, HarnessPurpose),
 
     // Sandbox ([sandbox] & [sandbox.hyperlight])
     SandboxBackend,
@@ -242,13 +247,16 @@ impl SettingsFieldId {
             | Self::RepoLinearLabel(i)
             | Self::RepoReviewMode(i)
             | Self::RepoReviewOwner(i)
+            | Self::RepoPrCreation(i)
+            | Self::RepoAutoReview(i)
             | Self::RepoHarness(i)
             | Self::RepoHarnessesParent(i)
             | Self::RepoHarnessesPlanner(i)
             | Self::RepoHarnessesWorker(i)
             | Self::RepoHarnessesReview(i)
             | Self::RepoHarnessesConflict(i)
-            | Self::RepoHarnessesPrDraft(i) => Some(i),
+            | Self::RepoHarnessesPrDraft(i)
+            | Self::RepoSkill(i, _) => Some(i),
             _ => None,
         }
     }
@@ -951,6 +959,41 @@ impl SettingsState {
                     repo.review_owner = OPTIONS[next];
                 }
             }
+            SettingsFieldId::RepoPrCreation(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    const OPTIONS: [Option<PrCreationMode>; 4] = [
+                        None,
+                        Some(PrCreationMode::Manual),
+                        Some(PrCreationMode::AutoDraft),
+                        Some(PrCreationMode::Auto),
+                    ];
+                    let idx = OPTIONS
+                        .iter()
+                        .position(|m| *m == repo.pr_creation)
+                        .unwrap_or(0);
+                    let next = if forward {
+                        (idx + 1) % OPTIONS.len()
+                    } else {
+                        (idx + OPTIONS.len() - 1) % OPTIONS.len()
+                    };
+                    repo.pr_creation = OPTIONS[next];
+                }
+            }
+            SettingsFieldId::RepoAutoReview(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    const OPTIONS: [Option<bool>; 3] = [None, Some(true), Some(false)];
+                    let idx = OPTIONS
+                        .iter()
+                        .position(|m| *m == repo.auto_review)
+                        .unwrap_or(0);
+                    let next = if forward {
+                        (idx + 1) % OPTIONS.len()
+                    } else {
+                        (idx + OPTIONS.len() - 1) % OPTIONS.len()
+                    };
+                    repo.auto_review = OPTIONS[next];
+                }
+            }
             SettingsFieldId::RepoHarness(repo_idx) => {
                 if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
                     repo.harness = cycle_optional_harness(repo.harness, forward);
@@ -1104,7 +1147,7 @@ impl SettingsState {
             }
 
             SettingsSection::Agents => {
-                let mut fields = Vec::with_capacity(HarnessPurpose::ALL.len() * 3);
+                let mut fields = Vec::with_capacity(HarnessPurpose::ALL.len() * 4);
                 for purpose in HarnessPurpose::ALL {
                     let role_key = purpose.key();
                     let resolved_d = d.resolved_role(purpose);
@@ -1178,6 +1221,48 @@ impl SettingsState {
                             || resolved_d.effort != resolved_s.effort,
                         restart_required: false,
                     });
+                    if purpose != HarnessPurpose::Heartbeat {
+                        let raw_d = d.skills.get(purpose);
+                        let raw_s = s.skills.get(purpose);
+                        let (skill_display, skill_seed, skill_kind) =
+                            if purpose == HarnessPurpose::Planner {
+                                let parent_fallback =
+                                    d.skills.parent.as_deref().and_then(normalize_skill_name);
+                                let display = match raw_d {
+                                    None => match parent_fallback {
+                                        Some(p) => format!("inherit ({p})"),
+                                        None => "(none)".into(),
+                                    },
+                                    Some(raw) => match normalize_skill_name(raw) {
+                                        Some(name) => name,
+                                        None => "(disabled)".into(),
+                                    },
+                                };
+                                let seed = match raw_d {
+                                    None => String::new(),
+                                    Some(raw) => {
+                                        normalize_skill_name(raw).unwrap_or_else(|| "none".into())
+                                    }
+                                };
+                                (display, seed, SettingsFieldKind::WorkspaceFilter)
+                            } else {
+                                let norm = raw_d.and_then(normalize_skill_name);
+                                let display = norm.clone().unwrap_or_else(|| "(none)".into());
+                                let seed = norm.unwrap_or_default();
+                                (display, seed, SettingsFieldKind::OptionalText)
+                            };
+                        fields.push(SettingsField {
+                            id: SettingsFieldId::AgentSkill(purpose),
+                            key: format!("{role_key}.skill"),
+                            group: None,
+                            description: role_skill_description(purpose, false),
+                            kind: skill_kind,
+                            value_display: skill_display,
+                            edit_seed: skill_seed,
+                            modified: raw_d != raw_s,
+                            restart_required: false,
+                        });
+                    }
                 }
                 fields
             }
@@ -2049,6 +2134,41 @@ impl SettingsState {
                         restart_required: false,
                     });
                     fields.push(SettingsField {
+                        id: SettingsFieldId::RepoPrCreation(i),
+                        key: "pr_creation".into(),
+                        group: None,
+                        description: "Per-repository PR creation mode override (inherit, manual, auto_draft, auto).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: repo
+                            .pr_creation
+                            .map(|m| m.label().to_string())
+                            .unwrap_or_else(|| {
+                                format!("inherit ({})", d.review.pr_creation.label())
+                            }),
+                        edit_seed: repo
+                            .pr_creation
+                            .map(|m| m.label().to_string())
+                            .unwrap_or_default(),
+                        modified: saved_repo.is_none_or(|sr| sr.pr_creation != repo.pr_creation),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
+                        id: SettingsFieldId::RepoAutoReview(i),
+                        key: "auto_review".into(),
+                        group: None,
+                        description: "Per-repository automatic AI review override (inherit, true, false).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: repo
+                            .auto_review
+                            .map(display_bool)
+                            .unwrap_or_else(|| {
+                                format!("inherit ({})", display_bool(d.review.auto_review))
+                            }),
+                        edit_seed: repo.auto_review.map(display_bool).unwrap_or_default(),
+                        modified: saved_repo.is_none_or(|sr| sr.auto_review != repo.auto_review),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
                         id: SettingsFieldId::RepoHarness(i),
                         key: "harness".into(),
                         group: None,
@@ -2149,6 +2269,55 @@ impl SettingsState {
                             .is_none_or(|sr| sr.harnesses.pr_draft != repo.harnesses.pr_draft),
                         restart_required: false,
                     });
+                    const REPO_SKILL_ROLES: [HarnessPurpose; 6] = [
+                        HarnessPurpose::Parent,
+                        HarnessPurpose::Planner,
+                        HarnessPurpose::Worker,
+                        HarnessPurpose::Review,
+                        HarnessPurpose::Conflict,
+                        HarnessPurpose::PrDraft,
+                    ];
+                    for purpose in REPO_SKILL_ROLES {
+                        let raw = repo.skills.get(purpose);
+                        let saved_raw = saved_repo.and_then(|sr| sr.skills.get(purpose));
+                        let inherited = match purpose {
+                            HarnessPurpose::Planner => {
+                                if let Some(parent_raw) = repo.skills.parent.as_deref() {
+                                    normalize_skill_name(parent_raw)
+                                } else if let Some(gp) = d.skills.planner.as_deref() {
+                                    normalize_skill_name(gp)
+                                } else {
+                                    d.skills.parent.as_deref().and_then(normalize_skill_name)
+                                }
+                            }
+                            _ => d.skills.get(purpose).and_then(normalize_skill_name),
+                        };
+                        let value_display = match raw {
+                            None => match inherited {
+                                Some(s) => format!("inherit ({s})"),
+                                None => "(none)".into(),
+                            },
+                            Some(v) => match normalize_skill_name(v) {
+                                Some(name) => name,
+                                None => "(disabled)".into(),
+                            },
+                        };
+                        let edit_seed = match raw {
+                            None => String::new(),
+                            Some(v) => normalize_skill_name(v).unwrap_or_else(|| "none".into()),
+                        };
+                        fields.push(SettingsField {
+                            id: SettingsFieldId::RepoSkill(i, purpose),
+                            key: format!("skills.{}", purpose.key()),
+                            group: None,
+                            description: role_skill_description(purpose, true),
+                            kind: SettingsFieldKind::WorkspaceFilter,
+                            value_display,
+                            edit_seed,
+                            modified: saved_repo.is_none() || saved_raw != raw,
+                            restart_required: false,
+                        });
+                    }
                 }
                 fields
             }
@@ -2408,6 +2577,46 @@ fn role_descriptions(purpose: HarnessPurpose) -> (&'static str, &'static str, &'
     }
 }
 
+fn role_skill_description(purpose: HarnessPurpose, per_repo: bool) -> &'static str {
+    match (purpose, per_repo) {
+        (HarnessPurpose::Parent, false) => {
+            "Optional default skill for Parent Orchestrator wakes (e.g. \"orchestrate\")."
+        }
+        (HarnessPurpose::Planner, false) => {
+            "Optional default skill for Planner wakes (empty inherits parent skill; \"none\" disables)."
+        }
+        (HarnessPurpose::Worker, false) => {
+            "Optional default skill for Sub Worker sessions (e.g. \"implement-issue\")."
+        }
+        (HarnessPurpose::Review, false) => {
+            "Optional default skill for Review Agent runs (e.g. \"review-pr\")."
+        }
+        (HarnessPurpose::Conflict, false) => {
+            "Optional default skill for merge conflict resolution runs."
+        }
+        (HarnessPurpose::PrDraft, false) => "Optional default skill for GitHub PR drafting runs.",
+        (HarnessPurpose::Parent, true) => {
+            "Per-repository skill for Parent Orchestrator wakes (empty = inherit global, \"none\" = disable)."
+        }
+        (HarnessPurpose::Planner, true) => {
+            "Per-repository skill for Planner wakes (empty = inherit repo parent / global, \"none\" = disable)."
+        }
+        (HarnessPurpose::Worker, true) => {
+            "Per-repository skill for Sub Worker sessions (empty = inherit global, \"none\" = disable)."
+        }
+        (HarnessPurpose::Review, true) => {
+            "Per-repository skill for Review Agent runs (empty = inherit global, \"none\" = disable)."
+        }
+        (HarnessPurpose::Conflict, true) => {
+            "Per-repository skill for merge conflict resolution (empty = inherit global, \"none\" = disable)."
+        }
+        (HarnessPurpose::PrDraft, true) => {
+            "Per-repository skill for GitHub PR drafting (empty = inherit global, \"none\" = disable)."
+        }
+        (HarnessPurpose::Heartbeat, _) => "",
+    }
+}
+
 fn cycle_optional_harness(current: Option<AgentBackend>, forward: bool) -> Option<AgentBackend> {
     const OPTIONS: [Option<AgentBackend>; 5] = [
         None,
@@ -2557,6 +2766,19 @@ fn apply_text_value(
             let backend = cfg.harness_for(purpose);
             cfg.agents.get_mut(purpose).effort = parse_optional_string(raw);
             cfg.clear_legacy_role_effort(purpose, backend);
+        }
+        SettingsFieldId::AgentSkill(purpose) => {
+            if let Some(slot) = cfg.skills.get_mut(purpose) {
+                *slot = if trimmed.is_empty() {
+                    None
+                } else if purpose == HarnessPurpose::Planner
+                    && (trimmed.eq_ignore_ascii_case("none") || trimmed == "-")
+                {
+                    Some(String::new())
+                } else {
+                    normalize_skill_name(raw)
+                };
+            }
         }
         SettingsFieldId::ClaudeBinary => {
             if trimmed.is_empty() {
@@ -2795,6 +3017,19 @@ fn apply_text_value(
                 repo.linear_label = parse_optional_string(raw);
             }
         }
+        SettingsFieldId::RepoSkill(idx, purpose) => {
+            if let Some(repo) = cfg.repos.get_mut(idx)
+                && let Some(slot) = repo.skills.get_mut(purpose)
+            {
+                *slot = if trimmed.is_empty() {
+                    None
+                } else if trimmed.eq_ignore_ascii_case("none") || trimmed == "-" {
+                    Some(String::new())
+                } else {
+                    Some(normalize_skill_name(raw).unwrap_or_default())
+                };
+            }
+        }
         SettingsFieldId::SandboxBinary => {
             cfg.sandbox.binary = parse_optional_string(raw);
         }
@@ -2879,6 +3114,8 @@ fn apply_text_value(
         | SettingsFieldId::SandboxHyperlightNetwork
         | SettingsFieldId::RepoReviewMode(_)
         | SettingsFieldId::RepoReviewOwner(_)
+        | SettingsFieldId::RepoPrCreation(_)
+        | SettingsFieldId::RepoAutoReview(_)
         | SettingsFieldId::RepoHarness(_)
         | SettingsFieldId::RepoHarnessesParent(_)
         | SettingsFieldId::RepoHarnessesPlanner(_)
@@ -2999,7 +3236,7 @@ mod tests {
 
         select_section(&mut state, SettingsSection::Agents);
         let fields = state.current_fields();
-        assert_eq!(fields.len(), HarnessPurpose::ALL.len() * 3);
+        assert_eq!(fields.len(), HarnessPurpose::ALL.len() * 3 + 6);
 
         // Check conflict effort default display
         let conflict_effort = fields
@@ -3325,6 +3562,68 @@ mod tests {
             reloaded.sandbox.hyperlight.net_allow,
             ["api.anthropic.com", "github.com"]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agents_and_repos_skill_and_review_override_settings_roundtrip() {
+        let (dir, cfg_path) = temp_config_path("kura-settings-skills");
+        let initial = KuraConfig::load(&cfg_path).unwrap();
+        let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
+
+        // Configure global worker skill in Agents section
+        select_section(&mut state, SettingsSection::Agents);
+        edit_field_by_key(&mut state, "worker.skill", "/global-dev");
+        assert_eq!(state.draft.skills.worker.as_deref(), Some("global-dev"));
+
+        // Configure per-repo skills and review overrides in Repositories section
+        select_section(&mut state, SettingsSection::Repositories);
+        edit_field_by_key(&mut state, "skills.worker", "repo-dev");
+        edit_field_by_key(&mut state, "skills.planner", "none");
+        assert_eq!(
+            state.draft.repos[0].skills.worker.as_deref(),
+            Some("repo-dev")
+        );
+        assert_eq!(state.draft.repos[0].skills.planner.as_deref(), Some(""));
+
+        // Cycle pr_creation: inherit -> manual -> auto_draft
+        let pr_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "pr_creation")
+            .unwrap();
+        state.field_idx = pr_idx;
+        state.activate_selected();
+        state.activate_selected();
+        assert_eq!(
+            state.draft.repos[0].pr_creation,
+            Some(PrCreationMode::AutoDraft)
+        );
+
+        // Cycle auto_review: inherit -> true -> false
+        let ar_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "auto_review")
+            .unwrap();
+        state.field_idx = ar_idx;
+        state.activate_selected();
+        state.activate_selected();
+        assert_eq!(state.draft.repos[0].auto_review, Some(false));
+
+        let outcome = state.save_to_disk().unwrap();
+        assert!(outcome.persisted_to_disk);
+
+        let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.skills.worker.as_deref(), Some("global-dev"));
+        assert_eq!(reloaded.repos[0].skills.worker.as_deref(), Some("repo-dev"));
+        assert_eq!(reloaded.repos[0].skills.planner.as_deref(), Some(""));
+        assert_eq!(
+            reloaded.repos[0].pr_creation,
+            Some(PrCreationMode::AutoDraft)
+        );
+        assert_eq!(reloaded.repos[0].auto_review, Some(false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

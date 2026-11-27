@@ -1,5 +1,5 @@
 use crate::claude_runner::truncate_line;
-use crate::config::SandboxConfig;
+use crate::config::{SandboxConfig, format_generic_skill_prompt, normalize_skill_name};
 use crate::model::{LogLevel, SessionId, TokenUsage};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
 use crate::sandbox::{AgentSandbox, kill_process_group};
@@ -91,7 +91,14 @@ pub fn build_args(
         prompt.push_str(OUTER_SANDBOX_NOTE);
         prompt.push_str("\n\n");
     }
-    prompt.push_str(&spec.prompt);
+    let effective_prompt = match (
+        spec.skill.as_deref().and_then(normalize_skill_name),
+        &spec.resume_session_id,
+    ) {
+        (Some(name), None) => format_generic_skill_prompt(&spec.prompt, &name),
+        _ => spec.prompt.clone(),
+    };
+    prompt.push_str(&effective_prompt);
     let mut args = vec![
         "-p".to_string(),
         prompt,
@@ -583,6 +590,7 @@ mod tests {
             permission_prompts: None,
             effort: None,
             max_budget_usd: None,
+            skill: None,
         }
     }
 
@@ -1159,5 +1167,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_args_injects_skill_instruction_only_on_fresh_runs() {
+        let mut fresh = spec();
+        fresh.skill = Some("repo-dev".into());
+        let fresh_args = build_args(&fresh, false, false);
+        let p_idx = fresh_args.iter().position(|a| a == "-p").unwrap();
+        assert!(fresh_args[p_idx + 1].contains("Use the `repo-dev` skill"));
+
+        let mut resumed = spec();
+        resumed.resume_session_id = Some("conv-1".into());
+        resumed.skill = Some("repo-dev".into());
+        let resumed_args = build_args(&resumed, false, false);
+        let p_idx = resumed_args.iter().position(|a| a == "-p").unwrap();
+        assert!(!resumed_args[p_idx + 1].contains("Use the `repo-dev` skill"));
     }
 }

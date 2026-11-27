@@ -295,6 +295,7 @@ fn sandbox_command_marks_managed_agents_with_kura_managed_env() {
         allowed_tools: vec![],
         permission_prompts: None,
         add_dirs: vec![],
+        skill: None,
     };
     let cmd = sandbox.command("claude", vec![], &spec);
     let has_managed_env = cmd.get_envs().any(|(k, v)| {

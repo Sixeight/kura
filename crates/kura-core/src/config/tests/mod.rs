@@ -9,6 +9,7 @@ mod prompts;
 mod repo_harnesses;
 mod review;
 mod sandbox;
+mod skills;
 mod ui;
 
 use super::*;

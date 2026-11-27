@@ -5,6 +5,7 @@ mod linear;
 mod prompts;
 mod review;
 mod sandbox;
+mod skills;
 mod ui;
 
 #[cfg(test)]
@@ -24,6 +25,10 @@ pub use prompts::{
 };
 pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode, ReviewOwner};
 pub use sandbox::{HyperlightConfig, SandboxBackendKind, SandboxConfig};
+pub use skills::{
+    SkillsConfig, append_skill_instructions, format_claude_skill_prompt, format_codex_skill_prompt,
+    format_generic_skill_prompt, normalize_skill_name,
+};
 pub use ui::{Language, UiConfig, format_language_for_prompt};
 
 use crate::model::{AgentBackend, HarnessWorkerDefaults, RepoId, Repository};
@@ -82,6 +87,9 @@ pub struct KuraConfig {
     /// Global custom system prompt instructions for Parent Orchestrator and Sub-Issue Worker (`[prompts]`).
     #[serde(default)]
     pub prompts: PromptsConfig,
+    /// Global default per-role skills (`[skills]`).
+    #[serde(default)]
+    pub skills: SkillsConfig,
     #[serde(default)]
     pub repos: Vec<RepoConfig>,
 }
@@ -129,6 +137,12 @@ pub struct RepoConfig {
     /// Optional per-repository review owner override ("self" | "team")
     #[serde(default)]
     pub review_owner: Option<ReviewOwner>,
+    /// Optional per-repository PR creation mode override ("manual" | "auto_draft" | "auto")
+    #[serde(default)]
+    pub pr_creation: Option<PrCreationMode>,
+    /// Optional per-repository automatic AI review override
+    #[serde(default)]
+    pub auto_review: Option<bool>,
     /// Optional per-repository default harness override.
     #[serde(default)]
     pub harness: Option<AgentBackend>,
@@ -138,6 +152,9 @@ pub struct RepoConfig {
     /// Optional per-repository custom prompt overrides (`[repos.prompts]`).
     #[serde(default)]
     pub prompts: PromptsConfig,
+    /// Optional per-repository per-role skill overrides (`[repos.skills]`).
+    #[serde(default)]
+    pub skills: SkillsConfig,
 }
 
 impl Default for RepoConfig {
@@ -152,9 +169,12 @@ impl Default for RepoConfig {
             linear_label: None,
             review_mode: None,
             review_owner: None,
+            pr_creation: None,
+            auto_review: None,
             harness: None,
             harnesses: RepoHarnessesConfig::default(),
             prompts: PromptsConfig::default(),
+            skills: SkillsConfig::default(),
         }
     }
 }
@@ -166,6 +186,14 @@ impl RepoConfig {
 
     pub fn effective_review_owner(&self, global: ReviewOwner) -> ReviewOwner {
         self.review_owner.unwrap_or(global)
+    }
+
+    pub fn effective_pr_creation(&self, global: PrCreationMode) -> PrCreationMode {
+        self.pr_creation.unwrap_or(global)
+    }
+
+    pub fn effective_auto_review(&self, global: bool) -> bool {
+        self.auto_review.unwrap_or(global)
     }
 
     /// Effective harness for `purpose` in this repository, falling back to `global`.
@@ -1091,6 +1119,82 @@ impl KuraConfig {
             .unwrap_or(self.review.owner)
     }
 
+    /// Effective PR creation mode for `repo_id`, falling back to global `[review].pr_creation`.
+    pub fn effective_pr_creation(&self, repo_id: &RepoId) -> PrCreationMode {
+        self.repos
+            .iter()
+            .find(|r| r.id == repo_id.0)
+            .map(|r| r.effective_pr_creation(self.review.pr_creation))
+            .unwrap_or(self.review.pr_creation)
+    }
+
+    /// Effective automatic AI review toggle for `repo_id`, falling back to global `[review].auto_review`.
+    pub fn effective_auto_review(&self, repo_id: &RepoId) -> bool {
+        self.repos
+            .iter()
+            .find(|r| r.id == repo_id.0)
+            .map(|r| r.effective_auto_review(self.review.auto_review))
+            .unwrap_or(self.review.auto_review)
+    }
+
+    /// Resolve the effective skill name for `purpose` in `repo_id`.
+    ///
+    /// Precedence:
+    /// - Repository `[repos.skills].<role>` overrides global `[skills].<role>` independently per role
+    ///   (an explicit empty string `""` disables inheritance).
+    /// - `Planner` falls back to `Parent` within the same scope (`repo.skills.planner` ->
+    ///   `repo.skills.parent` -> `global.skills.planner` -> `global.skills.parent`).
+    /// - `Heartbeat` is global Supervisor-only and always returns `None`.
+    pub fn resolve_skill(&self, repo_id: &RepoId, purpose: HarnessPurpose) -> Option<String> {
+        if purpose == HarnessPurpose::Heartbeat {
+            return None;
+        }
+        let repo_skills = self
+            .repos
+            .iter()
+            .find(|r| r.id == repo_id.0)
+            .map(|r| &r.skills);
+
+        match purpose {
+            HarnessPurpose::Planner => {
+                if let Some(skills) = repo_skills {
+                    if let Some(raw) = skills.planner.as_deref() {
+                        return normalize_skill_name(raw);
+                    }
+                    if let Some(raw) = skills.parent.as_deref() {
+                        return normalize_skill_name(raw);
+                    }
+                }
+                if let Some(raw) = self.skills.planner.as_deref() {
+                    return normalize_skill_name(raw);
+                }
+                self.skills.parent.as_deref().and_then(normalize_skill_name)
+            }
+            _ => {
+                if let Some(raw) = repo_skills.and_then(|s| s.get(purpose)) {
+                    return normalize_skill_name(raw);
+                }
+                self.skills.get(purpose).and_then(normalize_skill_name)
+            }
+        }
+    }
+
+    /// Returns all effective per-role skills resolved for `repo_id` (excluding `Heartbeat`).
+    pub fn effective_repo_skills(&self, repo_id: &RepoId) -> Vec<(HarnessPurpose, String)> {
+        const REPO_ROLES: [HarnessPurpose; 6] = [
+            HarnessPurpose::Parent,
+            HarnessPurpose::Planner,
+            HarnessPurpose::Worker,
+            HarnessPurpose::Review,
+            HarnessPurpose::Conflict,
+            HarnessPurpose::PrDraft,
+        ];
+        REPO_ROLES
+            .into_iter()
+            .filter_map(|purpose| self.resolve_skill(repo_id, purpose).map(|s| (purpose, s)))
+            .collect()
+    }
+
     pub fn repositories(&self) -> Vec<Repository> {
         let global = self.review.owner;
         self.repos
@@ -1746,6 +1850,20 @@ impl KuraConfig {
             }
         }
 
+        // [skills]
+        if doc.contains_key("skills") || !self.skills.is_empty() {
+            let t = ensure_table(doc, "skills");
+            set_opt_string(t, "parent", &self.skills.parent);
+            set_opt_string(t, "planner", &self.skills.planner);
+            set_opt_string(t, "worker", &self.skills.worker);
+            set_opt_string(t, "review", &self.skills.review);
+            set_opt_string(t, "conflict", &self.skills.conflict);
+            set_opt_string(t, "pr_draft", &self.skills.pr_draft);
+            if t.is_empty() && self.skills.is_empty() {
+                doc.remove("skills");
+            }
+        }
+
         // [[repos]]
         let repos_changed = existing_cfg.is_none_or(|c| c.repos != self.repos);
         if repos_changed {
@@ -1778,6 +1896,22 @@ impl KuraConfig {
                             t.remove("review_owner");
                         }
                     }
+                    match repo.pr_creation {
+                        Some(mode) => {
+                            t["pr_creation"] = value(mode.label());
+                        }
+                        None => {
+                            t.remove("pr_creation");
+                        }
+                    }
+                    match repo.auto_review {
+                        Some(enabled) => {
+                            t["auto_review"] = value(enabled);
+                        }
+                        None => {
+                            t.remove("auto_review");
+                        }
+                    }
                     set_opt_harness(&mut t, "harness", repo.harness);
                     if !repo.harnesses.is_empty() {
                         let mut sub = Table::new();
@@ -1798,6 +1932,17 @@ impl KuraConfig {
                         set_opt_string(&mut sub, "worker", &repo.prompts.worker);
                         set_opt_string(&mut sub, "worker_file", &repo.prompts.worker_file);
                         t["prompts"] = Item::Table(sub);
+                    }
+                    if !repo.skills.is_empty() {
+                        let mut sub = Table::new();
+                        sub.set_implicit(false);
+                        set_opt_string(&mut sub, "parent", &repo.skills.parent);
+                        set_opt_string(&mut sub, "planner", &repo.skills.planner);
+                        set_opt_string(&mut sub, "worker", &repo.skills.worker);
+                        set_opt_string(&mut sub, "review", &repo.skills.review);
+                        set_opt_string(&mut sub, "conflict", &repo.skills.conflict);
+                        set_opt_string(&mut sub, "pr_draft", &repo.skills.pr_draft);
+                        t["skills"] = Item::Table(sub);
                     }
                     arr.push(t);
                 }
@@ -2050,6 +2195,16 @@ backend = "none"
 # worker = "Always run unit tests before committing."
 # worker_file = "~/.config/kura/worker.md"
 
+# Optional: global default skills per agent role (Claude Code invokes `/<skill>`,
+# Codex triggers `$<skill>`, other harnesses receive explicit skill instructions).
+# [skills]
+# parent = "orchestrate"
+# planner = "plan-issue"
+# worker = "implement-issue"
+# review = "review-pr"
+# conflict = "resolve-conflict"
+# pr_draft = "draft-pr"
+
 [storage]
 db_path = "~/.local/share/kura/kura.db"
 worktree_root = "~/.local/share/kura/worktrees"
@@ -2066,6 +2221,8 @@ linear_team = "ENG"
 # linear_label = "repo:{detected_id}"
 # review_mode = "auto"
 # review_owner = "team"      # optional override: "self" | "team"
+# pr_creation = "manual"
+# auto_review = true
 # harness = "codex"
 # [repos.harnesses]
 # review = "claude-code"
@@ -2077,6 +2234,14 @@ linear_team = "ENG"
 # parent_file = ".kura/parent-prompt.md"
 # worker = "..."
 # worker_file = ".kura/worker-prompt.md"
+# Optional: override global `[skills]` per role for this repo (use "" to disable global).
+# [repos.skills]
+# parent = "..."
+# planner = "..."
+# worker = "..."
+# review = "..."
+# conflict = "..."
+# pr_draft = "..."
 "#
         );
 

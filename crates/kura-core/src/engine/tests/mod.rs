@@ -20,6 +20,7 @@ mod review;
 mod review_mute;
 mod rui;
 mod sandbox_reload;
+mod skills;
 mod spec_refinement;
 mod team_review;
 mod worker;

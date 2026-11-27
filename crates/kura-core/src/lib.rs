@@ -35,7 +35,8 @@ pub use config::{
     HyperlightConfig, KnowledgeConfig, KuraConfig, Language, LinearCommentsConfig,
     LinearWorkspaceConfig, LocalMergeStrategy, PrCreationMode, PromptRole, PromptsConfig,
     RepoConfig, RepoHarnessesConfig, ResolvedRoleSettings, ReviewConfig, ReviewMode, ReviewOwner,
-    SandboxBackendKind, SandboxConfig, UiConfig, normalize_sandbox_profile,
+    SandboxBackendKind, SandboxConfig, SkillsConfig, UiConfig, normalize_sandbox_profile,
+    normalize_skill_name,
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::{

@@ -368,6 +368,28 @@ impl KuraEngine {
         let pr_draft_effort = role.effort;
         let permission_mode = role.permission_mode;
 
+        let skill = self.resolve_skill(&issue.repo_id, HarnessPurpose::PrDraft);
+        let pr_draft_sys = append_skill_instructions(
+            "You are kura's Parent Agent drafting a GitHub Pull Request title and description. \
+             Follow the target repository's conventions (PR template, commit/title style, \
+             CLAUDE.md / AGENTS.md / CONTRIBUTING.md guidelines). \
+             Write in the same language as the repository's recent PRs and commits. \
+             Base the summary strictly on the actual commits and git diff — never invent \
+             changes or test runs. Return valid JSON matching the required schema."
+                .into(),
+            skill.as_deref(),
+            HarnessPurpose::PrDraft,
+            backend,
+        );
+        let (builtin_tools, allowed_tools) = if skill.is_some() {
+            (
+                Some("Read,Grep,Glob,Skill".into()),
+                vec!["Read".into(), "Grep".into(), "Glob".into(), "Skill".into()],
+            )
+        } else {
+            (None, vec![])
+        };
+
         let spec = AgentLaunchSpec {
             session_id: session_id.clone(),
             issue_id: parent_id.clone(),
@@ -376,27 +398,20 @@ impl KuraEngine {
             working_dir: wt_path.to_string_lossy().to_string(),
             repo_dir: repo.local_path.clone(),
             prompt,
-            append_system_prompt: Some(
-                "You are kura's Parent Agent drafting a GitHub Pull Request title and description. \
-                 Follow the target repository's conventions (PR template, commit/title style, \
-                 CLAUDE.md / AGENTS.md / CONTRIBUTING.md guidelines). \
-                 Write in the same language as the repository's recent PRs and commits. \
-                 Base the summary strictly on the actual commits and git diff — never invent \
-                 changes or test runs. Return valid JSON matching the required schema."
-                    .into(),
-            ),
+            append_system_prompt: Some(pr_draft_sys),
             model: model.clone(),
             permission_mode,
             one_shot: true,
             json_schema: Some(PR_DRAFT_SCHEMA.to_string()),
             resume_session_id: None,
             mcp_config_json: None,
-            builtin_tools: None,
-            allowed_tools: vec![],
+            builtin_tools,
+            allowed_tools,
             add_dirs: vec![],
             permission_prompts: Some("none".into()),
             effort: pr_draft_effort.clone(),
             max_budget_usd: None,
+            skill,
         };
 
         if let EngineMode::Live {
@@ -1028,6 +1043,24 @@ impl KuraEngine {
         let session_id = SessionId(self.next_id("review"));
         let now = Utc::now();
 
+        let skill = self.resolve_skill(&issue.repo_id, HarnessPurpose::Review);
+        let review_sys = append_skill_instructions(
+            "You are kura's automated Code Review Agent. \
+             Review the implementation strictly in read-only mode (do not modify files). \
+             Check for bugs, logic errors, edge cases, regressions, security issues, missing tests, \
+             and adherence to the issue requirements and repository conventions. \
+             Use Read/Grep/Glob to inspect surrounding code when needed. \
+             Choose `approve` if the changes are sound and ready for human review (minor non-blocking \
+             suggestions can still be included in `findings`). \
+             Choose `request_changes` only for concrete, actionable issues that should be fixed by the worker, \
+             and provide clear, specific instructions in `feedback_for_worker`. \
+             Return valid JSON matching the required schema."
+                .into(),
+            skill.as_deref(),
+            HarnessPurpose::Review,
+            backend,
+        );
+
         let spec = AgentLaunchSpec {
             session_id: session_id.clone(),
             issue_id: issue.id.clone(),
@@ -1036,19 +1069,7 @@ impl KuraEngine {
             working_dir: wt_path.to_string_lossy().to_string(),
             repo_dir: repo.local_path.clone(),
             prompt,
-            append_system_prompt: Some(
-                "You are kura's automated Code Review Agent. \
-                 Review the implementation strictly in read-only mode (do not modify files). \
-                 Check for bugs, logic errors, edge cases, regressions, security issues, missing tests, \
-                 and adherence to the issue requirements and repository conventions. \
-                 Use Read/Grep/Glob to inspect surrounding code when needed. \
-                 Choose `approve` if the changes are sound and ready for human review (minor non-blocking \
-                 suggestions can still be included in `findings`). \
-                 Choose `request_changes` only for concrete, actionable issues that should be fixed by the worker, \
-                 and provide clear, specific instructions in `feedback_for_worker`. \
-                 Return valid JSON matching the required schema."
-                    .into(),
-            ),
+            append_system_prompt: Some(review_sys),
             model: model.clone(),
             permission_mode,
             one_shot: true,
@@ -1061,6 +1082,7 @@ impl KuraEngine {
             permission_prompts: Some("none".into()),
             effort: review_effort.clone(),
             max_budget_usd: None,
+            skill: skill.clone(),
         };
 
         if let EngineMode::Live {
@@ -1069,6 +1091,11 @@ impl KuraEngine {
         {
             runners.launch(backend, config, &spec)?;
         }
+
+        let skill_suffix = skill
+            .as_deref()
+            .map(|s| format!(" (skill: {s})"))
+            .unwrap_or_default();
 
         self.state.sessions.push(AgentSession {
             id: session_id,
@@ -1090,7 +1117,7 @@ impl KuraEngine {
                 timestamp: now,
                 level: LogLevel::Info,
                 message: format!(
-                    "Review agent started for {} (round {next_round})",
+                    "Review agent started for {} (round {next_round}){skill_suffix}",
                     issue.key
                 ),
             }],

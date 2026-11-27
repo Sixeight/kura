@@ -1,3 +1,4 @@
+use crate::config::{format_generic_skill_prompt, normalize_skill_name};
 use crate::runner::AgentLaunchSpec;
 use std::process::Command;
 
@@ -44,7 +45,14 @@ pub fn grok_build_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
     }
 
     // `-p` joins every word after it into the prompt, flags included, so the prompt goes last.
-    cmd.arg("-p").arg("--").arg(&spec.prompt);
+    let effective_prompt = match (
+        spec.skill.as_deref().and_then(normalize_skill_name),
+        &spec.resume_session_id,
+    ) {
+        (Some(name), None) => format_generic_skill_prompt(&spec.prompt, &name),
+        _ => spec.prompt.clone(),
+    };
+    cmd.arg("-p").arg("--").arg(&effective_prompt);
     cmd
 }
 
@@ -75,6 +83,7 @@ mod tests {
             permission_prompts: None,
             effort: None,
             max_budget_usd: None,
+            skill: None,
         }
     }
 
@@ -216,5 +225,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         panic!("grok did not finish within 120s");
+    }
+
+    #[test]
+    fn grok_command_injects_skill_instruction_only_on_fresh_runs() {
+        let mut fresh = spec();
+        fresh.skill = Some("repo-dev".into());
+        let fresh_args = args(&grok_build_command("grok", &fresh));
+        assert!(
+            fresh_args
+                .last()
+                .unwrap()
+                .contains("Use the `repo-dev` skill")
+        );
+
+        let mut resumed = spec();
+        resumed.resume_session_id = Some("ext-1".into());
+        resumed.skill = Some("repo-dev".into());
+        let resumed_args = args(&grok_build_command("grok", &resumed));
+        assert!(
+            !resumed_args
+                .last()
+                .unwrap()
+                .contains("Use the `repo-dev` skill")
+        );
     }
 }

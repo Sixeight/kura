@@ -389,6 +389,7 @@ impl KuraEngine {
             permission_prompts: Some("none".into()),
             effort: effort.clone(),
             max_budget_usd: None,
+            skill: None,
         };
 
         if let EngineMode::Live {

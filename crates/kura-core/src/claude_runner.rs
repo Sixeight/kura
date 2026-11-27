@@ -1,4 +1,4 @@
-use crate::config::SandboxConfig;
+use crate::config::{SandboxConfig, format_claude_skill_prompt, normalize_skill_name};
 use crate::grok_runner::grok_build_command;
 use crate::model::{AgentBackend, LogLevel, SessionId, TokenUsage};
 use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
@@ -276,10 +276,16 @@ pub fn build_command(backend: AgentBackend, binary: &str, spec: &AgentLaunchSpec
 }
 
 fn claude_code_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
+    let skill = spec.skill.as_deref().and_then(normalize_skill_name);
+    let effective_prompt = match (skill.as_deref(), &spec.resume_session_id) {
+        (Some(name), None) => format_claude_skill_prompt(&spec.prompt, name),
+        _ => spec.prompt.clone(),
+    };
+
     let mut cmd = Command::new(binary);
     cmd.current_dir(&spec.working_dir)
         .arg("-p")
-        .arg(&spec.prompt)
+        .arg(&effective_prompt)
         .arg("--output-format")
         .arg("stream-json")
         .arg("--verbose")
@@ -296,7 +302,16 @@ fn claude_code_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
     }
 
     if let Some(tools) = &spec.builtin_tools {
-        cmd.arg("--tools").arg(tools);
+        if skill.is_some() && !tools.split(',').any(|t| t.trim() == "Skill") {
+            let expanded = if tools.trim().is_empty() {
+                "Skill".to_string()
+            } else {
+                format!("{tools},Skill")
+            };
+            cmd.arg("--tools").arg(expanded);
+        } else {
+            cmd.arg("--tools").arg(tools);
+        }
     }
 
     if let Some(mcp_json) = &spec.mcp_config_json {
@@ -305,8 +320,12 @@ fn claude_code_command(binary: &str, spec: &AgentLaunchSpec) -> Command {
             .arg("--strict-mcp-config");
     }
 
-    if !spec.allowed_tools.is_empty() {
-        cmd.arg("--allowedTools").arg(spec.allowed_tools.join(","));
+    let mut allowed_tools = spec.allowed_tools.clone();
+    if skill.is_some() && !allowed_tools.iter().any(|t| t == "Skill") {
+        allowed_tools.push("Skill".into());
+    }
+    if !allowed_tools.is_empty() {
+        cmd.arg("--allowedTools").arg(allowed_tools.join(","));
     }
 
     if let Some(prompts) = &spec.permission_prompts {
@@ -946,6 +965,7 @@ mod tests {
                 permission_prompts: None,
                 effort: None,
                 max_budget_usd: None,
+                skill: None,
             })
             .unwrap();
 
@@ -1000,6 +1020,7 @@ mod tests {
             permission_prompts: None,
             effort: None,
             max_budget_usd: None,
+            skill: None,
         };
         let output_format = |backend| {
             let cmd = build_command(backend, "bin", &spec);
@@ -1210,6 +1231,7 @@ mod tests {
                     permission_prompts: None,
                     effort: None,
                     max_budget_usd: None,
+                    skill: None,
                 })
                 .unwrap();
 
@@ -1238,5 +1260,77 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_command_invokes_skill_and_enables_skill_tool() {
+        use crate::model::{AgentBackend, IssueId, RepoId, SessionRole};
+
+        let make_spec =
+            |one_shot: bool, resume: Option<&str>, skill: Option<&str>| AgentLaunchSpec {
+                session_id: SessionId("s-skill".into()),
+                issue_id: IssueId("i-1".into()),
+                repo_id: RepoId("r-1".into()),
+                role: if one_shot {
+                    SessionRole::Reviewer
+                } else {
+                    SessionRole::SubWorker
+                },
+                working_dir: "/tmp".into(),
+                repo_dir: "/tmp".into(),
+                prompt: "Implement ENG-1".into(),
+                append_system_prompt: None,
+                model: "opus".into(),
+                permission_mode: "acceptEdits".into(),
+                one_shot,
+                json_schema: None,
+                resume_session_id: resume.map(str::to_string),
+                mcp_config_json: None,
+                builtin_tools: one_shot.then(|| "Read,Grep,Glob".into()),
+                allowed_tools: if one_shot {
+                    vec!["Read".into(), "Grep".into(), "Glob".into()]
+                } else {
+                    vec![]
+                },
+                add_dirs: vec![],
+                permission_prompts: None,
+                effort: None,
+                max_budget_usd: None,
+                skill: skill.map(str::to_string),
+            };
+
+        let args_of = |spec: &AgentLaunchSpec| -> Vec<String> {
+            build_command(AgentBackend::ClaudeCode, "claude", spec)
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // Fresh worker: slash-command prefix + Skill auto-allowed
+        let worker_args = args_of(&make_spec(false, None, Some("/repo-dev")));
+        let p_idx = worker_args.iter().position(|a| a == "-p").unwrap();
+        assert_eq!(worker_args[p_idx + 1], "/repo-dev Implement ENG-1");
+        let allow_idx = worker_args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .unwrap();
+        assert_eq!(worker_args[allow_idx + 1], "Skill");
+
+        // Resumed worker: does NOT re-prefix slash command
+        let resumed_args = args_of(&make_spec(false, Some("ext-1"), Some("repo-dev")));
+        let p_idx = resumed_args.iter().position(|a| a == "-p").unwrap();
+        assert_eq!(resumed_args[p_idx + 1], "Implement ENG-1");
+
+        // Restricted one-shot review: appends Skill to --tools and --allowedTools
+        let review_args = args_of(&make_spec(true, None, Some("repo-review")));
+        let p_idx = review_args.iter().position(|a| a == "-p").unwrap();
+        assert_eq!(review_args[p_idx + 1], "/repo-review Implement ENG-1");
+        let tools_idx = review_args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(review_args[tools_idx + 1], "Read,Grep,Glob,Skill");
+        let allow_idx = review_args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .unwrap();
+        assert_eq!(review_args[allow_idx + 1], "Read,Grep,Glob,Skill");
     }
 }

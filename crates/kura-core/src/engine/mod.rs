@@ -23,7 +23,7 @@ use crate::codex_runner::CodexRunner;
 use crate::command::Command;
 use crate::config::{
     HarnessPurpose, KuraConfig, PrCreationMode, PromptRole, RepoConfig, ReviewMode,
-    append_custom_instructions, format_language_for_prompt,
+    append_custom_instructions, append_skill_instructions, format_language_for_prompt,
 };
 use crate::linear::{
     CreateParentIssueInput, CreateSubIssueInput, LinearClient, LinearUpdatedIssue, UpdateIssueInput,
@@ -799,6 +799,34 @@ impl KuraEngine {
             })
         });
         config.resolve_custom_prompt(repo_id, role, config_dir)
+    }
+
+    pub(super) fn resolve_skill(
+        &self,
+        repo_id: &RepoId,
+        purpose: HarnessPurpose,
+    ) -> Option<String> {
+        let EngineMode::Live { config, .. } = &self.mode else {
+            return None;
+        };
+        config.resolve_skill(repo_id, purpose)
+    }
+
+    pub(super) fn format_repo_skills_prompt_section(&self, repo_id: &RepoId) -> Option<String> {
+        let EngineMode::Live { config, .. } = &self.mode else {
+            return None;
+        };
+        let skills = config.effective_repo_skills(repo_id);
+        if skills.is_empty() {
+            return None;
+        }
+        let mut out = String::from(
+            "Configured Repository Skills (kura automatically invokes these per role):\n",
+        );
+        for (purpose, skill) in skills {
+            out.push_str(&format!("- {}: `{}`\n", purpose.key(), skill));
+        }
+        Some(out.trim_end().to_string())
     }
 
     fn live_with_runners(

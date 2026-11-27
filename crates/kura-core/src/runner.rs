@@ -43,6 +43,9 @@ pub struct AgentLaunchSpec {
     /// `--max-budget-usd` の上限指定（Claude Code の暴走防止用）
     #[serde(default)]
     pub max_budget_usd: Option<f64>,
+    /// Optional skill name configured for this repository/role (without leading `/` or `$`).
+    #[serde(default)]
+    pub skill: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
