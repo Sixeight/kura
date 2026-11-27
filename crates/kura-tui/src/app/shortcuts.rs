@@ -844,19 +844,25 @@ impl App {
             ActionKind::SyncLinear => self.sync_linear(),
             ActionKind::JumpTop => self.move_top(),
             ActionKind::TabOverview => {
-                self.diff_scroll = 0;
-                self.logs_scroll_from_bottom.set(0);
+                self.reset_detail_scrolls();
                 self.detail_tab = DetailTab::Overview;
+                if self.is_compact() && self.view == ViewMode::Tree {
+                    self.compact_tree_detail = true;
+                }
             }
             ActionKind::TabLogs => {
-                self.diff_scroll = 0;
-                self.logs_scroll_from_bottom.set(0);
+                self.reset_detail_scrolls();
                 self.detail_tab = DetailTab::Logs;
+                if self.is_compact() && self.view == ViewMode::Tree {
+                    self.compact_tree_detail = true;
+                }
             }
             ActionKind::TabParentMemo => {
-                self.diff_scroll = 0;
-                self.logs_scroll_from_bottom.set(0);
+                self.reset_detail_scrolls();
                 self.detail_tab = DetailTab::ParentMemo;
+                if self.is_compact() && self.view == ViewMode::Tree {
+                    self.compact_tree_detail = true;
+                }
             }
             ActionKind::TabDiff => self.open_diff_for_selection(),
         }

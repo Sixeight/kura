@@ -1,11 +1,11 @@
-use super::centered_rect;
+use super::{centered_rect, modal_padding, register_modal_chrome};
 use crate::app::App;
 use crate::i18n::HelpSection;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 fn section_lines(sections: &[HelpSection]) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
@@ -44,11 +44,12 @@ pub fn render_help_modal(frame: &mut Frame, app: &App) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(modal_padding(area, 2, 1));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    register_modal_chrome(frame, app, area);
 
-    if inner.height < 5 || inner.width < 20 {
+    if inner.height < 4 || inner.width < 14 {
         return;
     }
 
@@ -93,9 +94,11 @@ pub fn render_help_modal(frame: &mut Frame, app: &App) {
         frame.render_widget(Paragraph::new(right_lines).scroll((scroll, 0)), cols[1]);
     } else {
         let all_lines = section_lines(sections);
-        let max_scroll = all_lines.len().saturating_sub(visible_h);
+        let para = Paragraph::new(all_lines).wrap(Wrap { trim: false });
+        let total = para.line_count(parts[1].width);
+        let max_scroll = total.saturating_sub(visible_h);
         let scroll = app.help_scroll.min(max_scroll) as u16;
-        frame.render_widget(Paragraph::new(all_lines).scroll((scroll, 0)), parts[1]);
+        frame.render_widget(para.scroll((scroll, 0)), parts[1]);
     }
 
     frame.render_widget(

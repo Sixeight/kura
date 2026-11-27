@@ -1,4 +1,6 @@
-use crate::app::{App, ViewMode};
+use super::push_hit;
+use crate::app::{App, FooterButton, ViewMode};
+use crate::mouse::MouseTarget;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -12,11 +14,50 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     if let Some((msg, _)) = &app.toast {
+        if app.is_compact() {
+            let t = app.t();
+            let actions_lbl = format!("[{}]", t.action_actions());
+            let actions_w = Span::raw(&actions_lbl).width() as u16;
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Fill(1), Constraint::Length(actions_w + 1)])
+                .split(area);
+            let toast = Paragraph::new(Line::from(vec![
+                Span::styled("● ", Style::default().fg(Color::Cyan)),
+                Span::styled(msg.as_str(), Style::default().add_modifier(Modifier::BOLD)),
+            ]));
+            frame.render_widget(toast, cols[0]);
+            let btn_rect = Rect::new(
+                cols[1].x.saturating_add(1),
+                cols[1].y,
+                actions_w,
+                1,
+            );
+            push_hit(app, cols[1], btn_rect, MouseTarget::FooterAction(FooterButton::Actions));
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        actions_lbl,
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ])),
+                cols[1],
+            );
+            return;
+        }
         let toast = Paragraph::new(Line::from(vec![
             Span::styled("● ", Style::default().fg(Color::Cyan)),
             Span::styled(msg.as_str(), Style::default().add_modifier(Modifier::BOLD)),
         ]));
         frame.render_widget(toast, area);
+        return;
+    }
+
+    if app.is_compact() {
+        render_compact_footer(frame, app, area);
         return;
     }
 
@@ -377,6 +418,113 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+/// Touch-friendly bottom action bar for compact (mobile) screens.
+fn render_compact_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let t = app.t();
+    let actions = app.available_actions();
+
+    let mut buttons: Vec<(String, FooterButton, Style)> = Vec::new();
+    let accent_style = |c: Color| Style::default().fg(c).add_modifier(Modifier::BOLD);
+    let plain_style = Style::default().fg(Color::Cyan);
+    let muted_style = Style::default().fg(Color::Gray);
+
+    if app.in_compact_subpane() {
+        buttons.push((
+            format!("[{}]", t.compact_back()),
+            FooterButton::Back,
+            accent_style(Color::Cyan),
+        ));
+    } else if matches!(app.view, ViewMode::Tree | ViewMode::Usage)
+        && app.selected_issue_id().is_some()
+    {
+        buttons.push((
+            format!("[{}]", t.compact_detail()),
+            FooterButton::Detail,
+            plain_style,
+        ));
+    }
+
+    // Contextual primary action button
+    match app.view {
+        ViewMode::Settings => {
+            buttons.push((
+                "[Edit]".into(),
+                FooterButton::Primary,
+                accent_style(Color::Cyan),
+            ));
+            let save_style = if app.settings.is_dirty() {
+                accent_style(Color::Yellow)
+            } else {
+                muted_style
+            };
+            buttons.push(("[Save]".into(), FooterButton::Actions, save_style));
+        }
+        _ => {
+            if actions.resolve_attention {
+                buttons.push((
+                    format!("[{}]", t.action_resolve()),
+                    FooterButton::Primary,
+                    accent_style(Color::Yellow),
+                ));
+            } else if actions.open_review_menu {
+                buttons.push((
+                    format!("[{}]", t.action_review()),
+                    FooterButton::Primary,
+                    accent_style(Color::Green),
+                ));
+            } else if actions.start_parent {
+                buttons.push((
+                    format!("[{}]", t.action_start()),
+                    FooterButton::Primary,
+                    accent_style(Color::Green),
+                ));
+            }
+            buttons.push((
+                format!("[{}]", t.action_actions()),
+                FooterButton::Actions,
+                accent_style(Color::Cyan),
+            ));
+        }
+    }
+
+    if app.is_searching() {
+        buttons.push((
+            format!("[×/{}]", app.search.value),
+            FooterButton::ClearSearch,
+            accent_style(Color::Yellow),
+        ));
+    } else if matches!(app.view, ViewMode::Tree | ViewMode::Board) {
+        buttons.push(("[/]".into(), FooterButton::Search, muted_style));
+    } else if app.view != ViewMode::Settings {
+        buttons.push((
+            format!("[{}]", t.action_sync()),
+            FooterButton::Sync,
+            muted_style,
+        ));
+    }
+
+    buttons.push(("[?]".into(), FooterButton::Help, muted_style));
+
+    let mut spans: Vec<Span> = Vec::new();
+    let mut x = area.x;
+    for (idx, (label, btn, style)) in buttons.into_iter().enumerate() {
+        let w = Span::raw(&label).width() as u16;
+        let sep_w: u16 = if idx > 0 { 1 } else { 0 };
+        if x.saturating_add(sep_w).saturating_add(w) > area.right() {
+            break;
+        }
+        if idx > 0 {
+            spans.push(Span::raw(" "));
+            x = x.saturating_add(1);
+        }
+        push_hit(app, area, Rect::new(x, area.y, w, 1), MouseTarget::FooterAction(btn));
+        spans.push(Span::styled(label, style));
+        x = x.saturating_add(w);
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 /// Footer line for the `/` search input, with the hardware cursor at the insertion point so
 /// IME preedit text anchors correctly.
 pub(super) fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
@@ -393,6 +541,16 @@ pub(super) fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw(after),
         Span::styled(hint, Style::default().fg(Color::DarkGray)),
     ]);
+    let hint_x = area.x.saturating_add(
+        (Span::raw("/").width() + Span::raw(before).width() + Span::raw(after).width()) as u16,
+    );
+    let hint_w = Span::raw(hint).width() as u16;
+    push_hit(
+        app,
+        area,
+        Rect::new(hint_x, area.y, hint_w, 1),
+        MouseTarget::FooterAction(FooterButton::ClearSearch),
+    );
     frame.render_widget(Paragraph::new(line), area);
 
     let offset = Span::raw("/").width() + Span::raw(before).width();

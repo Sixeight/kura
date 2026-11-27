@@ -6,6 +6,7 @@ use std::process::{Command as ProcessCommand, Stdio};
 
 const TERMINAL_SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 const FLOATING_PANE_BOUNDS: [f64; 4] = [0.1, 0.1, 0.8, 0.8];
+const COMPACT_FLOATING_PANE_BOUNDS: [f64; 4] = [0.02, 0.02, 0.96, 0.96];
 
 /// Resolves the active Rex session ID from `REX_BLOCK` via `rex whoami --json`,
 /// or `None` when not running inside Rex or the block cannot be resolved.
@@ -41,14 +42,24 @@ fn parse_whoami_session_id(stdout: &[u8]) -> Option<String> {
 }
 
 /// Builds the `session.new_layer` JSON arguments for launching `launch` in a floating terminal pane.
+#[allow(dead_code)]
 pub fn build_new_layer_payload(session_id: &str, launch: &ExternalViewerLaunch) -> Value {
+    build_new_layer_payload_with_bounds(session_id, launch, FLOATING_PANE_BOUNDS)
+}
+
+/// Builds the `session.new_layer` JSON arguments with explicit `[x, y, w, h]` bounds.
+pub fn build_new_layer_payload_with_bounds(
+    session_id: &str,
+    launch: &ExternalViewerLaunch,
+    bounds: [f64; 4],
+) -> Value {
     let mut command = Vec::with_capacity(1 + launch.args.len());
     command.push(launch.program.as_str());
     command.extend(launch.args.iter().map(String::as_str));
 
     json!({
         "session_id": session_id,
-        "bounds": FLOATING_PANE_BOUNDS,
+        "bounds": bounds,
         "focus": true,
         "layout": {
             "block": {
@@ -65,11 +76,18 @@ pub fn build_new_layer_payload(session_id: &str, launch: &ExternalViewerLaunch) 
 
 /// Opens `launch` in a new Rex floating pane in the active window of `session_id`,
 /// returning the first created block ID if reported by Rex.
+/// Uses near-fullscreen bounds on compact/mobile viewports (e.g. Rex iPhone app).
 pub fn open_floating_pane(
     session_id: &str,
     launch: &ExternalViewerLaunch,
+    compact_viewport: bool,
 ) -> Result<Option<String>, String> {
-    let payload = build_new_layer_payload(session_id, launch).to_string();
+    let bounds = if compact_viewport {
+        COMPACT_FLOATING_PANE_BOUNDS
+    } else {
+        FLOATING_PANE_BOUNDS
+    };
+    let payload = build_new_layer_payload_with_bounds(session_id, launch, bounds).to_string();
     let output = ProcessCommand::new("rex")
         .args(["api", "call", "--session", session_id, "session.new_layer"])
         .arg(&payload)
@@ -200,5 +218,15 @@ mod tests {
             block["options"]["command"],
             json!(["/opt/bin/claude", "--resume", "ext-123"])
         );
+    }
+
+    #[test]
+    fn build_new_layer_payload_with_compact_bounds_uses_near_fullscreen() {
+        let payload = build_new_layer_payload_with_bounds(
+            "session:mobile-1",
+            &sample_launch(),
+            COMPACT_FLOATING_PANE_BOUNDS,
+        );
+        assert_eq!(payload["bounds"], json!([0.02, 0.02, 0.96, 0.96]));
     }
 }

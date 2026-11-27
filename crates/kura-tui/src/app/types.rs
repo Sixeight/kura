@@ -10,6 +10,37 @@ pub enum ViewMode {
     Monitor,
 }
 
+/// Active sub-pane of the Inbox view when rendered in compact (mobile) layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompactInboxPane {
+    #[default]
+    List,
+    Detail,
+    Sessions,
+    Activity,
+}
+
+/// Active sub-tab of the Monitor view when rendered in compact (mobile) layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompactMonitorTab {
+    #[default]
+    Workers,
+    Timeline,
+}
+
+/// Tappable action buttons shown in the compact footer bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FooterButton {
+    Back,
+    Detail,
+    Primary,
+    Actions,
+    Search,
+    ClearSearch,
+    Sync,
+    Help,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageSortMode {
     Tokens,

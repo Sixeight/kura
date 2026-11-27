@@ -1,4 +1,7 @@
+use super::register_modal_chrome;
 use crate::app::{ActionAccent, App, KeyPrefix};
+use crate::mouse::MouseTarget;
+use crate::ui::push_hit;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -23,7 +26,7 @@ pub fn render_which_key_popup(frame: &mut Frame, app: &App, prefix: KeyPrefix) {
     }
 
     let area = frame.area();
-    if area.width < 30 || area.height < 8 {
+    if area.width < 20 || area.height < 6 {
         return;
     }
 
@@ -36,14 +39,20 @@ pub fn render_which_key_popup(frame: &mut Frame, app: &App, prefix: KeyPrefix) {
         1
     };
     let rows = entries.len().div_ceil(cols);
-    let popup_width = area.width.saturating_sub(6).clamp(24, 112);
+    let compact = area.width < crate::ui::COMPACT_WIDTH;
+    let popup_width = if compact {
+        area.width.saturating_sub(2).max(18)
+    } else {
+        area.width.saturating_sub(6).clamp(24, 112)
+    };
     // 2 border rows + grid rows + 1 hint row + 1 gap
-    let popup_height = ((rows as u16) + 4).min(area.height.saturating_sub(4));
+    let popup_height = ((rows as u16) + 4).min(area.height.saturating_sub(2));
     let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-    // Anchor just above the footer line (footer is at area.bottom() - 2).
+    // Anchor just above the footer line.
+    let footer_offset = if compact { 1 } else { 2 };
     let y = area
         .bottom()
-        .saturating_sub(popup_height + 2)
+        .saturating_sub(popup_height + footer_offset)
         .max(area.y + 1);
     let rect = Rect::new(x, y, popup_width, popup_height);
 
@@ -80,10 +89,11 @@ pub fn render_which_key_popup(frame: &mut Frame, app: &App, prefix: KeyPrefix) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
-        .padding(Padding::horizontal(2));
+        .padding(Padding::horizontal(if compact { 1 } else { 2 }));
 
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
+    register_modal_chrome(frame, app, rect);
     if inner.height < 2 || inner.width < 10 {
         return;
     }
@@ -107,6 +117,15 @@ pub fn render_which_key_popup(frame: &mut Frame, app: &App, prefix: KeyPrefix) {
             let Some(entry) = entries.get(entry_idx) else {
                 break;
             };
+            let hit_y = col_areas[col_idx].y.saturating_add(row_idx as u16);
+            if entry.enabled && hit_y < col_areas[col_idx].bottom() {
+                push_hit(
+                    app,
+                    col_areas[col_idx],
+                    Rect::new(col_areas[col_idx].x, hit_y, col_areas[col_idx].width, 1),
+                    MouseTarget::WhichKeyOption(entry.key),
+                );
+            }
             let key_style = if entry.enabled {
                 Style::default()
                     .fg(accent_color(entry.accent))

@@ -153,6 +153,26 @@ impl Text {
         self.pick(" Activity ", " アクティビティ ")
     }
 
+    pub const fn compact_inbox_tab(self) -> &'static str {
+        self.pick("Inbox", "受信")
+    }
+
+    pub const fn compact_sessions_tab(self) -> &'static str {
+        self.pick("Sessions", "実行")
+    }
+
+    pub const fn compact_activity_tab(self) -> &'static str {
+        self.pick("Log", "履歴")
+    }
+
+    pub const fn compact_workers_tab(self) -> &'static str {
+        self.pick("Workers", "ワーカー")
+    }
+
+    pub const fn compact_milestones_tab(self) -> &'static str {
+        self.pick("Timeline", "履歴")
+    }
+
     pub const fn sessions_table_headers(self) -> [&'static str; 11] {
         match self.lang {
             Language::En => [

@@ -640,9 +640,11 @@ impl App {
             self.jump_to_issue_diff(&issue_id);
             return;
         }
-        self.diff_scroll = 0;
-        self.logs_scroll_from_bottom.set(0);
+        self.reset_detail_scrolls();
         self.detail_tab = DetailTab::Diff;
+        if self.is_compact() && self.view == ViewMode::Tree {
+            self.compact_tree_detail = true;
+        }
     }
 
     pub fn jump_to_issue_diff(&mut self, issue_id: &IssueId) {
@@ -670,9 +672,11 @@ impl App {
         if let Some(idx) = pos {
             self.set_tree_idx(idx);
         }
-        self.diff_scroll = 0;
-        self.logs_scroll_from_bottom.set(0);
+        self.reset_detail_scrolls();
         self.detail_tab = DetailTab::Diff;
+        if self.is_compact() {
+            self.compact_tree_detail = true;
+        }
         self.clamp_selections();
     }
 
@@ -774,6 +778,7 @@ impl App {
         };
 
         if let Some(attention_id) = pending_id {
+            self.modal_scroll.set(0);
             self.modal = Some(ActiveModal::Attention(AttentionModal {
                 attention_id,
                 selected_option: 0,
@@ -801,6 +806,7 @@ impl App {
             let _ = self.refresh_conflict_cache_for_issue(&issue_id);
             let actions = self.review_menu_actions_for_issue(&issue_id);
             if !actions.is_empty() {
+                self.modal_scroll.set(0);
                 self.review_modal = Some(ReviewModal::Menu {
                     issue_id,
                     actions,
@@ -808,6 +814,18 @@ impl App {
                 });
                 return;
             }
+        }
+
+        // In compact mode, pressing Enter on a Tree list row without an immediate decision/review
+        // drills into the full-width Detail pane instead of showing an error toast.
+        if self.is_compact()
+            && self.view == ViewMode::Tree
+            && !self.compact_tree_detail
+            && self.selected_issue_id().is_some()
+        {
+            self.reset_detail_scrolls();
+            self.compact_tree_detail = true;
+            return;
         }
 
         // If on a Ready/Backlog/Idle parent and user pressed Enter, start it!

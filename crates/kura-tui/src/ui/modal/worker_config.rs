@@ -1,13 +1,14 @@
 #![allow(unused_imports)]
-use super::{centered_rect, render_single_line_input};
+use super::{centered_rect, modal_padding, register_modal_chrome, render_single_line_input};
 use crate::app::{
     App, AttentionModal, NotificationsModal, ParentMessageModal, ReviewModal, TextInput,
     WorkerConfigField, WorkerConfigModal,
 };
+use crate::mouse::MouseTarget;
 use crate::notification::NotificationLevel;
 use crate::ui::helpers::render_model_picker_list;
 use crate::ui::markdown::render_markdown_indented;
-use crate::ui::{parent_state_color, spinner_char};
+use crate::ui::{parent_state_color, push_hit, spinner_char};
 use kura_core::{AgentBackend, ParentMessageSender, ParentState};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -34,27 +35,43 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .padding(Padding::new(3, 3, 1, 1));
+        .padding(modal_padding(area, 3, 1));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    register_modal_chrome(frame, app, area);
 
-    if inner.width < 20 || inner.height < 11 {
+    if inner.width < 16 || inner.height < 8 {
         return;
     }
 
+    let short = inner.height < 16;
     let sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2), // description
-            Constraint::Length(2), // harness row
-            Constraint::Length(1), // gap
-            Constraint::Length(1), // model label
-            Constraint::Length(3), // model input box
-            Constraint::Min(3),    // model picker list
-            Constraint::Length(2), // effort row
-            Constraint::Length(1), // gap
-            Constraint::Length(1), // hints
-        ])
+        .constraints(if short {
+            [
+                Constraint::Length(1), // status
+                Constraint::Length(1), // harness row
+                Constraint::Length(0), // gap
+                Constraint::Length(1), // model label
+                Constraint::Length(3), // model input box
+                Constraint::Min(2),    // model picker list
+                Constraint::Length(1), // effort row
+                Constraint::Length(0), // gap
+                Constraint::Length(1), // hints
+            ]
+        } else {
+            [
+                Constraint::Length(2), // description
+                Constraint::Length(2), // harness row
+                Constraint::Length(1), // gap
+                Constraint::Length(1), // model label
+                Constraint::Length(3), // model input box
+                Constraint::Min(3),    // model picker list
+                Constraint::Length(2), // effort row
+                Constraint::Length(1), // gap
+                Constraint::Length(1), // hints
+            ]
+        })
         .split(inner);
 
     // Description / current status
@@ -69,16 +86,18 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
             Style::default().fg(Color::DarkGray),
         )
     };
-    frame.render_widget(
-        Paragraph::new(vec![
+    let desc_lines = if short {
+        vec![Line::from(status_badge)]
+    } else {
+        vec![
             Line::from(Span::styled(
                 "Applies to newly dispatched workers without editing config.toml.",
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(status_badge),
-        ]),
-        sections[0],
-    );
+        ]
+    };
+    frame.render_widget(Paragraph::new(desc_lines), sections[0]);
 
     // 1) Harness selector
     let harness_focused = modal.field == WorkerConfigField::Harness;
@@ -96,11 +115,33 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
             Style::default().fg(Color::DarkGray)
         },
     )];
+    let harness_y = if short {
+        sections[1].y
+    } else {
+        sections[1].y.saturating_add(1)
+    };
+    let mut hx = sections[1].x.saturating_add(
+        Line::from(harness_spans.clone()).width() as u16,
+    );
     for (idx, backend) in AgentBackend::LIVE_HARNESSES.iter().enumerate() {
         if idx > 0 {
             harness_spans.push(Span::raw("  "));
+            hx = hx.saturating_add(2);
         }
         let selected = idx == modal.harness_idx;
+        let label = if selected {
+            format!("[{}]", backend.label())
+        } else {
+            backend.label().to_string()
+        };
+        let w = Span::raw(&label).width() as u16;
+        push_hit(
+            app,
+            sections[1],
+            Rect::new(hx, harness_y, w, 1),
+            MouseTarget::WorkerConfigHarness(idx),
+        );
+        hx = hx.saturating_add(w);
         if selected {
             let color = if harness_focused {
                 Color::Cyan
@@ -108,20 +149,19 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
                 Color::White
             };
             harness_spans.push(Span::styled(
-                format!("[{}]", backend.label()),
+                label,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ));
         } else {
-            harness_spans.push(Span::styled(
-                backend.label(),
-                Style::default().fg(Color::DarkGray),
-            ));
+            harness_spans.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
         }
     }
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(""), Line::from(harness_spans)]),
-        sections[1],
-    );
+    let harness_lines = if short {
+        vec![Line::from(harness_spans)]
+    } else {
+        vec![Line::from(""), Line::from(harness_spans)]
+    };
+    frame.render_widget(Paragraph::new(harness_lines), sections[1]);
 
     // 2) Model input + selectable catalog list
     let model_focused = modal.field == WorkerConfigField::Model;
@@ -203,12 +243,29 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
             Style::default().fg(Color::DarkGray)
         },
     )];
+    let mut ex = sections[6].x.saturating_add(
+        Line::from(effort_spans.clone()).width() as u16,
+    );
     for (idx, opt) in modal.effort_options.iter().enumerate() {
         if idx > 0 {
             effort_spans.push(Span::raw("  "));
+            ex = ex.saturating_add(2);
         }
-        let label = opt.as_deref().unwrap_or("default");
+        let raw_label = opt.as_deref().unwrap_or("default");
         let selected = idx == modal.effort_idx;
+        let label = if selected {
+            format!("[{raw_label}]")
+        } else {
+            raw_label.to_string()
+        };
+        let w = Span::raw(&label).width() as u16;
+        push_hit(
+            app,
+            sections[6],
+            Rect::new(ex, sections[6].y, w, 1),
+            MouseTarget::WorkerConfigEffort(idx),
+        );
+        ex = ex.saturating_add(w);
         if selected {
             let color = if effort_focused {
                 Color::Cyan
@@ -216,7 +273,7 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
                 Color::White
             };
             effort_spans.push(Span::styled(
-                format!("[{label}]"),
+                label,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ));
         } else {
@@ -225,22 +282,54 @@ pub fn render_worker_config_modal(frame: &mut Frame, app: &App, modal: &WorkerCo
     }
     frame.render_widget(Paragraph::new(Line::from(effort_spans)), sections[6]);
 
-    // Hints
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Tab", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" field   ", Style::default().fg(Color::DarkGray)),
-            Span::styled("↑/↓/←/→", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
-            Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" apply   ", Style::default().fg(Color::DarkGray)),
-            Span::styled("ctrl+f", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" refresh   ", Style::default().fg(Color::DarkGray)),
-            Span::styled("ctrl+r", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" reset   ", Style::default().fg(Color::DarkGray)),
-            Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
-        ])),
-        sections[8],
-    );
+    // Hints / tappable Apply + Reset on compact screens
+    if app.is_compact() {
+        let apply_lbl = "[⏎ Apply]";
+        let reset_lbl = "[Reset]";
+        let apply_w = Span::raw(apply_lbl).width() as u16;
+        let reset_w = Span::raw(reset_lbl).width() as u16;
+        push_hit(
+            app,
+            sections[8],
+            Rect::new(sections[8].x, sections[8].y, apply_w, 1),
+            MouseTarget::WorkerConfigApply,
+        );
+        push_hit(
+            app,
+            sections[8],
+            Rect::new(sections[8].x.saturating_add(apply_w + 1), sections[8].y, reset_w, 1),
+            MouseTarget::WorkerConfigReset,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    apply_lbl,
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(reset_lbl, Style::default().fg(Color::Yellow)),
+            ])),
+            sections[8],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("Tab", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" field   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("↑/↓/←/→", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" select   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" apply   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("ctrl+f", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" refresh   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("ctrl+r", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" reset   ", Style::default().fg(Color::DarkGray)),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+            ])),
+            sections[8],
+        );
+    }
 }

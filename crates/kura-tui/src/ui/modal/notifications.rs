@@ -1,5 +1,5 @@
 #![allow(unused_imports)]
-use super::{centered_rect, render_single_line_input};
+use super::{centered_rect, modal_padding, register_modal_chrome, render_single_line_input};
 use crate::app::{
     App, AttentionModal, NotificationsModal, ParentMessageModal, ReviewModal, TextInput,
     WorkerConfigField, WorkerConfigModal,
@@ -27,9 +27,10 @@ pub fn render_notifications_modal(frame: &mut Frame, app: &App, modal: &Notifica
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(modal_padding(area, 2, 1));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    register_modal_chrome(frame, app, area);
     if inner.height < 3 {
         return;
     }
@@ -71,7 +72,7 @@ pub fn render_notifications_modal(frame: &mut Frame, app: &App, modal: &Notifica
             })
             .collect()
     };
-    frame.render_widget(Paragraph::new(lines), parts[0]);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), parts[0]);
     frame.render_widget(
         Paragraph::new(Span::styled(
             t.modal_notifications_hint(),

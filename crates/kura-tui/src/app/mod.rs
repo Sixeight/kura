@@ -15,10 +15,11 @@ pub use attach::plan_attach;
 pub use attach::{AgentBinaries, plan_attach_with_text};
 pub use types::{
     ActionAccent, ActionCategory, ActionKind, ActionMenuItem, ActionMenuModal, ActiveModal,
-    AttentionModal, AvailableActions, DetailTab, ExternalViewerLaunch, HeartbeatModal, InboxItem,
-    IssueUsageRow, KeyPrefix, LinearStatusModal, NotificationsModal, ParentMessageModal,
-    ReviewMenuAction, ReviewModal, TextInput, TreeRow, UsageSortMode, ViewMode, WhichKeyEntry,
-    WorkerConfigField, WorkerConfigModal,
+    AttentionModal, AvailableActions, CompactInboxPane, CompactMonitorTab, DetailTab,
+    ExternalViewerLaunch, FooterButton, HeartbeatModal, InboxItem, IssueUsageRow, KeyPrefix,
+    LinearStatusModal, NotificationsModal, ParentMessageModal, ReviewMenuAction, ReviewModal,
+    TextInput, TreeRow, UsageSortMode, ViewMode, WhichKeyEntry, WorkerConfigField,
+    WorkerConfigModal,
 };
 
 use crate::backend::KuraBackend;
@@ -263,10 +264,34 @@ pub struct App {
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
     pub diff_scroll: u16,
+    /// Maximum valid `diff_scroll` observed during the most recent render.
+    pub diff_max_scroll: Cell<u16>,
+    /// Scroll offset for the Overview detail tab.
+    pub overview_scroll: Cell<u16>,
+    pub overview_max_scroll: Cell<u16>,
+    /// Scroll offset for the Parent Memo detail tab.
+    pub memo_scroll: Cell<u16>,
+    pub memo_max_scroll: Cell<u16>,
+    /// Scroll offset for the Inbox detail pane.
+    pub inbox_detail_scroll: Cell<u16>,
+    pub inbox_detail_max_scroll: Cell<u16>,
+    /// Scroll offset for scrollable overlays (Attention / Review modals on short screens).
+    pub modal_scroll: Cell<u16>,
+    pub modal_max_scroll: Cell<u16>,
     /// Number of wrapped lines scrolled up from the bottom of the Logs tab (0 = auto-tail LIVE).
     pub logs_scroll_from_bottom: Cell<u16>,
     /// Maximum valid `logs_scroll_from_bottom` observed during the most recent render.
     pub logs_max_scroll: Cell<u16>,
+    /// Last rendered terminal width (`0` before first draw); drives responsive compact/mobile layout.
+    pub viewport_width: Cell<u16>,
+    /// In compact Tree view, whether the Issue Detail pane is currently shown instead of Tasks list.
+    pub compact_tree_detail: bool,
+    /// In compact Inbox view, which sub-pane is shown.
+    pub compact_inbox_pane: CompactInboxPane,
+    /// In compact Monitor view, which sub-tab is shown.
+    pub compact_monitor_tab: CompactMonitorTab,
+    /// In compact Usage view, whether Issue Detail is currently shown instead of Ranking list.
+    pub compact_usage_detail: bool,
     pub cached_diff: Option<IssueDiff>,
     pub diff_error: Option<(IssueId, String)>,
     pub diff_daemon_fallback: bool,
@@ -308,6 +333,7 @@ pub struct App {
     pub tree_scroll: Cell<usize>,
     pub monitor_scroll: Cell<usize>,
     pub inbox_scroll: Cell<usize>,
+    pub usage_scroll: Cell<usize>,
     /// (column, first visible card) of the active Board column.
     pub board_scroll: Cell<(usize, usize)>,
 }
@@ -360,8 +386,22 @@ impl App {
             modal: None,
             review_modal: None,
             diff_scroll: 0,
+            diff_max_scroll: Cell::new(0),
+            overview_scroll: Cell::new(0),
+            overview_max_scroll: Cell::new(0),
+            memo_scroll: Cell::new(0),
+            memo_max_scroll: Cell::new(0),
+            inbox_detail_scroll: Cell::new(0),
+            inbox_detail_max_scroll: Cell::new(0),
+            modal_scroll: Cell::new(0),
+            modal_max_scroll: Cell::new(0),
             logs_scroll_from_bottom: Cell::new(0),
             logs_max_scroll: Cell::new(0),
+            viewport_width: Cell::new(0),
+            compact_tree_detail: false,
+            compact_inbox_pane: CompactInboxPane::List,
+            compact_monitor_tab: CompactMonitorTab::Workers,
+            compact_usage_detail: false,
             cached_diff: None,
             diff_error: None,
             diff_daemon_fallback: false,
@@ -389,6 +429,7 @@ impl App {
             tree_scroll: Cell::new(0),
             monitor_scroll: Cell::new(0),
             inbox_scroll: Cell::new(0),
+            usage_scroll: Cell::new(0),
             board_scroll: Cell::new((0, 0)),
         };
         app.sync_selected_tree_issue();
@@ -737,8 +778,76 @@ impl App {
             || self.has_active_animation()
     }
 
+    pub fn is_compact(&self) -> bool {
+        let w = self.viewport_width.get();
+        w > 0 && w < crate::ui::COMPACT_WIDTH
+    }
+
+    pub fn reset_detail_scrolls(&mut self) {
+        self.diff_scroll = 0;
+        self.overview_scroll.set(0);
+        self.memo_scroll.set(0);
+        self.inbox_detail_scroll.set(0);
+        self.logs_scroll_from_bottom.set(0);
+    }
+
+    /// True when compact layout is showing a drilled-in detail/sub-pane that can navigate back.
+    pub fn in_compact_subpane(&self) -> bool {
+        if !self.is_compact() {
+            return false;
+        }
+        match self.view {
+            ViewMode::Tree => self.compact_tree_detail,
+            ViewMode::Inbox => self.compact_inbox_pane == CompactInboxPane::Detail,
+            ViewMode::Usage => self.compact_usage_detail,
+            ViewMode::Settings => {
+                self.settings.focus == SettingsPaneFocus::Fields && !self.settings.is_editing()
+            }
+            ViewMode::Board | ViewMode::Monitor => false,
+        }
+    }
+
+    /// Navigates back from a drilled-in compact sub-pane to its master list.
+    /// Returns `true` if navigation occurred.
+    pub fn compact_go_back(&mut self) -> bool {
+        if !self.is_compact() {
+            return false;
+        }
+        match self.view {
+            ViewMode::Tree if self.compact_tree_detail => {
+                self.compact_tree_detail = false;
+                true
+            }
+            ViewMode::Inbox if self.compact_inbox_pane == CompactInboxPane::Detail => {
+                self.compact_inbox_pane = CompactInboxPane::List;
+                true
+            }
+            ViewMode::Usage if self.compact_usage_detail => {
+                self.compact_usage_detail = false;
+                true
+            }
+            ViewMode::Settings if self.settings.focus == SettingsPaneFocus::Fields => {
+                self.settings.focus_sections();
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_view(&mut self, view: ViewMode) {
         self.view = view;
+        if view != ViewMode::Tree {
+            self.compact_tree_detail = false;
+        }
+        if view == ViewMode::Inbox && self.compact_inbox_pane == CompactInboxPane::Detail {
+            self.compact_inbox_pane = CompactInboxPane::List;
+        }
+        if view != ViewMode::Usage {
+            self.compact_usage_detail = false;
+        }
+        if view == ViewMode::Settings && self.is_compact() && !self.settings.is_editing() {
+            self.settings.focus_sections();
+        }
         self.clamp_selections();
     }
 

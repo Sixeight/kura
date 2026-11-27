@@ -29,59 +29,79 @@ use ratatui::layout::{Constraint, Direction, Layout, Margin};
 
 pub use markdown::{has_pending_markdown, take_markdown_dirty};
 
+/// Viewport width threshold below which `kura-tui` switches to the single-pane compact/mobile layout
+/// tailored for narrow screens such as Rex on iPhone.
+pub const COMPACT_WIDTH: u16 = 88;
+
 pub fn render(frame: &mut Frame, app: &App) {
     app.hit_map.clear();
     app.link_map.clear();
 
-    // Generous outer breathing room (Claude Code / yazi style)
-    let outer = frame.area().inner(Margin {
-        horizontal: 2,
-        vertical: 1,
-    });
+    let frame_area = frame.area();
+    app.viewport_width.set(frame_area.width);
+    let compact = frame_area.width < COMPACT_WIDTH;
 
-    if outer.width < 20 || outer.height < 10 {
-        return;
-    }
+    let (header_area, body_area, footer_area) = if compact {
+        if frame_area.width < 20 || frame_area.height < 8 {
+            return;
+        }
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(4),
+                Constraint::Length(1),
+            ])
+            .split(frame_area);
+        (chunks[0], chunks[1], chunks[2])
+    } else {
+        // Generous outer breathing room (Claude Code / yazi style)
+        let outer = frame_area.inner(Margin {
+            horizontal: 2,
+            vertical: 1,
+        });
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1), // calm gap below header
-            Constraint::Min(8),
-            Constraint::Length(1), // calm gap above footer
-            Constraint::Length(1),
-        ])
-        .split(outer);
+        if outer.width < 20 || outer.height < 10 {
+            return;
+        }
 
-    render_header(
-        frame,
-        app,
-        chunks[0].inner(Margin {
-            horizontal: 1,
-            vertical: 0,
-        }),
-    );
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1), // calm gap below header
+                Constraint::Min(8),
+                Constraint::Length(1), // calm gap above footer
+                Constraint::Length(1),
+            ])
+            .split(outer);
+        (
+            chunks[0].inner(Margin {
+                horizontal: 1,
+                vertical: 0,
+            }),
+            chunks[2],
+            chunks[4].inner(Margin {
+                horizontal: 1,
+                vertical: 0,
+            }),
+        )
+    };
+
+    render_header(frame, app, header_area);
 
     match app.view {
-        ViewMode::Tree => tree_view::render(frame, app, chunks[2]),
-        ViewMode::Inbox => inbox_view::render(frame, app, chunks[2]),
-        ViewMode::Board => board_view::render(frame, app, chunks[2]),
-        ViewMode::Usage => usage_view::render(frame, app, chunks[2]),
-        ViewMode::Settings => settings_view::render(frame, app, chunks[2]),
-        ViewMode::Monitor => monitor_view::render(frame, app, chunks[2]),
+        ViewMode::Tree => tree_view::render(frame, app, body_area),
+        ViewMode::Inbox => inbox_view::render(frame, app, body_area),
+        ViewMode::Board => board_view::render(frame, app, body_area),
+        ViewMode::Usage => usage_view::render(frame, app, body_area),
+        ViewMode::Settings => settings_view::render(frame, app, body_area),
+        ViewMode::Monitor => monitor_view::render(frame, app, body_area),
     }
 
-    render_notifications(frame, app, chunks[2]);
+    render_notifications(frame, app, body_area);
 
-    render_footer(
-        frame,
-        app,
-        chunks[4].inner(Margin {
-            horizontal: 1,
-            vertical: 0,
-        }),
-    );
+    render_footer(frame, app, footer_area);
 
     if app.show_help {
         modal::render_help_modal(frame, app);

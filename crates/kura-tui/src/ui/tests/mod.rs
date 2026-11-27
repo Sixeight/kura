@@ -3,6 +3,7 @@ mod heartbeat;
 mod inbox;
 mod layout;
 mod markdown;
+mod mobile;
 mod modals;
 mod model_picker;
 mod settings;

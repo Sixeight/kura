@@ -28,6 +28,15 @@ use ratatui::widgets::{
 };
 
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+    if app.is_compact() {
+        if app.compact_tree_detail {
+            render_detail(frame, app, area);
+        } else {
+            render_tree(frame, app, area);
+        }
+        return;
+    }
+
     let panes = Layout::default()
         .direction(Direction::Horizontal)
         .spacing(1)
@@ -42,10 +51,14 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
     let t = app.t();
     let state = app.state();
     let rows = app.tree_rows();
+    let compact = app.is_compact();
+    let hide_repo_suffix = compact && area.width < 58;
 
     let mut items: Vec<ListItem> = Vec::new();
     // Logical row index of each visual item (`None` for the spacer between parents).
     let mut item_rows: Vec<Option<usize>> = Vec::new();
+    // Whether the logical row at each visual slot has a clickable fold toggle at left.
+    let mut item_foldable: Vec<bool> = Vec::new();
     let mut visual_selected: Option<usize> = None;
 
     for (logical_idx, row) in rows.iter().enumerate() {
@@ -57,6 +70,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 if logical_idx > 0 {
                     items.push(ListItem::new(Line::from("")));
                     item_rows.push(None);
+                    item_foldable.push(false);
                 }
                 item_rows.push(Some(logical_idx));
                 if is_selected {
@@ -75,12 +89,13 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     } else {
                         Color::Cyan
                     };
-                    Span::styled("▎ ", Style::default().fg(color))
+                    Span::styled(if compact { "▎" } else { "▎ " }, Style::default().fg(color))
                 } else {
-                    Span::raw("  ")
+                    Span::raw(if compact { " " } else { "  " })
                 };
 
                 if total == 0 {
+                    item_foldable.push(false);
                     // A parent without sub-issues is implemented by its own worker;
                     // render its status icon and progress indicator like a Sub Issue.
                     let sess = state.latest_worker_session_for_issue(id);
@@ -99,19 +114,25 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                             (issue.status.icon(), status_color(issue.status))
                         };
 
-                    let mut spans = vec![
-                        pointer,
-                        Span::raw("  "),
+                    let mut spans = vec![pointer];
+                    if !compact {
+                        spans.push(Span::raw("  "));
+                    }
+                    spans.extend([
                         Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
                         Span::styled(
-                            format!("{:<9} ", issue.key),
+                            if compact {
+                                format!("{} ", issue.key)
+                            } else {
+                                format!("{:<9} ", issue.key)
+                            },
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
-                    ];
+                    ]);
 
-                    push_issue_status_badges(&mut spans, state, issue, sess, t);
+                    push_issue_status_badges(&mut spans, state, issue, sess, t, compact);
 
-                    if let Some(badge) = linear_status_badge(issue) {
+                    if !compact && let Some(badge) = linear_status_badge(issue) {
                         spans.push(badge);
                     }
 
@@ -121,10 +142,12 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         Style::default()
                     };
                     spans.push(Span::styled(issue.title.clone(), title_style));
-                    spans.push(Span::styled(
-                        format!("  [{repos}]"),
-                        Style::default().fg(Color::DarkGray),
-                    ));
+                    if !hide_repo_suffix {
+                        spans.push(Span::styled(
+                            format!("  [{repos}]"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
                     items.push(ListItem::new(Line::from(spans)));
                 } else {
                     let (p_glyph, p_color) = match parent_ctx.map(|ctx| ctx.state) {
@@ -150,10 +173,13 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         .into_iter()
                         .filter(|sub| !app.is_hidden_backlog(sub))
                         .count();
+                    item_foldable.push(visible_subs > 0);
                     let fold_glyph = if visible_subs == 0 {
-                        "  "
+                        if compact { " " } else { "  " }
                     } else if app.collapsed_parents.contains(id) {
-                        "▸ "
+                        if compact { "▸" } else { "▸ " }
+                    } else if compact {
+                        "▾"
                     } else {
                         "▾ "
                     };
@@ -163,22 +189,32 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
                         Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
                         Span::styled(
-                            format!("{:<9} ", issue.key),
+                            if compact {
+                                format!("{} ", issue.key)
+                            } else {
+                                format!("{:<9} ", issue.key)
+                            },
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            format!("({done}/{total})  "),
+                            if compact {
+                                format!("{done}/{total} ")
+                            } else {
+                                format!("({done}/{total})  ")
+                            },
                             Style::default().fg(Color::DarkGray),
                         ),
                     ];
-                    if let Some(badge) = linear_status_badge(issue) {
+                    if !compact && let Some(badge) = linear_status_badge(issue) {
                         spans.push(badge);
                     }
                     spans.push(Span::raw(issue.title.clone()));
-                    spans.push(Span::styled(
-                        format!("  [{repos}]"),
-                        Style::default().fg(Color::DarkGray),
-                    ));
+                    if !hide_repo_suffix {
+                        spans.push(Span::styled(
+                            format!("  [{repos}]"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
                     items.push(ListItem::new(Line::from(spans)));
                 }
             }
@@ -187,6 +223,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     visual_selected = Some(items.len());
                 }
                 item_rows.push(Some(logical_idx));
+                item_foldable.push(false);
 
                 let issue = state.issue_by_id(id).expect("sub exists");
                 let repo_name = state
@@ -199,7 +236,13 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 let is_last_sub = rows
                     .get(logical_idx + 1)
                     .is_none_or(|next| matches!(next, TreeRow::Parent(_)));
-                let branch = if is_last_sub { "└─" } else { "├─" };
+                let branch = if compact {
+                    if is_last_sub { "└ " } else { "├ " }
+                } else if is_last_sub {
+                    "  └─ "
+                } else {
+                    "  ├─ "
+                };
 
                 let status_icon = if issue.status == IssueStatus::InProgress
                     && sess.is_some_and(|s| s.status == SessionStatus::Running)
@@ -215,20 +258,24 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     } else {
                         Color::Cyan
                     };
-                    Span::styled("▎ ", Style::default().fg(color))
+                    Span::styled(if compact { "▎" } else { "▎ " }, Style::default().fg(color))
                 } else {
-                    Span::raw("  ")
+                    Span::raw(if compact { " " } else { "  " })
                 };
 
                 let mut spans = vec![
                     pointer,
-                    Span::styled(format!("  {branch} "), Style::default().fg(Color::DarkGray)),
+                    Span::styled(branch, Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         format!("{status_icon} "),
                         Style::default().fg(status_color(issue.status)),
                     ),
                     Span::styled(
-                        format!("{:<9} ", issue.key),
+                        if compact {
+                            format!("{} ", issue.key)
+                        } else {
+                            format!("{:<9} ", issue.key)
+                        },
                         if is_selected {
                             Style::default().add_modifier(Modifier::BOLD)
                         } else {
@@ -237,9 +284,9 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                 ];
 
-                push_issue_status_badges(&mut spans, state, issue, sess, t);
+                push_issue_status_badges(&mut spans, state, issue, sess, t, compact);
 
-                if let Some(badge) = linear_status_badge(issue) {
+                if !compact && let Some(badge) = linear_status_badge(issue) {
                     spans.push(badge);
                 }
 
@@ -249,10 +296,12 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default()
                 };
                 spans.push(Span::styled(issue.title.clone(), title_style));
-                spans.push(Span::styled(
-                    format!("  {repo_name}"),
-                    Style::default().fg(Color::DarkGray),
-                ));
+                if !hide_repo_suffix {
+                    spans.push(Span::styled(
+                        format!("  {repo_name}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
 
                 items.push(ListItem::new(Line::from(spans)));
             }
@@ -271,7 +320,11 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
-        .padding(Padding::new(1, 1, 1, 1));
+        .padding(if compact {
+            Padding::new(0, 0, 0, 0)
+        } else {
+            Padding::new(1, 1, 1, 1)
+        });
 
     let inner = block.inner(area);
     // Every item is one line tall, so the inner height is the number of visible items.
@@ -305,11 +358,23 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
     app.tree_scroll.set(list_state.offset());
 
     push_hit(app, area, area, MouseTarget::TreeList);
-    let visible_rows = item_rows.iter().skip(list_state.offset());
-    for (y, logical) in (inner.y..inner.bottom()).zip(visible_rows) {
+    let visible_rows = item_rows
+        .iter()
+        .zip(item_foldable.iter())
+        .skip(list_state.offset());
+    for (y, (logical, &foldable)) in (inner.y..inner.bottom()).zip(visible_rows) {
         if let Some(idx) = logical {
             let row = Rect::new(inner.x, y, inner.width, 1);
             push_hit(app, inner, row, MouseTarget::TreeRow(*idx));
+            if foldable && inner.width >= 4 {
+                let fold_w = if compact { 3 } else { 4 };
+                push_hit(
+                    app,
+                    inner,
+                    Rect::new(inner.x, y, fold_w, 1),
+                    MouseTarget::TreeFold(*idx),
+                );
+            }
         }
     }
 }
@@ -331,17 +396,22 @@ fn push_issue_status_badges(
     issue: &Issue,
     sess: Option<&AgentSession>,
     t: Text,
+    compact: bool,
 ) {
     if state.pending_attention_for_issue(&issue.id).is_some() {
         spans.push(Span::styled(
-            t.badge_human(),
+            if compact { "! " } else { t.badge_human() },
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
     } else if state.has_running_review(&issue.id) {
         spans.push(Span::styled(
-            format!("{} reviewing  ", spinner_char(state.tick_count)),
+            if compact {
+                format!("{} ", spinner_char(state.tick_count))
+            } else {
+                format!("{} reviewing  ", spinner_char(state.tick_count))
+            },
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
@@ -349,18 +419,18 @@ fn push_issue_status_badges(
     } else if issue.status == IssueStatus::InReview {
         if issue.review_muted {
             spans.push(Span::styled(
-                t.badge_muted(),
+                if compact { "× " } else { t.badge_muted() },
                 Style::default().fg(Color::DarkGray),
             ));
         } else {
             spans.push(Span::styled(
-                t.badge_human(),
+                if compact { "◈ " } else { t.badge_human() },
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        if let Some(review) = &issue.agent_review {
+        if !compact && let Some(review) = &issue.agent_review {
             let (badge, color) = match review.verdict {
                 kura_core::ReviewVerdict::Approved => ("AI ✓  ", Color::Green),
                 kura_core::ReviewVerdict::ChangesRequested => ("AI !  ", Color::Yellow),
@@ -374,13 +444,17 @@ fn push_issue_status_badges(
         match s.status {
             SessionStatus::Running => {
                 spans.push(Span::styled(
-                    format!("{:>2}%  ", s.progress_pct),
+                    if compact {
+                        format!("{}% ", s.progress_pct)
+                    } else {
+                        format!("{:>2}%  ", s.progress_pct)
+                    },
                     Style::default().fg(Color::Cyan),
                 ));
             }
             SessionStatus::Paused => {
                 spans.push(Span::styled(
-                    t.badge_paused(),
+                    if compact { "⏸ " } else { t.badge_paused() },
                     Style::default().fg(Color::Magenta),
                 ));
             }
@@ -404,26 +478,35 @@ fn linear_status_badge(issue: &Issue) -> Option<Span<'static>> {
 fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     let t = app.t();
     let state = app.state();
+    let compact = app.is_compact();
 
     // lazygit-style inline tabs in the panel title border — removes redundant nested boxes
-    let (tab_title, span_tabs) = build_detail_tab_title(app.detail_tab, t);
+    let (tab_title, span_targets) = build_detail_tab_title(app.detail_tab, t, compact);
     let block = Block::default()
         .title(tab_title.clone())
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .padding(Padding::new(2, 2, 1, 1));
+        .border_style(Style::default().fg(if compact {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        }))
+        .padding(if compact {
+            Padding::new(1, 1, 0, 0)
+        } else {
+            Padding::new(2, 2, 1, 1)
+        });
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     push_hit(app, area, area, MouseTarget::DetailPane);
     let mut tab_x = area.x + 1; // titles start after the left border
-    for (span, tab) in tab_title.spans.iter().zip(span_tabs) {
+    for (span, target) in tab_title.spans.iter().zip(span_targets) {
         let width = span.width() as u16;
-        if let Some(tab) = tab {
+        if let Some(target) = target {
             let label = Rect::new(tab_x, area.y, width, 1);
-            push_hit(app, area, label, MouseTarget::DetailTab(tab));
+            push_hit(app, area, label, target);
         }
         tab_x += width;
     }
@@ -448,12 +531,20 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
             .push_scoped(inner, format_pr_label(pr), pr.clone());
     }
 
+    let header_len = if compact {
+        if issue.linear_fields.is_some() { 4 } else { 3 }
+    } else if issue.linear_fields.is_some() {
+        5
+    } else {
+        4
+    };
+    let divider_len = if compact { 1 } else { 2 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(if issue.linear_fields.is_some() { 5 } else { 4 }),
-            Constraint::Length(2), // clean divider + breathing room
-            Constraint::Min(4),
+            Constraint::Length(header_len),
+            Constraint::Length(divider_len), // clean divider + breathing room
+            Constraint::Min(3),
         ])
         .split(inner);
 
@@ -472,8 +563,58 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// The title line, and the tab each of its spans selects (`None` for padding and separators).
-fn build_detail_tab_title(active: DetailTab, t: Text) -> (Line<'static>, Vec<Option<DetailTab>>) {
+/// The title line, and the mouse target each of its spans activates (`None` for padding/separators).
+fn build_detail_tab_title(
+    active: DetailTab,
+    t: Text,
+    compact: bool,
+) -> (Line<'static>, Vec<Option<MouseTarget>>) {
+    if compact {
+        let tabs = [
+            (
+                DetailTab::Overview,
+                t.detail_tab_short_label(DetailTab::Overview),
+            ),
+            (DetailTab::Logs, t.detail_tab_short_label(DetailTab::Logs)),
+            (
+                DetailTab::ParentMemo,
+                t.detail_tab_short_label(DetailTab::ParentMemo),
+            ),
+            (DetailTab::Diff, t.detail_tab_short_label(DetailTab::Diff)),
+        ];
+        let mut spans = vec![
+            Span::styled(
+                " ← ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        ];
+        let mut targets = vec![Some(MouseTarget::CompactTreeBack), None];
+        for (idx, (tab, label)) in tabs.iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::styled("·", Style::default().fg(Color::DarkGray)));
+                targets.push(None);
+            }
+            targets.push(Some(MouseTarget::DetailTab(*tab)));
+            if active == *tab {
+                spans.push(Span::styled(
+                    format!(" {label} "),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    format!(" {label} "),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+        return (Line::from(spans), targets);
+    }
+
     let tabs = [
         (
             DetailTab::Overview,
@@ -496,7 +637,7 @@ fn build_detail_tab_title(active: DetailTab, t: Text) -> (Line<'static>, Vec<Opt
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             span_tabs.push(None);
         }
-        span_tabs.push(Some(*tab));
+        span_tabs.push(Some(MouseTarget::DetailTab(*tab)));
         if active == *tab {
             spans.push(Span::styled(
                 format!("{key} {label}"),
@@ -1114,7 +1255,13 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         }
     }
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_wrapped = para.line_count(area.width).min(u16::MAX as usize) as u16;
+    let max_scroll = total_wrapped.saturating_sub(area.height);
+    app.overview_max_scroll.set(max_scroll);
+    let scroll_y = app.overview_scroll.get().min(max_scroll);
+    app.overview_scroll.set(scroll_y);
+    frame.render_widget(para.scroll((scroll_y, 0)), area);
 }
 
 fn push_worker_session_section(
@@ -1802,7 +1949,13 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
         )));
     }
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_wrapped = para.line_count(area.width).min(u16::MAX as usize) as u16;
+    let max_scroll = total_wrapped.saturating_sub(area.height);
+    app.memo_max_scroll.set(max_scroll);
+    let scroll_y = app.memo_scroll.get().min(max_scroll);
+    app.memo_scroll.set(scroll_y);
+    frame.render_widget(para.scroll((scroll_y, 0)), area);
 }
 
 fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
@@ -2102,12 +2255,12 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((app.diff_scroll, 0)),
-        area,
-    );
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_wrapped = para.line_count(area.width).min(u16::MAX as usize) as u16;
+    let max_scroll = total_wrapped.saturating_sub(area.height);
+    app.diff_max_scroll.set(max_scroll);
+    let scroll_y = app.diff_scroll.min(max_scroll);
+    frame.render_widget(para.scroll((scroll_y, 0)), area);
 }
 
 fn format_log_line(entry: &kura_core::LogEntry) -> Line<'static> {

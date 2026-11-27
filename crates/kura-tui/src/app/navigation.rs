@@ -58,13 +58,10 @@ impl App {
         }
     }
 
-    pub fn toggle_fold_selected_parent(&mut self) {
+    pub fn toggle_fold_parent_by_id(&mut self, parent_id: IssueId) {
         if self.view != ViewMode::Tree {
             return;
         }
-        let Some(parent_id) = self.selected_parent_id() else {
-            return;
-        };
         if !self.collapsed_parents.remove(&parent_id) {
             self.collapsed_parents.insert(parent_id.clone());
             // Keep selection on the collapsed parent row itself
@@ -79,6 +76,16 @@ impl App {
             }
         }
         self.clamp_selections();
+    }
+
+    pub fn toggle_fold_selected_parent(&mut self) {
+        if self.view != ViewMode::Tree {
+            return;
+        }
+        let Some(parent_id) = self.selected_parent_id() else {
+            return;
+        };
+        self.toggle_fold_parent_by_id(parent_id);
     }
 
     pub fn toggle_backlog_visible(&mut self) {
@@ -333,6 +340,9 @@ impl App {
             .map(|s| s.issue_id.clone())
         {
             self.select_issue_in_tree(&issue_id);
+            if self.is_compact() {
+                self.compact_tree_detail = true;
+            }
         }
     }
 
@@ -393,6 +403,9 @@ impl App {
         let inbox_len = self.inbox_items().len();
         if inbox_len == 0 {
             self.inbox_idx = 0;
+            if self.compact_inbox_pane == CompactInboxPane::Detail {
+                self.compact_inbox_pane = CompactInboxPane::List;
+            }
         } else if self.inbox_idx >= inbox_len {
             self.inbox_idx = inbox_len - 1;
         }
@@ -422,8 +435,15 @@ impl App {
     }
 
     pub fn move_down(&mut self) {
-        self.diff_scroll = 0;
-        self.logs_scroll_from_bottom.set(0);
+        if self.is_compact()
+            && ((self.view == ViewMode::Tree && self.compact_tree_detail)
+                || (self.view == ViewMode::Inbox
+                    && self.compact_inbox_pane == CompactInboxPane::Detail))
+        {
+            self.scroll_diff_down();
+            return;
+        }
+        self.reset_detail_scrolls();
         match self.view {
             ViewMode::Tree => {
                 let len = self.tree_rows().len();
@@ -460,8 +480,15 @@ impl App {
     }
 
     pub fn move_up(&mut self) {
-        self.diff_scroll = 0;
-        self.logs_scroll_from_bottom.set(0);
+        if self.is_compact()
+            && ((self.view == ViewMode::Tree && self.compact_tree_detail)
+                || (self.view == ViewMode::Inbox
+                    && self.compact_inbox_pane == CompactInboxPane::Detail))
+        {
+            self.scroll_diff_up();
+            return;
+        }
+        self.reset_detail_scrolls();
         match self.view {
             ViewMode::Tree => self.set_tree_idx(self.tree_idx.saturating_sub(1)),
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(1),
@@ -473,8 +500,7 @@ impl App {
     }
 
     pub fn move_top(&mut self) {
-        self.diff_scroll = 0;
-        self.logs_scroll_from_bottom.set(0);
+        self.reset_detail_scrolls();
         match self.view {
             ViewMode::Tree => self.set_tree_idx(0),
             ViewMode::Inbox => self.inbox_idx = 0,
@@ -486,8 +512,7 @@ impl App {
     }
 
     pub fn move_bottom(&mut self) {
-        self.diff_scroll = 0;
-        self.logs_scroll_from_bottom.set(0);
+        self.reset_detail_scrolls();
         match self.view {
             ViewMode::Tree => {
                 let len = self.tree_rows().len();
@@ -524,8 +549,16 @@ impl App {
     }
 
     pub fn move_half_page_down(&mut self) {
-        self.diff_scroll = 0;
-        self.logs_scroll_from_bottom.set(0);
+        if self.is_compact()
+            && ((self.view == ViewMode::Tree && self.compact_tree_detail)
+                || (self.view == ViewMode::Inbox
+                    && self.compact_inbox_pane == CompactInboxPane::Detail))
+        {
+            self.scroll_diff_down();
+            self.scroll_diff_down();
+            return;
+        }
+        self.reset_detail_scrolls();
         const STEP: usize = 5;
         match self.view {
             ViewMode::Tree => {
@@ -567,8 +600,16 @@ impl App {
     }
 
     pub fn move_half_page_up(&mut self) {
-        self.diff_scroll = 0;
-        self.logs_scroll_from_bottom.set(0);
+        if self.is_compact()
+            && ((self.view == ViewMode::Tree && self.compact_tree_detail)
+                || (self.view == ViewMode::Inbox
+                    && self.compact_inbox_pane == CompactInboxPane::Detail))
+        {
+            self.scroll_diff_up();
+            self.scroll_diff_up();
+            return;
+        }
+        self.reset_detail_scrolls();
         const STEP: usize = 5;
         match self.view {
             ViewMode::Tree => self.set_tree_idx(self.tree_idx.saturating_sub(STEP)),
@@ -621,14 +662,39 @@ impl App {
                 self.clamp_selections();
             }
             ViewMode::Tree => {
-                self.diff_scroll = 0;
-                self.logs_scroll_from_bottom.set(0);
+                if self.is_compact() {
+                    if !self.compact_tree_detail {
+                        return;
+                    }
+                    if self.detail_tab == DetailTab::Overview {
+                        self.compact_tree_detail = false;
+                        return;
+                    }
+                }
+                self.reset_detail_scrolls();
                 self.detail_tab = match self.detail_tab {
                     DetailTab::Overview => DetailTab::Diff,
                     DetailTab::Logs => DetailTab::Overview,
                     DetailTab::ParentMemo => DetailTab::Logs,
                     DetailTab::Diff => DetailTab::ParentMemo,
                 };
+            }
+            ViewMode::Inbox if self.is_compact() => {
+                self.compact_inbox_pane = match self.compact_inbox_pane {
+                    CompactInboxPane::Detail => CompactInboxPane::List,
+                    CompactInboxPane::List => CompactInboxPane::Activity,
+                    CompactInboxPane::Sessions => CompactInboxPane::List,
+                    CompactInboxPane::Activity => CompactInboxPane::Sessions,
+                };
+            }
+            ViewMode::Monitor if self.is_compact() => {
+                self.compact_monitor_tab = match self.compact_monitor_tab {
+                    CompactMonitorTab::Workers => CompactMonitorTab::Timeline,
+                    CompactMonitorTab::Timeline => CompactMonitorTab::Workers,
+                };
+            }
+            ViewMode::Usage if self.is_compact() => {
+                self.compact_usage_detail = false;
             }
             ViewMode::Settings => self.settings.focus_sections(),
             ViewMode::Inbox | ViewMode::Usage | ViewMode::Monitor => {}
@@ -642,14 +708,43 @@ impl App {
                 self.clamp_selections();
             }
             ViewMode::Tree => {
-                self.diff_scroll = 0;
-                self.logs_scroll_from_bottom.set(0);
+                if self.is_compact() && !self.compact_tree_detail {
+                    if self.selected_issue_id().is_some() {
+                        self.reset_detail_scrolls();
+                        self.compact_tree_detail = true;
+                    }
+                    return;
+                }
+                self.reset_detail_scrolls();
                 self.detail_tab = match self.detail_tab {
                     DetailTab::Overview => DetailTab::Logs,
                     DetailTab::Logs => DetailTab::ParentMemo,
                     DetailTab::ParentMemo => DetailTab::Diff,
                     DetailTab::Diff => DetailTab::Overview,
                 };
+            }
+            ViewMode::Inbox if self.is_compact() => {
+                self.compact_inbox_pane = match self.compact_inbox_pane {
+                    CompactInboxPane::List if !self.inbox_items().is_empty() => {
+                        self.inbox_detail_scroll.set(0);
+                        CompactInboxPane::Detail
+                    }
+                    CompactInboxPane::List => CompactInboxPane::Sessions,
+                    CompactInboxPane::Detail => CompactInboxPane::Sessions,
+                    CompactInboxPane::Sessions => CompactInboxPane::Activity,
+                    CompactInboxPane::Activity => CompactInboxPane::List,
+                };
+            }
+            ViewMode::Monitor if self.is_compact() => {
+                self.compact_monitor_tab = match self.compact_monitor_tab {
+                    CompactMonitorTab::Workers => CompactMonitorTab::Timeline,
+                    CompactMonitorTab::Timeline => CompactMonitorTab::Workers,
+                };
+            }
+            ViewMode::Usage if self.is_compact() => {
+                if !self.usage_rows().is_empty() {
+                    self.compact_usage_detail = true;
+                }
             }
             ViewMode::Settings => {
                 if self.settings.focus == SettingsPaneFocus::Sections {

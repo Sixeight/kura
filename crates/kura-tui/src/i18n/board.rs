@@ -19,6 +19,15 @@ impl Text {
         self.pick("Done / Review", "完了 / レビュー")
     }
 
+    pub const fn board_col_short(self, col: usize) -> &'static str {
+        match col {
+            0 => self.pick("Human", "確認"),
+            1 => self.pick("Queue", "待機"),
+            2 => self.pick("Run", "実行"),
+            _ => self.pick("Done", "完了"),
+        }
+    }
+
     pub const fn board_empty(self) -> &'static str {
         self.pick("  Empty", "  なし")
     }

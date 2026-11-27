@@ -1,12 +1,13 @@
-use super::centered_rect;
+use super::{centered_rect, modal_padding, register_modal_chrome};
 use crate::app::{App, LinearStatusModal};
-use crate::ui::{spinner_char, sticky_scroll};
+use crate::mouse::MouseTarget;
+use crate::ui::{push_hit, spinner_char, sticky_scroll};
 use kura_core::{IssueStatus, WorkflowState};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 fn workflow_state_visual(state: &WorkflowState) -> (&'static str, Color) {
     match state.state_type.to_ascii_lowercase().as_str() {
@@ -41,11 +42,12 @@ pub fn render_linear_status_modal(frame: &mut Frame, app: &App, modal: &LinearSt
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(modal_padding(area, 2, 1));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    register_modal_chrome(frame, app, area);
 
-    if inner.height < 5 || inner.width < 20 {
+    if inner.height < 4 || inner.width < 12 {
         return;
     }
 
@@ -127,7 +129,23 @@ pub fn render_linear_status_modal(frame: &mut Frame, app: &App, modal: &LinearSt
         let total_w = usize::from(chunks[1].width);
         let current_tag = format!("  ({})", t.wk_active_tag());
         let mut lines = Vec::new();
-        for (idx, st) in modal.states.iter().enumerate().skip(offset).take(visible) {
+        for (slot, (idx, st)) in modal
+            .states
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(visible)
+            .enumerate()
+        {
+            let row_y = chunks[1].y.saturating_add(slot as u16);
+            if row_y < chunks[1].bottom() {
+                push_hit(
+                    app,
+                    chunks[1],
+                    Rect::new(chunks[1].x, row_y, chunks[1].width, 1),
+                    MouseTarget::LinearStatusOption(idx),
+                );
+            }
             let is_sel = idx == selected_idx;
             let is_cur = modal.is_current_state(st);
             let (icon, accent) = workflow_state_visual(st);

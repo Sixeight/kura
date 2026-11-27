@@ -1,12 +1,13 @@
 #![allow(unused_imports)]
-use super::{centered_rect, render_single_line_input};
+use super::{centered_rect, modal_padding, register_modal_chrome, render_single_line_input};
 use crate::app::{
     App, AttentionModal, NotificationsModal, ParentMessageModal, ReviewMenuAction, ReviewModal,
     TextInput, WorkerConfigField, WorkerConfigModal,
 };
+use crate::mouse::MouseTarget;
 use crate::notification::NotificationLevel;
 use crate::ui::markdown::render_markdown_indented;
-use crate::ui::{parent_state_color, spinner_char};
+use crate::ui::{parent_state_color, push_hit, spinner_char};
 use kura_core::{AgentBackend, ParentMessageSender, ParentState};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -16,6 +17,68 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
     ScrollbarState, Wrap,
 };
+
+#[allow(clippy::too_many_arguments)]
+fn render_option_modal<'a>(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    title: &str,
+    border_color: Color,
+    header_lines: Vec<Line<'a>>,
+    option_lines: Vec<Line<'a>>,
+    hint_line: Line<'a>,
+) {
+    let outer = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .padding(modal_padding(area, 3, 1));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+    register_modal_chrome(frame, app, area);
+
+    if inner.width < 8 || inner.height < 3 {
+        return;
+    }
+
+    let opt_count = option_lines.len() as u16;
+    let opt_h = opt_count.min(inner.height.saturating_sub(2).max(1));
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(opt_h),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let header_para = Paragraph::new(header_lines).wrap(Wrap { trim: false });
+    let total = header_para
+        .line_count(sections[0].width)
+        .min(u16::MAX as usize) as u16;
+    let max_scroll = total.saturating_sub(sections[0].height);
+    app.modal_max_scroll.set(max_scroll);
+    let scroll_y = app.modal_scroll.get().min(max_scroll);
+    app.modal_scroll.set(scroll_y);
+    frame.render_widget(header_para.scroll((scroll_y, 0)), sections[0]);
+
+    for idx in 0..option_lines.len() {
+        let y = sections[1].y.saturating_add(idx as u16);
+        if y >= sections[1].bottom() {
+            break;
+        }
+        push_hit(
+            app,
+            sections[1],
+            Rect::new(sections[1].x, y, sections[1].width, 1),
+            MouseTarget::ReviewModalOption(idx),
+        );
+    }
+    frame.render_widget(Paragraph::new(option_lines), sections[1]);
+    frame.render_widget(Paragraph::new(hint_line), sections[2]);
+}
 
 pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
     let area = centered_rect(64, 52, frame.area());
@@ -113,8 +176,8 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 t.modal_review_menu_prompt(),
                 Style::default().fg(Color::DarkGray),
             )));
-            lines.push(Line::from(""));
 
+            let mut option_lines = Vec::with_capacity(actions.len());
             for (idx, action) in actions.iter().enumerate() {
                 let (label, accent) = match action {
                     ReviewMenuAction::ViewDiff => (t.review_menu_view_diff(), Color::Cyan),
@@ -139,7 +202,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 let shortcut = action.shortcut_key();
 
                 if *selected_option == idx {
-                    lines.push(Line::from(vec![
+                    option_lines.push(Line::from(vec![
                         Span::styled(
                             format!("❯ {}. ", idx + 1),
                             Style::default().fg(accent).add_modifier(Modifier::BOLD),
@@ -154,7 +217,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                         ),
                     ]));
                 } else {
-                    lines.push(Line::from(vec![
+                    option_lines.push(Line::from(vec![
                         Span::styled(
                             format!("  {}. ", idx + 1),
                             Style::default().fg(Color::DarkGray),
@@ -173,30 +236,30 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             } else {
                 format!("1-{} / ⏎", actions.len())
             };
-            lines.push(Line::from(""));
-            lines.push(Line::from(vec![
+            let hint_line = Line::from(vec![
                 Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
                 Span::styled(num_hint, Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_run(), Style::default().fg(Color::DarkGray)),
                 Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
-            ]));
+            ]);
 
             let border_color = if has_conflicts {
                 Color::Red
             } else {
                 Color::Cyan
             };
-            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(t.modal_review_menu_title())
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(border_color))
-                    .padding(Padding::new(3, 3, 1, 1)),
+            render_option_modal(
+                frame,
+                app,
+                area,
+                t.modal_review_menu_title(),
+                border_color,
+                lines,
+                option_lines,
+                hint_line,
             );
-            frame.render_widget(p, area);
         }
         ReviewModal::CreatePr {
             issue_id,
@@ -245,12 +308,12 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             }
 
             lines.push(Line::from(t.modal_create_pr_prompt()));
-            lines.push(Line::from(""));
 
             let options = t.modal_create_pr_options();
+            let mut option_lines = Vec::with_capacity(options.len());
             for (idx, opt) in options.iter().enumerate() {
                 if *selected_option == idx {
-                    lines.push(Line::from(vec![
+                    option_lines.push(Line::from(vec![
                         Span::styled(
                             format!("❯ {}. ", idx + 1),
                             Style::default()
@@ -265,7 +328,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                         ),
                     ]));
                 } else {
-                    lines.push(Line::from(vec![
+                    option_lines.push(Line::from(vec![
                         Span::styled(
                             format!("  {}. ", idx + 1),
                             Style::default().fg(Color::DarkGray),
@@ -275,25 +338,25 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 }
             }
 
-            lines.push(Line::from(""));
-            lines.push(Line::from(vec![
+            let hint_line = Line::from(vec![
                 Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
                 Span::styled("1-2 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_confirm(), Style::default().fg(Color::DarkGray)),
                 Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
-            ]));
+            ]);
 
-            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(t.modal_create_pr_title())
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(Color::Cyan))
-                    .padding(Padding::new(3, 3, 1, 1)),
+            render_option_modal(
+                frame,
+                app,
+                area,
+                t.modal_create_pr_title(),
+                Color::Cyan,
+                lines,
+                option_lines,
+                hint_line,
             );
-            frame.render_widget(p, area);
         }
         ReviewModal::Approve {
             issue_id,
@@ -365,10 +428,9 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             }
 
             lines.push(Line::from(action_desc));
-            lines.push(Line::from(""));
 
             let options = t.modal_approve_options(*warn_no_pr_on_github, base);
-
+            let mut option_lines = Vec::with_capacity(options.len());
             for (idx, opt) in options.iter().enumerate() {
                 if *selected_option == idx {
                     let color = match (*warn_no_pr_on_github, idx) {
@@ -377,7 +439,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                         (false, 0) => Color::Green,
                         _ => Color::Cyan,
                     };
-                    lines.push(Line::from(vec![
+                    option_lines.push(Line::from(vec![
                         Span::styled(
                             format!("❯ {}. ", idx + 1),
                             Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -388,7 +450,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                         ),
                     ]));
                 } else {
-                    lines.push(Line::from(vec![
+                    option_lines.push(Line::from(vec![
                         Span::styled(
                             format!("  {}. ", idx + 1),
                             Style::default().fg(Color::DarkGray),
@@ -398,15 +460,14 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 }
             }
 
-            lines.push(Line::from(""));
-            lines.push(Line::from(vec![
+            let hint_line = Line::from(vec![
                 Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
                 Span::styled("1-3 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_confirm(), Style::default().fg(Color::DarkGray)),
                 Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
-            ]));
+            ]);
 
             let (title, border_color) = if *warn_no_pr_on_github {
                 (t.modal_approve_without_pr_title(), Color::Yellow)
@@ -414,21 +475,45 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 (t.modal_approve_title(), Color::Green)
             };
 
-            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(title)
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(border_color))
-                    .padding(Padding::new(3, 3, 1, 1)),
+            render_option_modal(
+                frame,
+                app,
+                area,
+                title,
+                border_color,
+                lines,
+                option_lines,
+                hint_line,
             );
-            frame.render_widget(p, area);
         }
         ReviewModal::RequestChanges { issue_id, feedback } => {
             let Some(issue) = state.issue_by_id(issue_id) else {
                 return;
             };
-            let lines = vec![
+            let outer = Block::default()
+                .title(t.modal_request_changes_title())
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Yellow))
+                .padding(modal_padding(area, 3, 1));
+            let inner = outer.inner(area);
+            frame.render_widget(outer, area);
+            register_modal_chrome(frame, app, area);
+
+            if inner.width < 8 || inner.height < 5 {
+                return;
+            }
+
+            let sections = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(2),
+                    Constraint::Length(3),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            let header = vec![
                 Line::from(vec![
                     Span::styled(
                         format!("{}  ", issue.key),
@@ -438,33 +523,23 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 ]),
                 Line::from(""),
                 Line::from(t.modal_request_changes_prompt()),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled("❯ ", Style::default().fg(Color::Yellow)),
-                    Span::raw(feedback.clone()),
-                    Span::styled("▍", Style::default().fg(Color::Yellow)),
-                ]),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(
-                        t.hint_send_resume_worker(),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
-                ]),
             ];
+            frame.render_widget(Paragraph::new(header).wrap(Wrap { trim: false }), sections[0]);
 
-            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(t.modal_request_changes_title())
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(Color::Yellow))
-                    .padding(Padding::new(3, 3, 1, 1)),
-            );
-            frame.render_widget(p, area);
+            let mut input = TextInput::new();
+            input.insert_str(feedback);
+            render_single_line_input(frame, sections[1], &input, Color::Yellow);
+
+            let hints = Line::from(vec![
+                Span::styled("⏎", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    t.hint_send_resume_worker(),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
+            ]);
+            frame.render_widget(Paragraph::new(hints), sections[2]);
         }
         ReviewModal::ResolveConflicts {
             issue_id,
@@ -554,13 +629,13 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             lines.push(Line::from(
                 t.modal_resolve_conflicts_prompt(&target_ref, branch),
             ));
-            lines.push(Line::from(""));
 
             let options = t.modal_resolve_conflicts_options(&target_ref);
+            let mut option_lines = Vec::with_capacity(options.len());
             for (idx, opt) in options.iter().enumerate() {
                 if *selected_option == idx {
                     let color = if idx == 0 { Color::Yellow } else { Color::Cyan };
-                    lines.push(Line::from(vec![
+                    option_lines.push(Line::from(vec![
                         Span::styled(
                             format!("❯ {}. ", idx + 1),
                             Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -571,7 +646,7 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                         ),
                     ]));
                 } else {
-                    lines.push(Line::from(vec![
+                    option_lines.push(Line::from(vec![
                         Span::styled(
                             format!("  {}. ", idx + 1),
                             Style::default().fg(Color::DarkGray),
@@ -581,15 +656,14 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 }
             }
 
-            lines.push(Line::from(""));
-            lines.push(Line::from(vec![
+            let hint_line = Line::from(vec![
                 Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_select(), Style::default().fg(Color::DarkGray)),
                 Span::styled("1-2 / ⏎", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_confirm(), Style::default().fg(Color::DarkGray)),
                 Span::styled("esc", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(t.hint_cancel(), Style::default().fg(Color::DarkGray)),
-            ]));
+            ]);
 
             let border_color = if has_conflicts {
                 Color::Red
@@ -597,15 +671,16 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 Color::Yellow
             };
 
-            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(t.modal_conflict_title(has_conflicts))
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(border_color))
-                    .padding(Padding::new(3, 3, 1, 1)),
+            render_option_modal(
+                frame,
+                app,
+                area,
+                t.modal_conflict_title(has_conflicts),
+                border_color,
+                lines,
+                option_lines,
+                hint_line,
             );
-            frame.render_widget(p, area);
         }
     }
 }

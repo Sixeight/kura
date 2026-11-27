@@ -1,11 +1,12 @@
-use super::centered_rect;
+use super::{centered_rect, modal_padding, register_modal_chrome};
 use crate::app::{ActionAccent, ActionCategory, ActionMenuModal, App};
-use crate::ui::sticky_scroll;
+use crate::mouse::MouseTarget;
+use crate::ui::{push_hit, sticky_scroll};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 fn accent_color(accent: ActionAccent) -> Color {
     match accent {
@@ -42,11 +43,12 @@ pub fn render_action_menu_modal(frame: &mut Frame, app: &App, modal: &ActionMenu
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(modal_padding(area, 2, 1));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    register_modal_chrome(frame, app, area);
 
-    if inner.height < 4 || inner.width < 16 {
+    if inner.height < 4 || inner.width < 12 {
         return;
     }
 
@@ -104,7 +106,7 @@ pub fn render_action_menu_modal(frame: &mut Frame, app: &App, modal: &ActionMenu
 
         let total_w = usize::from(chunks[1].width);
         let mut lines = Vec::new();
-        for row in rows.iter().skip(offset).take(visible) {
+        for (visual_slot, row) in rows.iter().skip(offset).take(visible).enumerate() {
             match row {
                 RowKind::Header(cat) => {
                     lines.push(Line::from(Span::styled(
@@ -115,6 +117,15 @@ pub fn render_action_menu_modal(frame: &mut Frame, app: &App, modal: &ActionMenu
                     )));
                 }
                 RowKind::Item(idx) => {
+                    let row_y = chunks[1].y.saturating_add(visual_slot as u16);
+                    if row_y < chunks[1].bottom() {
+                        push_hit(
+                            app,
+                            chunks[1],
+                            Rect::new(chunks[1].x, row_y, chunks[1].width, 1),
+                            MouseTarget::ActionMenuItem(*idx),
+                        );
+                    }
                     let item = &items[*idx];
                     let is_sel = *idx == selected_idx;
                     let color = accent_color(item.accent);

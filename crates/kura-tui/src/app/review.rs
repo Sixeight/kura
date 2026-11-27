@@ -278,23 +278,51 @@ impl App {
     }
 
     pub fn scroll_diff_down(&mut self) {
-        if self.view == ViewMode::Tree {
-            match self.detail_tab {
+        match self.view {
+            ViewMode::Tree => match self.detail_tab {
+                DetailTab::Overview => {
+                    let max = self.overview_max_scroll.get();
+                    let next = self.overview_scroll.get().saturating_add(4);
+                    self.overview_scroll
+                        .set(if max > 0 { next.min(max) } else { next });
+                }
+                DetailTab::ParentMemo => {
+                    let max = self.memo_max_scroll.get();
+                    let next = self.memo_scroll.get().saturating_add(4);
+                    self.memo_scroll
+                        .set(if max > 0 { next.min(max) } else { next });
+                }
                 DetailTab::Diff => {
-                    self.diff_scroll = self.diff_scroll.saturating_add(4);
+                    let max = self.diff_max_scroll.get();
+                    let next = self.diff_scroll.saturating_add(4);
+                    self.diff_scroll = if max > 0 { next.min(max) } else { next };
                 }
                 DetailTab::Logs => {
                     let next = self.logs_scroll_from_bottom.get().saturating_sub(4);
                     self.logs_scroll_from_bottom.set(next);
                 }
-                _ => {}
+            },
+            ViewMode::Inbox => {
+                let max = self.inbox_detail_max_scroll.get();
+                let next = self.inbox_detail_scroll.get().saturating_add(4);
+                self.inbox_detail_scroll
+                    .set(if max > 0 { next.min(max) } else { next });
             }
+            _ => {}
         }
     }
 
     pub fn scroll_diff_up(&mut self) {
-        if self.view == ViewMode::Tree {
-            match self.detail_tab {
+        match self.view {
+            ViewMode::Tree => match self.detail_tab {
+                DetailTab::Overview => {
+                    self.overview_scroll
+                        .set(self.overview_scroll.get().saturating_sub(4));
+                }
+                DetailTab::ParentMemo => {
+                    self.memo_scroll
+                        .set(self.memo_scroll.get().saturating_sub(4));
+                }
                 DetailTab::Diff => {
                     self.diff_scroll = self.diff_scroll.saturating_sub(4);
                 }
@@ -307,8 +335,12 @@ impl App {
                         .min(max);
                     self.logs_scroll_from_bottom.set(next);
                 }
-                _ => {}
+            },
+            ViewMode::Inbox => {
+                self.inbox_detail_scroll
+                    .set(self.inbox_detail_scroll.get().saturating_sub(4));
             }
+            _ => {}
         }
     }
 

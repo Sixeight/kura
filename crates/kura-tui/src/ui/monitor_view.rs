@@ -1,4 +1,4 @@
-use crate::app::App;
+use crate::app::{App, CompactMonitorTab};
 use crate::mouse::MouseTarget;
 use crate::ui::{
     format_elapsed, format_local_hms, format_tokens, human_summary_text, phase_color,
@@ -14,6 +14,19 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+    if app.is_compact() {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(4)])
+            .split(area);
+        render_compact_tabs(frame, app, chunks[0]);
+        match app.compact_monitor_tab {
+            CompactMonitorTab::Workers => render_worker_cards(frame, app, chunks[1]),
+            CompactMonitorTab::Timeline => render_right_panel(frame, app, chunks[1]),
+        }
+        return;
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .spacing(1)
@@ -30,6 +43,65 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     render_worker_cards(frame, app, body[0]);
     render_right_panel(frame, app, body[1]);
+}
+
+fn render_compact_tabs(frame: &mut Frame, app: &App, area: Rect) {
+    let t = app.t();
+    let sessions = app.monitor_sessions();
+    let running = sessions
+        .iter()
+        .filter(|s| s.status == SessionStatus::Running)
+        .count();
+    let total_tokens: u64 = sessions.iter().map(|s| s.effective_total_tokens()).sum();
+
+    let tabs = [
+        (
+            CompactMonitorTab::Workers,
+            format!("{}({})", t.compact_workers_tab(), sessions.len()),
+        ),
+        (
+            CompactMonitorTab::Timeline,
+            t.compact_milestones_tab().to_string(),
+        ),
+    ];
+    let mut spans: Vec<Span> = Vec::new();
+    let mut x = area.x;
+    for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw("  "));
+            x = x.saturating_add(2);
+        }
+        let w = Span::raw(&label).width() as u16;
+        push_hit(
+            app,
+            area,
+            Rect::new(x, area.y, w, 1),
+            MouseTarget::CompactMonitorTab(tab),
+        );
+        let style = if app.compact_monitor_tab == tab {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        spans.push(Span::styled(label, style));
+        x = x.saturating_add(w);
+    }
+    spans.push(Span::styled("  · ", Style::default().fg(Color::DarkGray)));
+    spans.push(Span::styled(
+        format!("●{running} "),
+        Style::default().fg(if running > 0 {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        }),
+    ));
+    spans.push(Span::styled(
+        format!("{} tok", format_tokens(total_tokens)),
+        Style::default().fg(Color::DarkGray),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_summary_strip(frame: &mut Frame, app: &App, area: Rect) {
@@ -161,8 +233,9 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    const CARD_HEIGHT: u16 = 6;
-    let visible_slots = (inner.height / CARD_HEIGHT).max(1) as usize;
+    let compact_card = inner.width < 58;
+    let card_height: u16 = if compact_card { 5 } else { 6 };
+    let visible_slots = (inner.height / card_height).max(1) as usize;
     let selected = app.monitor_idx.min(sessions.len().saturating_sub(1));
     let scroll_start = sticky_scroll(
         app.monitor_scroll.get(),
@@ -179,15 +252,15 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
         .take(visible_slots)
         .enumerate()
     {
-        let y = inner.y + (slot_idx as u16) * CARD_HEIGHT;
-        if y + CARD_HEIGHT > inner.y + inner.height {
+        let y = inner.y + (slot_idx as u16) * card_height;
+        if y + card_height > inner.y + inner.height {
             break;
         }
         let card_area = Rect {
             x: inner.x,
             y,
             width: inner.width,
-            height: CARD_HEIGHT,
+            height: card_height,
         };
         push_hit(app, inner, card_area, MouseTarget::MonitorCard(idx));
 
@@ -249,17 +322,31 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
             )),
         ]);
 
-        // Line 2: Phase stepper + progress bar
-        let (filled, track) = progress_bar(sess.progress_pct, 12);
-        let mut line2_spans = vec![Span::raw("  ")];
-        line2_spans.extend(phase_stepper_spans(sess.progress.phase, sess.status, t));
-        line2_spans.extend([
-            Span::raw("   "),
-            Span::styled(filled, Style::default().fg(s_color)),
-            Span::styled(track, Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(" {:>3}%", sess.progress_pct)),
-        ]);
-        let line2 = Line::from(line2_spans);
+        // Line 2: Phase stepper + progress bar (compact bar on narrow cards)
+        let line2 = if compact_card {
+            let (filled, track) = progress_bar(sess.progress_pct, 10);
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(filled, Style::default().fg(s_color)),
+                Span::styled(track, Style::default().fg(Color::DarkGray)),
+                Span::raw(format!(" {:>3}% ", sess.progress_pct)),
+                Span::styled(
+                    format!("{} tok", format_tokens(sess.effective_total_tokens())),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+        } else {
+            let (filled, track) = progress_bar(sess.progress_pct, 12);
+            let mut line2_spans = vec![Span::raw("  ")];
+            line2_spans.extend(phase_stepper_spans(sess.progress.phase, sess.status, t));
+            line2_spans.extend([
+                Span::raw("   "),
+                Span::styled(filled, Style::default().fg(s_color)),
+                Span::styled(track, Style::default().fg(Color::DarkGray)),
+                Span::raw(format!(" {:>3}%", sess.progress_pct)),
+            ]);
+            Line::from(line2_spans)
+        };
 
         // Line 3: Human-readable intent / blocker summary
         let max_summary = usize::from(card_area.width).saturating_sub(8).max(16);
@@ -340,7 +427,12 @@ fn render_worker_cards(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             Color::DarkGray
         };
-        let card = Paragraph::new(vec![line1, line2, line3, line4]).block(
+        let card_lines = if compact_card {
+            vec![line1, line2, line3]
+        } else {
+            vec![line1, line2, line3, line4]
+        };
+        let card = Paragraph::new(card_lines).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)

@@ -1,5 +1,5 @@
 #![allow(unused_imports)]
-use super::{centered_rect, render_single_line_input};
+use super::{centered_rect, modal_padding, register_modal_chrome, render_single_line_input};
 use crate::app::{
     App, AttentionModal, NotificationsModal, ParentMessageModal, ReviewModal, TextInput,
     WorkerConfigField, WorkerConfigModal,
@@ -40,11 +40,12 @@ pub fn render_parent_message_modal(frame: &mut Frame, app: &App, modal: &ParentM
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(modal_padding(area, 2, 1));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    register_modal_chrome(frame, app, area);
 
-    if inner.width < 10 || inner.height < 8 {
+    if inner.width < 10 || inner.height < 6 {
         return;
     }
 

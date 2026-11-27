@@ -20,7 +20,9 @@ pub use review::render_review_modal;
 pub use which_key::render_which_key_popup;
 pub use worker_config::render_worker_config_modal;
 
-use crate::app::TextInput;
+use crate::app::{App, TextInput};
+use crate::mouse::MouseTarget;
+use crate::ui::push_hit;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -100,6 +102,17 @@ pub(crate) fn render_single_line_input(
 }
 
 pub(super) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    if r.width < crate::ui::COMPACT_WIDTH {
+        let margin_x: u16 = if r.width >= 30 { 1 } else { 0 };
+        let margin_y: u16 = if r.height >= 14 { 1 } else { 0 };
+        let width = r.width.saturating_sub(margin_x * 2).max(1);
+        let max_h = r.height.saturating_sub(margin_y * 2).max(1);
+        let target_h = ((u32::from(r.height) * u32::from(percent_y.max(82))) / 100) as u16;
+        let height = target_h.clamp(max_h.min(10), max_h);
+        let y = r.y + (r.height.saturating_sub(height)) / 2;
+        return Rect::new(r.x + margin_x, y, width, height);
+    }
+
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -117,4 +130,36 @@ pub(super) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+pub(super) fn modal_padding(area: Rect, desktop_h: u16, desktop_v: u16) -> Padding {
+    if area.width < 60 || area.height < 18 {
+        Padding::new(1, 1, 0, 0)
+    } else {
+        Padding::new(desktop_h, desktop_h, desktop_v, desktop_v)
+    }
+}
+
+/// Registers backdrop dismiss, modal surface click absorption, and a tappable `×` close
+/// control on the top-right border of `modal_area`.
+pub(super) fn register_modal_chrome(frame: &mut Frame, app: &App, modal_area: Rect) {
+    let full = frame.area();
+    push_hit(app, full, full, MouseTarget::ModalBackdrop);
+    push_hit(app, full, modal_area, MouseTarget::ModalSurface);
+    if modal_area.width >= 8 && modal_area.height >= 2 {
+        let close_label = " × ";
+        let close_w = Span::raw(close_label).width() as u16;
+        let close_x = modal_area.right().saturating_sub(close_w + 1);
+        let close_rect = Rect::new(close_x, modal_area.y, close_w, 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                close_label,
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            close_rect,
+        );
+        push_hit(app, modal_area, close_rect, MouseTarget::ModalClose);
+    }
 }

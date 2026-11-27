@@ -1,6 +1,8 @@
 use crate::app::{App, IssueUsageRow, UsageSortMode};
+use crate::mouse::MouseTarget;
 use crate::ui::{
-    format_local_md_hm, format_tokens, format_usd, session_status_color, status_color,
+    format_local_md_hm, format_tokens, format_usd, push_hit, session_status_color, status_color,
+    sticky_scroll,
 };
 use kura_core::{SessionRole, TokenUsage};
 use ratatui::Frame;
@@ -13,13 +15,28 @@ use ratatui::widgets::{
 };
 
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = app.usage_rows();
+
+    if app.is_compact() {
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(6)])
+            .split(area);
+        render_compact_summary(frame, app, &rows, vertical[0]);
+        if app.compact_usage_detail {
+            render_selected_detail(frame, app, &rows, vertical[1]);
+        } else {
+            render_issue_ranking(frame, app, &rows, vertical[1]);
+        }
+        return;
+    }
+
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .spacing(1)
         .constraints([Constraint::Length(7), Constraint::Min(8)])
         .split(area);
 
-    let rows = app.usage_rows();
     render_summary_strip(frame, app, &rows, vertical[0]);
 
     let body = Layout::default()
@@ -30,6 +47,49 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     render_issue_ranking(frame, app, &rows, body[0]);
     render_selected_detail(frame, app, &rows, body[1]);
+}
+
+fn render_compact_summary(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], area: Rect) {
+    let mut total_tokens = 0u64;
+    let mut total_cost = 0.0f64;
+    let mut worker_tokens = 0u64;
+    for row in rows {
+        total_tokens = total_tokens.saturating_add(row.total_tokens);
+        total_cost += row.cost_usd;
+        worker_tokens = worker_tokens.saturating_add(row.worker_tokens);
+    }
+    let worker_pct = (worker_tokens * 100).checked_div(total_tokens).unwrap_or(0);
+    let line = Line::from(vec![
+        Span::styled(
+            format!("{} tok", format_tokens(total_tokens)),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ", Style::default()),
+        Span::styled(
+            format_usd(total_cost),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("w:{worker_pct}%"),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::styled(
+            format!(" ({})", rows.len()),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]);
+    let block = Block::default()
+        .title(app.t().usage_total_consumption())
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .padding(Padding::horizontal(1));
+    frame.render_widget(Paragraph::new(line).block(block), area);
 }
 
 fn render_summary_strip(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], area: Rect) {
@@ -229,7 +289,12 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
         .fold(0.0, f64::max)
         .max(1.0);
 
-    let bar_w = area.width.saturating_sub(42).clamp(8, 22) as usize;
+    let compact = area.width < 52;
+    let bar_w = if compact {
+        area.width.saturating_sub(28).clamp(0, 10) as usize
+    } else {
+        area.width.saturating_sub(42).clamp(8, 22) as usize
+    };
     let selected = app.usage_idx.min(rows.len().saturating_sub(1));
 
     let items: Vec<ListItem> = rows
@@ -249,7 +314,7 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
             };
             let ratio = (metric / max_metric).clamp(0.0, 1.0);
             let filled = ((ratio * bar_w as f64).round() as usize).min(bar_w);
-            let filled = if metric > 0.0 && filled == 0 {
+            let filled = if metric > 0.0 && filled == 0 && bar_w > 0 {
                 1
             } else {
                 filled
@@ -270,61 +335,118 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
             };
             let cost_str = format_usd(row.cost_usd);
 
-            ListItem::new(Line::from(vec![
+            let mut spans = vec![
                 pointer,
                 Span::styled(
                     format!("{} ", row.status.icon()),
                     Style::default().fg(status_color(row.status)),
                 ),
                 Span::styled(format!("{:<8} ", row.issue_key), key_style),
-                Span::styled("━".repeat(filled), Style::default().fg(bar_color)),
-                Span::styled(
+            ];
+            if bar_w > 0 {
+                spans.push(Span::styled("━".repeat(filled), Style::default().fg(bar_color)));
+                spans.push(Span::styled(
                     "─".repeat(bar_w.saturating_sub(filled)),
                     Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    format!(" {:>7}", format_tokens(row.total_tokens)),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("  {cost_str:>6}"),
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::styled(
+                ));
+            }
+            spans.push(Span::styled(
+                format!(" {:>7}", format_tokens(row.total_tokens)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                format!("  {cost_str:>6}"),
+                Style::default().fg(Color::Yellow),
+            ));
+            if !compact {
+                spans.push(Span::styled(
                     format!("  {counts:>6}"),
                     Style::default().fg(Color::DarkGray),
-                ),
-            ]))
+                ));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
-    let mut list_state = ListState::default();
-    list_state.select(Some(selected));
+    let inner = block.inner(area);
+    let visible = usize::from(inner.height).max(1);
+    let offset = sticky_scroll(app.usage_scroll.get(), selected, visible, items.len());
+    let mut list_state = ListState::default()
+        .with_offset(offset)
+        .with_selected(Some(selected));
 
     let list = List::new(items)
         .block(block)
         .highlight_style(Style::default().bg(Color::Rgb(44, 48, 62)));
     frame.render_stateful_widget(list, area, &mut list_state);
+    app.usage_scroll.set(list_state.offset());
+
+    push_hit(app, area, area, MouseTarget::UsageList);
+    for (slot, idx) in (list_state.offset()..rows.len()).enumerate() {
+        let y = inner.y.saturating_add(slot as u16);
+        if y >= inner.bottom() {
+            break;
+        }
+        push_hit(
+            app,
+            inner,
+            Rect::new(inner.x, y, inner.width, 1),
+            MouseTarget::UsageRow(idx),
+        );
+    }
 }
 
 fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], area: Rect) {
     let t = app.t();
-    let block = Block::default()
-        .title(Line::from(vec![
+    let compact = app.is_compact();
+    let back_label = format!(" {} ", t.compact_back());
+    let title = if compact {
+        Line::from(vec![
+            Span::styled(
+                back_label.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("· ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                t.usage_detail_title(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ])
+    } else {
+        Line::from(vec![
             Span::raw(" "),
             Span::styled(
                 t.usage_detail_title(),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-        ]))
+        ])
+    };
+    let block = Block::default()
+        .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(if compact {
+            Padding::new(1, 1, 0, 0)
+        } else {
+            Padding::new(2, 2, 1, 1)
+        });
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if compact {
+        let back_w = Span::raw(&back_label).width() as u16;
+        push_hit(
+            app,
+            area,
+            Rect::new(area.x + 1, area.y, back_w, 1),
+            MouseTarget::CompactUsageBack,
+        );
+    }
 
     let Some(row) = rows.get(app.usage_idx) else {
         frame.render_widget(
@@ -452,6 +574,47 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
             )),
             chunks[2],
         );
+        return;
+    }
+
+    if chunks[2].width < 60 {
+        let compact_rows: Vec<Row> = sess_list
+            .into_iter()
+            .map(|s| {
+                let role_color = match s.role {
+                    SessionRole::SubWorker => Color::Cyan,
+                    SessionRole::ParentOrchestrator => Color::Magenta,
+                    SessionRole::Reviewer => Color::Green,
+                    SessionRole::Supervisor => Color::Yellow,
+                    SessionRole::Knowledge => Color::Blue,
+                };
+                Row::new(vec![
+                    Cell::from(t.session_role(s.role)).style(Style::default().fg(role_color)),
+                    Cell::from(t.session_status(s.status))
+                        .style(Style::default().fg(session_status_color(s.status))),
+                    Cell::from(format_tokens(s.effective_total_tokens()))
+                        .style(Style::default().add_modifier(Modifier::BOLD)),
+                    Cell::from(format_usd(s.effective_cost_usd()))
+                        .style(Style::default().fg(Color::Yellow)),
+                ])
+            })
+            .collect();
+        let headers = t.usage_sessions_headers();
+        let table = Table::new(
+            compact_rows,
+            [
+                Constraint::Fill(1),
+                Constraint::Length(10),
+                Constraint::Length(7),
+                Constraint::Length(7),
+            ],
+        )
+        .column_spacing(1)
+        .header(
+            Row::new(vec![headers[0], headers[3], headers[4], headers[5]])
+                .style(Style::default().fg(Color::DarkGray)),
+        );
+        frame.render_widget(table, chunks[2]);
         return;
     }
 

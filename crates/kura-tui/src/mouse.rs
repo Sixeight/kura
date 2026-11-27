@@ -1,4 +1,7 @@
-use crate::app::{ActiveModal, App, DetailTab, ViewMode};
+use crate::app::{
+    ActionKind, ActiveModal, App, CompactInboxPane, CompactMonitorTab, DetailTab, FooterButton,
+    ViewMode,
+};
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::cell::RefCell;
@@ -9,32 +12,89 @@ const WHEEL_LINES: u16 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseTarget {
     View(ViewMode),
+    HeaderRepoFilter,
+    HeaderInboxJump,
     DetailTab(DetailTab),
     TreeList,
     TreeRow(usize),
+    TreeFold(usize),
+    CompactTreeBack,
     MonitorList,
     MonitorCard(usize),
+    CompactMonitorTab(CompactMonitorTab),
     DetailPane,
     InboxList,
     InboxCard(usize),
+    InboxDetailPane,
+    CompactInboxTab(CompactInboxPane),
+    CompactInboxBack,
     BoardColumn(usize),
+    BoardColumnTab(usize),
     BoardCard { col: usize, row: usize },
+    UsageList,
+    UsageRow(usize),
+    CompactUsageBack,
     SettingsSection(usize),
     SettingsField(usize),
     SettingsFieldList,
+    CompactSettingsBack,
+    FooterAction(FooterButton),
+    QuickAction(ActionKind),
+    // Modal / overlay targets (active only while an overlay is open)
+    ModalBackdrop,
+    ModalSurface,
+    ModalClose,
+    ActionMenuItem(usize),
+    AttentionOption(usize),
+    AttentionCustomReply,
+    AttentionDismiss,
+    ReviewModalOption(usize),
+    LinearStatusOption(usize),
+    WhichKeyOption(char),
+    HeartbeatRun,
+    HeartbeatToggle,
+    WorkerConfigHarness(usize),
+    WorkerConfigEffort(usize),
+    WorkerConfigApply,
+    WorkerConfigReset,
 }
 
 impl MouseTarget {
-    fn is_clickable(self) -> bool {
-        !matches!(
+    fn is_modal_clickable(self) -> bool {
+        matches!(
             self,
-            Self::TreeList
-                | Self::MonitorList
-                | Self::DetailPane
-                | Self::InboxList
-                | Self::BoardColumn(_)
-                | Self::SettingsFieldList
+            Self::ModalBackdrop
+                | Self::ModalSurface
+                | Self::ModalClose
+                | Self::ActionMenuItem(_)
+                | Self::AttentionOption(_)
+                | Self::AttentionCustomReply
+                | Self::AttentionDismiss
+                | Self::ReviewModalOption(_)
+                | Self::LinearStatusOption(_)
+                | Self::WhichKeyOption(_)
+                | Self::HeartbeatRun
+                | Self::HeartbeatToggle
+                | Self::WorkerConfigHarness(_)
+                | Self::WorkerConfigEffort(_)
+                | Self::WorkerConfigApply
+                | Self::WorkerConfigReset
         )
+    }
+
+    fn is_clickable(self) -> bool {
+        !self.is_modal_clickable()
+            && !matches!(
+                self,
+                Self::TreeList
+                    | Self::MonitorList
+                    | Self::DetailPane
+                    | Self::InboxList
+                    | Self::InboxDetailPane
+                    | Self::BoardColumn(_)
+                    | Self::UsageList
+                    | Self::SettingsFieldList
+            )
     }
 
     fn is_scrollable(self) -> bool {
@@ -44,7 +104,9 @@ impl MouseTarget {
                 | Self::MonitorList
                 | Self::DetailPane
                 | Self::InboxList
+                | Self::InboxDetailPane
                 | Self::BoardColumn(_)
+                | Self::UsageList
                 | Self::SettingsFieldList
         )
     }
@@ -100,21 +162,26 @@ impl App {
             return;
         }
 
-        if self.show_help
-            || self.review_modal.is_some()
-            || self.search_editing
-            || self.settings.is_editing()
-        {
+        if self.search_editing {
+            if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+                && let Some(MouseTarget::FooterAction(FooterButton::ClearSearch)) =
+                    self.hit_map
+                        .find(event.column, event.row, MouseTarget::is_clickable)
+            {
+                self.clear_search();
+            }
             return;
         }
-        if let Some(modal) = &self.modal {
-            if let ActiveModal::ParentMessage(m) = modal {
-                match event.kind {
-                    MouseEventKind::ScrollUp => m.scroll_up(WHEEL_LINES),
-                    MouseEventKind::ScrollDown => m.scroll_down(WHEEL_LINES),
-                    _ => {}
-                }
-            }
+        if self.settings.is_editing() {
+            return;
+        }
+
+        if self.show_help
+            || self.modal.is_some()
+            || self.review_modal.is_some()
+            || self.pending_prefix.is_some()
+        {
+            self.handle_overlay_mouse(event);
             return;
         }
 
@@ -142,20 +209,181 @@ impl App {
         }
     }
 
+    fn handle_overlay_mouse(&mut self, event: MouseEvent) {
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(target) = self.hit_map.find(
+                    event.column,
+                    event.row,
+                    MouseTarget::is_modal_clickable,
+                ) else {
+                    return;
+                };
+                match target {
+                    MouseTarget::ModalBackdrop | MouseTarget::ModalClose => {
+                        self.close_active_overlay();
+                    }
+                    MouseTarget::ModalSurface => {}
+                    MouseTarget::ActionMenuItem(idx) => {
+                        self.execute_action_menu_item(idx);
+                    }
+                    MouseTarget::AttentionOption(idx) => {
+                        self.select_attention_option(idx);
+                    }
+                    MouseTarget::AttentionCustomReply => {
+                        self.enter_attention_custom_reply();
+                    }
+                    MouseTarget::AttentionDismiss => {
+                        self.dismiss_active_attention();
+                    }
+                    MouseTarget::ReviewModalOption(idx) => {
+                        self.select_review_modal_option(idx);
+                    }
+                    MouseTarget::LinearStatusOption(idx) => {
+                        self.select_linear_status_option(idx);
+                    }
+                    MouseTarget::WhichKeyOption(ch) => {
+                        if let Some(prefix) = self.pending_prefix.take() {
+                            let entries = self.which_key_entries(prefix);
+                            if let Some(entry) = entries.into_iter().find(|e| e.key == ch) {
+                                self.execute_action(entry.action);
+                            }
+                        }
+                    }
+                    MouseTarget::HeartbeatRun => self.trigger_heartbeat(),
+                    MouseTarget::HeartbeatToggle => self.toggle_heartbeat_enabled(),
+                    MouseTarget::WorkerConfigHarness(idx) => {
+                        self.select_worker_config_harness(idx);
+                    }
+                    MouseTarget::WorkerConfigEffort(idx) => {
+                        self.select_worker_config_effort(idx);
+                    }
+                    MouseTarget::WorkerConfigApply => self.apply_worker_config_modal(),
+                    MouseTarget::WorkerConfigReset => self.reset_worker_config_modal(),
+                    _ => {}
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let down = event.kind == MouseEventKind::ScrollDown;
+                if self.show_help {
+                    if down {
+                        self.help_scroll = self.help_scroll.saturating_add(usize::from(WHEEL_LINES));
+                    } else {
+                        self.help_scroll = self.help_scroll.saturating_sub(usize::from(WHEEL_LINES));
+                    }
+                } else if let Some(modal) = &mut self.modal {
+                    match modal {
+                        ActiveModal::ParentMessage(m) => {
+                            if down {
+                                m.scroll_down(WHEEL_LINES);
+                            } else {
+                                m.scroll_up(WHEEL_LINES);
+                            }
+                        }
+                        ActiveModal::Notifications(m) => {
+                            let last = self.notification_history.len().saturating_sub(1);
+                            if down {
+                                m.scroll = (m.scroll + usize::from(WHEEL_LINES)).min(last);
+                            } else {
+                                m.scroll = m.scroll.saturating_sub(usize::from(WHEEL_LINES));
+                            }
+                        }
+                        ActiveModal::Heartbeat(m) => {
+                            let last = self
+                                .backend
+                                .state()
+                                .heartbeat
+                                .recent_reports
+                                .len()
+                                .saturating_sub(1);
+                            if down {
+                                m.scroll = (m.scroll + usize::from(WHEEL_LINES)).min(last);
+                            } else {
+                                m.scroll = m.scroll.saturating_sub(usize::from(WHEEL_LINES));
+                            }
+                        }
+                        ActiveModal::ActionMenu(_) => {
+                            let len = self.action_menu_items().len();
+                            if let Some(ActiveModal::ActionMenu(m)) = &mut self.modal
+                                && len > 0
+                            {
+                                if down {
+                                    m.selected = (m.selected + 1).min(len - 1);
+                                } else {
+                                    m.selected = m.selected.saturating_sub(1);
+                                }
+                            }
+                        }
+                        ActiveModal::LinearStatus(m) => {
+                            let len = m.states.len();
+                            if !m.loading && len > 0 {
+                                if down {
+                                    m.selected = (m.selected + 1).min(len - 1);
+                                } else {
+                                    m.selected = m.selected.saturating_sub(1);
+                                }
+                            }
+                        }
+                        ActiveModal::Attention(_) => {
+                            let max = self.modal_max_scroll.get();
+                            if down {
+                                let next = self.modal_scroll.get().saturating_add(WHEEL_LINES);
+                                self.modal_scroll
+                                    .set(if max > 0 { next.min(max) } else { next });
+                            } else {
+                                self.modal_scroll
+                                    .set(self.modal_scroll.get().saturating_sub(WHEEL_LINES));
+                            }
+                        }
+                        ActiveModal::WorkerConfig(_) => {}
+                    }
+                } else if self.review_modal.is_some() {
+                    let max = self.modal_max_scroll.get();
+                    if down {
+                        let next = self.modal_scroll.get().saturating_add(WHEEL_LINES);
+                        self.modal_scroll
+                            .set(if max > 0 { next.min(max) } else { next });
+                    } else {
+                        self.modal_scroll
+                            .set(self.modal_scroll.get().saturating_sub(WHEEL_LINES));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn click(&mut self, target: MouseTarget) {
         match target {
             MouseTarget::View(view) => self.set_view(view),
+            MouseTarget::HeaderRepoFilter => self.cycle_repo_filter(),
+            MouseTarget::HeaderInboxJump => {
+                self.set_view(ViewMode::Inbox);
+                self.compact_inbox_pane = CompactInboxPane::List;
+            }
             MouseTarget::DetailTab(tab) => {
-                self.diff_scroll = 0;
-                self.logs_scroll_from_bottom.set(0);
+                self.reset_detail_scrolls();
                 self.detail_tab = tab;
+            }
+            MouseTarget::TreeFold(idx) => {
+                let rows = self.tree_rows();
+                if let Some(row) = rows.get(idx) {
+                    let id = row.issue_id().clone();
+                    self.set_tree_idx(idx);
+                    self.toggle_fold_parent_by_id(id);
+                }
             }
             MouseTarget::TreeRow(idx) => {
                 if self.tree_idx != idx {
-                    self.diff_scroll = 0;
-                    self.logs_scroll_from_bottom.set(0);
+                    self.reset_detail_scrolls();
                     self.set_tree_idx(idx);
                 }
+                if self.is_compact() {
+                    self.compact_tree_detail = true;
+                }
+            }
+            MouseTarget::CompactTreeBack => {
+                self.compact_tree_detail = false;
             }
             MouseTarget::MonitorCard(idx) => {
                 if self.monitor_idx == idx {
@@ -164,33 +392,124 @@ impl App {
                     self.monitor_idx = idx;
                 }
             }
-            MouseTarget::InboxCard(idx) => self.inbox_idx = idx,
+            MouseTarget::CompactMonitorTab(tab) => {
+                self.compact_monitor_tab = tab;
+            }
+            MouseTarget::InboxCard(idx) => {
+                if self.inbox_idx != idx {
+                    self.inbox_detail_scroll.set(0);
+                    self.inbox_idx = idx;
+                }
+                if self.is_compact() {
+                    self.compact_inbox_pane = CompactInboxPane::Detail;
+                }
+            }
+            MouseTarget::CompactInboxTab(pane) => {
+                self.compact_inbox_pane = pane;
+            }
+            MouseTarget::CompactInboxBack => {
+                self.compact_inbox_pane = CompactInboxPane::List;
+            }
+            MouseTarget::BoardColumnTab(col) => {
+                self.board_col = col.min(3);
+            }
             MouseTarget::BoardCard { col, row } => {
+                let already_selected = self.board_col == col && self.board_row == row;
                 self.board_col = col;
                 self.board_row = row;
+                self.clamp_selections();
+                if self.is_compact() && already_selected {
+                    let actions = self.available_actions();
+                    if actions.resolve_attention || actions.open_review_menu {
+                        self.open_attention_for_selection();
+                    } else {
+                        self.open_action_menu();
+                    }
+                }
+            }
+            MouseTarget::UsageRow(idx) => {
+                self.usage_idx = idx;
+                if self.is_compact() {
+                    self.compact_usage_detail = true;
+                }
+            }
+            MouseTarget::CompactUsageBack => {
+                self.compact_usage_detail = false;
             }
             MouseTarget::SettingsSection(idx) => {
-                self.settings.focus_sections();
                 self.settings.select_section(idx);
+                if self.is_compact() {
+                    self.settings.focus_fields();
+                } else {
+                    self.settings.focus_sections();
+                }
             }
             MouseTarget::SettingsField(idx) => {
+                let already_selected = self.settings.focus
+                    == crate::settings::SettingsPaneFocus::Fields
+                    && self.settings.field_idx == idx;
                 self.settings.focus_fields();
                 self.settings.field_idx = idx;
                 self.settings.clamp();
+                if self.is_compact() && already_selected {
+                    self.activate_settings_selected();
+                }
             }
-            MouseTarget::TreeList
-            | MouseTarget::MonitorList
-            | MouseTarget::DetailPane
-            | MouseTarget::InboxList
-            | MouseTarget::BoardColumn(_)
-            | MouseTarget::SettingsFieldList => {}
+            MouseTarget::CompactSettingsBack => {
+                self.settings.focus_sections();
+            }
+            MouseTarget::FooterAction(btn) => match btn {
+                FooterButton::Back => {
+                    self.compact_go_back();
+                }
+                FooterButton::Detail => match self.view {
+                    ViewMode::Tree if self.selected_issue_id().is_some() => {
+                        self.reset_detail_scrolls();
+                        self.compact_tree_detail = true;
+                    }
+                    ViewMode::Inbox if !self.inbox_items().is_empty() => {
+                        self.inbox_detail_scroll.set(0);
+                        self.compact_inbox_pane = CompactInboxPane::Detail;
+                    }
+                    ViewMode::Usage if !self.usage_rows().is_empty() => {
+                        self.compact_usage_detail = true;
+                    }
+                    ViewMode::Monitor => self.open_selected_monitor_issue(),
+                    _ => {}
+                },
+                FooterButton::Primary => match self.view {
+                    ViewMode::Settings => self.activate_settings_selected(),
+                    ViewMode::Monitor => self.open_selected_monitor_issue(),
+                    _ => self.open_attention_for_selection(),
+                },
+                FooterButton::Actions => {
+                    if self.view == ViewMode::Settings {
+                        self.save_settings();
+                    } else {
+                        self.open_action_menu();
+                    }
+                }
+                FooterButton::Search => {
+                    if matches!(self.view, ViewMode::Tree | ViewMode::Board) {
+                        self.start_search();
+                    }
+                }
+                FooterButton::ClearSearch => self.clear_search(),
+                FooterButton::Sync => self.sync_linear(),
+                FooterButton::Help => {
+                    self.help_scroll = 0;
+                    self.show_help = true;
+                }
+            },
+            MouseTarget::QuickAction(action) => self.execute_action(action),
+            _ => {}
         }
         self.clamp_selections();
     }
 
     fn scroll(&mut self, target: MouseTarget, down: bool) {
         match target {
-            MouseTarget::DetailPane => {
+            MouseTarget::DetailPane | MouseTarget::InboxDetailPane => {
                 if down {
                     self.scroll_diff_down();
                 } else {
@@ -208,9 +527,10 @@ impl App {
                 self.settings.focus_fields();
                 self.move_selection(down);
             }
-            MouseTarget::TreeList | MouseTarget::MonitorList | MouseTarget::InboxList => {
-                self.move_selection(down)
-            }
+            MouseTarget::TreeList
+            | MouseTarget::MonitorList
+            | MouseTarget::InboxList
+            | MouseTarget::UsageList => self.move_selection(down),
             _ => {}
         }
     }

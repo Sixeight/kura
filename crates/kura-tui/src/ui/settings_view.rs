@@ -11,6 +11,20 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+    if app.is_compact() {
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(6)])
+            .split(area);
+        render_compact_status_bar(frame, app, vertical[0]);
+        if app.settings.focus == SettingsPaneFocus::Sections && !app.settings.is_editing() {
+            render_sections_pane(frame, app, vertical[1]);
+        } else {
+            render_fields_pane(frame, app, vertical[1]);
+        }
+        return;
+    }
+
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .spacing(1)
@@ -27,6 +41,27 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     render_sections_pane(frame, app, body[0]);
     render_fields_pane(frame, app, body[1]);
+}
+
+fn render_compact_status_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let s = &app.settings;
+    let status = if s.is_dirty() {
+        Span::styled(
+            "● unsaved (S save)",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if s.config_path.is_some() {
+        Span::styled("✓ config.toml", Style::default().fg(Color::Green))
+    } else {
+        Span::styled("demo", Style::default().fg(Color::DarkGray))
+    };
+    let line = Line::from(vec![
+        Span::styled("Settings  ", Style::default().add_modifier(Modifier::BOLD)),
+        status,
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
@@ -205,17 +240,46 @@ fn render_fields_pane(frame: &mut Frame, app: &App, area: Rect) {
         Color::DarkGray
     };
 
-    let title = format!(" {}  {} ", section.title(), section.table_hint());
+    let compact = app.is_compact();
+    let back_label = format!(" {} ", app.t().compact_back());
+    let title = if compact {
+        Line::from(vec![
+            Span::styled(
+                back_label.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("· ", Style::default().fg(Color::DarkGray)),
+            Span::styled(section.title(), Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+        ])
+    } else {
+        Line::from(format!(" {}  {} ", section.title(), section.table_hint()))
+    };
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(if compact {
+            Padding::new(1, 1, 0, 0)
+        } else {
+            Padding::new(2, 2, 1, 1)
+        });
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if compact {
+        let back_w = Span::raw(&back_label).width() as u16;
+        push_hit(
+            app,
+            area,
+            Rect::new(area.x + 1, area.y, back_w, 1),
+            MouseTarget::CompactSettingsBack,
+        );
+    }
 
-    if inner.width < 12 || inner.height < 6 {
+    if inner.width < 10 || inner.height < 4 {
         return;
     }
 
@@ -298,7 +362,11 @@ fn render_field_rows(frame: &mut Frame, app: &App, fields: &[SettingsField], are
     );
     s.field_scroll.set(first);
 
-    let key_col_w = 28usize.min(usize::from(area.width).saturating_sub(14).max(12));
+    let key_col_w = if area.width < 46 {
+        16usize.min(usize::from(area.width).saturating_sub(12).max(8))
+    } else {
+        28usize.min(usize::from(area.width).saturating_sub(14).max(12))
+    };
     let mut lines = Vec::new();
     for (offset, entry) in entries.iter().skip(first).take(visible).enumerate() {
         match entry {

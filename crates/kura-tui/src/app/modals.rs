@@ -152,7 +152,202 @@ impl App {
                 self.search.insert_str(text);
                 self.on_search_changed();
             }
-            _ => {}
+            _ => {
+                if let Some(ReviewModal::RequestChanges { feedback, .. }) = &mut self.review_modal {
+                    for c in text.chars() {
+                        if c == '\r' || c == '\n' {
+                            feedback.push(' ');
+                        } else if !c.is_control() {
+                            feedback.push(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn close_active_overlay(&mut self) {
+        if self.show_help {
+            self.show_help = false;
+            self.help_scroll = 0;
+        } else if self.modal.is_some() {
+            self.modal = None;
+            self.modal_scroll.set(0);
+        } else if self.review_modal.is_some() {
+            self.review_modal = None;
+            self.modal_scroll.set(0);
+        } else if self.pending_prefix.is_some() {
+            self.pending_prefix = None;
+        }
+    }
+
+    pub fn select_attention_option(&mut self, idx: usize) {
+        let Some(ActiveModal::Attention(modal)) = &self.modal else {
+            return;
+        };
+        let attention_id = modal.attention_id.clone();
+        let ans = self
+            .backend
+            .state()
+            .attentions
+            .iter()
+            .find(|a| a.id == attention_id)
+            .and_then(|a| a.options.get(idx))
+            .cloned();
+        let Some(answer) = ans else {
+            return;
+        };
+        self.modal = None;
+        self.modal_scroll.set(0);
+        let t = self.t();
+        match self.dispatch_command(Command::ResolveAttention {
+            attention_id,
+            answer,
+        }) {
+            Ok(()) => self.set_toast(t.toast_decision_sent()),
+            Err(e) => self.set_toast(t.toast_error(e)),
+        }
+    }
+
+    pub fn enter_attention_custom_reply(&mut self) {
+        if let Some(ActiveModal::Attention(modal)) = &mut self.modal {
+            modal.custom_mode = true;
+        }
+    }
+
+    pub fn dismiss_active_attention(&mut self) {
+        let Some(ActiveModal::Attention(modal)) = &self.modal else {
+            return;
+        };
+        let attention_id = modal.attention_id.clone();
+        self.modal = None;
+        self.modal_scroll.set(0);
+        match self.dispatch_command(Command::DismissAttention { attention_id }) {
+            Ok(()) => self.set_toast("Attention dismissed"),
+            Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
+    pub fn select_review_modal_option(&mut self, idx: usize) {
+        let Some(modal) = self.review_modal.clone() else {
+            return;
+        };
+        match modal {
+            ReviewModal::Menu {
+                issue_id, actions, ..
+            } => {
+                if let Some(&action) = actions.get(idx) {
+                    self.review_modal = None;
+                    self.modal_scroll.set(0);
+                    self.execute_review_menu_action(issue_id, action);
+                }
+            }
+            ReviewModal::CreatePr { issue_id, .. } => {
+                if idx <= 1 {
+                    self.review_modal = None;
+                    self.modal_scroll.set(0);
+                    self.dispatch_create_pr(issue_id, idx == 0);
+                }
+            }
+            ReviewModal::Approve {
+                issue_id,
+                warn_no_pr_on_github,
+                ..
+            } => {
+                let max_idx = if warn_no_pr_on_github { 2 } else { 1 };
+                if idx <= max_idx {
+                    self.review_modal = None;
+                    self.modal_scroll.set(0);
+                    match (warn_no_pr_on_github, idx) {
+                        (_, 0) => self.dispatch_approve(issue_id),
+                        (true, 1) => self.dispatch_create_pr(issue_id, true),
+                        _ => {}
+                    }
+                }
+            }
+            ReviewModal::ResolveConflicts { issue_id, .. } => {
+                if idx <= 1 {
+                    self.review_modal = None;
+                    self.modal_scroll.set(0);
+                    if idx == 0 {
+                        self.dispatch_resolve_conflicts(issue_id);
+                    }
+                }
+            }
+            ReviewModal::RequestChanges { .. } => {}
+        }
+    }
+
+    pub fn execute_action_menu_item(&mut self, idx: usize) {
+        let items = self.action_menu_items();
+        let Some(item) = items.get(idx) else {
+            return;
+        };
+        let kind = item.kind;
+        self.modal = None;
+        self.execute_action(kind);
+    }
+
+    pub fn select_linear_status_option(&mut self, idx: usize) {
+        self.apply_linear_status_selection(idx);
+    }
+
+    pub fn select_worker_config_harness(&mut self, idx: usize) {
+        let len = AgentBackend::LIVE_HARNESSES.len();
+        if idx >= len {
+            return;
+        }
+        let harness = AgentBackend::LIVE_HARNESSES[idx];
+        self.ensure_models_loaded(harness);
+        let catalog = self.model_catalogs.get(harness);
+        if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal {
+            modal.field = WorkerConfigField::Harness;
+            modal.select_harness_with_catalog(idx, catalog);
+        }
+    }
+
+    pub fn select_worker_config_effort(&mut self, idx: usize) {
+        if let Some(ActiveModal::WorkerConfig(modal)) = &mut self.modal
+            && idx < modal.effort_options.len()
+        {
+            modal.field = WorkerConfigField::Effort;
+            modal.effort_idx = idx;
+        }
+    }
+
+    pub fn apply_worker_config_modal(&mut self) {
+        let Some(ActiveModal::WorkerConfig(modal)) = self.modal.take() else {
+            return;
+        };
+        let harness = modal.selected_harness();
+        let model = modal.model_input.value.trim().to_string();
+        let effort = modal.selected_effort();
+        match self.backend.dispatch(Command::SetWorkerConfig {
+            harness,
+            model,
+            effort,
+        }) {
+            Ok(()) => {
+                let settings = &self.backend.state().worker_settings;
+                let label = settings.compact_label();
+                if settings.overridden {
+                    self.set_toast(format!("Worker override: {label}"));
+                } else {
+                    self.set_toast(format!("Worker matches config defaults ({label})"));
+                }
+            }
+            Err(e) => self.set_toast(format!("Error: {e}")),
+        }
+    }
+
+    pub fn reset_worker_config_modal(&mut self) {
+        self.modal = None;
+        match self.backend.dispatch(Command::ResetWorkerConfig) {
+            Ok(()) => {
+                let label = self.backend.state().worker_settings.compact_label();
+                self.set_toast(format!("Worker reset to config defaults ({label})"));
+            }
+            Err(e) => self.set_toast(format!("Error: {e}")),
         }
     }
 

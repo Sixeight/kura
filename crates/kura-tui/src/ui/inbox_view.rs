@@ -1,4 +1,4 @@
-use crate::app::{App, InboxItem};
+use crate::app::{ActionKind, App, CompactInboxPane, InboxItem};
 use crate::hyperlink::format_pr_label;
 use crate::mouse::MouseTarget;
 use crate::ui::markdown::{
@@ -33,6 +33,12 @@ enum EmptyInboxState {
 
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     let items = app.inbox_items();
+
+    if app.is_compact() {
+        render_compact_inbox(frame, app, &items, area);
+        return;
+    }
+
     let vertical_constraints = if items.is_empty() {
         [Constraint::Length(EMPTY_INBOX_HEIGHT), Constraint::Fill(1)]
     } else {
@@ -54,6 +60,173 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     render_sessions_table(frame, app, bottom[0]);
     render_event_timeline(frame, app, bottom[1]);
+}
+
+fn render_compact_inbox(frame: &mut Frame, app: &App, items: &[InboxItem], area: Rect) {
+    let t = app.t();
+    let state = app.state();
+    let rf = app.repo_filter.as_ref();
+    let sess_count = state
+        .sessions
+        .iter()
+        .filter(|s| !state.is_issue_id_archived(&s.issue_id) && rf.is_none_or(|f| &s.repo_id == f))
+        .count();
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(4)])
+        .split(area);
+
+    // Sub-tab bar: Inbox(N) | Sessions(M) | Log
+    let active_pane = if app.compact_inbox_pane == CompactInboxPane::Detail && items.is_empty() {
+        CompactInboxPane::List
+    } else {
+        app.compact_inbox_pane
+    };
+    let tabs = [
+        (
+            CompactInboxPane::List,
+            format!("{}({})", t.compact_inbox_tab(), items.len()),
+        ),
+        (
+            CompactInboxPane::Sessions,
+            format!("{}({sess_count})", t.compact_sessions_tab()),
+        ),
+        (
+            CompactInboxPane::Activity,
+            t.compact_activity_tab().to_string(),
+        ),
+    ];
+    let mut tab_spans: Vec<Span> = Vec::new();
+    let mut x = chunks[0].x;
+    for (idx, (pane, label)) in tabs.into_iter().enumerate() {
+        if idx > 0 {
+            tab_spans.push(Span::raw("  "));
+            x = x.saturating_add(2);
+        }
+        let w = Span::raw(&label).width() as u16;
+        push_hit(
+            app,
+            chunks[0],
+            Rect::new(x, chunks[0].y, w, 1),
+            MouseTarget::CompactInboxTab(pane),
+        );
+        let selected = active_pane == pane
+            || (pane == CompactInboxPane::List && active_pane == CompactInboxPane::Detail);
+        let style = if selected {
+            Style::default()
+                .fg(if pane == CompactInboxPane::List && !items.is_empty() {
+                    Color::Yellow
+                } else {
+                    Color::Cyan
+                })
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        tab_spans.push(Span::styled(label, style));
+        x = x.saturating_add(w);
+    }
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
+
+    match active_pane {
+        CompactInboxPane::List => {
+            if items.is_empty() {
+                render_empty_inbox(frame, app, chunks[1]);
+            } else {
+                render_inbox_cards_list(frame, app, items, chunks[1], true);
+            }
+        }
+        CompactInboxPane::Detail => {
+            let selected_idx = app.inbox_idx.min(items.len().saturating_sub(1));
+            match items.get(selected_idx) {
+                Some(InboxItem::Attention(att_id)) => {
+                    if let Some(att) = state.attentions.iter().find(|a| &a.id == att_id) {
+                        render_attention_details(frame, app, att, chunks[1]);
+                    }
+                }
+                Some(InboxItem::Review(issue_id)) => {
+                    if let Some(issue) = state.issue_by_id(issue_id) {
+                        render_review_details(frame, app, issue, chunks[1]);
+                    }
+                }
+                None => render_empty_inbox(frame, app, chunks[1]),
+            }
+        }
+        CompactInboxPane::Sessions => render_compact_sessions(frame, app, chunks[1]),
+        CompactInboxPane::Activity => render_event_timeline(frame, app, chunks[1]),
+    }
+}
+
+fn render_compact_sessions(frame: &mut Frame, app: &App, area: Rect) {
+    let state = app.state();
+    let t = app.t();
+    let rf = app.repo_filter.as_ref();
+    let now = chrono::Utc::now();
+
+    let block = Block::default()
+        .title(t.sessions_title())
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .padding(Padding::new(1, 1, 0, 0));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let sessions: Vec<_> = state
+        .sessions
+        .iter()
+        .filter(|s| !state.is_issue_id_archived(&s.issue_id) && rf.is_none_or(|f| &s.repo_id == f))
+        .collect();
+    if sessions.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                t.monitor_empty(),
+                Style::default().fg(Color::DarkGray),
+            )),
+            inner,
+        );
+        return;
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, s) in sessions.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::from(""));
+        }
+        let key = state
+            .issue_by_id(&s.issue_id)
+            .map(|i| i.key.clone())
+            .unwrap_or_else(|| {
+                if s.role == SessionRole::Supervisor || s.issue_id.0.is_empty() {
+                    "SUPERVISOR".into()
+                } else {
+                    "?".into()
+                }
+            });
+        let elapsed = if s.status == SessionStatus::Running {
+            crate::ui::format_elapsed(s.started_at, now)
+        } else {
+            crate::ui::format_elapsed(s.started_at, s.updated_at)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{key} "), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                t.session_status(s.status),
+                Style::default().fg(session_status_color(s.status)),
+            ),
+            Span::raw(format!(" {}% ", s.progress_pct)),
+            Span::styled(elapsed, Style::default().fg(Color::DarkGray)),
+        ]));
+        let activity = crate::ui::latest_activity_text(s)
+            .map(|m| crate::ui::truncate_chars(m, usize::from(inner.width).saturating_sub(2).max(12)))
+            .unwrap_or_else(|| format!("{} · {}", s.backend.short_label(), s.display_model()));
+        lines.push(Line::from(Span::styled(
+            format!("  {activity}"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
 fn classify_empty_inbox(app: &App) -> EmptyInboxState {
@@ -161,12 +334,17 @@ fn render_empty_inbox(frame: &mut Frame, app: &App, area: Rect) {
         hint_spans.push(Span::styled(label, Style::default().fg(Color::Gray)));
     }
 
+    let compact = app.is_compact();
     let block = Block::default()
         .title(format!(" {} ", t.attention_inbox_title(0)))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(if compact {
+            Padding::new(1, 1, 0, 0)
+        } else {
+            Padding::new(2, 2, 1, 1)
+        });
     let p = Paragraph::new(vec![
         Line::from(vec![
             Span::styled(
@@ -180,13 +358,13 @@ fn render_empty_inbox(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled(subtitle, Style::default().fg(Color::DarkGray))),
         Line::from(hint_spans),
     ])
+    .wrap(Wrap { trim: false })
     .block(block);
     frame.render_widget(p, area);
 }
 
 fn render_attention_section(frame: &mut Frame, app: &App, items: &[InboxItem], area: Rect) {
     let state = app.state();
-    let t = app.t();
 
     if items.is_empty() {
         render_empty_inbox(frame, app, area);
@@ -199,6 +377,33 @@ fn render_attention_section(frame: &mut Frame, app: &App, items: &[InboxItem], a
         .constraints([Constraint::Fill(45), Constraint::Fill(55)])
         .split(area);
 
+    render_inbox_cards_list(frame, app, items, cols[0], false);
+
+    let selected_idx = app.inbox_idx.min(items.len().saturating_sub(1));
+    match items.get(selected_idx) {
+        Some(InboxItem::Attention(att_id)) => {
+            if let Some(att) = state.attentions.iter().find(|a| &a.id == att_id) {
+                render_attention_details(frame, app, att, cols[1]);
+            }
+        }
+        Some(InboxItem::Review(issue_id)) => {
+            if let Some(issue) = state.issue_by_id(issue_id) {
+                render_review_details(frame, app, issue, cols[1]);
+            }
+        }
+        None => {}
+    }
+}
+
+fn render_inbox_cards_list(
+    frame: &mut Frame,
+    app: &App,
+    items: &[InboxItem],
+    area: Rect,
+    compact: bool,
+) {
+    let state = app.state();
+    let t = app.t();
     let has_attention = items
         .iter()
         .any(|item| matches!(item, InboxItem::Attention(_)));
@@ -220,11 +425,15 @@ fn render_attention_section(frame: &mut Frame, app: &App, items: &[InboxItem], a
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent))
-        .padding(Padding::new(1, 1, 1, 0));
+        .padding(if compact {
+            Padding::new(0, 0, 0, 0)
+        } else {
+            Padding::new(1, 1, 1, 0)
+        });
 
-    let inbox_inner = inbox_block.inner(cols[0]);
-    frame.render_widget(inbox_block, cols[0]);
-    push_hit(app, cols[0], cols[0], MouseTarget::InboxList);
+    let inbox_inner = inbox_block.inner(area);
+    frame.render_widget(inbox_block, area);
+    push_hit(app, area, area, MouseTarget::InboxList);
 
     let any_priority_reason = items.iter().any(|item| {
         let prio = match item {
@@ -285,20 +494,6 @@ fn render_attention_section(frame: &mut Frame, app: &App, items: &[InboxItem], a
                 }
             }
         }
-    }
-
-    match items.get(selected_idx) {
-        Some(InboxItem::Attention(att_id)) => {
-            if let Some(att) = state.attentions.iter().find(|a| &a.id == att_id) {
-                render_attention_details(frame, app, att, cols[1]);
-            }
-        }
-        Some(InboxItem::Review(issue_id)) => {
-            if let Some(issue) = state.issue_by_id(issue_id) {
-                render_review_details(frame, app, issue, cols[1]);
-            }
-        }
-        None => {}
     }
 }
 
@@ -640,15 +835,86 @@ fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest
         ));
     }
 
-    let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .title(t.decision_details_title())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .padding(Padding::new(2, 2, 1, 1)),
-    );
-    frame.render_widget(preview, area);
+    let compact = app.is_compact();
+    let back_label = format!(" {} ", t.compact_back());
+    let title = if compact {
+        Line::from(vec![
+            Span::styled(
+                back_label.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("·", Style::default().fg(Color::DarkGray)),
+            Span::raw(t.decision_details_title()),
+        ])
+    } else {
+        Line::from(t.decision_details_title())
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if compact {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        }))
+        .padding(if compact {
+            Padding::new(1, 1, 0, 0)
+        } else {
+            Padding::new(2, 2, 1, 1)
+        });
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    push_hit(app, area, area, MouseTarget::InboxDetailPane);
+    if compact {
+        let back_w = Span::raw(&back_label).width() as u16;
+        push_hit(
+            app,
+            area,
+            Rect::new(area.x + 1, area.y, back_w, 1),
+            MouseTarget::CompactInboxBack,
+        );
+    }
+
+    let (body_area, action_bar_area) = if compact && inner.height >= 4 {
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(1)])
+            .split(inner);
+        (parts[0], Some(parts[1]))
+    } else {
+        (inner, None)
+    };
+
+    let preview = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_wrapped = preview.line_count(body_area.width).min(u16::MAX as usize) as u16;
+    let max_scroll = total_wrapped.saturating_sub(body_area.height);
+    app.inbox_detail_max_scroll.set(max_scroll);
+    let scroll_y = app.inbox_detail_scroll.get().min(max_scroll);
+    app.inbox_detail_scroll.set(scroll_y);
+    frame.render_widget(preview.scroll((scroll_y, 0)), body_area);
+
+    if let Some(bar_area) = action_bar_area {
+        render_compact_quick_actions(
+            frame,
+            app,
+            bar_area,
+            &[
+                (
+                    format!("[{}]", t.action_resolve()),
+                    ActionKind::ResolveAttention,
+                    Color::Yellow,
+                ),
+                (
+                    format!("[{}]", t.action_dismiss()),
+                    ActionKind::DismissAttention,
+                    Color::Gray,
+                ),
+            ],
+        );
+    }
 }
 
 fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
@@ -861,15 +1127,138 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
         lines.push(Line::from(action_spans));
     }
 
-    let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .title(t.review_details_title())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .padding(Padding::new(2, 2, 1, 1)),
-    );
-    frame.render_widget(preview, area);
+    let compact = app.is_compact();
+    let back_label = format!(" {} ", t.compact_back());
+    let title = if compact {
+        Line::from(vec![
+            Span::styled(
+                back_label.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("·", Style::default().fg(Color::DarkGray)),
+            Span::raw(t.review_details_title()),
+        ])
+    } else {
+        Line::from(t.review_details_title())
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if compact {
+            accent
+        } else {
+            Color::DarkGray
+        }))
+        .padding(if compact {
+            Padding::new(1, 1, 0, 0)
+        } else {
+            Padding::new(2, 2, 1, 1)
+        });
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    push_hit(app, area, area, MouseTarget::InboxDetailPane);
+    if compact {
+        let back_w = Span::raw(&back_label).width() as u16;
+        push_hit(
+            app,
+            area,
+            Rect::new(area.x + 1, area.y, back_w, 1),
+            MouseTarget::CompactInboxBack,
+        );
+    }
+
+    let (body_area, action_bar_area) = if compact && inner.height >= 4 {
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(1)])
+            .split(inner);
+        (parts[0], Some(parts[1]))
+    } else {
+        (inner, None)
+    };
+
+    let preview = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_wrapped = preview.line_count(body_area.width).min(u16::MAX as usize) as u16;
+    let max_scroll = total_wrapped.saturating_sub(body_area.height);
+    app.inbox_detail_max_scroll.set(max_scroll);
+    let scroll_y = app.inbox_detail_scroll.get().min(max_scroll);
+    app.inbox_detail_scroll.set(scroll_y);
+    frame.render_widget(preview.scroll((scroll_y, 0)), body_area);
+
+    if let Some(bar_area) = action_bar_area {
+        let mut quick: Vec<(String, ActionKind, Color)> = Vec::new();
+        if actions.approve {
+            quick.push((
+                format!("[{}]", t.btn_approve()),
+                ActionKind::ApproveMerge,
+                Color::Green,
+            ));
+        } else if actions.resolve_conflicts {
+            quick.push((
+                format!("[{}]", t.action_conflicts()),
+                ActionKind::ResolveConflicts,
+                Color::Yellow,
+            ));
+        }
+        if actions.view_diff {
+            quick.push((
+                format!("[{}]", t.btn_diff()),
+                ActionKind::ViewDiff,
+                Color::Cyan,
+            ));
+        }
+        if actions.request_changes {
+            quick.push((
+                format!("[{}]", t.btn_changes()),
+                ActionKind::RequestChanges,
+                Color::Yellow,
+            ));
+        }
+        if actions.toggle_mute_review {
+            quick.push((
+                format!("[{}]", t.btn_mute_review()),
+                ActionKind::ToggleMuteReview,
+                Color::Gray,
+            ));
+        }
+        render_compact_quick_actions(frame, app, bar_area, &quick);
+    }
+}
+
+fn render_compact_quick_actions(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    items: &[(String, ActionKind, Color)],
+) {
+    let mut spans: Vec<Span> = Vec::new();
+    let mut x = area.x;
+    for (idx, (label, kind, color)) in items.iter().enumerate() {
+        let w = Span::raw(label).width() as u16;
+        let sep_w: u16 = if idx > 0 { 1 } else { 0 };
+        if x.saturating_add(sep_w).saturating_add(w) > area.right() {
+            break;
+        }
+        if idx > 0 {
+            spans.push(Span::raw(" "));
+            x = x.saturating_add(1);
+        }
+        push_hit(
+            app,
+            area,
+            Rect::new(x, area.y, w, 1),
+            MouseTarget::QuickAction(*kind),
+        );
+        spans.push(Span::styled(
+            label.clone(),
+            Style::default().fg(*color).add_modifier(Modifier::BOLD),
+        ));
+        x = x.saturating_add(w);
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {

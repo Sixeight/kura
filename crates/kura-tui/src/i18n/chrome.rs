@@ -236,6 +236,18 @@ impl Text {
         self.pick("quit", "終了")
     }
 
+    pub const fn compact_back(self) -> &'static str {
+        self.pick("← Back", "← 戻る")
+    }
+
+    pub const fn compact_detail(self) -> &'static str {
+        self.pick("Detail", "詳細")
+    }
+
+    pub const fn compact_all(self) -> &'static str {
+        self.pick("All", "全て")
+    }
+
     pub const fn search_input_hint(self) -> &'static str {
         self.pick("   ⏎ apply   esc clear", "   ⏎ 適用   esc 解除")
     }

@@ -404,7 +404,8 @@ fn run_external_viewer(
 
     if launch.prefer_rex_floating_pane
         && let Some(rex_session_id) = rex_pane::current_session_id()
-        && let Ok(block_id) = rex_pane::open_floating_pane(&rex_session_id, &launch)
+        && let Ok(block_id) =
+            rex_pane::open_floating_pane(&rex_session_id, &launch, app.is_compact())
     {
         let t = app.t();
         let msg = t.toast_opened_in_rex(&launch.label);

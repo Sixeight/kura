@@ -94,6 +94,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
             app.start_search();
         }
         KeyCode::Esc if app.is_searching() => app.clear_search(),
+        KeyCode::Esc | KeyCode::Backspace if app.compact_go_back() => {}
         KeyCode::Char('1') => app.set_view(app::ViewMode::Tree),
         KeyCode::Char('2') => app.set_view(app::ViewMode::Inbox),
         KeyCode::Char('3') => app.set_view(app::ViewMode::Board),

@@ -19,11 +19,31 @@ impl Text {
         }
     }
 
+    pub const fn view_short_name(self, view: ViewMode) -> &'static str {
+        match view {
+            ViewMode::Tree => self.pick("Tree", "一覧"),
+            ViewMode::Inbox => self.pick("Inbx", "受信"),
+            ViewMode::Board => self.pick("Brd", "板"),
+            ViewMode::Usage => self.pick("Use", "使用"),
+            ViewMode::Settings => self.pick("Cfg", "設定"),
+            ViewMode::Monitor => self.pick("Mon", "進捗"),
+        }
+    }
+
     pub const fn detail_tab_label(self, tab: DetailTab) -> &'static str {
         match tab {
             DetailTab::Overview => self.pick("Overview", "概要"),
             DetailTab::Logs => self.pick("Logs", "ログ"),
             DetailTab::ParentMemo => self.pick("Parent Memo", "親メモ"),
+            DetailTab::Diff => self.pick("Diff", "差分"),
+        }
+    }
+
+    pub const fn detail_tab_short_label(self, tab: DetailTab) -> &'static str {
+        match tab {
+            DetailTab::Overview => self.pick("Info", "概要"),
+            DetailTab::Logs => self.pick("Logs", "ログ"),
+            DetailTab::ParentMemo => self.pick("Memo", "メモ"),
             DetailTab::Diff => self.pick("Diff", "差分"),
         }
     }

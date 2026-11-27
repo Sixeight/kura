@@ -1,16 +1,17 @@
-use super::centered_rect;
+use super::{centered_rect, modal_padding, register_modal_chrome};
 use crate::app::{App, HeartbeatModal};
+use crate::mouse::MouseTarget;
 use crate::ui::markdown::{
     render_markdown_nonblocking as render_markdown,
     render_markdown_prefixed_nonblocking as render_markdown_prefixed,
 };
-use crate::ui::{format_local_datetime, format_local_hms, format_tokens};
+use crate::ui::{format_local_datetime, format_local_hms, format_tokens, push_hit};
 use kura_core::HeartbeatState;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatModal) {
     let area = centered_rect(76, 78, frame.area());
@@ -31,10 +32,11 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .padding(Padding::new(2, 2, 1, 1));
+        .padding(modal_padding(area, 2, 1));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
-    if inner.height < 5 {
+    register_modal_chrome(frame, app, area);
+    if inner.height < 4 {
         return;
     }
 
@@ -258,6 +260,22 @@ pub fn render_heartbeat_modal(frame: &mut Frame, app: &App, modal: &HeartbeatMod
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), parts[0]);
+    let run_label = format!("r/⏎{}", t.hint_heartbeat_run());
+    let toggle_label = format!("e/Space{}", t.hint_heartbeat_toggle());
+    let run_w = Span::raw(&run_label).width() as u16;
+    let toggle_w = Span::raw(&toggle_label).width() as u16;
+    push_hit(
+        app,
+        parts[1],
+        Rect::new(parts[1].x, parts[1].y, run_w, 1),
+        MouseTarget::HeartbeatRun,
+    );
+    push_hit(
+        app,
+        parts[1],
+        Rect::new(parts[1].x.saturating_add(run_w), parts[1].y, toggle_w, 1),
+        MouseTarget::HeartbeatToggle,
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("r/⏎", Style::default().add_modifier(Modifier::BOLD)),
