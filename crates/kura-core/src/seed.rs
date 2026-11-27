@@ -17,6 +17,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             local_path: "~/src/acme/api-server".into(),
             default_branch: "main".into(),
             linear_team: "CORE".into(),
+            review_owner: crate::config::ReviewOwner::SelfReview,
         },
         Repository {
             id: repo_web.clone(),
@@ -24,6 +25,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             local_path: "~/src/acme/web-console".into(),
             default_branch: "main".into(),
             linear_team: "CORE".into(),
+            review_owner: crate::config::ReviewOwner::SelfReview,
         },
         Repository {
             id: repo_cli.clone(),
@@ -31,6 +33,7 @@ pub fn demo_snapshot() -> StateSnapshot {
             local_path: "~/src/acme/kura-cli".into(),
             default_branch: "main".into(),
             linear_team: "CLI".into(),
+            review_owner: crate::config::ReviewOwner::SelfReview,
         },
     ];
 

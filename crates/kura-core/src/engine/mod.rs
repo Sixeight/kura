@@ -687,7 +687,10 @@ pub struct KuraEngine {
 
 impl KuraEngine {
     pub fn with_demo_data() -> Self {
-        let initial = crate::seed::demo_snapshot();
+        Self::demo_with_snapshot(crate::seed::demo_snapshot())
+    }
+
+    pub fn demo_with_snapshot(initial: StateSnapshot) -> Self {
         let store = Box::new(InMemoryStore::new(initial.clone()));
         let mut engine = Self {
             store,

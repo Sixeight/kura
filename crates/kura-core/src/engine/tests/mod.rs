@@ -21,6 +21,7 @@ mod review_mute;
 mod rui;
 mod sandbox_reload;
 mod spec_refinement;
+mod team_review;
 mod worker;
 
 use super::*;

@@ -239,10 +239,26 @@ fn render_board_column(
                 Color::Magenta,
             )
         } else if issue.status == IssueStatus::InReview {
-            if issue.review_muted {
+            if state.is_awaiting_team_review(issue) {
+                if has_conflicts {
+                    (t.board_badge_conflict().into(), Color::Red)
+                } else if let Some(pr) = &issue.pr_url {
+                    let pr_label = format_pr_label(pr);
+                    app.link_map
+                        .push_scoped(card_area, pr_label.clone(), pr.clone());
+                    (
+                        format!("  {pr_label}{}", t.board_badge_team_review()),
+                        Color::Cyan,
+                    )
+                } else {
+                    (t.board_badge_team_review().into(), Color::Cyan)
+                }
+            } else if issue.review_muted {
                 (t.board_badge_muted().into(), Color::DarkGray)
             } else if has_conflicts {
                 (t.board_badge_conflict().into(), Color::Red)
+            } else if state.is_awaiting_pr_for_team_review(issue) {
+                (t.board_badge_open_pr().into(), Color::Cyan)
             } else if let Some(pr) = &issue.pr_url {
                 let pr_label = format_pr_label(pr);
                 app.link_map

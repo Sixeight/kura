@@ -3,7 +3,7 @@ use crate::model_picker::ModelPickerState;
 use anyhow::Result;
 use kura_core::{
     AgentBackend, HarnessPurpose, KuraConfig, LinearWorkspaceConfig, LocalMergeStrategy,
-    ModelCatalog, PrCreationMode, RepoConfig, ReviewMode, SandboxBackendKind,
+    ModelCatalog, PrCreationMode, RepoConfig, ReviewMode, ReviewOwner, SandboxBackendKind,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -145,6 +145,7 @@ pub enum SettingsFieldId {
 
     // Review ([review])
     ReviewMode,
+    ReviewOwner,
     ReviewPrCreation,
     ReviewLocalMergeStrategy,
     ReviewCleanupWorktree,
@@ -198,6 +199,7 @@ pub enum SettingsFieldId {
     RepoLinearTeam(usize),
     RepoLinearLabel(usize),
     RepoReviewMode(usize),
+    RepoReviewOwner(usize),
     RepoHarness(usize),
     RepoHarnessesParent(usize),
     RepoHarnessesPlanner(usize),
@@ -239,6 +241,7 @@ impl SettingsFieldId {
             | Self::RepoLinearTeam(i)
             | Self::RepoLinearLabel(i)
             | Self::RepoReviewMode(i)
+            | Self::RepoReviewOwner(i)
             | Self::RepoHarness(i)
             | Self::RepoHarnessesParent(i)
             | Self::RepoHarnessesPlanner(i)
@@ -857,6 +860,9 @@ impl SettingsState {
             SettingsFieldId::ReviewMode => {
                 self.draft.review.mode = cycle_review_mode(self.draft.review.mode, forward);
             }
+            SettingsFieldId::ReviewOwner => {
+                self.draft.review.owner = cycle_review_owner(self.draft.review.owner, forward);
+            }
             SettingsFieldId::ReviewPrCreation => {
                 const OPTIONS: [PrCreationMode; 3] = [
                     PrCreationMode::Manual,
@@ -927,6 +933,22 @@ impl SettingsState {
                         (idx + OPTIONS.len() - 1) % OPTIONS.len()
                     };
                     repo.review_mode = OPTIONS[next];
+                }
+            }
+            SettingsFieldId::RepoReviewOwner(repo_idx) => {
+                if let Some(repo) = self.draft.repos.get_mut(repo_idx) {
+                    const OPTIONS: [Option<ReviewOwner>; 3] =
+                        [None, Some(ReviewOwner::SelfReview), Some(ReviewOwner::Team)];
+                    let idx = OPTIONS
+                        .iter()
+                        .position(|o| *o == repo.review_owner)
+                        .unwrap_or(0);
+                    let next = if forward {
+                        (idx + 1) % OPTIONS.len()
+                    } else {
+                        (idx + OPTIONS.len() - 1) % OPTIONS.len()
+                    };
+                    repo.review_owner = OPTIONS[next];
                 }
             }
             SettingsFieldId::RepoHarness(repo_idx) => {
@@ -1356,6 +1378,17 @@ impl SettingsState {
                         value_display: d.review.mode.label().into(),
                         edit_seed: d.review.mode.label().into(),
                         modified: d.review.mode != s.review.mode,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::ReviewOwner,
+                        key: "owner".into(),
+                        group: None,
+                        description: "Who reviews deliverables (self = you review, team = teammates review opened PR).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: d.review.owner.label().into(),
+                        edit_seed: d.review.owner.label().into(),
+                        modified: d.review.owner != s.review.owner,
                         restart_required: false,
                     },
                     SettingsField {
@@ -1999,6 +2032,23 @@ impl SettingsState {
                         restart_required: false,
                     });
                     fields.push(SettingsField {
+                        id: SettingsFieldId::RepoReviewOwner(i),
+                        key: "review_owner".into(),
+                        group: None,
+                        description: "Per-repository review owner override (inherit, self, team).",
+                        kind: SettingsFieldKind::Enum,
+                        value_display: repo
+                            .review_owner
+                            .map(|o| o.label().to_string())
+                            .unwrap_or_else(|| format!("inherit ({})", d.review.owner.label())),
+                        edit_seed: repo
+                            .review_owner
+                            .map(|o| o.label().to_string())
+                            .unwrap_or_default(),
+                        modified: saved_repo.is_none_or(|sr| sr.review_owner != repo.review_owner),
+                        restart_required: false,
+                    });
+                    fields.push(SettingsField {
                         id: SettingsFieldId::RepoHarness(i),
                         key: "harness".into(),
                         group: None,
@@ -2378,6 +2428,17 @@ fn cycle_optional_harness(current: Option<AgentBackend>, forward: bool) -> Optio
 fn cycle_review_mode(current: ReviewMode, forward: bool) -> ReviewMode {
     const OPTIONS: [ReviewMode; 3] = [ReviewMode::Auto, ReviewMode::GithubPr, ReviewMode::Local];
     let idx = OPTIONS.iter().position(|m| *m == current).unwrap_or(0);
+    let next = if forward {
+        (idx + 1) % OPTIONS.len()
+    } else {
+        (idx + OPTIONS.len() - 1) % OPTIONS.len()
+    };
+    OPTIONS[next]
+}
+
+fn cycle_review_owner(current: ReviewOwner, forward: bool) -> ReviewOwner {
+    const OPTIONS: [ReviewOwner; 2] = [ReviewOwner::SelfReview, ReviewOwner::Team];
+    let idx = OPTIONS.iter().position(|o| *o == current).unwrap_or(0);
     let next = if forward {
         (idx + 1) % OPTIONS.len()
     } else {
@@ -2797,6 +2858,7 @@ fn apply_text_value(
         | SettingsFieldId::AgentHarness(_)
         | SettingsFieldId::AntigravityDangerouslySkipPermissions
         | SettingsFieldId::ReviewMode
+        | SettingsFieldId::ReviewOwner
         | SettingsFieldId::ReviewPrCreation
         | SettingsFieldId::ReviewLocalMergeStrategy
         | SettingsFieldId::ReviewCleanupWorktree
@@ -2816,6 +2878,7 @@ fn apply_text_value(
         | SettingsFieldId::SandboxBackend
         | SettingsFieldId::SandboxHyperlightNetwork
         | SettingsFieldId::RepoReviewMode(_)
+        | SettingsFieldId::RepoReviewOwner(_)
         | SettingsFieldId::RepoHarness(_)
         | SettingsFieldId::RepoHarnessesParent(_)
         | SettingsFieldId::RepoHarnessesPlanner(_)

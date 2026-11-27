@@ -269,6 +269,13 @@ impl Text {
         self.pick(" Approve & Merge Task ", " タスクを承認・マージ ")
     }
 
+    pub const fn modal_approve_team_review_note(self) -> &'static str {
+        self.pick(
+            "Team review repo — confirm teammate approval on GitHub before merging.",
+            "チームレビュー対象のリポジトリです — GitHub 上でチームメンバーの承認を確認してからマージしてください。",
+        )
+    }
+
     pub const fn modal_request_changes_title(self) -> &'static str {
         self.pick(" Request Changes ", " 修正を依頼 ")
     }

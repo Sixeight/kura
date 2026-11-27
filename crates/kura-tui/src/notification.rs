@@ -131,11 +131,23 @@ impl NotificationTracker {
             if *prev == current || notified_issues.contains(&issue.id) {
                 continue;
             }
-            let level = match current {
-                IssueStatus::WaitingHuman => NotificationLevel::Attention,
-                IssueStatus::InReview => NotificationLevel::Info,
-                IssueStatus::Done => NotificationLevel::Success,
-                IssueStatus::Failed => NotificationLevel::Error,
+            let (level, label) = match current {
+                IssueStatus::WaitingHuman => {
+                    (NotificationLevel::Attention, text.issue_status(current))
+                }
+                IssueStatus::InReview => {
+                    if state.is_awaiting_team_review(issue) {
+                        continue;
+                    }
+                    let label = if state.is_awaiting_pr_for_team_review(issue) {
+                        text.notif_ready_for_pr()
+                    } else {
+                        text.issue_status(current)
+                    };
+                    (NotificationLevel::Info, label)
+                }
+                IssueStatus::Done => (NotificationLevel::Success, text.issue_status(current)),
+                IssueStatus::Failed => (NotificationLevel::Error, text.issue_status(current)),
                 IssueStatus::Backlog
                 | IssueStatus::Ready
                 | IssueStatus::InProgress
@@ -144,7 +156,7 @@ impl NotificationTracker {
             transitions.push(notification(
                 level,
                 issue.key.clone(),
-                format!("{}: {}", text.issue_status(current), issue.title),
+                format!("{label}: {}", issue.title),
             ));
         }
 

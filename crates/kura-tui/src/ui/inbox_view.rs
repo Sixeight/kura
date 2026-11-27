@@ -210,7 +210,10 @@ fn render_compact_sessions(frame: &mut Frame, app: &App, area: Rect) {
             crate::ui::format_elapsed(s.started_at, s.updated_at)
         };
         lines.push(Line::from(vec![
-            Span::styled(format!("{key} "), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{key} "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 t.session_status(s.status),
                 Style::default().fg(session_status_color(s.status)),
@@ -219,7 +222,9 @@ fn render_compact_sessions(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(elapsed, Style::default().fg(Color::DarkGray)),
         ]));
         let activity = crate::ui::latest_activity_text(s)
-            .map(|m| crate::ui::truncate_chars(m, usize::from(inner.width).saturating_sub(2).max(12)))
+            .map(|m| {
+                crate::ui::truncate_chars(m, usize::from(inner.width).saturating_sub(2).max(12))
+            })
             .unwrap_or_else(|| format!("{} · {}", s.backend.short_label(), s.display_model()));
         lines.push(Line::from(Span::styled(
             format!("  {activity}"),
@@ -677,8 +682,11 @@ fn render_review_card(
         .unwrap_or("?");
     let priority = state.inbox_priority_for_review(&issue.id);
     let has_conflicts = !app.conflicts_for_issue(&issue.id).is_empty();
+    let awaiting_pr = state.is_awaiting_pr_for_team_review(issue);
     let (badge, color) = if has_conflicts {
         (t.card_badge_conflict(), Color::Red)
+    } else if awaiting_pr {
+        (t.card_badge_open_pr(), Color::Cyan)
     } else {
         (t.card_badge_review(), Color::Green)
     };
@@ -923,10 +931,13 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
     let content_width = area.width.saturating_sub(6).max(1);
     let conflicts = app.conflicts_for_issue(&issue.id);
     let actions = app.available_actions();
-    let accent = if conflicts.is_empty() {
-        Color::Green
-    } else {
+    let awaiting_pr = state.is_awaiting_pr_for_team_review(issue);
+    let accent = if !conflicts.is_empty() {
         Color::Red
+    } else if awaiting_pr {
+        Color::Cyan
+    } else {
+        Color::Green
     };
 
     let mut lines = Vec::new();
@@ -936,10 +947,12 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
     lines.extend([
         Line::from(vec![
             Span::styled(
-                if conflicts.is_empty() {
-                    t.ready_for_review()
-                } else {
+                if !conflicts.is_empty() {
                     t.merge_conflict_banner()
+                } else if awaiting_pr {
+                    t.open_pr_for_team_review_banner()
+                } else {
+                    t.ready_for_review()
                 },
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
@@ -1147,11 +1160,7 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if compact {
-            accent
-        } else {
-            Color::DarkGray
-        }))
+        .border_style(Style::default().fg(if compact { accent } else { Color::DarkGray }))
         .padding(if compact {
             Padding::new(1, 1, 0, 0)
         } else {
@@ -1190,7 +1199,13 @@ fn render_review_details(frame: &mut Frame, app: &App, issue: &Issue, area: Rect
 
     if let Some(bar_area) = action_bar_area {
         let mut quick: Vec<(String, ActionKind, Color)> = Vec::new();
-        if actions.approve {
+        if awaiting_pr && actions.create_pr {
+            quick.push((
+                format!("[{}]", t.btn_create_pr()),
+                ActionKind::CreatePr,
+                Color::Cyan,
+            ));
+        } else if actions.approve {
             quick.push((
                 format!("[{}]", t.btn_approve()),
                 ActionKind::ApproveMerge,
@@ -1309,8 +1324,7 @@ fn render_sessions_table(frame: &mut Frame, app: &App, area: Rect) {
                 Cell::from(s.backend.short_label()).style(Style::default().fg(Color::Magenta)),
                 Cell::from(s.display_model()),
                 Cell::from(effort).style(effort_style),
-                Cell::from(status_label)
-                    .style(Style::default().fg(session_status_color(s.status))),
+                Cell::from(status_label).style(Style::default().fg(session_status_color(s.status))),
                 Cell::from(format!("{:>3}%", s.progress_pct)),
                 Cell::from(elapsed).style(Style::default().fg(Color::DarkGray)),
                 Cell::from(format!("{}k", s.tokens_used / 1000))

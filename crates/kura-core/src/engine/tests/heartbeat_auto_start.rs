@@ -101,6 +101,7 @@ fn test_repo() -> Repository {
         local_path: ".".into(),
         default_branch: "main".into(),
         linear_team: "SIX".into(),
+        review_owner: Default::default(),
     }
 }
 

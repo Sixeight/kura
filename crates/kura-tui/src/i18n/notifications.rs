@@ -28,4 +28,8 @@ impl Text {
             Language::Ja => format!("外部 claude 確認待ち: {detail}"),
         }
     }
+
+    pub const fn notif_ready_for_pr(self) -> &'static str {
+        self.pick("Ready for PR", "PR作成待ち")
+    }
 }

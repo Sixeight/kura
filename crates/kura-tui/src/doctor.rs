@@ -145,8 +145,9 @@ pub(crate) fn run_doctor(config_path: &Path) -> Result<()> {
 
     println!("\nRepositories & Review Modes:");
     println!(
-        "  Review defaults: mode={}, pr_creation={:?}, local_merge={}, viewer={}, pr_viewer={}",
+        "  Review defaults: mode={}, owner={}, pr_creation={:?}, local_merge={}, viewer={}, pr_viewer={}",
         cfg.review.mode.label(),
+        cfg.review.owner.label(),
         cfg.review.pr_creation,
         cfg.review.local_merge_strategy.label(),
         cfg.review
@@ -161,6 +162,7 @@ pub(crate) fn run_doctor(config_path: &Path) -> Result<()> {
     for (repo, repo_cfg) in cfg.repositories().iter().zip(cfg.repos.iter()) {
         let path = Path::new(&repo.local_path);
         let configured_mode = repo_cfg.effective_review_mode(cfg.review.mode);
+        let configured_owner = repo_cfg.effective_review_owner(cfg.review.owner);
         let ws_tag = match repo_cfg.normalized_linear_workspace() {
             Some(ws) => format!(" | linear_workspace={ws}"),
             None => String::new(),
@@ -174,13 +176,15 @@ pub(crate) fn run_doctor(config_path: &Path) -> Result<()> {
             let diag = diagnose_repo_review(path, configured_mode);
             let review_info = match &diag.github_remote {
                 Some(url) => format!(
-                    "review={} (github remote ok, gh_auth={}, remote={url})",
+                    "review={}, owner={} (github remote ok, gh_auth={}, remote={url})",
                     diag.effective.label(),
+                    configured_owner.label(),
                     diag.gh_authenticated
                 ),
                 None => format!(
-                    "review={} (no GitHub remote -> local diff/merge)",
-                    diag.effective.label()
+                    "review={}, owner={} (no GitHub remote -> local diff/merge)",
+                    diag.effective.label(),
+                    configured_owner.label()
                 ),
             };
             if kura_core::git_commit_exists(path, &repo.default_branch) {

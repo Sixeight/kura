@@ -28,6 +28,34 @@ impl ReviewMode {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ReviewOwner {
+    /// Operator reviews deliverables themselves (solo / default).
+    #[default]
+    #[serde(rename = "self", alias = "self_review")]
+    SelfReview,
+    /// Teammates review deliverables on the opened PR; once a PR exists,
+    /// the issue waits for team review instead of surfacing in the operator's review inbox.
+    Team,
+}
+
+impl ReviewOwner {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::SelfReview => "self",
+            Self::Team => "team",
+        }
+    }
+
+    pub fn from_label(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "team" => Self::Team,
+            _ => Self::SelfReview,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PrCreationMode {
     /// Safe default: user manually triggers PR creation from TUI (`P`).
     #[default]
@@ -71,6 +99,9 @@ impl LocalMergeStrategy {
 pub struct ReviewConfig {
     #[serde(default)]
     pub mode: ReviewMode,
+    /// Who performs human code review for deliverables (`"self"` = operator, `"team"` = teammates on PR).
+    #[serde(default)]
+    pub owner: ReviewOwner,
     #[serde(default)]
     pub pr_creation: PrCreationMode,
     #[serde(default)]
@@ -104,6 +135,7 @@ impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
             mode: ReviewMode::default(),
+            owner: ReviewOwner::default(),
             pr_creation: PrCreationMode::default(),
             local_merge_strategy: LocalMergeStrategy::default(),
             cleanup_worktree_on_approve: default_cleanup_worktree(),

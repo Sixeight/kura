@@ -1366,12 +1366,17 @@ impl KuraEngine {
                         auto_fix_limit_reached: false,
                     });
                 }
+                let next_step = match self.state.issue_by_id(issue_id) {
+                    Some(i) if self.state.is_awaiting_team_review(i) => "awaiting team review",
+                    Some(i) if self.state.is_awaiting_pr_for_team_review(i) => {
+                        "ready to open PR for team review"
+                    }
+                    _ => "ready for human approval",
+                };
                 self.push_event(
                     Some(repo_id.clone()),
                     Some(issue_key.clone()),
-                    format!(
-                        "Review agent approved {issue_key} (round {round}) — ready for human approval"
-                    ),
+                    format!("Review agent approved {issue_key} (round {round}) — {next_step}"),
                 );
             }
             ReviewVerdict::ChangesRequested => {
@@ -2346,11 +2351,7 @@ impl KuraEngine {
         }
 
         if let Some(target) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
-            if target
-                .pr_url
-                .as_deref()
-                .is_none_or(|u| u.trim().is_empty())
-            {
+            if target.pr_url.as_deref().is_none_or(|u| u.trim().is_empty()) {
                 target.pr_url = Some(pr_url.to_string());
             }
             target.status = IssueStatus::InReview;

@@ -45,6 +45,7 @@ impl SqliteStore {
                 local_path TEXT NOT NULL,
                 default_branch TEXT NOT NULL,
                 linear_team TEXT NOT NULL,
+                review_owner TEXT NOT NULL DEFAULT 'self',
                 sort_order INTEGER NOT NULL
             );
 
@@ -206,6 +207,18 @@ impl SqliteStore {
         )?;
 
         // Backwards-compatible migration for existing DBs created before these columns existed
+        let repo_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(repositories)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            cols.filter_map(Result::ok).collect()
+        };
+        if !repo_cols.iter().any(|c| c == "review_owner") {
+            conn.execute(
+                "ALTER TABLE repositories ADD COLUMN review_owner TEXT NOT NULL DEFAULT 'self'",
+                [],
+            )?;
+        }
+
         let issue_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(issues)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -254,16 +267,18 @@ impl StateStore for SqliteStore {
         let mut repos = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT id, name, local_path, default_branch, linear_team
+                "SELECT id, name, local_path, default_branch, linear_team, review_owner
                  FROM repositories ORDER BY sort_order ASC",
             )?;
             let rows = stmt.query_map([], |row| {
+                let review_owner_raw: String = row.get(5)?;
                 Ok(Repository {
                     id: RepoId(row.get(0)?),
                     name: row.get(1)?,
                     local_path: row.get(2)?,
                     default_branch: row.get(3)?,
                     linear_team: row.get(4)?,
+                    review_owner: crate::config::ReviewOwner::from_label(&review_owner_raw),
                 })
             })?;
             for r in rows {
@@ -807,9 +822,8 @@ impl StateStore for SqliteStore {
 
         let mut external_session_meta = Vec::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT meta_json FROM external_session_meta ORDER BY sort_order ASC",
-            )?;
+            let mut stmt = conn
+                .prepare("SELECT meta_json FROM external_session_meta ORDER BY sort_order ASC")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for r in rows {
                 let raw = r?;
@@ -844,8 +858,8 @@ impl StateStore for SqliteStore {
         tx.execute("DELETE FROM repositories", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO repositories (id, name, local_path, default_branch, linear_team, sort_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO repositories (id, name, local_path, default_branch, linear_team, review_owner, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             for (idx, repo) in state.repos.iter().enumerate() {
                 stmt.execute(params![
@@ -854,6 +868,7 @@ impl StateStore for SqliteStore {
                     repo.local_path,
                     repo.default_branch,
                     repo.linear_team,
+                    repo.review_owner.label(),
                     idx as i64,
                 ])?;
             }
@@ -1501,5 +1516,41 @@ mod tests {
 
         let reloaded = store.load().unwrap();
         assert!(reloaded.issues[0].review_muted);
+    }
+
+    #[test]
+    fn sqlite_store_round_trips_repo_review_owner_and_migrates_legacy_repositories_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE repositories (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                default_branch TEXT NOT NULL,
+                linear_team TEXT NOT NULL,
+                sort_order INTEGER NOT NULL
+            );
+            INSERT INTO repositories VALUES (
+                'r-1', 'team-app', '/tmp/team-app', 'main', 'ENG', 0
+            );",
+        )
+        .unwrap();
+
+        let mut store = SqliteStore::init(conn).unwrap();
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.repos.len(), 1);
+        assert_eq!(
+            loaded.repos[0].review_owner,
+            crate::config::ReviewOwner::SelfReview
+        );
+
+        loaded.repos[0].review_owner = crate::config::ReviewOwner::Team;
+        store.save(&loaded).unwrap();
+
+        let reloaded = store.load().unwrap();
+        assert_eq!(
+            reloaded.repos[0].review_owner,
+            crate::config::ReviewOwner::Team
+        );
     }
 }

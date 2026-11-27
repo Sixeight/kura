@@ -287,6 +287,7 @@ fn inbox_empty_shows_filtered_hidden_items_in_en_and_ja() {
         local_path: "/tmp/empty-repo".into(),
         default_branch: "main".into(),
         linear_team: "EMP".into(),
+        review_owner: Default::default(),
     });
 
     let mut app = app_from_snapshot(snapshot);

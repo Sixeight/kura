@@ -363,16 +363,22 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             selected_option,
             warn_no_pr_on_github,
         } => {
+            let Some(issue) = state.issue_by_id(issue_id) else {
+                return;
+            };
+            let is_team_review =
+                state.repo_review_owner(&issue.repo_id) == kura_core::ReviewOwner::Team;
             let area = centered_rect(
                 66,
-                if *warn_no_pr_on_github { 60 } else { 52 },
+                if *warn_no_pr_on_github || is_team_review {
+                    60
+                } else {
+                    52
+                },
                 frame.area(),
             );
             frame.render_widget(Clear, area);
 
-            let Some(issue) = state.issue_by_id(issue_id) else {
-                return;
-            };
             let repo = state.repo_by_id(&issue.repo_id);
             let repo_name = repo.map(|r| r.name.as_str()).unwrap_or("?");
             let base = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
@@ -422,6 +428,17 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                     Span::styled(
                         t.modal_approve_no_pr_warn_body(base),
                         Style::default().fg(Color::Yellow),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+            }
+
+            if is_team_review {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        t.modal_approve_team_review_note(),
+                        Style::default().fg(Color::Cyan),
                     ),
                 ]));
                 lines.push(Line::from(""));
@@ -524,7 +541,10 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
                 Line::from(""),
                 Line::from(t.modal_request_changes_prompt()),
             ];
-            frame.render_widget(Paragraph::new(header).wrap(Wrap { trim: false }), sections[0]);
+            frame.render_widget(
+                Paragraph::new(header).wrap(Wrap { trim: false }),
+                sections[0],
+            );
 
             let mut input = TextInput::new();
             input.insert_str(feedback);

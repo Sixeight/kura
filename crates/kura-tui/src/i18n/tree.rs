@@ -20,6 +20,14 @@ impl Text {
         self.pick("muted  ", "ミュート  ")
     }
 
+    pub const fn badge_team_review(self) -> &'static str {
+        self.pick("team  ", "チーム  ")
+    }
+
+    pub const fn badge_open_pr(self) -> &'static str {
+        self.pick("open PR  ", "PR作成  ")
+    }
+
     pub const fn badge_external(self) -> &'static str {
         self.pick("ext  ", "外部  ")
     }
@@ -30,6 +38,14 @@ impl Text {
 
     pub const fn status_review_muted(self) -> &'static str {
         self.pick("review muted", "レビューミュート中")
+    }
+
+    pub const fn status_team_review(self) -> &'static str {
+        self.pick("team review", "チームレビュー待ち")
+    }
+
+    pub const fn status_open_pr(self) -> &'static str {
+        self.pick("ready for PR", "PR 作成待ち")
     }
 
     pub const fn no_matching_tasks(self) -> &'static str {
@@ -67,6 +83,17 @@ impl Text {
 
     pub const fn review_muted_banner(self) -> &'static str {
         self.pick("◈ REVIEW MUTED", "◈ レビューミュート中")
+    }
+
+    pub const fn team_review_banner(self) -> &'static str {
+        self.pick("◈ AWAITING TEAM REVIEW", "◈ チームレビュー待ち")
+    }
+
+    pub const fn open_pr_for_team_review_banner(self) -> &'static str {
+        self.pick(
+            "◈ OPEN PR FOR TEAM REVIEW",
+            "◈ PR 作成待ち（チームレビュー）",
+        )
     }
 
     pub const fn merge_conflict_banner(self) -> &'static str {

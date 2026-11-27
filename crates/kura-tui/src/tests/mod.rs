@@ -8,6 +8,7 @@ mod review_menu;
 mod review_mute;
 mod search;
 mod shortcuts;
+mod team_review;
 mod version;
 
 use crate::app::{self, App};

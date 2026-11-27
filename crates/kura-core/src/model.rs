@@ -11,6 +11,9 @@ pub struct Repository {
     pub local_path: String,
     pub default_branch: String,
     pub linear_team: String,
+    /// Effective review owner for this repository (`self` = operator reviews, `team` = teammates review PR).
+    #[serde(default)]
+    pub review_owner: crate::config::ReviewOwner,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -209,6 +212,10 @@ impl Issue {
             IssueKind::Parent => None,
             IssueKind::Sub { parent_id } => Some(parent_id),
         }
+    }
+
+    pub fn has_pr(&self) -> bool {
+        self.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
     }
 }
 
@@ -1403,12 +1410,39 @@ impl StateSnapshot {
             .find(|a| a.is_pending() && &a.issue_id == issue_id)
     }
 
+    pub fn repo_review_owner(&self, repo_id: &RepoId) -> crate::config::ReviewOwner {
+        self.repo_by_id(repo_id)
+            .map(|r| r.review_owner)
+            .unwrap_or_default()
+    }
+
+    /// True when an `InReview` leaf issue belongs to a `Team`-reviewed repository and already has
+    /// an open PR, meaning it is waiting on teammates rather than the operator's own review.
+    pub fn is_awaiting_team_review(&self, issue: &Issue) -> bool {
+        issue.status == IssueStatus::InReview
+            && !self.has_sub_issues(&issue.id)
+            && !self.has_running_review(&issue.id)
+            && self.repo_review_owner(&issue.repo_id) == crate::config::ReviewOwner::Team
+            && issue.has_pr()
+    }
+
+    /// True when an `InReview` leaf issue belongs to a `Team`-reviewed repository and still needs
+    /// a Pull Request to be created so teammates can review it.
+    pub fn is_awaiting_pr_for_team_review(&self, issue: &Issue) -> bool {
+        issue.status == IssueStatus::InReview
+            && !self.has_sub_issues(&issue.id)
+            && !self.has_running_review(&issue.id)
+            && self.repo_review_owner(&issue.repo_id) == crate::config::ReviewOwner::Team
+            && !issue.has_pr()
+    }
+
     pub fn pending_reviews(&self, repo_filter: Option<&RepoId>) -> Vec<&Issue> {
         self.issues
             .iter()
             .filter(|issue| {
                 issue.status == IssueStatus::InReview
                     && !issue.review_muted
+                    && !self.is_awaiting_team_review(issue)
                     && !self.has_running_review(&issue.id)
                     && !self.is_issue_archived(issue)
                     && !self.has_sub_issues(&issue.id)

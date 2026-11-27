@@ -22,7 +22,7 @@ pub use linear::{
 pub use prompts::{
     PromptRole, PromptsConfig, append_custom_instructions, resolve_prompt_file_path,
 };
-pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode};
+pub use review::{LocalMergeStrategy, PrCreationMode, ReviewConfig, ReviewMode, ReviewOwner};
 pub use sandbox::{HyperlightConfig, SandboxBackendKind, SandboxConfig};
 pub use ui::{Language, UiConfig, format_language_for_prompt};
 
@@ -126,6 +126,9 @@ pub struct RepoConfig {
     /// Optional per-repository review mode override ("auto" | "github_pr" | "local")
     #[serde(default)]
     pub review_mode: Option<ReviewMode>,
+    /// Optional per-repository review owner override ("self" | "team")
+    #[serde(default)]
+    pub review_owner: Option<ReviewOwner>,
     /// Optional per-repository default harness override.
     #[serde(default)]
     pub harness: Option<AgentBackend>,
@@ -148,6 +151,7 @@ impl Default for RepoConfig {
             linear_team: String::new(),
             linear_label: None,
             review_mode: None,
+            review_owner: None,
             harness: None,
             harnesses: RepoHarnessesConfig::default(),
             prompts: PromptsConfig::default(),
@@ -158,6 +162,10 @@ impl Default for RepoConfig {
 impl RepoConfig {
     pub fn effective_review_mode(&self, global: ReviewMode) -> ReviewMode {
         self.review_mode.unwrap_or(global)
+    }
+
+    pub fn effective_review_owner(&self, global: ReviewOwner) -> ReviewOwner {
+        self.review_owner.unwrap_or(global)
     }
 
     /// Effective harness for `purpose` in this repository, falling back to `global`.
@@ -186,12 +194,17 @@ impl RepoConfig {
     }
 
     pub fn to_repository(&self) -> Repository {
+        self.to_repository_with_review_owner(ReviewOwner::default())
+    }
+
+    pub fn to_repository_with_review_owner(&self, global_review_owner: ReviewOwner) -> Repository {
         Repository {
             id: RepoId(self.id.clone()),
             name: self.name.clone(),
             local_path: expand_tilde(&self.path).to_string_lossy().to_string(),
             default_branch: self.default_branch.clone(),
             linear_team: self.linear_team.clone(),
+            review_owner: self.effective_review_owner(global_review_owner),
         }
     }
 }
@@ -1070,8 +1083,20 @@ impl KuraConfig {
         self.prompts.resolve_role(role, global_base_dir)
     }
 
+    pub fn review_owner_for_repo(&self, repo_id: &RepoId) -> ReviewOwner {
+        self.repos
+            .iter()
+            .find(|r| r.id == repo_id.0)
+            .map(|r| r.effective_review_owner(self.review.owner))
+            .unwrap_or(self.review.owner)
+    }
+
     pub fn repositories(&self) -> Vec<Repository> {
-        self.repos.iter().map(RepoConfig::to_repository).collect()
+        let global = self.review.owner;
+        self.repos
+            .iter()
+            .map(|r| r.to_repository_with_review_owner(global))
+            .collect()
     }
 
     /// Return config field names whose changes require restarting the running daemon to take effect.
@@ -1607,6 +1632,9 @@ impl KuraConfig {
         if doc.contains_key("review") || self.review != ReviewConfig::default() {
             let t = ensure_table(doc, "review");
             t["mode"] = value(self.review.mode.label());
+            if t.contains_key("owner") || self.review.owner != ReviewOwner::default() {
+                t["owner"] = value(self.review.owner.label());
+            }
             t["pr_creation"] = value(self.review.pr_creation.label());
             t["local_merge_strategy"] = value(self.review.local_merge_strategy.label());
             t["cleanup_worktree_on_approve"] = value(self.review.cleanup_worktree_on_approve);
@@ -1740,6 +1768,14 @@ impl KuraConfig {
                         }
                         None => {
                             t.remove("review_mode");
+                        }
+                    }
+                    match repo.review_owner {
+                        Some(owner) => {
+                            t["review_owner"] = value(owner.label());
+                        }
+                        None => {
+                            t.remove("review_owner");
                         }
                     }
                     set_opt_harness(&mut t, "harness", repo.harness);
@@ -1922,6 +1958,8 @@ permission_mode = "acceptEdits"
 [review]
 # "auto" (GitHub PR if origin is GitHub & gh is authenticated, else local) | "github_pr" | "local"
 mode = "auto"
+# Who reviews deliverables: "self" (default, operator reviews) | "team" (teammates review opened PR)
+# owner = "self"
 # "manual" (default, press P in TUI) | "auto_draft" | "auto"
 pr_creation = "manual"
 # Local approve strategy: "merge" | "squash" | "ff_only"
@@ -2027,6 +2065,7 @@ default_branch = "main"
 linear_team = "ENG"
 # linear_label = "repo:{detected_id}"
 # review_mode = "auto"
+# review_owner = "team"      # optional override: "self" | "team"
 # harness = "codex"
 # [repos.harnesses]
 # review = "claude-code"

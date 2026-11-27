@@ -34,7 +34,7 @@ pub use config::{
     AgentRoleConfig, AgentsConfig, HarnessPurpose, HarnessesConfig, HeartbeatConfig,
     HyperlightConfig, KnowledgeConfig, KuraConfig, Language, LinearCommentsConfig,
     LinearWorkspaceConfig, LocalMergeStrategy, PrCreationMode, PromptRole, PromptsConfig,
-    RepoConfig, RepoHarnessesConfig, ResolvedRoleSettings, ReviewConfig, ReviewMode,
+    RepoConfig, RepoHarnessesConfig, ResolvedRoleSettings, ReviewConfig, ReviewMode, ReviewOwner,
     SandboxBackendKind, SandboxConfig, UiConfig, normalize_sandbox_profile,
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};

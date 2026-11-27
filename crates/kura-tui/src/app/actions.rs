@@ -231,8 +231,9 @@ impl App {
                     && (issue.status == IssueStatus::InReview || has_worktree_or_branch);
             }
 
-            actions.toggle_mute_review =
-                issue.status == IssueStatus::InReview || issue.review_muted;
+            actions.toggle_mute_review = (issue.status == IssueStatus::InReview
+                && !state.is_awaiting_team_review(issue))
+                || issue.review_muted;
             actions.review_muted = issue.review_muted;
         }
 
@@ -772,7 +773,16 @@ impl App {
             || worker_sess.and_then(|s| s.worktree_path.as_ref()).is_some();
         let has_conflicts = !self.conflicts_for_issue(issue_id).is_empty();
 
+        let can_create_pr = !has_conflicts
+            && issue.pr_url.is_none()
+            && has_worktree_or_branch
+            && self.is_github_pr_available_for_issue(issue);
+        let prioritize_create_pr = can_create_pr && state.is_awaiting_pr_for_team_review(issue);
+
         let mut menu = Vec::new();
+        if prioritize_create_pr {
+            menu.push(ReviewMenuAction::CreatePr);
+        }
         let can_view_diff = (self.view != ViewMode::Tree || self.detail_tab != DetailTab::Diff)
             && (has_worktree_or_branch || issue.review_summary.is_some());
         if can_view_diff {
@@ -792,11 +802,7 @@ impl App {
         if has_conflicts {
             menu.push(ReviewMenuAction::ResolveConflicts);
         }
-        if !has_conflicts
-            && issue.pr_url.is_none()
-            && has_worktree_or_branch
-            && self.is_github_pr_available_for_issue(issue)
-        {
+        if can_create_pr && !prioritize_create_pr {
             menu.push(ReviewMenuAction::CreatePr);
         }
         if !has_conflicts
@@ -1014,7 +1020,9 @@ impl App {
             }
             if let Some(issue) = state.issue_by_id(&issue_id)
                 && !state.has_sub_issues(&issue.id)
-                && (issue.status == IssueStatus::InReview || issue.review_muted)
+                && ((issue.status == IssueStatus::InReview
+                    && !state.is_awaiting_team_review(issue))
+                    || issue.review_muted)
             {
                 let next_muted = !issue.review_muted;
                 self.set_review_muted_for_issue(issue_id, next_muted);
@@ -1046,7 +1054,8 @@ impl App {
             return;
         };
         if state.has_sub_issues(&issue.id)
-            || (issue.status != IssueStatus::InReview && !issue.review_muted)
+            || ((issue.status != IssueStatus::InReview || state.is_awaiting_team_review(issue))
+                && !issue.review_muted)
         {
             let msg = self.t().toast_no_review_to_mute();
             self.set_toast(msg);

@@ -109,6 +109,10 @@ impl Text {
         self.pick("◈ REVIEW   ", "◈ レビュー ")
     }
 
+    pub const fn card_badge_open_pr(self) -> &'static str {
+        self.pick("◈ OPEN PR  ", "◈ PR作成 ")
+    }
+
     pub const fn question(self) -> &'static str {
         self.pick("Question", "質問")
     }

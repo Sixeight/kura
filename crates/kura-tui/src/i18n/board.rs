@@ -48,6 +48,14 @@ impl Text {
         self.pick("  muted", "  ミュート")
     }
 
+    pub const fn board_badge_team_review(self) -> &'static str {
+        self.pick(" · team", " · チーム")
+    }
+
+    pub const fn board_badge_open_pr(self) -> &'static str {
+        self.pick("  open PR", "  PR作成")
+    }
+
     pub const fn board_badge_paused(self) -> &'static str {
         self.pick("  paused", "  一時停止")
     }

@@ -11,6 +11,7 @@ fn test_repo(id: &str, name: &str) -> Repository {
         local_path: format!("/tmp/{name}"),
         default_branch: "main".into(),
         linear_team: "TEST".into(),
+        review_owner: Default::default(),
     }
 }
 

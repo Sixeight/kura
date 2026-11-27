@@ -400,6 +400,7 @@ fn is_waiting_human_review(state: &StateSnapshot, issue: &Issue) -> bool {
     !state.has_sub_issues(&issue.id)
         && issue.status == IssueStatus::InReview
         && !issue.review_muted
+        && !state.is_awaiting_team_review(issue)
         && !state.has_running_review(&issue.id)
 }
 
@@ -452,10 +453,26 @@ fn push_issue_status_badges(
                 .add_modifier(Modifier::BOLD),
         ));
     } else if issue.status == IssueStatus::InReview {
-        if issue.review_muted {
+        if state.is_awaiting_team_review(issue) {
+            spans.push(Span::styled(
+                if compact {
+                    "⇢ "
+                } else {
+                    t.badge_team_review()
+                },
+                Style::default().fg(Color::Cyan),
+            ));
+        } else if issue.review_muted {
             spans.push(Span::styled(
                 if compact { "× " } else { t.badge_muted() },
                 Style::default().fg(Color::DarkGray),
+            ));
+        } else if state.is_awaiting_pr_for_team_review(issue) {
+            spans.push(Span::styled(
+                if compact { "PR " } else { t.badge_open_pr() },
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             ));
         } else {
             spans.push(Span::styled(
@@ -721,11 +738,23 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 .add_modifier(Modifier::BOLD),
         ),
     ];
-    if issue.review_muted {
+    if state.is_awaiting_team_review(issue) {
+        header_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        header_spans.push(Span::styled(
+            t.status_team_review(),
+            Style::default().fg(Color::Cyan),
+        ));
+    } else if issue.review_muted {
         header_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         header_spans.push(Span::styled(
             t.status_review_muted(),
             Style::default().fg(Color::DarkGray),
+        ));
+    } else if state.is_awaiting_pr_for_team_review(issue) {
+        header_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        header_spans.push(Span::styled(
+            t.status_open_pr(),
+            Style::default().fg(Color::Cyan),
         ));
     }
     header_spans.extend([
@@ -875,12 +904,18 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         let conflicts = app.conflicts_for_issue(&issue.id);
         let actions = app.available_actions();
         let reviewing = state.has_running_review(&issue.id);
+        let awaiting_team = state.is_awaiting_team_review(issue);
+        let awaiting_pr = state.is_awaiting_pr_for_team_review(issue);
         let accent = if !conflicts.is_empty() {
             Color::Red
         } else if reviewing {
             Color::Magenta
+        } else if awaiting_team {
+            Color::Cyan
         } else if issue.review_muted {
             Color::DarkGray
+        } else if awaiting_pr {
+            Color::Cyan
         } else {
             Color::Green
         };
@@ -891,8 +926,12 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                     t.merge_conflict_banner()
                 } else if reviewing {
                     "◈ AI REVIEWING"
+                } else if awaiting_team {
+                    t.team_review_banner()
                 } else if issue.review_muted {
                     t.review_muted_banner()
+                } else if awaiting_pr {
+                    t.open_pr_for_team_review_banner()
                 } else {
                     t.ready_for_review()
                 },

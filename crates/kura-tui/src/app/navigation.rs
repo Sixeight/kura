@@ -10,7 +10,10 @@ fn tree_issue_sort_rank(state: &StateSnapshot, issue: &kura_core::Issue) -> u8 {
     {
         return 0;
     }
-    if status == IssueStatus::InReview && !issue.review_muted {
+    if status == IssueStatus::InReview
+        && !issue.review_muted
+        && !state.is_awaiting_team_review(issue)
+    {
         return 1;
     }
     if status == IssueStatus::InProgress || parent_state == Some(ParentState::Awake) {
