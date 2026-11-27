@@ -31,6 +31,13 @@ query KuraSyncIssues($filter: IssueFilter!, $after: String) {
       team { key }
       state { name type }
       labels { nodes { name } }
+      attachments(first: 10) {
+        nodes {
+          url
+          sourceType
+          metadata
+        }
+      }
       children(first: 30) {
         nodes {
           id
@@ -80,6 +87,35 @@ query KuraSyncTrackedIssues($filter: IssueFilter!, $after: String) {
       team { key }
       state { name type }
       labels { nodes { name } }
+      attachments(first: 10) {
+        nodes {
+          url
+          sourceType
+          metadata
+        }
+      }
+    }
+  }
+}
+"#;
+
+const ISSUE_ATTACHMENTS_QUERY: &str = r#"
+query KuraSyncIssueAttachments($filter: IssueFilter!, $after: String) {
+  issues(
+    first: 50
+    after: $after
+    filter: $filter
+  ) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id
+      attachments(first: 10) {
+        nodes {
+          url
+          sourceType
+          metadata
+        }
+      }
     }
   }
 }
@@ -447,6 +483,26 @@ impl LinearClient {
             }
         }
 
+        // Sub-issues returned inline via `children(first: 30)` omit `attachments` to keep the
+        // nested query well under Linear's 10,000-point complexity ceiling. Fetch their GitHub PR
+        // attachments via a flat batched query only when open sub-issues are present.
+        let sub_ids_for_attachments: Vec<String> = issues
+            .iter()
+            .filter(|i| !i.is_parent() && !i.is_archived() && i.pr_url.is_none())
+            .map(|i| i.id.0.clone())
+            .collect();
+        if !sub_ids_for_attachments.is_empty()
+            && let Ok(pr_by_id) = self.fetch_open_pr_urls_for_issues(&sub_ids_for_attachments)
+        {
+            for issue in &mut issues {
+                if issue.pr_url.is_none()
+                    && let Some(pr_url) = pr_by_id.get(&issue.id.0)
+                {
+                    issue.pr_url = Some(pr_url.clone());
+                }
+            }
+        }
+
         Ok(issues)
     }
 
@@ -518,6 +574,78 @@ impl LinearClient {
         let body: TrackedGraphQlResponse = resp
             .json()
             .context("Failed to decode Linear tracked-issues GraphQL response")?;
+
+        if !status.is_success() {
+            bail!("Linear API returned HTTP {status}");
+        }
+        if let Some(errors) = body.errors
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .into_iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("Linear GraphQL error: {msg}");
+        }
+
+        let data = body
+            .data
+            .context("Linear GraphQL response contained no data")?;
+
+        Ok(data.issues)
+    }
+
+    fn fetch_open_pr_urls_for_issues(
+        &self,
+        issue_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut out = std::collections::HashMap::new();
+        for chunk in issue_ids.chunks(TRACKED_SYNC_BATCH_SIZE) {
+            let chunk_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let filter = build_tracked_sync_filter(&chunk_refs);
+            let mut after: Option<String> = None;
+            loop {
+                let page = self.fetch_issue_attachments_page(&filter, after.as_deref())?;
+                for node in page.nodes {
+                    if let Some(pr_url) = extract_open_github_pr_url(&node.attachments.nodes) {
+                        out.insert(node.id, pr_url);
+                    }
+                }
+                match page.page_info.end_cursor {
+                    Some(cursor) if page.page_info.has_next_page => after = Some(cursor),
+                    _ => break,
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn fetch_issue_attachments_page(
+        &self,
+        filter: &Value,
+        after: Option<&str>,
+    ) -> Result<IssueAttachmentsConnection> {
+        let payload = json!({
+            "query": ISSUE_ATTACHMENTS_QUERY,
+            "variables": {
+                "filter": filter,
+                "after": after,
+            }
+        });
+
+        let resp = self
+            .http
+            .post(&self.endpoint)
+            .header("Authorization", &self.api_key)
+            .json(&payload)
+            .send()
+            .context("Failed to call Linear GraphQL API")?;
+
+        let status = resp.status();
+        let body: IssueAttachmentsGraphQlResponse = resp
+            .json()
+            .context("Failed to decode Linear issue-attachments GraphQL response")?;
 
         if !status.is_success() {
             bail!("Linear API returned HTTP {status}");
@@ -953,6 +1081,52 @@ struct LinearTrackedNode {
     team: LinearTeam,
     state: LinearState,
     labels: LabelConnection,
+    #[serde(default)]
+    attachments: AttachmentConnection,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueAttachmentsGraphQlResponse {
+    data: Option<IssueAttachmentsData>,
+    errors: Option<Vec<GraphQlError>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueAttachmentsData {
+    issues: IssueAttachmentsConnection,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueAttachmentsConnection {
+    nodes: Vec<LinearIssueAttachmentsNode>,
+    #[serde(default)]
+    page_info: PageInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearIssueAttachmentsNode {
+    id: String,
+    #[serde(default)]
+    attachments: AttachmentConnection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AttachmentConnection {
+    #[serde(default)]
+    nodes: Vec<LinearAttachmentNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinearAttachmentNode {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    source_type: Option<String>,
+    #[serde(default)]
+    metadata: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1008,6 +1182,8 @@ struct LinearParentNode {
     team: LinearTeam,
     state: LinearState,
     labels: LabelConnection,
+    #[serde(default)]
+    attachments: AttachmentConnection,
     children: ChildConnection,
 }
 
@@ -1031,6 +1207,8 @@ struct LinearChildNode {
     team: LinearTeam,
     state: LinearState,
     labels: LabelConnection,
+    #[serde(default)]
+    attachments: AttachmentConnection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1127,12 +1305,112 @@ fn build_assignee_filter(assignees: &[&str]) -> Option<Value> {
     }
 }
 
+fn is_github_pr_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://github.com/") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://github.com/") {
+        r
+    } else {
+        return false;
+    };
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    let Some(owner) = segments.next() else {
+        return false;
+    };
+    let Some(repo) = segments.next() else {
+        return false;
+    };
+    let Some(kind) = segments.next() else {
+        return false;
+    };
+    let Some(number) = segments.next() else {
+        return false;
+    };
+    !owner.is_empty()
+        && !repo.is_empty()
+        && kind == "pull"
+        && number.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn attachment_pr_is_closed_or_merged(metadata: Option<&Value>) -> bool {
+    let Some(map) = metadata.and_then(Value::as_object) else {
+        return false;
+    };
+    for key in ["status", "state"] {
+        if let Some(status) = map.get(key).and_then(Value::as_str)
+            && matches!(
+                status.trim().to_ascii_lowercase().as_str(),
+                "merged" | "closed" | "cancelled" | "canceled"
+            )
+        {
+            return true;
+        }
+    }
+    if map.get("merged").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    for key in ["mergedAt", "closedAt"] {
+        if map
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn attachment_pr_is_draft(metadata: Option<&Value>) -> bool {
+    let Some(map) = metadata.and_then(Value::as_object) else {
+        return false;
+    };
+    if map.get("draft").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    for key in ["status", "state"] {
+        if let Some(status) = map.get(key).and_then(Value::as_str)
+            && status.trim().eq_ignore_ascii_case("draft")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract an open (non-merged, non-closed) GitHub PR URL from Linear issue attachments.
+/// Prefers ready PRs over draft PRs when multiple open PRs are attached.
+fn extract_open_github_pr_url(attachments: &[LinearAttachmentNode]) -> Option<String> {
+    let mut draft_fallback: Option<String> = None;
+    for attachment in attachments {
+        let url = attachment.url.trim();
+        if !is_github_pr_url(url) {
+            continue;
+        }
+        if attachment_pr_is_closed_or_merged(attachment.metadata.as_ref()) {
+            continue;
+        }
+        if attachment_pr_is_draft(attachment.metadata.as_ref()) {
+            if draft_fallback.is_none() {
+                draft_fallback = Some(url.to_string());
+            }
+        } else {
+            return Some(url.to_string());
+        }
+    }
+    draft_fallback
+}
+
 fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -> Vec<Issue> {
     let mut out = Vec::new();
     for parent in nodes {
         let parent_labels: Vec<String> = parent.labels.nodes.into_iter().map(|l| l.name).collect();
         let parent_repo = resolve_repo_id(&parent.team.key, &parent_labels, repos);
         let parent_id = IssueId(parent.id);
+        let parent_pr_url = extract_open_github_pr_url(&parent.attachments.nodes);
 
         out.push(Issue {
             id: parent_id.clone(),
@@ -1144,7 +1422,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
             status: map_linear_state(&parent.state.state_type, &parent.state.name),
             linear_url: parent.url,
             branch_name: parent.branch_name.filter(|s| !s.is_empty()),
-            pr_url: None,
+            pr_url: parent_pr_url,
             review_summary: None,
             agent_review: None,
             linear_fields: Some(linear_fields(
@@ -1159,6 +1437,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
         for child in parent.children.nodes {
             let child_labels: Vec<String> =
                 child.labels.nodes.into_iter().map(|l| l.name).collect();
+            let child_pr_url = extract_open_github_pr_url(&child.attachments.nodes);
             // 1) Explicit label on sub-issue, 2) Same team inherits parent repo, 3) Cross-team fallback
             let child_repo = find_repo_by_label(&child_labels, repos).unwrap_or_else(|| {
                 if child.team.key.eq_ignore_ascii_case(&parent.team.key) {
@@ -1179,7 +1458,7 @@ fn convert_nodes_to_issues(nodes: Vec<LinearParentNode>, repos: &[RepoConfig]) -
                 status: map_linear_state(&child.state.state_type, &child.state.name),
                 linear_url: child.url,
                 branch_name: child.branch_name.filter(|s| !s.is_empty()),
-                pr_url: None,
+                pr_url: child_pr_url,
                 review_summary: None,
                 agent_review: None,
                 linear_fields: Some(linear_fields(
@@ -1203,6 +1482,7 @@ fn convert_tracked_nodes_to_issues(
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
         let labels: Vec<String> = node.labels.nodes.into_iter().map(|l| l.name).collect();
+        let pr_url = extract_open_github_pr_url(&node.attachments.nodes);
         let (kind, repo_id, in_open_scope) = match node.parent {
             Some(parent) => {
                 let parent_labels: Vec<String> =
@@ -1255,7 +1535,7 @@ fn convert_tracked_nodes_to_issues(
             status,
             linear_url: node.url,
             branch_name: node.branch_name.filter(|s| !s.is_empty()),
-            pr_url: None,
+            pr_url,
             review_summary: None,
             agent_review: None,
             linear_fields: Some(linear_fields(
@@ -3143,6 +3423,158 @@ mod tests {
                 .unwrap()
                 .len(),
             5
+        );
+    }
+
+    #[test]
+    fn extracts_open_github_pr_url_from_attachments_and_ignores_closed_merged_or_non_pr() {
+        let attachments: Vec<LinearAttachmentNode> = serde_json::from_value(json!([
+            {
+                "url": "https://github.com/acme/repo/issues/10",
+                "sourceType": "github",
+                "metadata": { "status": "open" }
+            },
+            {
+                "url": "https://github.com/acme/repo/pull/11",
+                "sourceType": "github",
+                "metadata": { "status": "merged", "mergedAt": "2026-11-20T00:00:00Z" }
+            },
+            {
+                "url": "https://github.com/acme/repo/pull/12",
+                "sourceType": "github",
+                "metadata": { "status": "closed" }
+            },
+            {
+                "url": "https://github.com/acme/repo/pull/13",
+                "sourceType": "github",
+                "metadata": { "status": "draft" }
+            },
+            {
+                "url": "https://github.com/acme/repo/pull/14",
+                "sourceType": "github",
+                "metadata": { "status": "inReview" }
+            }
+        ]))
+        .unwrap();
+
+        // Prefers ready open PR (#14) over draft PR (#13), ignoring issue (#10), merged (#11), closed (#12).
+        assert_eq!(
+            extract_open_github_pr_url(&attachments).as_deref(),
+            Some("https://github.com/acme/repo/pull/14")
+        );
+
+        let draft_only: Vec<LinearAttachmentNode> = serde_json::from_value(json!([
+            {
+                "url": "https://github.com/acme/repo/pull/13",
+                "sourceType": "github",
+                "metadata": { "status": "draft" }
+            }
+        ]))
+        .unwrap();
+        assert_eq!(
+            extract_open_github_pr_url(&draft_only).as_deref(),
+            Some("https://github.com/acme/repo/pull/13")
+        );
+
+        let merged_only: Vec<LinearAttachmentNode> = serde_json::from_value(json!([
+            {
+                "url": "https://github.com/acme/repo/pull/11",
+                "sourceType": "github",
+                "metadata": { "merged": true }
+            }
+        ]))
+        .unwrap();
+        assert_eq!(extract_open_github_pr_url(&merged_only), None);
+    }
+
+    #[test]
+    fn sync_populates_open_pr_urls_for_parents_and_batched_sub_issues() {
+        let repos = vec![RepoConfig {
+            id: "api".into(),
+            linear_team: "CORE".into(),
+            ..Default::default()
+        }];
+        let open_resp = json!({
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [
+                        {
+                            "id": "p-1",
+                            "identifier": "CORE-1",
+                            "title": "Parent with PR",
+                            "description": null,
+                            "url": "https://linear.app/x/CORE-1",
+                            "branchName": "feat/core-1",
+                            "priority": 2,
+                            "assignee": null,
+                            "team": { "key": "CORE" },
+                            "state": { "name": "In Progress", "type": "started" },
+                            "labels": { "nodes": [] },
+                            "attachments": {
+                                "nodes": [{
+                                    "url": "https://github.com/acme/api/pull/51",
+                                    "sourceType": "github",
+                                    "metadata": { "status": "open" }
+                                }]
+                            },
+                            "children": {
+                                "nodes": [{
+                                    "id": "c-1",
+                                    "identifier": "CORE-2",
+                                    "title": "Child with PR",
+                                    "description": null,
+                                    "url": "https://linear.app/x/CORE-2",
+                                    "branchName": "feat/core-2",
+                                    "priority": 2,
+                                    "assignee": null,
+                                    "team": { "key": "CORE" },
+                                    "state": { "name": "In Progress", "type": "started" },
+                                    "labels": { "nodes": [] }
+                                }]
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let child_attachments_resp = json!({
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "id": "c-1",
+                        "attachments": {
+                            "nodes": [{
+                                "url": "https://github.com/acme/api/pull/52",
+                                "sourceType": "github",
+                                "metadata": { "status": "draft" }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+
+        let (endpoint, recorded, handle) =
+            spawn_mock_linear_server(vec![open_resp, child_attachments_resp]);
+        let client = LinearClient::with_endpoint("test-key".into(), endpoint).unwrap();
+
+        let issues = client
+            .fetch_issues_for_workspace_with_tracked(&repos, None, &[], &[])
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+        let p1 = issues.iter().find(|i| i.id.0 == "p-1").unwrap();
+        let c1 = issues.iter().find(|i| i.id.0 == "c-1").unwrap();
+        assert_eq!(
+            p1.pr_url.as_deref(),
+            Some("https://github.com/acme/api/pull/51")
+        );
+        assert_eq!(
+            c1.pr_url.as_deref(),
+            Some("https://github.com/acme/api/pull/52")
         );
     }
 }

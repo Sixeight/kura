@@ -234,7 +234,10 @@ impl KuraEngine {
             let label = if draft { "Draft PR" } else { "PR" };
             if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 i.pr_url = Some(url.clone());
-                if i.status == IssueStatus::Ready {
+                if matches!(
+                    i.status,
+                    IssueStatus::Backlog | IssueStatus::Ready | IssueStatus::InProgress
+                ) {
                     i.status = IssueStatus::InReview;
                 }
             }
@@ -1991,9 +1994,21 @@ impl KuraEngine {
             } => {
                 match result {
                     Ok(url) => {
+                        let can_move_to_review = !self.has_active_or_queued_worker(&issue_id)
+                            && !self.state.has_sub_issues(&issue_id);
                         if let Some(issue) = self.state.issues.iter_mut().find(|i| i.id == issue_id)
                         {
                             issue.pr_url = Some(url.clone());
+                            if can_move_to_review
+                                && matches!(
+                                    issue.status,
+                                    IssueStatus::Backlog
+                                        | IssueStatus::Ready
+                                        | IssueStatus::InProgress
+                                )
+                            {
+                                issue.status = IssueStatus::InReview;
+                            }
                         }
                         if let Some(sess) =
                             self.state.sessions.iter_mut().rev().find(|s| {
@@ -2066,6 +2081,15 @@ impl KuraEngine {
             } => {
                 match result {
                     Ok(()) => {
+                        let can_move_to_review = !self.has_active_or_queued_worker(&issue_id)
+                            && !self.state.has_sub_issues(&issue_id);
+                        if can_move_to_review
+                            && let Some(issue) =
+                                self.state.issues.iter_mut().find(|i| i.id == issue_id)
+                            && issue.status == IssueStatus::InProgress
+                        {
+                            issue.status = IssueStatus::InReview;
+                        }
                         if let Some(sess) =
                             self.state.sessions.iter_mut().rev().find(|s| {
                                 s.issue_id == issue_id && s.role == SessionRole::SubWorker
@@ -2221,7 +2245,10 @@ impl KuraEngine {
                 }
                 true
             }
-            ReviewJobResult::PrPollCompleted { results } => {
+            ReviewJobResult::PrPollCompleted {
+                results,
+                discovered,
+            } => {
                 if let EngineMode::Live {
                     pr_poll_in_flight, ..
                 } = &mut self.mode
@@ -2239,6 +2266,16 @@ impl KuraEngine {
                             snapshot,
                         )
                     {
+                        any_changed = true;
+                    }
+                }
+                for item in discovered {
+                    if self.apply_discovered_open_pr(
+                        &item.issue_id,
+                        &item.repo_id,
+                        &item.issue_key,
+                        &item.pr_url,
+                    ) {
                         any_changed = true;
                     }
                 }
@@ -2277,6 +2314,56 @@ impl KuraEngine {
             .pr_poll_states
             .last_mut()
             .expect("pr_poll_state inserted above")
+    }
+
+    pub(super) fn apply_discovered_open_pr(
+        &mut self,
+        issue_id: &IssueId,
+        repo_id: &RepoId,
+        issue_key: &str,
+        pr_url: &str,
+    ) -> bool {
+        let pr_url = pr_url.trim();
+        if pr_url.is_empty() {
+            return false;
+        }
+        let Some(issue) = self.state.issue_by_id(issue_id).cloned() else {
+            return false;
+        };
+        if issue.status != IssueStatus::InProgress
+            || self.state.is_issue_archived(&issue)
+            || self.state.has_sub_issues(issue_id)
+            || self.has_active_or_queued_worker(issue_id)
+            || self.state.has_running_review(issue_id)
+            || self.state.pending_attention_for_issue(issue_id).is_some()
+            || (issue.is_parent()
+                && self
+                    .state
+                    .parent_context(issue_id)
+                    .is_some_and(|c| c.state == ParentState::Awake))
+        {
+            return false;
+        }
+
+        if let Some(target) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+            if target
+                .pr_url
+                .as_deref()
+                .is_none_or(|u| u.trim().is_empty())
+            {
+                target.pr_url = Some(pr_url.to_string());
+            }
+            target.status = IssueStatus::InReview;
+        }
+        self.linear_status
+            .baseline
+            .insert(issue_id.clone(), IssueStatus::InReview);
+        self.push_event(
+            Some(repo_id.clone()),
+            Some(issue_key.to_string()),
+            format!("Detected open GitHub PR for {issue_key} -> In Review ({pr_url})"),
+        );
+        true
     }
 
     pub(super) fn apply_pr_poll_snapshot(

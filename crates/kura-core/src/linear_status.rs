@@ -15,7 +15,12 @@ pub fn classify_linear_state(state_type: &str, state_name: &str) -> IssueStatus 
     match state_type {
         "backlog" | "triage" => IssueStatus::Backlog,
         "unstarted" => IssueStatus::Ready,
-        "started" if state_name.to_ascii_lowercase().contains("review") => IssueStatus::InReview,
+        "started"
+            if state_name.to_ascii_lowercase().contains("review")
+                || state_name.contains("レビュー") =>
+        {
+            IssueStatus::InReview
+        }
         "started" => IssueStatus::InProgress,
         // Completed / Canceled は Linear 上で終了済みなので Archive 状態にする
         "completed" | "canceled" => IssueStatus::Archived,
@@ -464,6 +469,10 @@ mod tests {
     fn classifies_review_state_by_name() {
         assert_eq!(
             classify_linear_state("started", "In Review"),
+            IssueStatus::InReview
+        );
+        assert_eq!(
+            classify_linear_state("started", "レビュー中"),
             IssueStatus::InReview
         );
         assert_eq!(

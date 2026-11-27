@@ -44,8 +44,9 @@ use crate::mcp::{
 use crate::model::*;
 use crate::pr_poll::{
     GhPrFeedbackKind, GhPrSnapshot, GhPrState, PR_FEEDBACK_APPROVE_OPTION,
-    PR_FEEDBACK_IGNORE_OPTION, format_pr_feedback_attention_context, format_pr_feedback_for_worker,
-    is_pr_feedback_ignore_answer, poll_github_pr,
+    PR_FEEDBACK_IGNORE_OPTION, find_matching_open_pr, format_pr_feedback_attention_context,
+    format_pr_feedback_for_worker, is_pr_feedback_ignore_answer, list_open_github_prs,
+    poll_github_pr,
 };
 use crate::review::{
     DEFAULT_MAX_DIFF_BYTES, EffectiveReviewMode, PrDraftContext, collect_issue_diff,
@@ -119,6 +120,13 @@ pub(super) struct PrPollIssueResult {
     pub result: Result<GhPrSnapshot, String>,
 }
 
+pub(super) struct DiscoveredPr {
+    pub issue_id: IssueId,
+    pub repo_id: RepoId,
+    pub issue_key: String,
+    pub pr_url: String,
+}
+
 enum ReviewJobResult {
     PrCreated {
         issue_id: IssueId,
@@ -146,6 +154,7 @@ enum ReviewJobResult {
     },
     PrPollCompleted {
         results: Vec<PrPollIssueResult>,
+        discovered: Vec<DiscoveredPr>,
     },
 }
 
@@ -810,6 +819,7 @@ impl KuraEngine {
                 ctx.state = ParentState::Sleeping;
             }
         }
+        promote_idle_pr_issues_to_review_in_snapshot(&mut state);
         if state.heartbeat.state == HeartbeatState::Running {
             state.heartbeat.state = HeartbeatState::Idle;
         }
@@ -1393,6 +1403,49 @@ fn status_baseline(state: &StateSnapshot) -> HashMap<IssueId, IssueStatus> {
         .iter()
         .map(|i| (i.id.clone(), i.status))
         .collect()
+}
+
+/// Move persisted `InProgress` leaf issues that already have a PR URL (and no active/queued
+/// worker, running review, awake parent, or pending attention) into `InReview` on startup so
+/// PR-backed work does not remain stuck in the Running column.
+fn promote_idle_pr_issues_to_review_in_snapshot(state: &mut StateSnapshot) {
+    let promote_ids: Vec<IssueId> = state
+        .issues
+        .iter()
+        .filter(|issue| {
+            issue.status == IssueStatus::InProgress
+                && !state.is_issue_archived(issue)
+                && !state.has_sub_issues(&issue.id)
+                && issue
+                    .pr_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+                && !state.has_running_review(&issue.id)
+                && state.pending_attention_for_issue(&issue.id).is_none()
+                && !(issue.is_parent()
+                    && state
+                        .parent_context(&issue.id)
+                        .is_some_and(|c| c.state == ParentState::Awake))
+                && !state.sessions.iter().any(|s| {
+                    s.issue_id == issue.id
+                        && s.role == SessionRole::SubWorker
+                        && matches!(
+                            s.status,
+                            SessionStatus::Queued
+                                | SessionStatus::Running
+                                | SessionStatus::WaitingHuman
+                                | SessionStatus::Paused
+                        )
+                })
+        })
+        .map(|i| i.id.clone())
+        .collect();
+
+    for id in promote_ids {
+        if let Some(issue) = state.issues.iter_mut().find(|i| i.id == id) {
+            issue.status = IssueStatus::InReview;
+        }
+    }
 }
 
 fn trim_parent_messages(messages: &mut Vec<ParentMessage>) {

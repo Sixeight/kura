@@ -736,19 +736,44 @@ impl KuraEngine {
         let count = fetched.len();
         let fetched_ids: std::collections::HashSet<IssueId> =
             fetched.iter().map(|i| i.id.clone()).collect();
+        let container_parent_ids: HashSet<IssueId> = self
+            .state
+            .issues
+            .iter()
+            .chain(fetched.iter())
+            .filter_map(|i| i.parent_id().cloned())
+            .collect();
         let mut moved_to_in_progress = Vec::new();
         for mut incoming in fetched {
             let incoming_archived = incoming.is_archived();
+            let is_container_parent = container_parent_ids.contains(&incoming.id);
+            let incoming_pr_url = incoming
+                .pr_url
+                .take()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty());
             if let Some(existing_idx) = self.state.issues.iter().position(|i| i.id == incoming.id) {
+                let existing_has_pr = self.state.issues[existing_idx]
+                    .pr_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty());
+                let has_pr = existing_has_pr || incoming_pr_url.is_some();
+                let promoted_by_pr =
+                    incoming.status == IssueStatus::InProgress && has_pr && !is_container_parent;
+                let effective_incoming_status = if promoted_by_pr {
+                    IssueStatus::InReview
+                } else {
+                    incoming.status
+                };
                 let preserve_local_status = self.should_preserve_local_status_on_linear_sync(
                     &self.state.issues[existing_idx],
-                    incoming.status,
+                    effective_incoming_status,
                 );
                 let existing = &mut self.state.issues[existing_idx];
                 // Compare with the current value so the echo of kura's own InProgress push
                 // (already InProgress locally) never re-triggers a start.
                 if matches!(existing.status, IssueStatus::Backlog | IssueStatus::Ready)
-                    && incoming.status == IssueStatus::InProgress
+                    && effective_incoming_status == IssueStatus::InProgress
                 {
                     moved_to_in_progress.push((incoming.id.clone(), Some(existing.status)));
                 }
@@ -762,9 +787,10 @@ impl KuraEngine {
                 // Linear "completed"/"canceled" maps to Archived and always takes precedence.
                 // Otherwise preserve local agent runtime status only while the issue actually
                 // has active local work (running/queued worker, awake parent, running review,
-                // pending attention, or unreviewed local diff/PR); idle issues follow Linear.
+                // pending attention, or unreviewed local diff/PR); idle issues follow Linear
+                // (with PR-backed InProgress issues promoted to InReview).
                 if !preserve_local_status {
-                    existing.status = incoming.status;
+                    existing.status = effective_incoming_status;
                 }
                 if existing.status != IssueStatus::InReview {
                     existing.review_muted = false;
@@ -772,8 +798,22 @@ impl KuraEngine {
                 if existing.branch_name.is_none() {
                     existing.branch_name = incoming.branch_name.take();
                 }
+                if existing
+                    .pr_url
+                    .as_deref()
+                    .is_none_or(|u| u.trim().is_empty())
+                    && let Some(pr_url) = incoming_pr_url
+                {
+                    existing.pr_url = Some(pr_url);
+                }
                 let is_parent = existing.is_parent();
                 let issue_id = existing.id.clone();
+                let final_status = existing.status;
+                if promoted_by_pr && final_status == IssueStatus::InReview {
+                    self.linear_status
+                        .baseline
+                        .insert(issue_id.clone(), IssueStatus::InReview);
+                }
                 if incoming_archived {
                     self.resolve_pending_attentions_for_issue(
                         &issue_id,
@@ -811,6 +851,16 @@ impl KuraEngine {
             } else {
                 let is_parent = incoming.is_parent();
                 let issue_id = incoming.id.clone();
+                let promoted_by_pr = incoming.status == IssueStatus::InProgress
+                    && incoming_pr_url.is_some()
+                    && !is_container_parent;
+                incoming.pr_url = incoming_pr_url;
+                if promoted_by_pr {
+                    incoming.status = IssueStatus::InReview;
+                    self.linear_status
+                        .baseline
+                        .insert(issue_id.clone(), IssueStatus::InReview);
+                }
                 // A parent first seen already In Progress is not started, so adding a workspace
                 // does not launch every in-flight issue at once. A sub only wakes a parent
                 // that is already orchestrated.
@@ -1112,10 +1162,23 @@ impl KuraEngine {
         let Some(existing_idx) = self.state.issues.iter().position(|i| &i.id == target_id) else {
             return;
         };
+        let existing_has_pr = self.state.issues[existing_idx]
+            .pr_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let effective_updated_status = if !state_updated
+            && updated.status == IssueStatus::InProgress
+            && existing_has_pr
+            && !self.state.has_sub_issues(target_id)
+        {
+            IssueStatus::InReview
+        } else {
+            updated.status
+        };
         let preserve_local_status = !state_updated
             && self.should_preserve_local_status_on_linear_sync(
                 &self.state.issues[existing_idx],
-                updated.status,
+                effective_updated_status,
             );
         let existing = &mut self.state.issues[existing_idx];
         existing.title = updated.title.clone();
@@ -1138,7 +1201,7 @@ impl KuraEngine {
         }
         let should_update_status = !preserve_local_status;
         if should_update_status {
-            existing.status = updated.status;
+            existing.status = effective_updated_status;
         }
         if existing.status != IssueStatus::InReview {
             existing.review_muted = false;

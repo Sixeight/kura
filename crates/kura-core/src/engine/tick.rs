@@ -238,7 +238,62 @@ impl KuraEngine {
             })
             .collect();
 
-        if targets.is_empty() {
+        struct DiscoverPrCandidate {
+            issue_id: IssueId,
+            issue_key: String,
+            branch_name: Option<String>,
+        }
+        struct RepoDiscoverGroup {
+            repo_dir: PathBuf,
+            candidates: Vec<DiscoverPrCandidate>,
+        }
+
+        let mut discover_by_repo: HashMap<RepoId, RepoDiscoverGroup> = HashMap::new();
+        for issue in &self.state.issues {
+            if issue.status != IssueStatus::InProgress
+                || self.state.is_issue_archived(issue)
+                || self.state.has_sub_issues(&issue.id)
+                || issue
+                    .pr_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+                || self.has_active_or_queued_worker(&issue.id)
+                || self.state.has_running_review(&issue.id)
+                || self.state.pending_attention_for_issue(&issue.id).is_some()
+                || (issue.is_parent()
+                    && self
+                        .state
+                        .parent_context(&issue.id)
+                        .is_some_and(|c| c.state == ParentState::Awake))
+            {
+                continue;
+            }
+            if !self.repo_github_available(&issue.repo_id) {
+                continue;
+            }
+            let Some(repo_dir) = self
+                .state
+                .repo_by_id(&issue.repo_id)
+                .map(|r| PathBuf::from(&r.local_path))
+                .filter(|p| p.exists())
+            else {
+                continue;
+            };
+            discover_by_repo
+                .entry(issue.repo_id.clone())
+                .or_insert_with(|| RepoDiscoverGroup {
+                    repo_dir,
+                    candidates: Vec::new(),
+                })
+                .candidates
+                .push(DiscoverPrCandidate {
+                    issue_id: issue.id.clone(),
+                    issue_key: issue.key.clone(),
+                    branch_name: issue.branch_name.clone(),
+                });
+        }
+
+        if targets.is_empty() && discover_by_repo.is_empty() {
             return;
         }
 
@@ -269,7 +324,29 @@ impl KuraEngine {
                     result,
                 });
             }
-            let _ = tx.send(ReviewJobResult::PrPollCompleted { results });
+            let mut discovered = Vec::new();
+            for (repo_id, group) in discover_by_repo {
+                if let Ok(open_prs) = list_open_github_prs(&group.repo_dir) {
+                    for cand in group.candidates {
+                        if let Some(matched) = find_matching_open_pr(
+                            &open_prs,
+                            cand.branch_name.as_deref(),
+                            &cand.issue_key,
+                        ) {
+                            discovered.push(DiscoveredPr {
+                                issue_id: cand.issue_id,
+                                repo_id: repo_id.clone(),
+                                issue_key: cand.issue_key,
+                                pr_url: matched.url.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(ReviewJobResult::PrPollCompleted {
+                results,
+                discovered,
+            });
         });
     }
 

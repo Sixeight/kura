@@ -267,6 +267,7 @@ fn pr_poll_merged_transitions_to_done_cleans_worktree_resolves_attention_and_com
             pr_url: fx.pr_url.clone(),
             result: Ok(merged_snap),
         }],
+        discovered: vec![],
     });
     assert!(changed);
 

@@ -13,6 +13,7 @@ mod mcp;
 mod parent;
 mod parent_status;
 mod pr_poll;
+mod pr_review_transition;
 mod prompts;
 mod repo_harnesses;
 mod review;

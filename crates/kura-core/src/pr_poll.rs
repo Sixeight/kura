@@ -253,6 +253,126 @@ pub fn parse_gh_inline_comments_json(json: &str) -> Result<Vec<GhPrFeedbackItem>
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GhOpenPr {
+    pub head_ref_name: String,
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhOpenPrRaw {
+    #[serde(default)]
+    head_ref_name: String,
+    #[serde(default)]
+    url: String,
+}
+
+/// Parse the JSON output of `gh pr list --state open --limit 100 --json headRefName,url`.
+pub fn parse_gh_open_prs_json(json: &str) -> Result<Vec<GhOpenPr>> {
+    let raw_items: Vec<GhOpenPrRaw> =
+        serde_json::from_str(json).context("Failed to parse `gh pr list` JSON")?;
+    Ok(raw_items
+        .into_iter()
+        .filter_map(|item| {
+            let head_ref_name = item.head_ref_name.trim().to_string();
+            let url = item.url.trim().to_string();
+            if head_ref_name.is_empty() || url.is_empty() {
+                None
+            } else {
+                Some(GhOpenPr { head_ref_name, url })
+            }
+        })
+        .collect())
+}
+
+/// Fetch open GitHub PRs for the repository at `work_dir` via `gh pr list`.
+pub fn list_open_github_prs(work_dir: &Path) -> Result<Vec<GhOpenPr>> {
+    let out = Command::new("gh")
+        .current_dir(work_dir)
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            "100",
+            "--json",
+            "headRefName,url",
+        ])
+        .output()
+        .context("Failed to execute `gh pr list`")?;
+    if !out.status.success() {
+        bail!(
+            "gh pr list failed in {}: {}",
+            work_dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    parse_gh_open_prs_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn normalize_branch_ref(branch: &str) -> &str {
+    let trimmed = branch.trim();
+    trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed)
+}
+
+fn branch_contains_issue_key(branch: &str, issue_key: &str) -> bool {
+    let needle = issue_key.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack = branch.to_ascii_lowercase();
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(&needle) {
+        let idx = start + offset;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Find an open GitHub PR matching an issue by exact branch name first, then by `kura/<key>`
+/// worktree branch convention, and finally by issue-key token match on the PR head branch.
+pub fn find_matching_open_pr<'a>(
+    open_prs: &'a [GhOpenPr],
+    branch_name: Option<&str>,
+    issue_key: &str,
+) -> Option<&'a GhOpenPr> {
+    if let Some(branch) = branch_name
+        .map(normalize_branch_ref)
+        .filter(|b| !b.is_empty())
+        && let Some(found) = open_prs
+            .iter()
+            .find(|pr| normalize_branch_ref(&pr.head_ref_name) == branch)
+    {
+        return Some(found);
+    }
+
+    let trimmed_key = issue_key.trim();
+    if trimmed_key.is_empty() {
+        return None;
+    }
+
+    let kura_branch = format!("kura/{}", trimmed_key.to_ascii_lowercase());
+    if let Some(found) = open_prs
+        .iter()
+        .find(|pr| normalize_branch_ref(&pr.head_ref_name).eq_ignore_ascii_case(&kura_branch))
+    {
+        return Some(found);
+    }
+
+    open_prs
+        .iter()
+        .find(|pr| branch_contains_issue_key(normalize_branch_ref(&pr.head_ref_name), trimmed_key))
+}
+
 /// Fetch the latest GitHub PR state, reviews, conversation comments, and (when open)
 /// inline review comments via `gh`.
 pub fn poll_github_pr(work_dir: &Path, pr_url: &str) -> Result<GhPrSnapshot> {
@@ -578,5 +698,45 @@ mod tests {
         assert!(prompt.contains("SIX-63"));
         assert!(prompt.contains("src/main.rs:12"));
         assert!(prompt.contains("Add null check"));
+    }
+
+    #[test]
+    fn parses_and_matches_open_prs_by_branch_or_issue_key() {
+        let raw = json!([
+            {
+                "headRefName": "sixeight/six-12-something",
+                "url": "https://github.com/Sixeight/kura/pull/12"
+            },
+            {
+                "headRefName": "kura/six-120",
+                "url": "https://github.com/Sixeight/kura/pull/120"
+            },
+            {
+                "headRefName": "feat/custom-branch",
+                "url": "https://github.com/Sixeight/kura/pull/200"
+            }
+        ])
+        .to_string();
+
+        let prs = parse_gh_open_prs_json(&raw).unwrap();
+        assert_eq!(prs.len(), 3);
+
+        // Exact branch name match takes precedence
+        assert_eq!(
+            find_matching_open_pr(&prs, Some("feat/custom-branch"), "SIX-12")
+                .map(|p| p.url.as_str()),
+            Some("https://github.com/Sixeight/kura/pull/200")
+        );
+        // kura/<key> match works when branch_name is missing or different
+        assert_eq!(
+            find_matching_open_pr(&prs, Some("sixeight/other"), "SIX-120").map(|p| p.url.as_str()),
+            Some("https://github.com/Sixeight/kura/pull/120")
+        );
+        // Issue key token matching does not falsely match SIX-12 against SIX-120
+        assert_eq!(
+            find_matching_open_pr(&prs, None, "SIX-12").map(|p| p.url.as_str()),
+            Some("https://github.com/Sixeight/kura/pull/12")
+        );
+        assert_eq!(find_matching_open_pr(&prs, None, "SIX-1"), None);
     }
 }
