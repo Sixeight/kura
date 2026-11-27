@@ -594,6 +594,7 @@ fn render_selected_detail(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], 
                     SessionRole::Reviewer => Color::Green,
                     SessionRole::Supervisor => Color::Yellow,
                     SessionRole::Knowledge => Color::Blue,
+                    SessionRole::External => Color::LightMagenta,
                 };
                 Row::new(vec![
                     Cell::from(t.session_role(s.role)).style(Style::default().fg(role_color)),
