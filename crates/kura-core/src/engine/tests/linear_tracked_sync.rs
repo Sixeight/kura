@@ -456,3 +456,254 @@ linear_team = "ENG"
         Some("Released")
     );
 }
+
+#[test]
+fn idle_in_progress_issues_follow_linear_status_instead_of_staying_stuck_in_running() {
+    let (mut engine, push_rx) = linear_push_test_engine();
+
+    let mut parent_review = linear_test_issue("p-rev", IssueStatus::InProgress);
+    parent_review.key = "PF-1067".into();
+    let mut parent_todo = linear_test_issue("p-todo", IssueStatus::InProgress);
+    parent_todo.key = "PF-898".into();
+    let mut parent_backlog = linear_test_issue("p-back", IssueStatus::InProgress);
+    parent_backlog.key = "PF-1042".into();
+    let mut sub_review = linear_test_issue("s-rev", IssueStatus::InProgress);
+    sub_review.key = "TDA-3352".into();
+    sub_review.kind = IssueKind::Sub {
+        parent_id: IssueId("p-rev".into()),
+    };
+
+    engine.state.issues.extend([
+        parent_review.clone(),
+        parent_todo.clone(),
+        parent_backlog.clone(),
+        sub_review.clone(),
+    ]);
+    // Sleeping parent with no active workers must still follow Linear when moved back to Backlog.
+    engine.state.parent_contexts.push(ParentContext {
+        issue_id: IssueId("p-back".into()),
+        state: ParentState::Sleeping,
+        summary: "idle".into(),
+        plan: vec![],
+        decisions: vec![],
+        messages: vec![],
+        wake_count: 1,
+        total_tokens: 0,
+        last_woke_reason: None,
+        last_woke_at: None,
+        awake_ticks_remaining: 0,
+    });
+    engine.dispatch(Command::Tick).unwrap();
+    assert!(push_rx.try_recv().is_err());
+
+    let sync_tx = match &engine.mode {
+        EngineMode::Live { sync_tx, .. } => sync_tx.clone(),
+        _ => unreachable!(),
+    };
+    sync_tx
+        .send(LinearSyncOutcome {
+            issues: vec![
+                Issue {
+                    status: IssueStatus::InReview,
+                    linear_fields: Some(LinearFields {
+                        state_name: "In Review".into(),
+                        ..Default::default()
+                    }),
+                    ..parent_review
+                },
+                Issue {
+                    status: IssueStatus::Ready,
+                    linear_fields: Some(LinearFields {
+                        state_name: "Todo".into(),
+                        ..Default::default()
+                    }),
+                    ..parent_todo
+                },
+                Issue {
+                    status: IssueStatus::Backlog,
+                    linear_fields: Some(LinearFields {
+                        state_name: "Backlog".into(),
+                        ..Default::default()
+                    }),
+                    ..parent_backlog
+                },
+                Issue {
+                    status: IssueStatus::InReview,
+                    linear_fields: Some(LinearFields {
+                        state_name: "In Review".into(),
+                        ..Default::default()
+                    }),
+                    ..sub_review
+                },
+            ],
+            synced_repo_ids: HashSet::from([RepoId("repo-1".into())]),
+            errors: Vec::new(),
+        })
+        .unwrap();
+    engine.dispatch(Command::Tick).unwrap();
+
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("p-rev".into()))
+            .unwrap()
+            .status,
+        IssueStatus::InReview
+    );
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("p-todo".into()))
+            .unwrap()
+            .status,
+        IssueStatus::Ready
+    );
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("p-back".into()))
+            .unwrap()
+            .status,
+        IssueStatus::Backlog
+    );
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("s-rev".into()))
+            .unwrap()
+            .status,
+        IssueStatus::InReview
+    );
+    assert!(
+        push_rx.try_recv().is_err(),
+        "Linear-originated status transitions must not echo back to Linear"
+    );
+}
+
+#[test]
+fn active_local_runtime_status_is_still_preserved_during_linear_sync() {
+    let (mut engine, _push_rx) = linear_push_test_engine();
+    let now = Utc::now();
+
+    // 1) Sub-issue with an active Running worker stays InProgress even when Linear says Todo.
+    let worker_issue = linear_test_issue("w-1", IssueStatus::InProgress);
+    // 2) Parent with an Awake ParentOrchestrator stays InProgress even when Linear says Todo.
+    let awake_parent = linear_test_issue("p-awake", IssueStatus::InProgress);
+    // 3) Local InReview issue with review_summary stays InReview when Linear still says InProgress,
+    //    but follows Linear if moved back to Todo.
+    let mut local_review = linear_test_issue("r-local", IssueStatus::InReview);
+    local_review.review_summary = Some(ReviewSummary::default());
+    // 4) Linear-only InReview issue (no local review/PR) follows Linear back to InProgress.
+    let linear_review = linear_test_issue("r-linear", IssueStatus::InReview);
+
+    engine.state.issues.extend([
+        worker_issue.clone(),
+        awake_parent.clone(),
+        local_review.clone(),
+        linear_review.clone(),
+    ]);
+    engine.state.sessions.push(AgentSession {
+        id: SessionId("sess-w1".into()),
+        issue_id: IssueId("w-1".into()),
+        repo_id: RepoId("repo-1".into()),
+        role: SessionRole::SubWorker,
+        status: SessionStatus::Running,
+        backend: AgentBackend::Simulated,
+        model: "test".into(),
+        effort: None,
+        external_session_id: None,
+        worktree_path: None,
+        progress_pct: 50,
+        tokens_used: 0,
+        token_usage: TokenUsage::default(),
+        started_at: now,
+        updated_at: now,
+        logs: vec![],
+        final_report: None,
+        progress: SessionProgress::default(),
+    });
+    engine.state.parent_contexts.push(ParentContext {
+        issue_id: IssueId("p-awake".into()),
+        state: ParentState::Awake,
+        summary: "deciding".into(),
+        plan: vec![],
+        decisions: vec![],
+        messages: vec![],
+        wake_count: 1,
+        total_tokens: 0,
+        last_woke_reason: None,
+        last_woke_at: None,
+        awake_ticks_remaining: 3,
+    });
+
+    engine.merge_synced_issues(vec![
+        Issue {
+            status: IssueStatus::Ready,
+            ..worker_issue.clone()
+        },
+        Issue {
+            status: IssueStatus::Ready,
+            ..awake_parent.clone()
+        },
+        Issue {
+            status: IssueStatus::InProgress,
+            ..local_review.clone()
+        },
+        Issue {
+            status: IssueStatus::InProgress,
+            ..linear_review.clone()
+        },
+    ]);
+
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("w-1".into()))
+            .unwrap()
+            .status,
+        IssueStatus::InProgress
+    );
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("p-awake".into()))
+            .unwrap()
+            .status,
+        IssueStatus::InProgress
+    );
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("r-local".into()))
+            .unwrap()
+            .status,
+        IssueStatus::InReview
+    );
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("r-linear".into()))
+            .unwrap()
+            .status,
+        IssueStatus::InProgress
+    );
+
+    // Moving local_review explicitly back to Todo in Linear updates its status to Ready.
+    engine.merge_synced_issues(vec![
+        worker_issue,
+        awake_parent,
+        Issue {
+            status: IssueStatus::Ready,
+            ..local_review
+        },
+        linear_review,
+    ]);
+    assert_eq!(
+        engine
+            .state()
+            .issue_by_id(&IssueId("r-local".into()))
+            .unwrap()
+            .status,
+        IssueStatus::Ready
+    );
+}

@@ -739,7 +739,12 @@ impl KuraEngine {
         let mut moved_to_in_progress = Vec::new();
         for mut incoming in fetched {
             let incoming_archived = incoming.is_archived();
-            if let Some(existing) = self.state.issues.iter_mut().find(|i| i.id == incoming.id) {
+            if let Some(existing_idx) = self.state.issues.iter().position(|i| i.id == incoming.id) {
+                let preserve_local_status = self.should_preserve_local_status_on_linear_sync(
+                    &self.state.issues[existing_idx],
+                    incoming.status,
+                );
+                let existing = &mut self.state.issues[existing_idx];
                 // Compare with the current value so the echo of kura's own InProgress push
                 // (already InProgress locally) never re-triggers a start.
                 if matches!(existing.status, IssueStatus::Backlog | IssueStatus::Ready)
@@ -754,15 +759,11 @@ impl KuraEngine {
                 existing.kind = incoming.kind;
                 existing.linear_url = incoming.linear_url;
                 existing.linear_fields = incoming.linear_fields.take();
-                // Linear "completed" maps to Archived and always takes precedence so tasks
-                // completed in Linear are archived even if still active/in-review locally.
-                // Otherwise preserve local agent runtime status when active or awaiting human input.
-                if incoming_archived
-                    || !matches!(
-                        existing.status,
-                        IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
-                    )
-                {
+                // Linear "completed"/"canceled" maps to Archived and always takes precedence.
+                // Otherwise preserve local agent runtime status only while the issue actually
+                // has active local work (running/queued worker, awake parent, running review,
+                // pending attention, or unreviewed local diff/PR); idle issues follow Linear.
+                if !preserve_local_status {
                     existing.status = incoming.status;
                 }
                 if existing.status != IssueStatus::InReview {
@@ -1063,6 +1064,42 @@ impl KuraEngine {
         Ok(Some(err_msg))
     }
 
+    /// Linear 同期時に kura 側のローカル状態（`InProgress` / `WaitingHuman` / `InReview`）を
+    /// 維持すべきかを判定する。実際にアクティブな Worker / Review / 起動中 Parent / 未解決 Attention や
+    /// ローカルレビュー成果物がある場合のみローカル状態を優先し、それ以外は Linear の状態へ追従する。
+    pub(super) fn should_preserve_local_status_on_linear_sync(
+        &self,
+        existing: &Issue,
+        incoming_status: IssueStatus,
+    ) -> bool {
+        if incoming_status.is_archived() {
+            return false;
+        }
+        match existing.status {
+            IssueStatus::WaitingHuman => {
+                self.state
+                    .pending_attention_for_issue(&existing.id)
+                    .is_some()
+                    || !self.active_workers_blocking_archive(existing).is_empty()
+            }
+            IssueStatus::InProgress => {
+                !self.active_workers_blocking_archive(existing).is_empty()
+                    || self.state.has_running_review(&existing.id)
+                    || (existing.is_parent()
+                        && self
+                            .state
+                            .parent_context(&existing.id)
+                            .is_some_and(|c| c.state == ParentState::Awake))
+            }
+            IssueStatus::InReview => {
+                self.state.has_running_review(&existing.id)
+                    || (incoming_status == IssueStatus::InProgress
+                        && (existing.review_summary.is_some() || existing.pr_url.is_some()))
+            }
+            _ => false,
+        }
+    }
+
     /// Linear の `issueUpdate` 結果を kura の内部状態へ整合的に反映する。
     /// `Issue.status`・`Issue.linear_fields`・`linear_status.baseline`・`ParentContext`・未解決 Attention を同期する。
     pub(super) fn apply_linear_issue_update(
@@ -1072,47 +1109,42 @@ impl KuraEngine {
         state_updated: bool,
         resolve_reason: &str,
     ) {
-        let Some((is_parent, effective_status, status_synced)) = self
-            .state
-            .issues
-            .iter_mut()
-            .find(|i| &i.id == target_id)
-            .map(|existing| {
-                existing.title = updated.title.clone();
-                existing.description = updated.description.clone();
-                existing.repo_id = updated.repo_id.clone();
-                match existing.linear_fields.as_mut() {
-                    Some(fields) => {
-                        fields.state_name = updated.state_name.clone();
-                        fields.priority = updated.priority;
-                        fields.labels = updated.labels.clone();
-                    }
-                    None => {
-                        existing.linear_fields = Some(LinearFields {
-                            state_name: updated.state_name.clone(),
-                            priority: updated.priority,
-                            assignee: None,
-                            labels: updated.labels.clone(),
-                        });
-                    }
-                }
-                let should_update_status = state_updated
-                    || updated.status.is_archived()
-                    || !matches!(
-                        existing.status,
-                        IssueStatus::WaitingHuman | IssueStatus::InProgress | IssueStatus::InReview
-                    );
-                if should_update_status {
-                    existing.status = updated.status;
-                }
-                if existing.status != IssueStatus::InReview {
-                    existing.review_muted = false;
-                }
-                (existing.is_parent(), existing.status, should_update_status)
-            })
-        else {
+        let Some(existing_idx) = self.state.issues.iter().position(|i| &i.id == target_id) else {
             return;
         };
+        let preserve_local_status = !state_updated
+            && self.should_preserve_local_status_on_linear_sync(
+                &self.state.issues[existing_idx],
+                updated.status,
+            );
+        let existing = &mut self.state.issues[existing_idx];
+        existing.title = updated.title.clone();
+        existing.description = updated.description.clone();
+        existing.repo_id = updated.repo_id.clone();
+        match existing.linear_fields.as_mut() {
+            Some(fields) => {
+                fields.state_name = updated.state_name.clone();
+                fields.priority = updated.priority;
+                fields.labels = updated.labels.clone();
+            }
+            None => {
+                existing.linear_fields = Some(LinearFields {
+                    state_name: updated.state_name.clone(),
+                    priority: updated.priority,
+                    assignee: None,
+                    labels: updated.labels.clone(),
+                });
+            }
+        }
+        let should_update_status = !preserve_local_status;
+        if should_update_status {
+            existing.status = updated.status;
+        }
+        if existing.status != IssueStatus::InReview {
+            existing.review_muted = false;
+        }
+        let (is_parent, effective_status, status_synced) =
+            (existing.is_parent(), existing.status, should_update_status);
 
         if status_synced {
             self.linear_status
