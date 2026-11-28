@@ -71,7 +71,7 @@ fn footer_advertises_views_1_to_6_on_every_view() {
         ViewMode::Board,
         ViewMode::Usage,
         ViewMode::Settings,
-        ViewMode::Monitor,
+        ViewMode::Timeline,
     ] {
         app.set_view(view);
         terminal.clear().unwrap();

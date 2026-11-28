@@ -75,8 +75,8 @@ impl App {
             return actions;
         }
 
-        if self.view == ViewMode::Monitor
-            && let Some(sess) = self.selected_monitor_session()
+        if self.view == ViewMode::Timeline
+            && let Some(sess) = self.selected_timeline_session()
             && sess.is_external()
         {
             let has_pane = self
@@ -650,8 +650,8 @@ impl App {
     /// Opens the selected worker's agent session interactively,
     /// pausing the headless worker first if it is running.
     pub fn attach_selected_worker(&mut self) {
-        if self.view == ViewMode::Monitor
-            && let Some(sess) = self.selected_monitor_session().cloned()
+        if self.view == ViewMode::Timeline
+            && let Some(sess) = self.selected_timeline_session().cloned()
             && sess.is_external()
         {
             self.focus_or_attach_external_session(&sess);
@@ -849,7 +849,7 @@ impl App {
             ViewMode::Tree
             | ViewMode::Board
             | ViewMode::Usage
-            | ViewMode::Monitor
+            | ViewMode::Timeline
             | ViewMode::Settings => {
                 if let Some(issue_id) = self.selected_issue_id() {
                     self.state()
@@ -883,7 +883,7 @@ impl App {
                     i.status == IssueStatus::InReview && !state.has_sub_issues(&i.id)
                 })
             }),
-            ViewMode::Usage | ViewMode::Monitor | ViewMode::Settings => None,
+            ViewMode::Usage | ViewMode::Timeline | ViewMode::Settings => None,
         };
 
         if let Some(issue_id) = review_issue_id {
@@ -946,7 +946,7 @@ impl App {
                     .map(|a| a.id.clone()),
                 None => None,
             },
-            ViewMode::Tree | ViewMode::Board | ViewMode::Usage | ViewMode::Monitor => {
+            ViewMode::Tree | ViewMode::Board | ViewMode::Usage | ViewMode::Timeline => {
                 self.selected_issue_id().and_then(|issue_id| {
                     self.state()
                         .pending_attention_for_issue(&issue_id)
@@ -970,8 +970,8 @@ impl App {
     }
 
     pub fn dismiss_or_toggle_mute_for_selection(&mut self) {
-        if self.view == ViewMode::Monitor
-            && let Some(sess) = self.selected_monitor_session().cloned()
+        if self.view == ViewMode::Timeline
+            && let Some(sess) = self.selected_timeline_session().cloned()
             && sess.is_external()
         {
             let label = self.state().session_display_key(&sess);
@@ -1040,7 +1040,7 @@ impl App {
                 _ => None,
             },
             ViewMode::Tree | ViewMode::Board => self.selected_issue_id(),
-            ViewMode::Usage | ViewMode::Monitor | ViewMode::Settings => None,
+            ViewMode::Usage | ViewMode::Timeline | ViewMode::Settings => None,
         };
         let Some(issue_id) = target else {
             let msg = self.t().toast_no_review_to_mute();

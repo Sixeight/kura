@@ -413,6 +413,35 @@ impl App {
                         action: ActionKind::ToggleUsageArchived,
                     });
                 }
+                if self.view == ViewMode::Timeline {
+                    entries.push(WhichKeyEntry {
+                        key: 'a',
+                        label: t.wk_timeline_active_only().into(),
+                        detail: Some(
+                            if self.timeline_active_only {
+                                t.timeline_filter_active()
+                            } else {
+                                t.timeline_filter_all()
+                            }
+                            .into(),
+                        ),
+                        enabled: true,
+                        accent: if self.timeline_active_only {
+                            ActionAccent::Warning
+                        } else {
+                            ActionAccent::Default
+                        },
+                        action: ActionKind::ToggleTimelineActive,
+                    });
+                    entries.push(WhichKeyEntry {
+                        key: 'z',
+                        label: t.wk_timeline_window().into(),
+                        detail: Some(self.timeline_window.short_label().into()),
+                        enabled: true,
+                        accent: ActionAccent::Primary,
+                        action: ActionKind::CycleTimelineWindow,
+                    });
+                }
                 entries.push(WhichKeyEntry {
                     key: 'c',
                     label: t.wk_clear_filters().into(),
@@ -451,12 +480,12 @@ impl App {
                 accent: ActionAccent::Default,
             });
         }
-        if self.view == ViewMode::Monitor && self.selected_issue_id().is_some() {
+        if self.view == ViewMode::Timeline && self.selected_issue_id().is_some() {
             items.push(ActionMenuItem {
                 category: ActionCategory::Primary,
-                kind: ActionKind::OpenMonitorInTree,
+                kind: ActionKind::OpenTimelineInTree,
                 shortcut: "Enter",
-                label: t.monitor_open_hint().into(),
+                label: t.timeline_open_hint().into(),
                 detail: None,
                 accent: ActionAccent::Primary,
             });
@@ -748,6 +777,35 @@ impl App {
                 accent: ActionAccent::Default,
             });
         }
+        if self.view == ViewMode::Timeline {
+            items.push(ActionMenuItem {
+                category: ActionCategory::Filter,
+                kind: ActionKind::ToggleTimelineActive,
+                shortcut: "f a",
+                label: t.wk_timeline_active_only().into(),
+                detail: Some(
+                    if self.timeline_active_only {
+                        t.timeline_filter_active()
+                    } else {
+                        t.timeline_filter_all()
+                    }
+                    .into(),
+                ),
+                accent: if self.timeline_active_only {
+                    ActionAccent::Warning
+                } else {
+                    ActionAccent::Default
+                },
+            });
+            items.push(ActionMenuItem {
+                category: ActionCategory::Filter,
+                kind: ActionKind::CycleTimelineWindow,
+                shortcut: "h/l",
+                label: t.wk_timeline_window().into(),
+                detail: Some(self.timeline_window.short_label().into()),
+                accent: ActionAccent::Primary,
+            });
+        }
         items.push(ActionMenuItem {
             category: ActionCategory::Filter,
             kind: ActionKind::CycleRepoFilter,
@@ -807,7 +865,9 @@ impl App {
         match action {
             ActionKind::ResolveAttention => self.open_attention_for_selection(),
             ActionKind::DismissAttention => self.dismiss_attention_for_selection(),
-            ActionKind::OpenMonitorInTree => self.open_selected_monitor_issue(),
+            ActionKind::OpenTimelineInTree => self.open_selected_timeline_issue(),
+            ActionKind::ToggleTimelineActive => self.toggle_timeline_active_only(),
+            ActionKind::CycleTimelineWindow => self.cycle_timeline_window_next(),
             ActionKind::StartIssue => self.start_selected_parent(),
             ActionKind::RefineParent => self.refine_selected_parent(),
             ActionKind::DecomposeParent => self.decompose_selected_parent(),

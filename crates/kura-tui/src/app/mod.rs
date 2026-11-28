@@ -15,10 +15,10 @@ pub use attach::plan_attach;
 pub use attach::{AgentBinaries, plan_attach_with_text};
 pub use types::{
     ActionAccent, ActionCategory, ActionKind, ActionMenuItem, ActionMenuModal, ActiveModal,
-    AttentionModal, AvailableActions, CompactInboxPane, CompactMonitorTab, DetailTab,
+    AttentionModal, AvailableActions, CompactInboxPane, CompactTimelineTab, DetailTab,
     ExternalViewerLaunch, FooterButton, HeartbeatModal, InboxItem, IssueUsageRow, KeyPrefix,
     LinearStatusModal, NotificationsModal, ParentMessageModal, ReviewMenuAction, ReviewModal,
-    TextInput, TreeRow, UsageSortMode, ViewMode, WhichKeyEntry, WorkerConfigField,
+    TextInput, TimelineWindow, TreeRow, UsageSortMode, ViewMode, WhichKeyEntry, WorkerConfigField,
     WorkerConfigModal,
 };
 
@@ -247,7 +247,9 @@ pub struct App {
     pub board_col: usize,
     pub board_row: usize,
     pub usage_idx: usize,
-    pub monitor_idx: usize,
+    pub timeline_idx: usize,
+    pub timeline_window: TimelineWindow,
+    pub timeline_active_only: bool,
     pub usage_include_archived: bool,
     pub usage_sort: UsageSortMode,
     pub collapsed_parents: HashSet<IssueId>,
@@ -288,8 +290,8 @@ pub struct App {
     pub compact_tree_detail: bool,
     /// In compact Inbox view, which sub-pane is shown.
     pub compact_inbox_pane: CompactInboxPane,
-    /// In compact Monitor view, which sub-tab is shown.
-    pub compact_monitor_tab: CompactMonitorTab,
+    /// In compact Timeline view, which sub-tab is shown.
+    pub compact_timeline_tab: CompactTimelineTab,
     /// In compact Usage view, whether Issue Detail is currently shown instead of Ranking list.
     pub compact_usage_detail: bool,
     pub cached_diff: Option<IssueDiff>,
@@ -331,7 +333,7 @@ pub struct App {
     /// First visible item of each list in the last render. Reusing it keeps rows from
     /// shifting under the pointer when a click moves the selection within the viewport.
     pub tree_scroll: Cell<usize>,
-    pub monitor_scroll: Cell<usize>,
+    pub timeline_scroll: Cell<usize>,
     pub inbox_scroll: Cell<usize>,
     pub usage_scroll: Cell<usize>,
     /// (column, first visible card) of the active Board column.
@@ -373,7 +375,9 @@ impl App {
             board_col: 0,
             board_row: 0,
             usage_idx: 0,
-            monitor_idx: 0,
+            timeline_idx: 0,
+            timeline_window: TimelineWindow::Auto,
+            timeline_active_only: false,
             usage_include_archived: true,
             usage_sort: UsageSortMode::Tokens,
             collapsed_parents: HashSet::new(),
@@ -400,7 +404,7 @@ impl App {
             viewport_width: Cell::new(0),
             compact_tree_detail: false,
             compact_inbox_pane: CompactInboxPane::List,
-            compact_monitor_tab: CompactMonitorTab::Workers,
+            compact_timeline_tab: CompactTimelineTab::Lanes,
             compact_usage_detail: false,
             cached_diff: None,
             diff_error: None,
@@ -427,7 +431,7 @@ impl App {
             hit_map: HitMap::default(),
             link_map: LinkMap::default(),
             tree_scroll: Cell::new(0),
-            monitor_scroll: Cell::new(0),
+            timeline_scroll: Cell::new(0),
             inbox_scroll: Cell::new(0),
             usage_scroll: Cell::new(0),
             board_scroll: Cell::new((0, 0)),
@@ -803,7 +807,8 @@ impl App {
             ViewMode::Settings => {
                 self.settings.focus == SettingsPaneFocus::Fields && !self.settings.is_editing()
             }
-            ViewMode::Board | ViewMode::Monitor => false,
+            ViewMode::Timeline => self.compact_timeline_tab == CompactTimelineTab::Detail,
+            ViewMode::Board => false,
         }
     }
 
@@ -824,6 +829,10 @@ impl App {
             }
             ViewMode::Usage if self.compact_usage_detail => {
                 self.compact_usage_detail = false;
+                true
+            }
+            ViewMode::Timeline if self.compact_timeline_tab == CompactTimelineTab::Detail => {
+                self.compact_timeline_tab = CompactTimelineTab::Lanes;
                 true
             }
             ViewMode::Settings if self.settings.focus == SettingsPaneFocus::Fields => {
@@ -857,20 +866,20 @@ impl App {
             ViewMode::Inbox => ViewMode::Board,
             ViewMode::Board => ViewMode::Usage,
             ViewMode::Usage => ViewMode::Settings,
-            ViewMode::Settings => ViewMode::Monitor,
-            ViewMode::Monitor => ViewMode::Tree,
+            ViewMode::Settings => ViewMode::Timeline,
+            ViewMode::Timeline => ViewMode::Tree,
         };
         self.clamp_selections();
     }
 
     pub fn cycle_view_prev(&mut self) {
         self.view = match self.view {
-            ViewMode::Tree => ViewMode::Monitor,
+            ViewMode::Tree => ViewMode::Timeline,
             ViewMode::Inbox => ViewMode::Tree,
             ViewMode::Board => ViewMode::Inbox,
             ViewMode::Usage => ViewMode::Board,
             ViewMode::Settings => ViewMode::Usage,
-            ViewMode::Monitor => ViewMode::Settings,
+            ViewMode::Timeline => ViewMode::Settings,
         };
         self.clamp_selections();
     }

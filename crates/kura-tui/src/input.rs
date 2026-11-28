@@ -100,7 +100,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('3') => app.set_view(app::ViewMode::Board),
         KeyCode::Char('4') => app.set_view(app::ViewMode::Usage),
         KeyCode::Char('5') | KeyCode::Char(',') => app.set_view(app::ViewMode::Settings),
-        KeyCode::Char('6') => app.set_view(app::ViewMode::Monitor),
+        KeyCode::Char('6') => app.set_view(app::ViewMode::Timeline),
         KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => app.cycle_view_prev(),
         KeyCode::BackTab => app.cycle_view_prev(),
         KeyCode::Tab => app.cycle_view(),
@@ -123,8 +123,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Enter => {
             if app.view == app::ViewMode::Settings {
                 app.activate_settings_selected();
-            } else if app.view == app::ViewMode::Monitor {
-                app.open_selected_monitor_issue();
+            } else if app.view == app::ViewMode::Timeline {
+                app.open_selected_timeline_issue();
             } else {
                 app.open_attention_for_selection();
             }

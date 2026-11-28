@@ -89,10 +89,6 @@ impl Text {
         self.pick("Tree view", "ツリー画面")
     }
 
-    pub const fn inbox_hint_monitor(self) -> &'static str {
-        self.pick("Monitor progress", "モニター画面で進捗確認")
-    }
-
     pub const fn inbox_hint_start_in_tree(self) -> &'static str {
         self.pick("start an issue in Tree", "ツリー画面からイシューを開始")
     }
@@ -167,14 +163,6 @@ impl Text {
 
     pub const fn compact_activity_tab(self) -> &'static str {
         self.pick("Log", "履歴")
-    }
-
-    pub const fn compact_workers_tab(self) -> &'static str {
-        self.pick("Workers", "ワーカー")
-    }
-
-    pub const fn compact_milestones_tab(self) -> &'static str {
-        self.pick("Timeline", "履歴")
     }
 
     pub const fn sessions_table_headers(self) -> [&'static str; 11] {
@@ -271,27 +259,6 @@ impl Text {
         self.pick("Milestones", "マイルストーン")
     }
 
-    pub fn monitor_workers_title(self, count: usize) -> String {
-        match self.lang {
-            Language::En => format!("Parallel Workers ({count})"),
-            Language::Ja => format!("並列ワーカー ({count})"),
-        }
-    }
-
-    pub fn monitor_running_count(self, count: usize) -> String {
-        match self.lang {
-            Language::En => format!("{count} running"),
-            Language::Ja => format!("稼働中 {count}"),
-        }
-    }
-
-    pub fn monitor_waiting_count(self, count: usize) -> String {
-        match self.lang {
-            Language::En => format!("{count} waiting"),
-            Language::Ja => format!("待機 {count}"),
-        }
-    }
-
     pub fn monitor_files_count(self, count: usize) -> String {
         match self.lang {
             Language::En => {
@@ -305,19 +272,11 @@ impl Text {
         }
     }
 
-    pub const fn monitor_open_hint(self) -> &'static str {
-        self.pick("Enter: open in Tree", "Enter: ツリーで開く")
-    }
-
     pub const fn monitor_empty(self) -> &'static str {
         self.pick(
             "No active or recent worker sessions yet.",
             "稼働中または最近のワーカーセッションはまだありません。",
         )
-    }
-
-    pub const fn monitor_no_milestones(self) -> &'static str {
-        self.pick("No milestones yet.", "マイルストーンはまだありません。")
     }
 }
 

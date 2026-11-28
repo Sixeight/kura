@@ -4,6 +4,7 @@ mod enums;
 mod inbox;
 mod modals;
 mod notifications;
+mod timeline;
 mod toasts;
 mod tree;
 mod usage;

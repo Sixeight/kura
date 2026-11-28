@@ -76,20 +76,20 @@ fn monitor_inbox_tree_and_usage_render_external_sessions() {
         None,
     );
 
-    // 1. Monitor view shows [EXT] badge, branch, and blocker/prompt summary
-    app.set_view(ViewMode::Monitor);
+    // 1. Timeline view shows [EXT] badge, branch, and blocker/prompt summary
+    app.set_view(ViewMode::Timeline);
     let backend = TestBackend::new(140, 40);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
-    let mon_screen = screen_text(&terminal);
-    assert!(mon_screen.contains("[EXT]"), "monitor screen:\n{mon_screen}");
+    let tl_screen = screen_text(&terminal);
+    assert!(tl_screen.contains("[EXT]"), "timeline screen:\n{tl_screen}");
     assert!(
-        mon_screen.contains("EXT:my-side-project"),
-        "monitor screen:\n{mon_screen}"
+        tl_screen.contains("EXT:my-side-project"),
+        "timeline screen:\n{tl_screen}"
     );
     assert!(
-        mon_screen.contains("Bash: cargo test"),
-        "monitor screen:\n{mon_screen}"
+        tl_screen.contains("Bash: cargo test"),
+        "timeline screen:\n{tl_screen}"
     );
 
     // 2. Tree view shows ext! badge on the linked issue
@@ -115,14 +115,14 @@ fn monitor_inbox_tree_and_usage_render_external_sessions() {
             .any(|r| r.issue_key == "EXT:my-side-project" && r.total_tokens == 1_750)
     );
 
-    // 5. Dismissing the selected external session in Monitor removes it
-    app.set_view(ViewMode::Monitor);
+    // 5. Dismissing the selected external session in Timeline removes it
+    app.set_view(ViewMode::Timeline);
     let standalone_idx = app
-        .monitor_sessions()
+        .timeline_sessions()
         .iter()
         .position(|s| s.external_session_id.as_deref() == Some("ext-standalone"))
-        .expect("standalone session listed in monitor");
-    app.monitor_idx = standalone_idx;
+        .expect("standalone session listed in timeline");
+    app.timeline_idx = standalone_idx;
     app.dismiss_or_toggle_mute_for_selection();
     assert!(
         app.state()

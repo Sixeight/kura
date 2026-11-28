@@ -635,13 +635,13 @@ impl Text {
                 bindings: &[
                     (
                         "1-6 / ,",
-                        "Switch view (Tree / Inbox / Board / Usage / Settings / Monitor)",
+                        "Switch view (Tree / Inbox / Board / Usage / Settings / Timeline)",
                     ),
                     ("Tab / Shift+Tab", "Cycle views forward / backward"),
                     ("j / k  (↑ / ↓)", "Move selection"),
                     (
                         "h / l  (← / →)",
-                        "Detail tab / Board column / Settings pane",
+                        "Detail tab / Board column / Timeline zoom / Settings pane",
                     ),
                     ("gg / G", "Jump to top / bottom"),
                     ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
@@ -743,13 +743,13 @@ impl Text {
                 bindings: &[
                     (
                         "1-6 / ,",
-                        "画面切替 (ツリー / 受信箱 / ボード / 使用量 / 設定 / モニター)",
+                        "画面切替 (ツリー / 受信箱 / ボード / 使用量 / 設定 / タイムライン)",
                     ),
                     ("Tab / Shift+Tab", "画面を次 / 前へ切替"),
                     ("j / k  (↑ / ↓)", "選択を移動"),
                     (
                         "h / l  (← / →)",
-                        "詳細タブ切替 / ボード列移動 / 設定ペイン切替",
+                        "詳細タブ切替 / ボード列移動 / タイムライン時間幅 / 設定ペイン",
                     ),
                     ("gg / G", "先頭 / 末尾へジャンプ"),
                     ("Ctrl+d / Ctrl+u", "半ページ下 / 上へ移動"),

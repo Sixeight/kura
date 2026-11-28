@@ -51,6 +51,14 @@ impl Text {
         self.pick("Backlog: hidden", "Backlog: 非表示")
     }
 
+    pub const fn toast_timeline_active_only(self) -> &'static str {
+        self.pick("Timeline: active agents only", "タイムライン: 稼働中のみ表示")
+    }
+
+    pub const fn toast_timeline_all_sessions(self) -> &'static str {
+        self.pick("Timeline: all agents", "タイムライン: 全エージェント表示")
+    }
+
     pub const fn toast_only_backlog_to_todo(self) -> &'static str {
         self.pick(
             "Only Backlog issues can move to Todo",

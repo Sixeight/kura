@@ -41,7 +41,7 @@ pub(super) fn shortcut_screens() -> Vec<(&'static str, App)> {
         ("board", app::ViewMode::Board),
         ("usage", app::ViewMode::Usage),
         ("settings", app::ViewMode::Settings),
-        ("monitor", app::ViewMode::Monitor),
+        ("timeline", app::ViewMode::Timeline),
     ] {
         let mut app = App::new(KuraEngine::with_demo_data());
         app.set_view(view);

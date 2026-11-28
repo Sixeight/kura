@@ -564,8 +564,8 @@ impl SessionProgress {
                 phase,
                 label: label.into(),
             });
-            if self.milestones.len() > 12 {
-                let drop_n = self.milestones.len() - 12;
+            if self.milestones.len() > 24 {
+                let drop_n = self.milestones.len() - 24;
                 self.milestones.drain(0..drop_n);
             }
         }

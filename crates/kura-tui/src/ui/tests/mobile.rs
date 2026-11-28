@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{CompactInboxPane, CompactMonitorTab, FooterButton, KeyPrefix, TreeRow};
+use crate::app::{CompactInboxPane, CompactTimelineTab, FooterButton, KeyPrefix, TreeRow};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -42,7 +42,7 @@ fn mobile_iphone_viewports_render_all_views_and_modals_in_en_and_ja() {
                 ViewMode::Board,
                 ViewMode::Usage,
                 ViewMode::Settings,
-                ViewMode::Monitor,
+                ViewMode::Timeline,
             ] {
                 app.set_view(view);
                 terminal.draw(|f| render(f, &app)).unwrap();
@@ -157,7 +157,7 @@ fn mobile_header_keeps_all_six_view_tabs_visible_and_tappable() {
             ViewMode::Board,
             ViewMode::Usage,
             ViewMode::Settings,
-            ViewMode::Monitor,
+            ViewMode::Timeline,
             ViewMode::Tree,
         ] {
             let rect = app
@@ -345,15 +345,15 @@ fn mobile_board_monitor_usage_settings_and_resize_back_to_desktop() {
     tap(&mut app, col2);
     assert_eq!(app.board_col, 2);
 
-    // Monitor: tap Timeline tab
-    app.set_view(ViewMode::Monitor);
+    // Timeline: tap Detail tab
+    app.set_view(ViewMode::Timeline);
     terminal.draw(|f| render(f, &app)).unwrap();
-    let tl = app
+    let detail_tab = app
         .hit_map
-        .rect_for(MouseTarget::CompactMonitorTab(CompactMonitorTab::Timeline))
+        .rect_for(MouseTarget::CompactTimelineTab(CompactTimelineTab::Detail))
         .unwrap();
-    tap(&mut app, tl);
-    assert_eq!(app.compact_monitor_tab, CompactMonitorTab::Timeline);
+    tap(&mut app, detail_tab);
+    assert_eq!(app.compact_timeline_tab, CompactTimelineTab::Detail);
 
     // Usage: tap row 0 -> opens detail -> tap back -> returns to ranking
     app.set_view(ViewMode::Usage);

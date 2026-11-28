@@ -354,10 +354,17 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             pairs.push(("?", t.action_help(), None));
             pairs.push(("Q", t.action_quit(), None));
         }
-        ViewMode::Monitor => {
+        ViewMode::Timeline => {
             pairs.push(("1-6", t.action_view(), None));
             pairs.push(("j/k", t.action_select(), None));
-            pairs.push(("⏎", t.monitor_open_hint(), Some(Color::Cyan)));
+            pairs.push(("h/l", t.timeline_zoom_hint(), None));
+            pairs.push(("⏎", t.timeline_open_hint(), Some(Color::Cyan)));
+            if let Some(pause_label) = actions.toggle_pause_label {
+                pairs.push(("p", pause_label, None));
+            }
+            if actions.attach_worker {
+                pairs.push(("t", t.action_attach(), None));
+            }
             pairs.push(("f", t.action_filter(), None));
             pairs.push(("o", t.action_open(), open_highlight));
             pairs.push(("Space", t.action_actions(), None));

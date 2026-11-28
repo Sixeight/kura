@@ -9,6 +9,7 @@ mod modals;
 mod model_picker;
 mod settings;
 mod shortcuts;
+mod timeline;
 mod tree;
 mod views;
 

@@ -1,5 +1,5 @@
 use crate::app::{
-    ActionKind, ActiveModal, App, CompactInboxPane, CompactMonitorTab, DetailTab, FooterButton,
+    ActionKind, ActiveModal, App, CompactInboxPane, CompactTimelineTab, DetailTab, FooterButton,
     ViewMode,
 };
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -19,9 +19,11 @@ pub enum MouseTarget {
     TreeRow(usize),
     TreeFold(usize),
     CompactTreeBack,
-    MonitorList,
-    MonitorCard(usize),
-    CompactMonitorTab(CompactMonitorTab),
+    TimelineList,
+    TimelineLane(usize),
+    TimelineToggleActive,
+    TimelineCycleWindow,
+    CompactTimelineTab(CompactTimelineTab),
     DetailPane,
     InboxList,
     InboxCard(usize),
@@ -87,7 +89,7 @@ impl MouseTarget {
             && !matches!(
                 self,
                 Self::TreeList
-                    | Self::MonitorList
+                    | Self::TimelineList
                     | Self::DetailPane
                     | Self::InboxList
                     | Self::InboxDetailPane
@@ -101,7 +103,7 @@ impl MouseTarget {
         matches!(
             self,
             Self::TreeList
-                | Self::MonitorList
+                | Self::TimelineList
                 | Self::DetailPane
                 | Self::InboxList
                 | Self::InboxDetailPane
@@ -385,15 +387,25 @@ impl App {
             MouseTarget::CompactTreeBack => {
                 self.compact_tree_detail = false;
             }
-            MouseTarget::MonitorCard(idx) => {
-                if self.monitor_idx == idx {
-                    self.open_selected_monitor_issue();
+            MouseTarget::TimelineLane(idx) => {
+                if self.timeline_idx == idx {
+                    if self.is_compact() {
+                        self.compact_timeline_tab = CompactTimelineTab::Detail;
+                    } else {
+                        self.open_selected_timeline_issue();
+                    }
                 } else {
-                    self.monitor_idx = idx;
+                    self.timeline_idx = idx;
                 }
             }
-            MouseTarget::CompactMonitorTab(tab) => {
-                self.compact_monitor_tab = tab;
+            MouseTarget::TimelineToggleActive => {
+                self.toggle_timeline_active_only();
+            }
+            MouseTarget::TimelineCycleWindow => {
+                self.cycle_timeline_window_next();
+            }
+            MouseTarget::CompactTimelineTab(tab) => {
+                self.compact_timeline_tab = tab;
             }
             MouseTarget::InboxCard(idx) => {
                 if self.inbox_idx != idx {
@@ -474,12 +486,12 @@ impl App {
                     ViewMode::Usage if !self.usage_rows().is_empty() => {
                         self.compact_usage_detail = true;
                     }
-                    ViewMode::Monitor => self.open_selected_monitor_issue(),
+                    ViewMode::Timeline => self.open_selected_timeline_issue(),
                     _ => {}
                 },
                 FooterButton::Primary => match self.view {
                     ViewMode::Settings => self.activate_settings_selected(),
-                    ViewMode::Monitor => self.open_selected_monitor_issue(),
+                    ViewMode::Timeline => self.open_selected_timeline_issue(),
                     _ => self.open_attention_for_selection(),
                 },
                 FooterButton::Actions => {
@@ -528,7 +540,7 @@ impl App {
                 self.move_selection(down);
             }
             MouseTarget::TreeList
-            | MouseTarget::MonitorList
+            | MouseTarget::TimelineList
             | MouseTarget::InboxList
             | MouseTarget::UsageList => self.move_selection(down),
             _ => {}

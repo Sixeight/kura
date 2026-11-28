@@ -367,7 +367,7 @@ fn inbox_empty_shows_running_agents_for_sessions_and_awake_parents() {
         en.contains("agents are running")
             && en.contains("sessions are currently running")
             && en.contains("1 Tree view")
-            && en.contains("6 Monitor progress"),
+            && en.contains("6 Timeline progress"),
         "EN running state should show running message and 1/6 hints:\n{en}"
     );
 
@@ -379,7 +379,7 @@ fn inbox_empty_shows_running_agents_for_sessions_and_awake_parents() {
         ja.contains("エージェント稼働中")
             && ja.contains("件のセッションが稼働中です")
             && ja.contains("1 ツリー画面")
-            && ja.contains("6 モニター画面で進捗確認"),
+            && ja.contains("6 タイムラインで進捗確認"),
         "JA running state should show running message and 1/6 hints:\n{ja}"
     );
 
@@ -436,7 +436,7 @@ fn inbox_empty_shows_running_agents_for_sessions_and_awake_parents() {
     let en_awake = screen_text_wide_aware(&terminal);
     assert!(
         en_awake.contains("1 parent agent is currently awake")
-            && en_awake.contains("6 Monitor progress"),
+            && en_awake.contains("6 Timeline progress"),
         "EN awake parent state should show awake parent message and 6 hint:\n{en_awake}"
     );
 
@@ -446,7 +446,7 @@ fn inbox_empty_shows_running_agents_for_sessions_and_awake_parents() {
     let ja_awake = screen_text_wide_aware(&terminal);
     assert!(
         ja_awake.contains("1 件の親エージェントが稼働中です")
-            && ja_awake.contains("6 モニター画面で進捗確認"),
+            && ja_awake.contains("6 タイムラインで進捗確認"),
         "JA awake parent state should show awake parent message and 6 hint:\n{ja_awake}"
     );
 }

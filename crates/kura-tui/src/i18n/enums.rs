@@ -15,7 +15,7 @@ impl Text {
             ViewMode::Board => self.pick("Board", "ボード"),
             ViewMode::Usage => self.pick("Usage", "使用量"),
             ViewMode::Settings => self.pick("Settings", "設定"),
-            ViewMode::Monitor => self.pick("Monitor", "進捗"),
+            ViewMode::Timeline => self.pick("Timeline", "タイムライン"),
         }
     }
 
@@ -26,7 +26,7 @@ impl Text {
             ViewMode::Board => self.pick("Brd", "板"),
             ViewMode::Usage => self.pick("Use", "使用"),
             ViewMode::Settings => self.pick("Cfg", "設定"),
-            ViewMode::Monitor => self.pick("Mon", "進捗"),
+            ViewMode::Timeline => self.pick("Time", "推移"),
         }
     }
 

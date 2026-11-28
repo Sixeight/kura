@@ -636,33 +636,12 @@ fn overview_shows_phase_stepper_intent_checklist_and_milestones_without_live_log
 }
 
 #[test]
-fn monitor_view_renders_parallel_workers_dashboard_and_jumps_to_tree() {
+fn timeline_view_jumps_to_selected_issue_in_tree() {
     let mut app = App::new(KuraEngine::with_demo_data());
-    app.set_view(ViewMode::Monitor);
+    app.set_view(ViewMode::Timeline);
 
-    let mut terminal = Terminal::new(TestBackend::new(150, 38)).unwrap();
-    terminal.draw(|f| render(f, &app)).unwrap();
-    let text = screen_text(&terminal);
-
-    assert!(
-        text.contains("Parallel Workers ("),
-        "Monitor view should render Parallel Workers header:\n{text}"
-    );
-    assert!(
-        text.contains("Milestones"),
-        "Monitor view should render Milestones timeline:\n{text}"
-    );
-    assert!(
-        text.contains("Explore") && text.contains("Implement"),
-        "Monitor cards should show phase stepper:\n{text}"
-    );
-    assert!(
-        text.contains("CORE-103") && text.contains("CORE-122"),
-        "Monitor cards should show running parallel workers:\n{text}"
-    );
-
-    let expected_issue = app.monitor_sessions()[0].issue_id.clone();
-    app.open_selected_monitor_issue();
+    let expected_issue = app.timeline_sessions()[0].issue_id.clone();
+    app.open_selected_timeline_issue();
     assert_eq!(app.view, ViewMode::Tree);
     assert_eq!(app.selected_issue_id(), Some(expected_issue));
 }

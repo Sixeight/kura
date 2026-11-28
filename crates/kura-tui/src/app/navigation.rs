@@ -304,16 +304,16 @@ impl App {
                 .usage_rows()
                 .get(self.usage_idx)
                 .map(|r| r.issue_id.clone()),
-            ViewMode::Monitor => self
-                .monitor_sessions()
-                .get(self.monitor_idx)
+            ViewMode::Timeline => self
+                .timeline_sessions()
+                .get(self.timeline_idx)
                 .map(|s| s.issue_id.clone()),
             ViewMode::Settings => None,
         }
     }
 
-    /// Sessions shown in the Monitor dashboard, ordered with active workers first.
-    pub fn monitor_sessions(&self) -> Vec<&kura_core::AgentSession> {
+    /// All non-archived sessions matching the repo filter, ordered with active agents first.
+    pub fn all_timeline_sessions(&self) -> Vec<&kura_core::AgentSession> {
         let state = self.state();
         let rf = self.repo_filter.as_ref();
         let mut list: Vec<&kura_core::AgentSession> = state
@@ -336,12 +336,50 @@ impl App {
         list
     }
 
-    pub fn selected_monitor_session(&self) -> Option<&kura_core::AgentSession> {
-        self.monitor_sessions().get(self.monitor_idx).copied()
+    /// Sessions shown as swimlanes in the Timeline view, applying the active-only filter when enabled.
+    pub fn timeline_sessions(&self) -> Vec<&kura_core::AgentSession> {
+        let list = self.all_timeline_sessions();
+        if !self.timeline_active_only {
+            return list;
+        }
+        list.into_iter()
+            .filter(|s| {
+                matches!(
+                    s.status,
+                    SessionStatus::Running
+                        | SessionStatus::WaitingHuman
+                        | SessionStatus::Paused
+                        | SessionStatus::Queued
+                )
+            })
+            .collect()
     }
 
-    pub fn open_selected_monitor_issue(&mut self) {
-        let Some(sess) = self.selected_monitor_session().cloned() else {
+    pub fn selected_timeline_session(&self) -> Option<&kura_core::AgentSession> {
+        self.timeline_sessions().get(self.timeline_idx).copied()
+    }
+
+    pub fn toggle_timeline_active_only(&mut self) {
+        self.timeline_active_only = !self.timeline_active_only;
+        let t = self.t();
+        self.set_toast(if self.timeline_active_only {
+            t.toast_timeline_active_only()
+        } else {
+            t.toast_timeline_all_sessions()
+        });
+        self.clamp_selections();
+    }
+
+    pub fn cycle_timeline_window_next(&mut self) {
+        self.timeline_window = self.timeline_window.next();
+    }
+
+    pub fn cycle_timeline_window_prev(&mut self) {
+        self.timeline_window = self.timeline_window.prev();
+    }
+
+    pub fn open_selected_timeline_issue(&mut self) {
+        let Some(sess) = self.selected_timeline_session().cloned() else {
             return;
         };
         if !sess.issue_id.0.is_empty() && self.state().issue_by_id(&sess.issue_id).is_some() {
@@ -433,11 +471,14 @@ impl App {
         } else if self.usage_idx >= usage_len {
             self.usage_idx = usage_len - 1;
         }
-        let monitor_len = self.monitor_sessions().len();
-        if monitor_len == 0 {
-            self.monitor_idx = 0;
-        } else if self.monitor_idx >= monitor_len {
-            self.monitor_idx = monitor_len - 1;
+        let timeline_len = self.timeline_sessions().len();
+        if timeline_len == 0 {
+            self.timeline_idx = 0;
+            if self.compact_timeline_tab == CompactTimelineTab::Detail {
+                self.compact_timeline_tab = CompactTimelineTab::Lanes;
+            }
+        } else if self.timeline_idx >= timeline_len {
+            self.timeline_idx = timeline_len - 1;
         }
         self.settings.clamp();
     }
@@ -477,10 +518,10 @@ impl App {
                     self.usage_idx = (self.usage_idx + 1).min(len - 1);
                 }
             }
-            ViewMode::Monitor => {
-                let len = self.monitor_sessions().len();
+            ViewMode::Timeline => {
+                let len = self.timeline_sessions().len();
                 if len > 0 {
-                    self.monitor_idx = (self.monitor_idx + 1).min(len - 1);
+                    self.timeline_idx = (self.timeline_idx + 1).min(len - 1);
                 }
             }
             ViewMode::Settings => self.settings.move_down(),
@@ -502,7 +543,7 @@ impl App {
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(1),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(1),
             ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(1),
-            ViewMode::Monitor => self.monitor_idx = self.monitor_idx.saturating_sub(1),
+            ViewMode::Timeline => self.timeline_idx = self.timeline_idx.saturating_sub(1),
             ViewMode::Settings => self.settings.move_up(),
         }
     }
@@ -514,7 +555,7 @@ impl App {
             ViewMode::Inbox => self.inbox_idx = 0,
             ViewMode::Board => self.board_row = 0,
             ViewMode::Usage => self.usage_idx = 0,
-            ViewMode::Monitor => self.monitor_idx = 0,
+            ViewMode::Timeline => self.timeline_idx = 0,
             ViewMode::Settings => self.settings.move_top(),
         }
     }
@@ -546,10 +587,10 @@ impl App {
                     self.usage_idx = len - 1;
                 }
             }
-            ViewMode::Monitor => {
-                let len = self.monitor_sessions().len();
+            ViewMode::Timeline => {
+                let len = self.timeline_sessions().len();
                 if len > 0 {
-                    self.monitor_idx = len - 1;
+                    self.timeline_idx = len - 1;
                 }
             }
             ViewMode::Settings => self.settings.move_bottom(),
@@ -593,10 +634,10 @@ impl App {
                     self.usage_idx = (self.usage_idx + STEP).min(len - 1);
                 }
             }
-            ViewMode::Monitor => {
-                let len = self.monitor_sessions().len();
+            ViewMode::Timeline => {
+                let len = self.timeline_sessions().len();
                 if len > 0 {
-                    self.monitor_idx = (self.monitor_idx + STEP).min(len - 1);
+                    self.timeline_idx = (self.timeline_idx + STEP).min(len - 1);
                 }
             }
             ViewMode::Settings => {
@@ -624,7 +665,7 @@ impl App {
             ViewMode::Inbox => self.inbox_idx = self.inbox_idx.saturating_sub(STEP),
             ViewMode::Board => self.board_row = self.board_row.saturating_sub(STEP),
             ViewMode::Usage => self.usage_idx = self.usage_idx.saturating_sub(STEP),
-            ViewMode::Monitor => self.monitor_idx = self.monitor_idx.saturating_sub(STEP),
+            ViewMode::Timeline => self.timeline_idx = self.timeline_idx.saturating_sub(STEP),
             ViewMode::Settings => {
                 for _ in 0..STEP {
                     self.settings.move_up();
@@ -695,17 +736,18 @@ impl App {
                     CompactInboxPane::Activity => CompactInboxPane::Sessions,
                 };
             }
-            ViewMode::Monitor if self.is_compact() => {
-                self.compact_monitor_tab = match self.compact_monitor_tab {
-                    CompactMonitorTab::Workers => CompactMonitorTab::Timeline,
-                    CompactMonitorTab::Timeline => CompactMonitorTab::Workers,
+            ViewMode::Timeline if self.is_compact() => {
+                self.compact_timeline_tab = match self.compact_timeline_tab {
+                    CompactTimelineTab::Lanes => CompactTimelineTab::Detail,
+                    CompactTimelineTab::Detail => CompactTimelineTab::Lanes,
                 };
             }
+            ViewMode::Timeline => self.cycle_timeline_window_prev(),
             ViewMode::Usage if self.is_compact() => {
                 self.compact_usage_detail = false;
             }
             ViewMode::Settings => self.settings.focus_sections(),
-            ViewMode::Inbox | ViewMode::Usage | ViewMode::Monitor => {}
+            ViewMode::Inbox | ViewMode::Usage => {}
         }
     }
 
@@ -743,12 +785,13 @@ impl App {
                     CompactInboxPane::Activity => CompactInboxPane::List,
                 };
             }
-            ViewMode::Monitor if self.is_compact() => {
-                self.compact_monitor_tab = match self.compact_monitor_tab {
-                    CompactMonitorTab::Workers => CompactMonitorTab::Timeline,
-                    CompactMonitorTab::Timeline => CompactMonitorTab::Workers,
+            ViewMode::Timeline if self.is_compact() => {
+                self.compact_timeline_tab = match self.compact_timeline_tab {
+                    CompactTimelineTab::Lanes => CompactTimelineTab::Detail,
+                    CompactTimelineTab::Detail => CompactTimelineTab::Lanes,
                 };
             }
+            ViewMode::Timeline => self.cycle_timeline_window_next(),
             ViewMode::Usage if self.is_compact() => {
                 if !self.usage_rows().is_empty() {
                     self.compact_usage_detail = true;
@@ -759,7 +802,7 @@ impl App {
                     self.settings.focus_fields();
                 }
             }
-            ViewMode::Inbox | ViewMode::Usage | ViewMode::Monitor => {}
+            ViewMode::Inbox | ViewMode::Usage => {}
         }
     }
 
