@@ -865,21 +865,21 @@ impl App {
             ViewMode::Tree => ViewMode::Inbox,
             ViewMode::Inbox => ViewMode::Board,
             ViewMode::Board => ViewMode::Usage,
-            ViewMode::Usage => ViewMode::Settings,
-            ViewMode::Settings => ViewMode::Timeline,
-            ViewMode::Timeline => ViewMode::Tree,
+            ViewMode::Usage => ViewMode::Timeline,
+            ViewMode::Timeline => ViewMode::Settings,
+            ViewMode::Settings => ViewMode::Tree,
         };
         self.clamp_selections();
     }
 
     pub fn cycle_view_prev(&mut self) {
         self.view = match self.view {
-            ViewMode::Tree => ViewMode::Timeline,
+            ViewMode::Tree => ViewMode::Settings,
             ViewMode::Inbox => ViewMode::Tree,
             ViewMode::Board => ViewMode::Inbox,
             ViewMode::Usage => ViewMode::Board,
-            ViewMode::Settings => ViewMode::Usage,
-            ViewMode::Timeline => ViewMode::Settings,
+            ViewMode::Timeline => ViewMode::Usage,
+            ViewMode::Settings => ViewMode::Timeline,
         };
         self.clamp_selections();
     }

@@ -178,8 +178,8 @@ pub(super) fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         ViewMode::Inbox,
         ViewMode::Board,
         ViewMode::Usage,
-        ViewMode::Settings,
         ViewMode::Timeline,
+        ViewMode::Settings,
     ]
     .iter()
     .enumerate()
@@ -368,8 +368,8 @@ fn render_compact_header(frame: &mut Frame, app: &App, area: Rect) {
         ViewMode::Inbox,
         ViewMode::Board,
         ViewMode::Usage,
-        ViewMode::Settings,
         ViewMode::Timeline,
+        ViewMode::Settings,
     ];
     let avail = usize::from(rows[1].width);
     let full_labels: Vec<String> = views

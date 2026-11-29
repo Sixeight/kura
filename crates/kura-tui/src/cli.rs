@@ -1200,7 +1200,7 @@ pub(crate) fn handle_hooks_command(action: HooksAction) -> Result<()> {
                 println!("  updated: {}", res.updated_events.join(", "));
             }
             println!(
-                "\nStandalone `claude` sessions will now appear in `kura` (Timeline `6`, Inbox `2`, and linked Tree issues) while the kura daemon is running."
+                "\nStandalone `claude` sessions will now appear in `kura` (Timeline `5`, Inbox `2`, and linked Tree issues) while the kura daemon is running."
             );
             Ok(())
         }

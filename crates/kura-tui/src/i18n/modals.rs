@@ -635,7 +635,7 @@ impl Text {
                 bindings: &[
                     (
                         "1-6 / ,",
-                        "Switch view (Tree / Inbox / Board / Usage / Settings / Timeline)",
+                        "Switch view (Tree / Inbox / Board / Usage / Timeline / Settings)",
                     ),
                     ("Tab / Shift+Tab", "Cycle views forward / backward"),
                     ("j / k  (↑ / ↓)", "Move selection"),
@@ -743,7 +743,7 @@ impl Text {
                 bindings: &[
                     (
                         "1-6 / ,",
-                        "画面切替 (ツリー / 受信箱 / ボード / 使用量 / 設定 / タイムライン)",
+                        "画面切替 (ツリー / 受信箱 / ボード / 使用量 / タイムライン / 設定)",
                     ),
                     ("Tab / Shift+Tab", "画面を次 / 前へ切替"),
                     ("j / k  (↑ / ↓)", "選択を移動"),

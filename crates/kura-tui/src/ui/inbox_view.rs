@@ -311,7 +311,7 @@ fn render_empty_inbox(frame: &mut Frame, app: &App, area: Rect) {
             "✓ ",
             t.inbox_empty_running_title().into(),
             t.inbox_empty_running_subtitle(running_sessions, awake_parents),
-            vec![("1", t.inbox_hint_tree()), ("6", t.inbox_hint_timeline())],
+            vec![("1", t.inbox_hint_tree()), ("5", t.inbox_hint_timeline())],
         ),
         EmptyInboxState::Idle => (
             Color::DarkGray,

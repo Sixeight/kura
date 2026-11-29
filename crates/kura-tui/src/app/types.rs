@@ -6,8 +6,8 @@ pub enum ViewMode {
     Inbox,
     Board,
     Usage,
-    Settings,
     Timeline,
+    Settings,
 }
 
 /// Active sub-pane of the Inbox view when rendered in compact (mobile) layout.

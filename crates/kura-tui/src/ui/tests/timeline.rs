@@ -391,3 +391,35 @@ fn render_progress_track_aligns_stage_nodes_for_running_waiting_and_completed() 
     }
     assert!(done_chars.contains(&'━'));
 }
+
+#[test]
+fn view_order_places_timeline_fifth_and_settings_last() {
+    let mut app = App::new(KuraEngine::with_demo_data());
+
+    crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+    assert_eq!(app.view, ViewMode::Timeline);
+    crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
+    assert_eq!(app.view, ViewMode::Settings);
+
+    app.set_view(ViewMode::Usage);
+    app.cycle_view();
+    assert_eq!(app.view, ViewMode::Timeline);
+    app.cycle_view();
+    assert_eq!(app.view, ViewMode::Settings);
+    app.cycle_view();
+    assert_eq!(app.view, ViewMode::Tree);
+    app.cycle_view_prev();
+    assert_eq!(app.view, ViewMode::Settings);
+    app.cycle_view_prev();
+    assert_eq!(app.view, ViewMode::Timeline);
+
+    let mut terminal = Terminal::new(TestBackend::new(180, 38)).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let header = buffer_rows(&terminal)
+        .into_iter()
+        .find(|row| row.contains("kura"))
+        .expect("header row exists");
+    let tl_pos = header.find("5 Timeline").expect("5 Timeline in header");
+    let cfg_pos = header.find("6 Settings").expect("6 Settings in header");
+    assert!(tl_pos < cfg_pos, "header: {header}");
+}
