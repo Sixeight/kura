@@ -266,6 +266,10 @@ pub struct App {
     pub language: Language,
     pub show_help: bool,
     pub help_scroll: usize,
+    /// Query that filters keybindings inside the Help modal; empty shows all bindings.
+    pub help_search: TextInput,
+    /// True while `/` search input inside the Help modal has keyboard focus.
+    pub help_search_editing: bool,
     pub modal: Option<ActiveModal>,
     pub review_modal: Option<ReviewModal>,
     pub diff_scroll: u16,
@@ -391,6 +395,8 @@ impl App {
             language: ui_config.resolved_language(),
             show_help: false,
             help_scroll: 0,
+            help_search: TextInput::new(),
+            help_search_editing: false,
             modal: None,
             review_modal: None,
             diff_scroll: 0,

@@ -982,8 +982,7 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
             KeyCode::Char('?') => {
-                self.help_scroll = 0;
-                self.show_help = true;
+                self.open_help();
             }
             KeyCode::Char(c) => {
                 let entries = self.which_key_entries(prefix);

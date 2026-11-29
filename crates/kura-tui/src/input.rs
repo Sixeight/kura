@@ -87,8 +87,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
 
     match key.code {
         KeyCode::Char('?') => {
-            app.help_scroll = 0;
-            app.show_help = true;
+            app.open_help();
         }
         KeyCode::Char('/') if matches!(app.view, app::ViewMode::Tree | app::ViewMode::Board) => {
             app.start_search();
@@ -183,6 +182,23 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_help_key(app: &mut App, key: KeyEvent) {
+    if app.help_search_editing {
+        match key.code {
+            KeyCode::Esc => app.clear_help_search(),
+            KeyCode::Enter => app.help_search_editing = false,
+            KeyCode::Down => app.help_scroll = app.help_scroll.saturating_add(1),
+            KeyCode::Up => app.help_scroll = app.help_scroll.saturating_sub(1),
+            KeyCode::PageDown => app.help_scroll = app.help_scroll.saturating_add(8),
+            KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(8),
+            _ => {
+                if app.help_search.handle_edit_key(key) {
+                    app.help_scroll = 0;
+                }
+            }
+        }
+        return;
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('d') => app.help_scroll = app.help_scroll.saturating_add(6),
@@ -192,9 +208,16 @@ fn handle_help_key(app: &mut App, key: KeyEvent) {
         return;
     }
     match key.code {
-        KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
-            app.show_help = false;
-            app.help_scroll = 0;
+        KeyCode::Char('/') => app.start_help_search(),
+        KeyCode::Esc => {
+            if app.is_help_searching() {
+                app.clear_help_search();
+            } else {
+                app.close_help();
+            }
+        }
+        KeyCode::Char('?') | KeyCode::Char('q') => {
+            app.close_help();
         }
         KeyCode::Char('j') | KeyCode::Down => app.help_scroll = app.help_scroll.saturating_add(1),
         KeyCode::Char('k') | KeyCode::Up => app.help_scroll = app.help_scroll.saturating_sub(1),

@@ -18,12 +18,42 @@ impl App {
 
     /// True while a modal is capturing typed characters, so letter keys must not act as shortcuts.
     pub fn is_text_input_active(&self) -> bool {
-        self.search_editing
+        (self.show_help && self.help_search_editing)
+            || self.search_editing
             || self.settings.is_editing()
             || matches!(self.modal, Some(ActiveModal::ParentMessage(_)))
             || matches!(&self.modal, Some(ActiveModal::Attention(m)) if m.custom_mode)
             || matches!(&self.modal, Some(ActiveModal::WorkerConfig(m)) if m.field == WorkerConfigField::Model)
             || matches!(self.review_modal, Some(ReviewModal::RequestChanges { .. }))
+    }
+
+    pub fn open_help(&mut self) {
+        self.show_help = true;
+        self.help_scroll = 0;
+        self.help_search.clear();
+        self.help_search_editing = false;
+    }
+
+    pub fn close_help(&mut self) {
+        self.show_help = false;
+        self.help_scroll = 0;
+        self.help_search.clear();
+        self.help_search_editing = false;
+    }
+
+    pub fn is_help_searching(&self) -> bool {
+        !self.help_search.value.trim().is_empty()
+    }
+
+    pub fn start_help_search(&mut self) {
+        self.help_search_editing = true;
+        self.help_search.move_end();
+    }
+
+    pub fn clear_help_search(&mut self) {
+        self.help_search.clear();
+        self.help_search_editing = false;
+        self.help_scroll = 0;
     }
 
     pub(super) fn handle_heartbeat_modal_key(&mut self, key: KeyEvent) {
@@ -126,6 +156,13 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.show_help {
+            if self.help_search_editing {
+                self.help_search.insert_str(text);
+                self.help_scroll = 0;
+            }
+            return;
+        }
         match &mut self.modal {
             Some(ActiveModal::ParentMessage(modal)) => {
                 modal.input.insert_str(text);
@@ -168,8 +205,7 @@ impl App {
 
     pub fn close_active_overlay(&mut self) {
         if self.show_help {
-            self.show_help = false;
-            self.help_scroll = 0;
+            self.close_help();
         } else if self.modal.is_some() {
             self.modal = None;
             self.modal_scroll.set(0);

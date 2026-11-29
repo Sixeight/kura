@@ -1,6 +1,7 @@
 mod actions;
 mod conflict_actions;
 mod heartbeat;
+mod help_search;
 mod keybindings;
 mod knowledge;
 mod linear_status;

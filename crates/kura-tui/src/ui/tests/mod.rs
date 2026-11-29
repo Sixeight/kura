@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 mod external;
 mod heartbeat;
+mod help_search;
 mod inbox;
 mod issue_titles;
 mod layout;

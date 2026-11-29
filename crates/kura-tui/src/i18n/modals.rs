@@ -453,6 +453,37 @@ impl Text {
         self.pick(" to close", " で閉じる")
     }
 
+    pub const fn modal_help_search_placeholder(self) -> &'static str {
+        self.pick("Press / to search...", "/ で検索...")
+    }
+
+    pub const fn modal_help_search_editing_placeholder(self) -> &'static str {
+        self.pick("Type to filter keybindings...", "キー操作を検索...")
+    }
+
+    pub fn modal_help_search_empty(self, query: &str) -> String {
+        match self.lang {
+            Language::En => format!("No keybindings matching \"{query}\""),
+            Language::Ja => format!("「{query}」に一致するキー操作はありません"),
+        }
+    }
+
+    pub const fn hint_search(self) -> &'static str {
+        self.pick(" search   ", " 検索   ")
+    }
+
+    pub const fn hint_apply(self) -> &'static str {
+        self.pick(" apply   ", " 適用   ")
+    }
+
+    pub const fn hint_clear_filter(self) -> &'static str {
+        self.pick(" clear   ", " 解除   ")
+    }
+
+    pub const fn hint_clear_filter_end(self) -> &'static str {
+        self.pick(" clear", " 解除")
+    }
+
     pub const fn modal_action_menu_title(self) -> &'static str {
         self.pick(" Actions ", " アクション ")
     }

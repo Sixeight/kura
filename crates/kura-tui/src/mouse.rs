@@ -45,6 +45,8 @@ pub enum MouseTarget {
     ModalBackdrop,
     ModalSurface,
     ModalClose,
+    HelpSearch,
+    HelpClearSearch,
     ActionMenuItem(usize),
     AttentionOption(usize),
     AttentionCustomReply,
@@ -67,6 +69,8 @@ impl MouseTarget {
             Self::ModalBackdrop
                 | Self::ModalSurface
                 | Self::ModalClose
+                | Self::HelpSearch
+                | Self::HelpClearSearch
                 | Self::ActionMenuItem(_)
                 | Self::AttentionOption(_)
                 | Self::AttentionCustomReply
@@ -224,7 +228,21 @@ impl App {
                     MouseTarget::ModalBackdrop | MouseTarget::ModalClose => {
                         self.close_active_overlay();
                     }
-                    MouseTarget::ModalSurface => {}
+                    MouseTarget::ModalSurface => {
+                        if self.show_help && self.help_search_editing {
+                            self.help_search_editing = false;
+                        }
+                    }
+                    MouseTarget::HelpSearch => {
+                        if self.show_help {
+                            self.start_help_search();
+                        }
+                    }
+                    MouseTarget::HelpClearSearch => {
+                        if self.show_help {
+                            self.clear_help_search();
+                        }
+                    }
                     MouseTarget::ActionMenuItem(idx) => {
                         self.execute_action_menu_item(idx);
                     }
@@ -505,8 +523,7 @@ impl App {
                 FooterButton::ClearSearch => self.clear_search(),
                 FooterButton::Sync => self.sync_linear(),
                 FooterButton::Help => {
-                    self.help_scroll = 0;
-                    self.show_help = true;
+                    self.open_help();
                 }
             },
             MouseTarget::QuickAction(action) => self.execute_action(action),
