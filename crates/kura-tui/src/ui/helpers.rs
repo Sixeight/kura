@@ -299,6 +299,42 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Truncates `s` to fit within `max_width` display columns (wide-character aware).
+pub fn fit_display_width(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if Span::raw(s).width() <= max_width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    let limit = max_width.saturating_sub(1);
+    for ch in s.chars() {
+        let mut tmp = [0u8; 4];
+        let cw = Span::raw(&*ch.encode_utf8(&mut tmp)).width();
+        if w + cw > limit {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Formats an issue reference as `KEY (Title…)` when `title` is non-empty and fits,
+/// or falls back to `KEY` alone. Useful for single-line toasts, banners, and event streams.
+pub fn format_issue_with_title(key: &str, title: Option<&str>, max_title_width: usize) -> String {
+    let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) else {
+        return key.to_string();
+    };
+    if max_title_width < 4 {
+        return key.to_string();
+    }
+    format!("{key} ({})", fit_display_width(title, max_title_width))
+}
+
 pub fn phase_color(phase: kura_core::SessionPhase) -> Color {
     match phase {
         kura_core::SessionPhase::Starting => Color::DarkGray,

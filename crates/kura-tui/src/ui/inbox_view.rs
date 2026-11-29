@@ -6,7 +6,7 @@ use crate::ui::markdown::{
     render_markdown_nonblocking as render_markdown,
     render_markdown_prefixed_nonblocking as render_markdown_prefixed, tint_plain_spans,
 };
-use crate::ui::{push_hit, sticky_scroll};
+use crate::ui::{fit_display_width, push_hit, sticky_scroll};
 use kura_core::{
     AttentionRequest, AttentionSeverity, InboxPriority, InboxPriorityLevel, Issue, ParentState,
     SessionRole, SessionStatus,
@@ -409,8 +409,8 @@ fn render_attention_card(
 ) {
     let state = app.state();
     let t = app.t();
-    let issue_key = state
-        .issue_by_id(&att.issue_id)
+    let issue = state.issue_by_id(&att.issue_id);
+    let issue_key = issue
         .map(|i| i.key.as_str())
         .unwrap_or_else(|| {
             if att.role == SessionRole::Supervisor || att.issue_id.0.is_empty() {
@@ -455,6 +455,21 @@ fn render_attention_card(
             Style::default().add_modifier(Modifier::BOLD),
         ),
     ]);
+    if let Some(title) = issue.map(|i| i.title.trim()).filter(|s| !s.is_empty()) {
+        let used_w: usize = line1_spans.iter().map(Span::width).sum();
+        let card_inner_w = usize::from(card_area.width).saturating_sub(4);
+        let rem_w = card_inner_w.saturating_sub(used_w);
+        if rem_w >= 4 {
+            line1_spans.push(Span::styled(
+                fit_display_width(title, rem_w),
+                Style::default().fg(if selected {
+                    Color::Gray
+                } else {
+                    Color::DarkGray
+                }),
+            ));
+        }
+    }
 
     let line2 = Line::from(vec![
         Span::raw("  "),
@@ -587,8 +602,8 @@ fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest
     let state = app.state();
     let t = app.t();
     let content_width = area.width.saturating_sub(6).max(1);
-    let issue_key = state
-        .issue_by_id(&att.issue_id)
+    let issue = state.issue_by_id(&att.issue_id);
+    let issue_key = issue
         .map(|i| i.key.as_str())
         .unwrap_or_else(|| {
             if att.role == SessionRole::Supervisor || att.issue_id.0.is_empty() {
@@ -601,7 +616,32 @@ fn render_attention_details(frame: &mut Frame, app: &App, att: &AttentionRequest
     if let Some(prio) = state.inbox_priority_for_attention(&att.id) {
         lines.extend(priority_detail_lines(t, prio, content_width));
     }
-    if att.role == SessionRole::Supervisor {
+    if let Some(issue) = issue {
+        let mut header_spans = vec![Span::styled(
+            issue.key.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        )];
+        if let Some(repo) = state.repo_by_id(&att.repo_id) {
+            header_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            header_spans.push(Span::styled(
+                repo.name.clone(),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        header_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        header_spans.push(Span::styled(
+            t.session_role(att.role),
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::from(header_spans));
+        if !issue.title.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                issue.title.clone(),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        lines.push(Line::from(""));
+    } else if att.role == SessionRole::Supervisor {
         lines.push(Line::from(vec![
             Span::styled(
                 issue_key,

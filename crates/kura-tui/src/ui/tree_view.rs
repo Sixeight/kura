@@ -9,10 +9,10 @@ use crate::ui::markdown::{
     render_markdown_prefixed_nonblocking as render_markdown_prefixed, tint_plain_spans,
 };
 use crate::ui::{
-    format_activity_age, format_elapsed, format_local_hm, format_local_hms, format_tokens,
-    format_usd, human_summary_text, latest_activity_text, parent_state_color, phase_color,
-    phase_stepper_spans, progress_bar, push_hit, session_status_color, sparkline_str, spinner_char,
-    status_color, sticky_scroll, tool_call_count, truncate_chars,
+    fit_display_width, format_activity_age, format_elapsed, format_local_hm, format_local_hms,
+    format_tokens, format_usd, human_summary_text, latest_activity_text, parent_state_color,
+    phase_color, phase_stepper_spans, progress_bar, push_hit, session_status_color, sparkline_str,
+    spinner_char, status_color, sticky_scroll, tool_call_count, truncate_chars,
 };
 use chrono::Utc;
 use kura_core::{
@@ -45,30 +45,6 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
     render_tree(frame, app, panes[0]);
     render_detail(frame, app, panes[1]);
-}
-
-/// Truncates `s` to fit within `max_width` display columns (wide-character aware).
-fn fit_display_width(s: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if Span::raw(s).width() <= max_width {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    let limit = max_width.saturating_sub(1);
-    for ch in s.chars() {
-        let mut tmp = [0u8; 4];
-        let cw = Span::raw(&*ch.encode_utf8(&mut tmp)).width();
-        if w + cw > limit {
-            break;
-        }
-        out.push(ch);
-        w += cw;
-    }
-    out.push('…');
-    out
 }
 
 /// Builds a single scannable tree row with an aligned title and an optional right-aligned status tag.
@@ -1597,17 +1573,29 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
                         .is_some_and(|si| ev.issue_key.as_deref() == Some(si.key.as_str()))
                 });
             if match_key {
-                body_lines.push(Line::from(vec![
+                let ev_key = ev.issue_key.as_deref().unwrap_or("-");
+                let sub_title = ev
+                    .issue_key
+                    .as_deref()
+                    .filter(|k| *k != issue.key.as_str())
+                    .and_then(|k| state.issues.iter().find(|i| i.key == k))
+                    .map(|i| i.title.trim())
+                    .filter(|s| !s.is_empty());
+                let mut spans = vec![
                     Span::styled(
                         format!("{}  ", format_local_hms(ev.timestamp)),
                         Style::default().fg(Color::DarkGray),
                     ),
-                    Span::styled(
-                        format!("{:<9} ", ev.issue_key.as_deref().unwrap_or("-")),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                    Span::raw(ev.message.clone()),
-                ]));
+                    Span::styled(format!("{ev_key:<9} "), Style::default().fg(Color::Cyan)),
+                ];
+                if let Some(title) = sub_title {
+                    spans.push(Span::styled(
+                        format!("({})  ", fit_display_width(title, 26)),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                spans.push(Span::raw(ev.message.clone()));
+                body_lines.push(Line::from(spans));
             }
         }
     } else {
@@ -1706,10 +1694,8 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
 
     let mut lines: Vec<Line> = Vec::new();
     if let Some(ctx) = state.parent_context(parent_id) {
-        let parent_key = state
-            .issue_by_id(parent_id)
-            .map(|i| i.key.as_str())
-            .unwrap_or("?");
+        let parent_issue = state.issue_by_id(parent_id);
+        let parent_key = parent_issue.map(|i| i.key.as_str()).unwrap_or("?");
         lines.push(Line::from(vec![
             Span::styled(
                 t.parent_handoff_memo(parent_key),
@@ -1720,6 +1706,16 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                 Style::default().fg(parent_state_color(ctx.state)),
             ),
         ]));
+        if let Some(parent_title) = parent_issue
+            .filter(|p| p.id != issue.id)
+            .map(|p| p.title.trim())
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(Line::from(Span::styled(
+                parent_title.to_string(),
+                Style::default().fg(Color::Gray),
+            )));
+        }
         lines.push(Line::from(""));
         if !ctx.summary.trim().is_empty() {
             lines.push(Line::from(Span::styled(

@@ -1,7 +1,7 @@
 use super::register_modal_chrome;
 use crate::app::{ActionAccent, App, KeyPrefix};
 use crate::mouse::MouseTarget;
-use crate::ui::push_hit;
+use crate::ui::{fit_display_width, push_hit};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -58,23 +58,31 @@ pub fn render_which_key_popup(frame: &mut Frame, app: &App, prefix: KeyPrefix) {
 
     frame.render_widget(Clear, rect);
 
-    let selected_key = app
+    let selected_issue = app
         .selected_issue_id()
-        .and_then(|id| app.state().issue_by_id(&id))
-        .map(|i| i.key.clone());
-    let title = match selected_key {
-        Some(issue_key)
+        .and_then(|id| app.state().issue_by_id(&id));
+    let title = match selected_issue {
+        Some(issue)
             if matches!(
                 prefix,
                 KeyPrefix::Review | KeyPrefix::Agent | KeyPrefix::Open
             ) =>
         {
-            format!(
-                " {} · {} — {} ",
+            let base = format!(
+                " {} · {} — {}",
                 prefix.key_char(),
                 t.wk_prefix_title(prefix),
-                issue_key
-            )
+                issue.key
+            );
+            let title_text = issue.title.trim();
+            let max_inner = usize::from(popup_width).saturating_sub(6);
+            let base_w = Span::raw(&base).width();
+            let rem = max_inner.saturating_sub(base_w + 3);
+            if !title_text.is_empty() && rem >= 8 {
+                format!("{base}: {} ", fit_display_width(title_text, rem))
+            } else {
+                format!("{base} ")
+            }
         }
         _ => format!(" {} · {} ", prefix.key_char(), t.wk_prefix_title(prefix)),
     };

@@ -23,8 +23,8 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
     let Some(att) = state.attentions.iter().find(|a| a.id == modal.attention_id) else {
         return;
     };
-    let issue_key = state
-        .issue_by_id(&att.issue_id)
+    let issue = state.issue_by_id(&att.issue_id);
+    let issue_key = issue
         .map(|i| i.key.as_str())
         .unwrap_or_else(|| {
             if att.role == SessionRole::Supervisor || att.issue_id.0.is_empty() {
@@ -59,25 +59,32 @@ pub fn render_attention_modal(frame: &mut Frame, app: &App, modal: &AttentionMod
     }
 
     let content_width = inner.width.max(1);
-    let mut detail_lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!("! {}  ", t.attention_severity(att.severity)),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{issue_key}  ·  {repo_name}"),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]),
+    let mut detail_lines = vec![Line::from(vec![
+        Span::styled(
+            format!("! {}  ", t.attention_severity(att.severity)),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(issue_key, Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("  ·  {repo_name}"),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ])];
+    if let Some(title) = issue.map(|i| i.title.trim()).filter(|s| !s.is_empty()) {
+        detail_lines.push(Line::from(Span::styled(
+            title.to_string(),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    detail_lines.extend([
         Line::from(Span::styled(
             att.title.clone(),
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-    ];
+    ]);
 
     detail_lines.extend(render_markdown(&att.question, content_width));
 

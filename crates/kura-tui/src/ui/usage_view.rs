@@ -1,8 +1,8 @@
 use crate::app::{App, IssueUsageRow, UsageSortMode};
 use crate::mouse::MouseTarget;
 use crate::ui::{
-    format_local_md_hm, format_tokens, format_usd, push_hit, session_status_color, status_color,
-    sticky_scroll,
+    fit_display_width, format_local_md_hm, format_tokens, format_usd, push_hit,
+    session_status_color, status_color, sticky_scroll,
 };
 use kura_core::{SessionRole, TokenUsage};
 use ratatui::Frame;
@@ -289,12 +289,11 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
         .fold(0.0, f64::max)
         .max(1.0);
 
+    let inner = block.inner(area);
+    let row_width = usize::from(inner.width);
     let compact = area.width < 52;
-    let bar_w = if compact {
-        area.width.saturating_sub(28).clamp(0, 10) as usize
-    } else {
-        area.width.saturating_sub(42).clamp(8, 22) as usize
-    };
+    let metrics_w = if compact { 20 } else { 28 };
+    let bar_w = row_width.saturating_sub(metrics_w).clamp(0, 24);
     let selected = app.usage_idx.min(rows.len().saturating_sub(1));
 
     let items: Vec<ListItem> = rows
@@ -335,7 +334,7 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
             };
             let cost_str = format_usd(row.cost_usd);
 
-            let mut spans = vec![
+            let mut line1_spans = vec![
                 pointer,
                 Span::styled(
                     format!("{} ", row.status.icon()),
@@ -343,33 +342,47 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
                 ),
                 Span::styled(format!("{:<8} ", row.issue_key), key_style),
             ];
+            let used_w: usize = line1_spans.iter().map(Span::width).sum();
+            let title_budget = row_width.saturating_sub(used_w);
+            if title_budget > 0 && !row.title.trim().is_empty() {
+                let title_style = if is_sel {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                line1_spans.push(Span::styled(
+                    fit_display_width(&row.title, title_budget),
+                    title_style,
+                ));
+            }
+
+            let mut line2_spans = vec![Span::raw("    ")];
             if bar_w > 0 {
-                spans.push(Span::styled("━".repeat(filled), Style::default().fg(bar_color)));
-                spans.push(Span::styled(
+                line2_spans.push(Span::styled("━".repeat(filled), Style::default().fg(bar_color)));
+                line2_spans.push(Span::styled(
                     "─".repeat(bar_w.saturating_sub(filled)),
                     Style::default().fg(Color::DarkGray),
                 ));
             }
-            spans.push(Span::styled(
+            line2_spans.push(Span::styled(
                 format!(" {:>7}", format_tokens(row.total_tokens)),
                 Style::default().add_modifier(Modifier::BOLD),
             ));
-            spans.push(Span::styled(
+            line2_spans.push(Span::styled(
                 format!("  {cost_str:>6}"),
                 Style::default().fg(Color::Yellow),
             ));
             if !compact {
-                spans.push(Span::styled(
+                line2_spans.push(Span::styled(
                     format!("  {counts:>6}"),
                     Style::default().fg(Color::DarkGray),
                 ));
             }
-            ListItem::new(Line::from(spans))
+            ListItem::new(vec![Line::from(line1_spans), Line::from(line2_spans)])
         })
         .collect();
 
-    let inner = block.inner(area);
-    let visible = usize::from(inner.height).max(1);
+    let visible = (usize::from(inner.height) / 2).max(1);
     let offset = sticky_scroll(app.usage_scroll.get(), selected, visible, items.len());
     let mut list_state = ListState::default()
         .with_offset(offset)
@@ -383,14 +396,15 @@ fn render_issue_ranking(frame: &mut Frame, app: &App, rows: &[IssueUsageRow], ar
 
     push_hit(app, area, area, MouseTarget::UsageList);
     for (slot, idx) in (list_state.offset()..rows.len()).enumerate() {
-        let y = inner.y.saturating_add(slot as u16);
+        let y = inner.y.saturating_add((slot as u16) * 2);
         if y >= inner.bottom() {
             break;
         }
+        let h = 2u16.min(inner.bottom().saturating_sub(y));
         push_hit(
             app,
             inner,
-            Rect::new(inner.x, y, inner.width, 1),
+            Rect::new(inner.x, y, inner.width, h),
             MouseTarget::UsageRow(idx),
         );
     }

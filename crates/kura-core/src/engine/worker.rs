@@ -1927,6 +1927,7 @@ impl KuraEngine {
         };
         let id = AttentionId(self.next_id("att"));
         let issue_key = self.state.issue_by_id(issue_id).map(|i| i.key.clone());
+        let issue_title = self.state.issue_by_id(issue_id).map(|i| i.title.clone());
         let title = payload.title.clone();
 
         self.state.attentions.push(AttentionRequest {
@@ -1956,10 +1957,10 @@ impl KuraEngine {
 
         // Best-effort OS desktop notification in live mode so the user is notified even if TUI is closed
         if !self.is_demo() {
-            let summary = format!(
-                "kura [{}] {}",
+            let summary = crate::desktop_notification::format_issue_summary(
                 severity.label(),
-                issue_key.as_deref().unwrap_or("task")
+                issue_key.as_deref().unwrap_or("task"),
+                issue_title.as_deref(),
             );
             crate::desktop_notification::notify(summary, title);
         }

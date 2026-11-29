@@ -114,11 +114,11 @@ impl KuraEngine {
             return false;
         };
         let prev_status = self.state.sessions[sess_idx].status;
-        let issue_key_for_event = self
+        let (issue_key_for_event, issue_title_for_event) = self
             .state
             .issue_by_id(&self.state.sessions[sess_idx].issue_id)
-            .map(|i| i.key.clone())
-            .unwrap_or_else(|| format!("EXT:{dir_label}"));
+            .map(|i| (i.key.clone(), Some(i.title.clone())))
+            .unwrap_or_else(|| (format!("EXT:{dir_label}"), None));
 
         let mut desktop_notif: Option<(String, String)> = None;
         let mut system_event_msg: Option<String> = None;
@@ -215,7 +215,11 @@ impl KuraEngine {
                             payload.backend.short_label()
                         ));
                         desktop_notif = Some((
-                            format!("kura [EXTERNAL] {issue_key_for_event}"),
+                            desktop_notification::format_issue_summary(
+                                "EXTERNAL",
+                                &issue_key_for_event,
+                                issue_title_for_event.as_deref(),
+                            ),
                             format!("Approval needed: {detail}"),
                         ));
                     }
@@ -242,7 +246,11 @@ impl KuraEngine {
                                 payload.backend.short_label()
                             ));
                             desktop_notif = Some((
-                                format!("kura [EXTERNAL] {issue_key_for_event}"),
+                                desktop_notification::format_issue_summary(
+                                    "EXTERNAL",
+                                    &issue_key_for_event,
+                                    issue_title_for_event.as_deref(),
+                                ),
                                 detail,
                             ));
                         }

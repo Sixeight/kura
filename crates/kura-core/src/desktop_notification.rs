@@ -29,6 +29,21 @@ pub fn notification_command(os: &str, summary: &str, body: &str) -> Option<Comma
     Some(cmd)
 }
 
+/// Formats a desktop notification summary with the issue key and optional Linear title,
+/// e.g. `kura [BLOCKER] SIX-1 — Fix auth timeout`.
+pub fn format_issue_summary(tag: &str, issue_key: &str, issue_title: Option<&str>) -> String {
+    let Some(title) = issue_title.map(str::trim).filter(|t| !t.is_empty()) else {
+        return format!("kura [{tag}] {issue_key}");
+    };
+    let mut chars = title.chars();
+    let head: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() {
+        format!("kura [{tag}] {issue_key} — {head}…")
+    } else {
+        format!("kura [{tag}] {issue_key} — {head}")
+    }
+}
+
 /// Shows a desktop notification on the current OS without blocking; failures are ignored.
 pub fn notify(summary: String, body: String) {
     let Some(mut cmd) = notification_command(std::env::consts::OS, &summary, &body) else {
@@ -86,5 +101,26 @@ mod tests {
     #[test]
     fn unsupported_os_has_no_command() {
         assert!(notification_command("windows", "s", "b").is_none());
+    }
+
+    #[test]
+    fn format_issue_summary_includes_title_and_truncates_long_titles() {
+        assert_eq!(
+            format_issue_summary("BLOCKER", "SIX-1", Some("Fix auth timeout")),
+            "kura [BLOCKER] SIX-1 — Fix auth timeout"
+        );
+        assert_eq!(
+            format_issue_summary("BLOCKER", "SIX-1", None),
+            "kura [BLOCKER] SIX-1"
+        );
+        assert_eq!(
+            format_issue_summary("BLOCKER", "SIX-1", Some("   ")),
+            "kura [BLOCKER] SIX-1"
+        );
+        let long = "a".repeat(80);
+        let formatted = format_issue_summary("MERGED", "SIX-2", Some(&long));
+        assert!(formatted.starts_with("kura [MERGED] SIX-2 — "));
+        assert!(formatted.ends_with('…'));
+        assert!(formatted.chars().count() < 90);
     }
 }

@@ -2,6 +2,7 @@
 mod external;
 mod heartbeat;
 mod inbox;
+mod issue_titles;
 mod layout;
 mod markdown;
 mod mobile;

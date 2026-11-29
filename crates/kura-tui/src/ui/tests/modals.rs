@@ -29,6 +29,7 @@ fn notification_renders_in_bottom_right_of_body() {
     app.notifications.push(crate::notification::Notification {
         level: NotificationLevel::Success,
         issue_key: "ENG-42".into(),
+        issue_title: None,
         message: "Done: 通知のテスト".into(),
         ttl: 10,
     });
@@ -55,6 +56,7 @@ fn notification_with_long_wide_text_fits_small_terminal() {
         app.notifications.push(crate::notification::Notification {
             level: NotificationLevel::Error,
             issue_key: format!("ENG-{i}"),
+            issue_title: None,
             message: "とても長い日本語のタイトルが入ると幅を超える".repeat(4),
             ttl: 10,
         });

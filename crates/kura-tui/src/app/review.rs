@@ -360,8 +360,9 @@ impl App {
             self.set_toast(t.toast_select_sub_for_pr());
             return;
         }
+        let label = Self::issue_label(&issue);
         if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
-            self.set_toast(t.toast_issue_already_status(&issue.key, issue.status));
+            self.set_toast(t.toast_issue_already_status(&label, issue.status));
             return;
         }
         if issue.status == IssueStatus::InProgress {
@@ -369,7 +370,7 @@ impl App {
             return;
         }
         if issue.pr_url.is_some() {
-            self.set_toast(t.toast_pr_already_exists(&issue.key));
+            self.set_toast(t.toast_pr_already_exists(&label));
             return;
         }
         let has_branch = issue.branch_name.is_some()
@@ -379,17 +380,17 @@ impl App {
                 .and_then(|s| s.worktree_path.as_ref())
                 .is_some();
         if !has_branch {
-            self.set_toast(t.toast_no_worktree_branch_yet(&issue.key));
+            self.set_toast(t.toast_no_worktree_branch_yet(&label));
             return;
         }
         if !self.is_github_pr_available_for_issue(&issue) {
-            self.set_toast(t.toast_github_pr_not_configured(&issue.key));
+            self.set_toast(t.toast_github_pr_not_configured(&label));
             return;
         }
         let (_, conflict_files) = self.refresh_conflict_cache_for_issue(&issue_id);
         if !conflict_files.is_empty() {
             let preview = self.format_conflict_preview(&conflict_files);
-            self.set_toast(t.toast_cannot_create_pr_conflict(&issue.key, &preview));
+            self.set_toast(t.toast_cannot_create_pr_conflict(&label, &preview));
             return;
         }
         self.review_modal = Some(ReviewModal::CreatePr {
@@ -414,8 +415,9 @@ impl App {
             self.set_toast(t.toast_select_sub_for_approve());
             return;
         }
+        let label = Self::issue_label(&issue);
         if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
-            self.set_toast(t.toast_issue_already_status(&issue.key, issue.status));
+            self.set_toast(t.toast_issue_already_status(&label, issue.status));
             return;
         }
         if issue.status == IssueStatus::InProgress {
@@ -431,14 +433,14 @@ impl App {
                 .and_then(|s| s.worktree_path.as_ref())
                 .is_some();
         if !has_work {
-            self.set_toast(t.toast_no_changes_to_approve(&issue.key));
+            self.set_toast(t.toast_no_changes_to_approve(&label));
             return;
         }
 
         let (_, conflict_files) = self.refresh_conflict_cache_for_issue(&issue_id);
         if !conflict_files.is_empty() {
             let preview = self.format_conflict_preview(&conflict_files);
-            self.set_toast(t.toast_cannot_approve_conflict(&issue.key, &preview));
+            self.set_toast(t.toast_cannot_approve_conflict(&label, &preview));
             return;
         }
 
@@ -473,8 +475,9 @@ impl App {
             self.set_toast(t.toast_select_sub_for_changes());
             return;
         }
+        let label = Self::issue_label(&issue);
         if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
-            self.set_toast(t.toast_issue_already_status(&issue.key, issue.status));
+            self.set_toast(t.toast_issue_already_status(&label, issue.status));
             return;
         }
         if issue.status == IssueStatus::InProgress {
@@ -490,7 +493,7 @@ impl App {
                 .latest_worker_session_for_issue(&issue_id)
                 .is_some();
         if !has_work {
-            self.set_toast(t.toast_no_worker_or_changes(&issue.key));
+            self.set_toast(t.toast_no_worker_or_changes(&label));
             return;
         }
         self.review_modal = Some(ReviewModal::RequestChanges {
@@ -515,8 +518,9 @@ impl App {
             self.set_toast(t.toast_select_sub_for_conflicts());
             return;
         }
+        let label = Self::issue_label(&issue);
         if matches!(issue.status, IssueStatus::Done | IssueStatus::Archived) {
-            self.set_toast(t.toast_issue_already_status(&issue.key, issue.status));
+            self.set_toast(t.toast_issue_already_status(&label, issue.status));
             return;
         }
         if issue.status == IssueStatus::InProgress {
@@ -531,7 +535,7 @@ impl App {
                 .and_then(|s| s.worktree_path.as_ref())
                 .is_some();
         if !has_work {
-            self.set_toast(t.toast_no_branch_or_worktree(&issue.key));
+            self.set_toast(t.toast_no_branch_or_worktree(&label));
             return;
         }
         let (base_branch, conflict_files) = self.detect_issue_conflicts(&issue_id);

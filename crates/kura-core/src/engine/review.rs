@@ -1712,7 +1712,11 @@ impl KuraEngine {
                 );
             }
             crate::desktop_notification::notify(
-                format!("kura [ERROR] {}", issue.key),
+                crate::desktop_notification::format_issue_summary(
+                    "ERROR",
+                    &issue.key,
+                    Some(&issue.title),
+                ),
                 format!("Conflict resolution launch failed ({base_ref}): {err_msg}"),
             );
             return Err(e);
@@ -2466,7 +2470,11 @@ impl KuraEngine {
                     format!("GitHub PR merged for {issue_key} -> Done ({effective_url})"),
                 );
                 crate::desktop_notification::notify(
-                    format!("kura [MERGED] {issue_key}"),
+                    crate::desktop_notification::format_issue_summary(
+                        "MERGED",
+                        issue_key,
+                        Some(&issue.title),
+                    ),
                     format!("PR merged -> Done: {effective_url}"),
                 );
                 true
@@ -2502,7 +2510,11 @@ impl KuraEngine {
                     format!("GitHub PR for {issue_key} was closed without merge ({effective_url})"),
                 );
                 crate::desktop_notification::notify(
-                    format!("kura [PR CLOSED] {issue_key}"),
+                    crate::desktop_notification::format_issue_summary(
+                        "PR CLOSED",
+                        issue_key,
+                        Some(&issue.title),
+                    ),
                     format!("PR closed without merge: {effective_url}"),
                 );
                 true
@@ -2612,7 +2624,14 @@ impl KuraEngine {
                         new_items.len()
                     ),
                 );
-                crate::desktop_notification::notify(format!("kura [PR REVIEW] {issue_key}"), title);
+                crate::desktop_notification::notify(
+                    crate::desktop_notification::format_issue_summary(
+                        "PR REVIEW",
+                        issue_key,
+                        Some(&issue.title),
+                    ),
+                    title,
+                );
                 true
             }
         }

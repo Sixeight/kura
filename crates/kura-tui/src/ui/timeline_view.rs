@@ -1,8 +1,8 @@
 use crate::app::{App, CompactTimelineTab};
 use crate::mouse::MouseTarget;
 use crate::ui::{
-    format_duration_secs, format_elapsed, human_summary_text, latest_activity_text, push_hit,
-    spinner_char, sticky_scroll, truncate_chars,
+    fit_display_width, format_duration_secs, format_elapsed, human_summary_text,
+    latest_activity_text, push_hit, spinner_char, sticky_scroll,
 };
 use chrono::{DateTime, Utc};
 use kura_core::{
@@ -320,30 +320,6 @@ fn role_short_tag(role: SessionRole) -> Option<&'static str> {
         SessionRole::Knowledge => Some("[KNW]"),
         SessionRole::SubWorker => None,
     }
-}
-
-fn fit_display_width(s: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    let total_w = Span::raw(s).width();
-    if total_w <= max_width {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    let limit = max_width.saturating_sub(1);
-    for ch in s.chars() {
-        let mut tmp = [0u8; 4];
-        let cw = Span::raw(&*ch.encode_utf8(&mut tmp)).width();
-        if w + cw > limit {
-            break;
-        }
-        out.push(ch);
-        w += cw;
-    }
-    out.push('…');
-    out
 }
 
 fn pad_spans_to_width(spans: &mut Vec<Span<'static>>, target_width: usize) {
@@ -769,44 +745,45 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::DarkGray),
         ));
 
-        // Line 2: Repo · current stage/status · checklist · live narrative / blocker
+        // Line 2: Ticket title · Repo · current stage/status · checklist · live narrative / blocker
         let mut line2_spans: Vec<Span<'static>> = vec![if is_selected {
             Span::styled("│   ", Style::default().fg(Color::DarkGray))
         } else {
             Span::raw("    ")
         }];
-        line2_spans.push(Span::styled(
+
+        let mut meta_spans: Vec<Span<'static>> = vec![Span::styled(
             repo,
             Style::default().fg(if is_selected {
                 Color::Gray
             } else {
                 Color::DarkGray
             }),
-        ));
+        )];
         if let Some(branch) = ext_meta.and_then(|m| m.branch.as_deref()) {
-            line2_spans.push(Span::styled(
+            meta_spans.push(Span::styled(
                 format!(" ({branch})"),
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        line2_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        meta_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         if is_idle_ext {
-            line2_spans.push(Span::styled(
+            meta_spans.push(Span::styled(
                 t.session_status_idle(),
                 Style::default().fg(Color::DarkGray),
             ));
         } else if sess.status == SessionStatus::WaitingHuman {
-            line2_spans.push(Span::styled(
+            meta_spans.push(Span::styled(
                 t.timeline_waiting_label(),
                 Style::default().fg(Color::Yellow),
             ));
         } else if sess.status == SessionStatus::Failed {
-            line2_spans.push(Span::styled(
+            meta_spans.push(Span::styled(
                 t.session_phase(sess.progress.phase),
                 Style::default().fg(Color::Red),
             ));
         } else {
-            line2_spans.push(Span::styled(
+            meta_spans.push(Span::styled(
                 t.session_phase(sess.progress.phase),
                 Style::default().fg(if is_selected {
                     Color::Gray
@@ -818,49 +795,100 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
 
         let (todo_done, todo_total) = sess.progress.todo_counts();
         if todo_total > 0 {
-            line2_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-            line2_spans.push(Span::styled(
+            meta_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            meta_spans.push(Span::styled(
                 format!("✓{todo_done}/{todo_total}"),
                 Style::default().fg(Color::DarkGray),
             ));
         }
 
+        let issue_title = issue
+            .map(|i| i.title.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ext_meta
+                    .and_then(|m| m.prompt_summary.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        enum LiveNote<'a> {
+            Blocker(&'a str),
+            Summary(&'a str),
+            Activity(&'a str),
+        }
+        let live_note = sess
+            .progress
+            .blocker_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(LiveNote::Blocker)
+            .or_else(|| human_summary_text(sess).map(LiveNote::Summary))
+            .or_else(|| latest_activity_text(sess).map(LiveNote::Activity));
+
+        let indent_w: usize = line2_spans.iter().map(Span::width).sum();
+        let meta_w_used: usize = meta_spans.iter().map(Span::width).sum();
+        let avail_after_meta = total_w.saturating_sub(indent_w + meta_w_used);
+
+        if let Some(title) = issue_title
+            && avail_after_meta >= 10
+        {
+            let title_budget = if live_note.is_some() {
+                (avail_after_meta.saturating_sub(14) * 45 / 100)
+                    .clamp(12, 42)
+                    .min(avail_after_meta.saturating_sub(3))
+            } else {
+                avail_after_meta.saturating_sub(3)
+            };
+            if title_budget >= 6 {
+                let title_style = if is_selected {
+                    Style::default()
+                } else if is_completed {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                line2_spans.push(Span::styled(
+                    fit_display_width(title, title_budget),
+                    title_style,
+                ));
+                line2_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            }
+        }
+
+        line2_spans.extend(meta_spans);
+
         let prefix_w: usize = line2_spans.iter().map(Span::width).sum();
         let rem_w = total_w.saturating_sub(prefix_w + 5);
-        if rem_w >= 8 {
-            if let Some(blocker) = sess.progress.blocker_note.as_deref() {
-                line2_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-                line2_spans.push(Span::styled(
-                    format!("! {}", fit_display_width(blocker, rem_w)),
-                    Style::default().fg(Color::Yellow),
-                ));
-            } else if let Some(summary) = human_summary_text(sess) {
-                line2_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-                line2_spans.push(Span::styled(
-                    format!("▸ {}", fit_display_width(summary, rem_w)),
-                    if is_selected {
-                        Style::default()
-                    } else if is_completed {
-                        Style::default().fg(Color::DarkGray)
-                    } else {
-                        Style::default().fg(Color::Gray)
-                    },
-                ));
-            } else if let Some(act) = latest_activity_text(sess) {
-                line2_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-                line2_spans.push(Span::styled(
-                    format!("▸ {}", fit_display_width(act, rem_w)),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            } else if let Some(title) = issue
-                .map(|i| i.title.as_str())
-                .or_else(|| ext_meta.and_then(|m| m.prompt_summary.as_deref()))
-            {
-                line2_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-                line2_spans.push(Span::styled(
-                    fit_display_width(title, rem_w),
-                    Style::default().fg(Color::DarkGray),
-                ));
+        if rem_w >= 8
+            && let Some(note) = live_note
+        {
+            line2_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            match note {
+                LiveNote::Blocker(blocker) => {
+                    line2_spans.push(Span::styled(
+                        format!("! {}", fit_display_width(blocker, rem_w)),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                LiveNote::Summary(summary) => {
+                    line2_spans.push(Span::styled(
+                        format!("▸ {}", fit_display_width(summary, rem_w)),
+                        if is_selected {
+                            Style::default()
+                        } else if is_completed {
+                            Style::default().fg(Color::DarkGray)
+                        } else {
+                            Style::default().fg(Color::Gray)
+                        },
+                    ));
+                }
+                LiveNote::Activity(act) => {
+                    line2_spans.push(Span::styled(
+                        format!("▸ {}", fit_display_width(act, rem_w)),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
             }
         }
 
@@ -1265,7 +1293,7 @@ fn render_compact_lanes(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let lane_height: u16 = 3;
+    let lane_height: u16 = if inner.height >= 4 { 4 } else { 3 };
     let visible_slots = (inner.height / lane_height).max(1) as usize;
     let selected = app.timeline_idx.min(sessions.len().saturating_sub(1));
     let scroll_start = sticky_scroll(
@@ -1297,6 +1325,17 @@ fn render_compact_lanes(frame: &mut Frame, app: &App, area: Rect) {
         let is_completed = sess.status == SessionStatus::Completed;
         let is_idle_ext = state.is_external_session_idle(sess);
         let key = state.session_display_key(sess);
+        let issue_title = state
+            .issue_by_id(&sess.issue_id)
+            .map(|i| i.title.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                state
+                    .external_meta(&sess.id)
+                    .and_then(|m| m.prompt_summary.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
         let s_color = timeline_status_color(sess.status, is_idle_ext);
         let pointer_color = match sess.status {
             SessionStatus::WaitingHuman => Color::Yellow,
@@ -1353,8 +1392,8 @@ fn render_compact_lanes(frame: &mut Frame, app: &App, area: Rect) {
             );
         }
 
-        let mut l2 = vec![Span::raw("  ")];
-        l2.extend(render_progress_track(sess, track_w, is_idle_ext));
+        let mut track_spans = vec![Span::raw("  ")];
+        track_spans.extend(render_progress_track(sess, track_w, is_idle_ext));
 
         let summary_text = sess
             .progress
@@ -1363,11 +1402,11 @@ fn render_compact_lanes(frame: &mut Frame, app: &App, area: Rect) {
             .or_else(|| human_summary_text(sess))
             .or_else(|| latest_activity_text(sess))
             .unwrap_or("");
-        let l3 = if let Some(blocker) = sess.progress.blocker_note.as_deref() {
+        let summary_line = if let Some(blocker) = sess.progress.blocker_note.as_deref() {
             Line::from(vec![
                 Span::styled("  ! ", Style::default().fg(Color::Yellow)),
                 Span::styled(
-                    truncate_chars(blocker, w.saturating_sub(4).max(8)),
+                    fit_display_width(blocker, w.saturating_sub(4).max(8)),
                     Style::default().fg(Color::Yellow),
                 ),
             ])
@@ -1375,16 +1414,35 @@ fn render_compact_lanes(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(vec![
                 Span::styled("  ▸ ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    truncate_chars(summary_text, w.saturating_sub(4).max(8)),
+                    fit_display_width(summary_text, w.saturating_sub(4).max(8)),
                     Style::default().fg(Color::Gray),
                 ),
             ])
         };
 
-        frame.render_widget(
-            Paragraph::new(vec![Line::from(l1), Line::from(l2), l3]),
-            lane_rect,
-        );
+        let lane_lines = if lane_height >= 4 {
+            let title_line = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    fit_display_width(
+                        issue_title.unwrap_or(""),
+                        w.saturating_sub(2).max(8),
+                    ),
+                    if is_selected {
+                        Style::default()
+                    } else if is_completed {
+                        Style::default().fg(Color::DarkGray)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    },
+                ),
+            ]);
+            vec![Line::from(l1), title_line, Line::from(track_spans), summary_line]
+        } else {
+            vec![Line::from(l1), Line::from(track_spans), summary_line]
+        };
+
+        frame.render_widget(Paragraph::new(lane_lines), lane_rect);
     }
 }
 

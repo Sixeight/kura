@@ -1,6 +1,17 @@
 use super::*;
 
 impl App {
+    pub(super) fn issue_label(issue: &kura_core::Issue) -> String {
+        crate::ui::format_issue_with_title(&issue.key, Some(&issue.title), 28)
+    }
+
+    pub(super) fn issue_label_by_id(&self, id: &IssueId) -> String {
+        self.state()
+            .issue_by_id(id)
+            .map(Self::issue_label)
+            .unwrap_or_else(|| id.0.clone())
+    }
+
     /// Compute the exact set of actions currently available for the active view & selection.
     pub fn available_actions(&self) -> AvailableActions {
         let state = self.state();
@@ -252,9 +263,9 @@ impl App {
             self.set_toast(t.toast_only_backlog_to_todo());
             return;
         }
-        let key = issue.key.clone();
+        let label = Self::issue_label(issue);
         match self.dispatch_command(Command::MoveIssueToTodo { issue_id }) {
-            Ok(()) => self.set_toast(t.toast_moved_to_todo(&key)),
+            Ok(()) => self.set_toast(t.toast_moved_to_todo(&label)),
             Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
@@ -354,7 +365,11 @@ impl App {
                 modal.states.get(idx).cloned().map(|state| {
                     (
                         modal.issue_id.clone(),
-                        modal.issue_key.clone(),
+                        crate::ui::format_issue_with_title(
+                            &modal.issue_key,
+                            Some(&modal.issue_title),
+                            28,
+                        ),
                         modal.is_current_state(&state),
                         state,
                     )
@@ -362,13 +377,13 @@ impl App {
             }
             _ => None,
         };
-        let Some((issue_id, issue_key, is_current, state)) = chosen else {
+        let Some((issue_id, issue_label, is_current, state)) = chosen else {
             return;
         };
         self.modal = None;
         let t = self.t();
         if is_current {
-            self.set_toast(t.toast_linear_status_unchanged(&issue_key, &state.name));
+            self.set_toast(t.toast_linear_status_unchanged(&issue_label, &state.name));
             return;
         }
         let state_name = state.name.clone();
@@ -378,7 +393,7 @@ impl App {
             state_id: Some(state.id),
             state_type: Some(state.state_type),
         }) {
-            Ok(()) => self.set_toast(t.toast_linear_status_changed(&issue_key, &state_name)),
+            Ok(()) => self.set_toast(t.toast_linear_status_changed(&issue_label, &state_name)),
             Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
@@ -409,8 +424,9 @@ impl App {
         };
 
         if !issue.is_parent() {
+            let label = Self::issue_label(&issue);
             if issue.is_archived() {
-                self.set_toast(format!("{} is archived", issue.key));
+                self.set_toast(format!("{label} is archived"));
                 return;
             }
             let has_active_or_queued_worker = self.state().sessions.iter().any(|s| {
@@ -425,10 +441,7 @@ impl App {
                     )
             });
             if has_active_or_queued_worker {
-                self.set_toast(format!(
-                    "{} already has an active or queued worker",
-                    issue.key
-                ));
+                self.set_toast(format!("{label} already has an active or queued worker"));
                 return;
             }
             if !matches!(
@@ -436,8 +449,7 @@ impl App {
                 IssueStatus::Ready | IssueStatus::Backlog | IssueStatus::InProgress
             ) {
                 self.set_toast(format!(
-                    "{} is {} and cannot be started",
-                    issue.key,
+                    "{label} is {} and cannot be started",
                     issue.status.label()
                 ));
                 return;
@@ -447,17 +459,16 @@ impl App {
                     .parent_context(pid)
                     .is_some_and(|c| c.state == ParentState::Awake)
             });
-            let key = issue.key.clone();
             let is_demo = self.backend.is_demo();
             match self.dispatch_command(Command::StartSubIssue { issue_id }) {
                 Ok(()) => {
                     if parent_awake && !is_demo {
                         self.set_toast(format!(
-                            "Started {key} — queued parent wake (currently awake)"
+                            "Started {label} — queued parent wake (currently awake)"
                         ));
                     } else {
                         self.set_toast(format!(
-                            "Started {key} — waking Parent Orchestrator (one-shot)"
+                            "Started {label} — waking Parent Orchestrator (one-shot)"
                         ));
                     }
                 }
@@ -500,26 +511,24 @@ impl App {
             self.set_toast("AI review applies to individual Sub Issues");
             return;
         }
+        let label = Self::issue_label(&issue);
         if issue.status != IssueStatus::InReview {
-            self.set_toast(format!("{} must be In Review to run AI review", issue.key));
+            self.set_toast(format!("{label} must be In Review to run AI review"));
             return;
         }
         if self.state().has_running_review(&issue.id) {
-            self.set_toast(format!("Review agent is already running for {}", issue.key));
+            self.set_toast(format!("Review agent is already running for {label}"));
             return;
         }
         let (_, conflict_files) = self.refresh_conflict_cache_for_issue(&issue_id);
         if !conflict_files.is_empty() {
             let preview = self.format_conflict_preview(&conflict_files);
-            let msg = self
-                .t()
-                .toast_cannot_run_review_conflict(&issue.key, &preview);
+            let msg = self.t().toast_cannot_run_review_conflict(&label, &preview);
             self.set_toast(msg);
             return;
         }
-        let key = issue.key.clone();
         match self.dispatch_command(Command::RunReview { issue_id }) {
-            Ok(()) => self.set_toast(format!("Started AI review agent for {key}")),
+            Ok(()) => self.set_toast(format!("Started AI review agent for {label}")),
             Err(e) => self.set_toast(format!("Review error: {e}")),
         }
     }
@@ -543,16 +552,12 @@ impl App {
         let Some(parent_id) = self.selected_parent_id() else {
             return;
         };
-        let key = self
-            .state()
-            .issue_by_id(&parent_id)
-            .map(|i| i.key.clone())
-            .unwrap_or_else(|| parent_id.0.clone());
+        let label = self.issue_label_by_id(&parent_id);
         match self.dispatch_command(Command::DecomposeParentIssue {
             issue_id: parent_id,
         }) {
             Ok(()) => self.set_toast(format!(
-                "Decomposing {key} into Sub Issues with planner model..."
+                "Decomposing {label} into Sub Issues with planner model..."
             )),
             Err(e) => self.set_toast(format!("Error: {e}")),
         }
@@ -563,15 +568,11 @@ impl App {
         let Some(parent_id) = self.selected_parent_id() else {
             return;
         };
-        let key = self
-            .state()
-            .issue_by_id(&parent_id)
-            .map(|i| i.key.clone())
-            .unwrap_or_else(|| parent_id.0.clone());
+        let label = self.issue_label_by_id(&parent_id);
         match self.dispatch_command(Command::RefineParentIssue {
             issue_id: parent_id,
         }) {
-            Ok(()) => self.set_toast(t.toast_refining_spec(&key)),
+            Ok(()) => self.set_toast(t.toast_refining_spec(&label)),
             Err(e) => self.set_toast(t.toast_error(e)),
         }
     }
@@ -661,7 +662,7 @@ impl App {
         let Some(issue_id) = self.selected_issue_id() else {
             return;
         };
-        let Some(issue_key) = self.state().issue_by_id(&issue_id).map(|i| i.key.clone()) else {
+        let Some(issue_label) = self.state().issue_by_id(&issue_id).map(Self::issue_label) else {
             return;
         };
         let Some(session) = self
@@ -677,7 +678,7 @@ impl App {
                 self.focus_or_attach_external_session(&ext);
                 return;
             }
-            self.set_toast(t.toast_no_worker_to_attach(&issue_key));
+            self.set_toast(t.toast_no_worker_to_attach(&issue_label));
             return;
         };
         if self.backend.is_demo() {
@@ -694,7 +695,7 @@ impl App {
             self.set_toast(t.toast_demo_attach_cmd(&cmd));
             return;
         }
-        let plan = match plan_attach_with_text(&session, &issue_key, &self.agent_binaries, t) {
+        let plan = match plan_attach_with_text(&session, &issue_label, &self.agent_binaries, t) {
             Ok(plan) => plan,
             Err(msg) => {
                 self.set_toast(msg);
@@ -1066,18 +1067,14 @@ impl App {
     }
 
     fn set_review_muted_for_issue(&mut self, issue_id: IssueId, muted: bool) {
-        let key = self
-            .state()
-            .issue_by_id(&issue_id)
-            .map(|i| i.key.clone())
-            .unwrap_or_else(|| issue_id.0.clone());
+        let label = self.issue_label_by_id(&issue_id);
         let t = self.t();
         match self.dispatch_command(Command::SetReviewMuted { issue_id, muted }) {
             Ok(()) => {
                 let msg = if muted {
-                    t.toast_review_muted(&key)
+                    t.toast_review_muted(&label)
                 } else {
-                    t.toast_review_unmuted(&key)
+                    t.toast_review_unmuted(&label)
                 };
                 self.set_toast(msg);
             }
@@ -1173,6 +1170,7 @@ impl App {
             .map(|(key, message)| Notification {
                 level: crate::notification::NotificationLevel::Info,
                 issue_key: (*key).into(),
+                issue_title: None,
                 message: (*message).into(),
                 ttl: 0,
             })
@@ -1214,11 +1212,12 @@ impl App {
         let Some(issue) = self.state().issue_by_id(&issue_id).cloned() else {
             return;
         };
+        let label = Self::issue_label(&issue);
         if issue.linear_url.trim().is_empty() {
-            self.set_toast(t.toast_no_linear_url(&issue.key));
+            self.set_toast(t.toast_no_linear_url(&label));
             return;
         }
-        self.open_url_in_browser(&issue.linear_url, format!("{} in Linear", issue.key));
+        self.open_url_in_browser(&issue.linear_url, format!("{label} in Linear"));
     }
 
     pub fn open_external_viewer(&mut self) {
@@ -1292,7 +1291,8 @@ impl App {
                 std::env::var_os("PATH").as_deref(),
             ) {
                 PrViewerResolution::OpenedInRunningRui(detail) => {
-                    self.set_toast(t.toast_opened_pr_in_rui(&issue.key, &detail));
+                    let label = Self::issue_label(&issue);
+                    self.set_toast(t.toast_opened_pr_in_rui(&label, &detail));
                 }
                 PrViewerResolution::Launch(launch) => {
                     self.pending_viewer = Some(launch);
@@ -1306,7 +1306,8 @@ impl App {
 
         // Case 2: Local review (no PR yet) -> configured viewer_command -> fallback `git diff | $PAGER`
         let Some(working_dir) = wt_path.filter(|p| Path::new(p).exists()) else {
-            self.set_toast(t.toast_no_active_worktree_on_disk(&issue.key));
+            let label = Self::issue_label(&issue);
+            self.set_toast(t.toast_no_active_worktree_on_disk(&label));
             return;
         };
 

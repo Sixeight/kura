@@ -253,10 +253,10 @@ pub(crate) fn run_doctor(config_path: &Path) -> Result<()> {
         } else {
             let daemon_keys: std::collections::HashSet<&str> =
                 status.state.issues.iter().map(|i| i.key.as_str()).collect();
-            let missing: Vec<&str> = matched
+            let missing: Vec<String> = matched
                 .iter()
-                .map(|i| i.key.as_str())
-                .filter(|k| !daemon_keys.contains(k))
+                .filter(|i| !daemon_keys.contains(i.key.as_str()))
+                .map(|i| crate::ui::format_issue_with_title(&i.key, Some(&i.title), 32))
                 .collect();
             if !missing.is_empty() {
                 println!(

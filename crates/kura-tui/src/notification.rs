@@ -20,6 +20,7 @@ pub enum NotificationLevel {
 pub struct Notification {
     pub level: NotificationLevel,
     pub issue_key: String,
+    pub issue_title: Option<String>,
     pub message: String,
     pub ttl: u8,
 }
@@ -30,6 +31,7 @@ pub struct NotificationRecord {
     pub at: chrono::DateTime<chrono::Local>,
     pub level: NotificationLevel,
     pub issue_key: String,
+    pub issue_title: Option<String>,
     pub message: String,
 }
 
@@ -83,6 +85,7 @@ impl NotificationTracker {
             failures.push(notification(
                 NotificationLevel::Error,
                 issue_key(state, &sess.issue_id),
+                issue_title(state, &sess.issue_id),
                 message,
             ));
         }
@@ -95,6 +98,7 @@ impl NotificationTracker {
             attentions.push(notification(
                 NotificationLevel::Attention,
                 issue_key(state, &att.issue_id),
+                issue_title(state, &att.issue_id),
                 text.notif_needs_decision(&att.title),
             ));
         }
@@ -118,6 +122,7 @@ impl NotificationTracker {
             attentions.push(notification(
                 NotificationLevel::Attention,
                 state.session_display_key(sess),
+                issue_title(state, &sess.issue_id),
                 text.notif_external_needs_attention(detail),
             ));
         }
@@ -153,9 +158,11 @@ impl NotificationTracker {
                 | IssueStatus::InProgress
                 | IssueStatus::Archived => continue,
             };
+            let title = (!issue.title.trim().is_empty()).then(|| issue.title.clone());
             transitions.push(notification(
                 level,
                 issue.key.clone(),
+                title,
                 format!("{label}: {}", issue.title),
             ));
         }
@@ -198,10 +205,24 @@ fn issue_key(state: &StateSnapshot, id: &IssueId) -> String {
         .unwrap_or_else(|| id.0.clone())
 }
 
-fn notification(level: NotificationLevel, issue_key: String, message: String) -> Notification {
+fn issue_title(state: &StateSnapshot, id: &IssueId) -> Option<String> {
+    state
+        .issue_by_id(id)
+        .map(|i| i.title.trim())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+fn notification(
+    level: NotificationLevel,
+    issue_key: String,
+    issue_title: Option<String>,
+    message: String,
+) -> Notification {
     Notification {
         level,
         issue_key,
+        issue_title,
         message,
         ttl: NOTIFICATION_TTL,
     }
@@ -221,6 +242,7 @@ pub fn record_notifications(history: &mut Vec<NotificationRecord>, new: &[Notifi
         at,
         level: n.level,
         issue_key: n.issue_key.clone(),
+        issue_title: n.issue_title.clone(),
         message: n.message.clone(),
     }));
     let overflow = history.len().saturating_sub(NOTIFICATION_HISTORY_LIMIT);
@@ -444,7 +466,7 @@ mod tests {
     #[test]
     fn queue_keeps_newest_and_expires_after_ttl() {
         let mut q = Vec::new();
-        let make = |k: &str| notification(NotificationLevel::Info, k.into(), String::new());
+        let make = |k: &str| notification(NotificationLevel::Info, k.into(), None, String::new());
         push_notifications(&mut q, vec![make("1"), make("2"), make("3"), make("4")]);
         let keys: Vec<_> = q.iter().map(|n| n.issue_key.as_str()).collect();
         assert_eq!(keys, ["2", "3", "4"]);
@@ -510,6 +532,7 @@ mod tests {
         let toast = |n: usize| Notification {
             level: NotificationLevel::Info,
             issue_key: format!("SIX-{n}"),
+            issue_title: None,
             message: format!("msg {n}"),
             ttl: NOTIFICATION_TTL,
         };

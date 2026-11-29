@@ -474,12 +474,7 @@ impl App {
                     .state()
                     .parent_context(&parent_id)
                     .is_some_and(|c| c.state == ParentState::Awake);
-                let parent_key = self
-                    .backend
-                    .state()
-                    .issue_by_id(&parent_id)
-                    .map(|i| i.key.clone())
-                    .unwrap_or_else(|| parent_id.0.clone());
+                let parent_label = self.issue_label_by_id(&parent_id);
 
                 let t = self.t();
                 match self.dispatch_command(Command::SendParentMessage {
@@ -492,9 +487,9 @@ impl App {
                             m.reset_scroll();
                         }
                         if was_awake && !self.backend.is_demo() {
-                            self.set_toast(t.toast_parent_message_queued(&parent_key));
+                            self.set_toast(t.toast_parent_message_queued(&parent_label));
                         } else {
-                            self.set_toast(t.toast_parent_message_sent(&parent_key));
+                            self.set_toast(t.toast_parent_message_sent(&parent_label));
                         }
                     }
                     Err(e) => self.set_toast(t.toast_error(e)),

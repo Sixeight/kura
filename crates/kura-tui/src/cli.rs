@@ -428,17 +428,17 @@ impl ActiveSessions {
             if sess.status != SessionStatus::Running {
                 continue;
             }
-            let key = state
+            let label = state
                 .issue_by_id(&sess.issue_id)
-                .map(|i| i.key.clone())
+                .map(|i| crate::ui::format_issue_with_title(&i.key, Some(&i.title), 32))
                 .unwrap_or_else(|| sess.issue_id.0.clone());
             match sess.role {
                 SessionRole::SubWorker | SessionRole::Reviewer => {
-                    workers.push((sess.id.clone(), key))
+                    workers.push((sess.id.clone(), label))
                 }
                 SessionRole::ParentOrchestrator | SessionRole::Supervisor => {
                     if !parents.iter().any(|(id, _)| id == &sess.issue_id) {
-                        parents.push((sess.issue_id.clone(), key));
+                        parents.push((sess.issue_id.clone(), label));
                     }
                 }
                 SessionRole::Knowledge | SessionRole::External => {}
@@ -448,11 +448,11 @@ impl ActiveSessions {
         for ctx in &state.parent_contexts {
             if ctx.state == ParentState::Awake && !parents.iter().any(|(id, _)| id == &ctx.issue_id)
             {
-                let key = state
+                let label = state
                     .issue_by_id(&ctx.issue_id)
-                    .map(|i| i.key.clone())
+                    .map(|i| crate::ui::format_issue_with_title(&i.key, Some(&i.title), 32))
                     .unwrap_or_else(|| ctx.issue_id.0.clone());
-                parents.push((ctx.issue_id.clone(), key));
+                parents.push((ctx.issue_id.clone(), label));
             }
         }
 
@@ -608,13 +608,13 @@ pub(crate) fn handle_message_command(
     }
     if was_awake {
         println!(
-            "Queued message for parent agent {} (currently awake; will process next).",
-            parent_issue.key
+            "Queued message for parent agent {} ({}) (currently awake; will process next).",
+            parent_issue.key, parent_issue.title
         );
     } else {
         println!(
-            "Sent message to parent agent {} — parent woken (one-shot).",
-            parent_issue.key
+            "Sent message to parent agent {} ({}) — parent woken (one-shot).",
+            parent_issue.key, parent_issue.title
         );
     }
     Ok(())

@@ -57,7 +57,7 @@ pub fn render_notifications_modal(frame: &mut Frame, app: &App, modal: &Notifica
                     NotificationLevel::Attention => Color::Yellow,
                     NotificationLevel::Error => Color::Red,
                 };
-                Line::from(vec![
+                let mut spans = vec![
                     Span::styled(
                         format!("{}  ", n.at.format("%H:%M:%S")),
                         Style::default().fg(Color::DarkGray),
@@ -67,8 +67,20 @@ pub fn render_notifications_modal(frame: &mut Frame, app: &App, modal: &Notifica
                         format!("{}  ", n.issue_key),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(n.message.clone()),
-                ])
+                ];
+                if let Some(title) = n
+                    .issue_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty() && !n.message.contains(*t))
+                {
+                    spans.push(Span::styled(
+                        format!("{title}  —  "),
+                        Style::default().fg(Color::Gray),
+                    ));
+                }
+                spans.push(Span::raw(n.message.clone()));
+                Line::from(spans)
             })
             .collect()
     };

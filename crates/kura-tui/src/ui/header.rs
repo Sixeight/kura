@@ -1,4 +1,4 @@
-use super::push_hit;
+use super::{fit_display_width, push_hit};
 use crate::app::{App, ViewMode};
 use crate::mouse::MouseTarget;
 use crate::notification::NotificationLevel;
@@ -479,14 +479,26 @@ pub(super) fn render_notifications(frame: &mut Frame, app: &App, area: Rect) {
                 NotificationLevel::Attention => Color::Yellow,
                 NotificationLevel::Error => Color::Red,
             };
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled("● ", Style::default().fg(color)),
                 Span::styled(
                     format!("{} ", n.issue_key),
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(n.message.as_str()),
-            ])
+            ];
+            if let Some(title) = n
+                .issue_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !n.message.contains(*t))
+            {
+                spans.push(Span::styled(
+                    format!("({}) ", fit_display_width(title, 28)),
+                    Style::default().fg(Color::Gray),
+                ));
+            }
+            spans.push(Span::raw(n.message.as_str()));
+            Line::from(spans)
         })
         .collect();
     let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
