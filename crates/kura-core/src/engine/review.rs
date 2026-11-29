@@ -1346,6 +1346,7 @@ impl KuraEngine {
             sess.status = SessionStatus::Completed;
             sess.progress_pct = 100;
             sess.updated_at = now;
+            sess.progress.blocker_note = None;
             sess.final_report = Some(report);
             sess.logs.push(LogEntry {
                 timestamp: now,

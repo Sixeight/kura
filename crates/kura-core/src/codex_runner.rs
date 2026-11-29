@@ -5,7 +5,7 @@ use crate::runner::{AgentLaunchSpec, AgentRunner, RunnerEvent, RunnerHandle};
 use crate::sandbox::{AgentSandbox, kill_process_group};
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -164,6 +164,7 @@ pub struct StreamState {
     stream_error: Option<String>,
     cumulative_tokens: u64,
     cumulative_usage: TokenUsage,
+    required_mcp_servers: HashSet<String>,
 }
 
 impl StreamState {
@@ -181,6 +182,11 @@ impl StreamState {
             cumulative_usage: baseline_usage,
             ..Self::default()
         }
+    }
+
+    pub fn with_required_mcp_servers(mut self, servers: HashSet<String>) -> Self {
+        self.required_mcp_servers = servers;
+        self
     }
 
     pub fn cumulative_tokens(&self) -> u64 {
@@ -262,7 +268,9 @@ impl StreamState {
                     // Codex also reports config and plugin warnings this way on successful runs.
                     "error" => {
                         let msg = item.get("message").and_then(Value::as_str).unwrap_or("");
-                        log(LogLevel::Warn, truncate_line(msg, 160));
+                        if should_report_codex_error_item(msg, &self.required_mcp_servers) {
+                            log(LogLevel::Warn, truncate_line(msg, 160));
+                        }
                     }
                     _ => {}
                 }
@@ -372,6 +380,46 @@ impl StreamState {
     }
 }
 
+/// Suppress ambient MCP startup warnings from `~/.codex/config.toml` unless they affect
+/// an MCP server explicitly configured by kura for this session.
+fn should_report_codex_error_item(msg: &str, required_mcp_servers: &HashSet<String>) -> bool {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_mcp_connection_warning = lower.starts_with("mcp ")
+        || lower.contains("mcp client")
+        || lower.contains("mcp server")
+        || lower.contains("mcp startup");
+    if !is_mcp_connection_warning {
+        return true;
+    }
+    required_mcp_servers
+        .iter()
+        .any(|server| contains_server_token(trimmed, server))
+}
+
+fn contains_server_token(haystack: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(token) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_ident(bytes[abs - 1]);
+        let end = abs + token.len();
+        let right_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + token.len();
+    }
+    false
+}
+
 struct SchemaFile {
     dir: PathBuf,
     path: PathBuf,
@@ -468,6 +516,7 @@ impl AgentRunner for CodexRunner {
 
         let session_id = spec.session_id.clone();
         let one_shot = spec.one_shot;
+        let required_mcp_servers = spec.configured_mcp_servers();
         let tx = self.tx.clone();
         let children_map = Arc::clone(&self.children);
         let token_totals = Arc::clone(&self.token_totals);
@@ -496,7 +545,8 @@ impl AgentRunner for CodexRunner {
         });
 
         thread::spawn(move || {
-            let mut state = StreamState::with_usage_baseline(token_baseline, usage_baseline);
+            let mut state = StreamState::with_usage_baseline(token_baseline, usage_baseline)
+                .with_required_mcp_servers(required_mcp_servers);
             if let Some(out_stream) = stdout {
                 let reader = BufReader::new(out_stream);
                 for line in reader.lines().map_while(Result::ok) {
@@ -868,6 +918,59 @@ mod tests {
         assert_eq!(
             error.unwrap(),
             "The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account."
+        );
+    }
+
+    #[test]
+    fn codex_suppresses_ambient_mcp_error_items_but_keeps_required_and_non_mcp() {
+        let lines = [
+            r#"{"type":"item.completed","item":{"id":"i1","type":"error","message":"MCP client for `bytebase-prod` failed to start: timeout"}}"#,
+            r#"{"type":"item.completed","item":{"id":"i2","type":"error","message":"MCP client for `sakura` failed to start: EOF"}}"#,
+            r#"{"type":"item.completed","item":{"id":"i3","type":"error","message":"MCP client for `kura` failed to start: connection refused"}}"#,
+            r#"{"type":"item.completed","item":{"id":"i4","type":"error","message":"Model metadata for `o9` not found."}}"#,
+        ];
+
+        // Worker (no required MCP servers): only non-MCP warning is emitted.
+        let (_, worker_events) = run(&lines);
+        let worker_warns: Vec<_> = worker_events
+            .into_iter()
+            .filter_map(|e| match e {
+                RunnerEvent::Log {
+                    level: LogLevel::Warn,
+                    message,
+                    ..
+                } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(worker_warns, vec!["Model metadata for `o9` not found."]);
+
+        // Parent (`kura` required): `kura` MCP warning + non-MCP warning, NOT `bytebase-prod` or `sakura`.
+        let (tx, rx) = mpsc::channel();
+        let sid = SessionId("s-parent".into());
+        let mut state =
+            StreamState::default().with_required_mcp_servers(HashSet::from(["kura".to_string()]));
+        for line in lines {
+            let json: Value = serde_json::from_str(line).unwrap();
+            state.handle_line(&sid, &json, &tx);
+        }
+        let parent_warns: Vec<_> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                RunnerEvent::Log {
+                    level: LogLevel::Warn,
+                    message,
+                    ..
+                } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            parent_warns,
+            vec![
+                "MCP client for `kura` failed to start: connection refused",
+                "Model metadata for `o9` not found.",
+            ]
         );
     }
 

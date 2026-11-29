@@ -6,7 +6,7 @@ use crate::sandbox::{AgentSandbox, kill_process_group};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, mpsc};
@@ -392,6 +392,11 @@ impl AgentRunner for ClaudeCodeRunner {
 
         let session_id = spec.session_id.clone();
         let backend_label = self.backend.label();
+        let required_mcp_servers = if self.backend == AgentBackend::GrokBuild {
+            HashSet::new()
+        } else {
+            spec.configured_mcp_servers()
+        };
         let tx = self.tx.clone();
         let children_map = Arc::clone(&self.children);
 
@@ -426,13 +431,14 @@ impl AgentRunner for ClaudeCodeRunner {
                         continue;
                     }
                     if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
-                        handle_stream_json_line_with_usage(
+                        handle_stream_json_line_with_mcp(
                             &session_id,
                             &json,
                             &tx,
                             &mut final_text,
                             &mut structured_output,
                             &mut emitted_usage,
+                            &required_mcp_servers,
                         );
                     } else {
                         let _ = tx.send(RunnerEvent::Log {
@@ -532,6 +538,27 @@ pub fn handle_stream_json_line_with_usage(
     structured_output: &mut Option<Value>,
     emitted_usage: &mut TokenUsage,
 ) {
+    let required_mcp_servers = HashSet::new();
+    handle_stream_json_line_with_mcp(
+        session_id,
+        json,
+        tx,
+        final_text,
+        structured_output,
+        emitted_usage,
+        &required_mcp_servers,
+    );
+}
+
+pub fn handle_stream_json_line_with_mcp(
+    session_id: &SessionId,
+    json: &Value,
+    tx: &mpsc::Sender<RunnerEvent>,
+    final_text: &mut String,
+    structured_output: &mut Option<Value>,
+    emitted_usage: &mut TokenUsage,
+    required_mcp_servers: &HashSet<String>,
+) {
     if let Some(ext_id) = json.get("session_id").and_then(Value::as_str) {
         let _ = tx.send(RunnerEvent::SessionBound {
             session_id: session_id.clone(),
@@ -555,6 +582,9 @@ pub fn handle_stream_json_line_with_usage(
                 if let Some(servers) = json.get("mcp_servers").and_then(Value::as_array) {
                     for srv in servers {
                         let name = srv.get("name").and_then(Value::as_str).unwrap_or("mcp");
+                        if !required_mcp_servers.contains(name) {
+                            continue;
+                        }
                         let status = srv
                             .get("status")
                             .and_then(Value::as_str)
@@ -1332,5 +1362,153 @@ mod tests {
             .position(|a| a == "--allowedTools")
             .unwrap();
         assert_eq!(review_args[allow_idx + 1], "Read,Grep,Glob,Skill");
+    }
+
+    #[test]
+    fn init_only_warns_for_required_mcp_servers() {
+        let init_json: Value = serde_json::from_str(
+            r#"{
+                "type": "system",
+                "subtype": "init",
+                "session_id": "ext-mcp",
+                "model": "claude-opus-4-6",
+                "mcp_servers": [
+                    {"name": "bytebase-prod", "status": "failed"},
+                    {"name": "slack", "status": "needs-auth"},
+                    {"name": "kura", "status": "failed"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        // Worker/reviewer with no kura-configured MCP servers: no MCP warnings at all.
+        let (tx, rx) = mpsc::channel();
+        let sid = SessionId("s-worker-mcp".into());
+        let mut final_text = String::new();
+        let mut structured = None;
+        let mut emitted = TokenUsage::default();
+        handle_stream_json_line_with_mcp(
+            &sid,
+            &init_json,
+            &tx,
+            &mut final_text,
+            &mut structured,
+            &mut emitted,
+            &HashSet::new(),
+        );
+        let worker_warns: Vec<_> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                RunnerEvent::Log {
+                    level: LogLevel::Warn,
+                    message,
+                    ..
+                } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            worker_warns.is_empty(),
+            "ambient MCP failures should not warn on workers: {worker_warns:?}"
+        );
+
+        // Parent/Supervisor with `kura` configured: warn ONLY for `kura`, not ambient servers.
+        let (tx, rx) = mpsc::channel();
+        let required = HashSet::from(["kura".to_string()]);
+        handle_stream_json_line_with_mcp(
+            &sid,
+            &init_json,
+            &tx,
+            &mut final_text,
+            &mut structured,
+            &mut emitted,
+            &required,
+        );
+        let parent_warns: Vec<_> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                RunnerEvent::Log {
+                    level: LogLevel::Warn,
+                    message,
+                    ..
+                } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            parent_warns,
+            vec!["MCP server `kura` failed to connect (failed)"]
+        );
+
+        // When required `kura` IS connected and ambient server fails: no warning.
+        let connected_json: Value = serde_json::from_str(
+            r#"{
+                "type": "system",
+                "subtype": "init",
+                "model": "claude-opus-4-6",
+                "mcp_servers": [
+                    {"name": "bytebase-prod", "status": "failed"},
+                    {"name": "kura", "status": "connected"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        handle_stream_json_line_with_mcp(
+            &sid,
+            &connected_json,
+            &tx,
+            &mut final_text,
+            &mut structured,
+            &mut emitted,
+            &required,
+        );
+        assert!(!rx.try_iter().any(|e| matches!(
+            e,
+            RunnerEvent::Log {
+                level: LogLevel::Warn,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn configured_mcp_servers_reads_mcp_config_and_allowed_tools() {
+        use crate::model::{IssueId, RepoId, SessionRole};
+
+        let spec = AgentLaunchSpec {
+            session_id: SessionId("s-cfg".into()),
+            issue_id: IssueId("i-1".into()),
+            repo_id: RepoId("r-1".into()),
+            role: SessionRole::ParentOrchestrator,
+            working_dir: "/tmp".into(),
+            repo_dir: "/tmp".into(),
+            prompt: "p".into(),
+            append_system_prompt: None,
+            model: "opus".into(),
+            permission_mode: "acceptEdits".into(),
+            one_shot: true,
+            json_schema: None,
+            resume_session_id: None,
+            mcp_config_json: Some(
+                r#"{"mcpServers":{"kura":{"command":"/usr/bin/kura","args":["mcp"]}}}"#.into(),
+            ),
+            builtin_tools: None,
+            allowed_tools: vec![
+                "Read".into(),
+                "mcp__kura__*".into(),
+                "mcp__linear__list_issues".into(),
+            ],
+            add_dirs: vec![],
+            permission_prompts: None,
+            effort: None,
+            max_budget_usd: None,
+            skill: None,
+        };
+
+        assert_eq!(
+            spec.configured_mcp_servers(),
+            HashSet::from(["kura".to_string(), "linear".to_string()])
+        );
     }
 }

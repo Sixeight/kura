@@ -966,6 +966,7 @@ impl KuraEngine {
                 if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
                     sess.status = SessionStatus::Running;
                     sess.updated_at = now;
+                    sess.progress.blocker_note = None;
                     sess.logs.push(LogEntry {
                         timestamp: now,
                         level: LogLevel::Decision,
@@ -1269,6 +1270,7 @@ impl KuraEngine {
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                 sess.status = SessionStatus::Running;
                 sess.updated_at = now;
+                sess.progress.blocker_note = None;
                 sess.logs.push(LogEntry {
                     timestamp: now,
                     level: LogLevel::Decision,
@@ -1648,9 +1650,13 @@ impl KuraEngine {
                 sess.status = SessionStatus::Completed;
                 sess.progress_pct = 100;
                 sess.updated_at = now;
+                sess.progress.blocker_note = None;
                 let report = final_text.trim();
                 sess.final_report = (!report.is_empty()).then(|| report.to_string());
                 if let Some((lvl, msg)) = auto_commit_note {
+                    if lvl == LogLevel::Warn {
+                        sess.progress.blocker_note = Some(msg.clone());
+                    }
                     sess.logs.push(LogEntry {
                         timestamp: now,
                         level: lvl,

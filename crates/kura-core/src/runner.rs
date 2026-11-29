@@ -1,6 +1,7 @@
 use crate::model::{IssueId, LogLevel, RepoId, SessionId, SessionRole, TodoItem, TokenUsage};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// 実際に Claude Code 等のエージェントプロセスを起動する際の仕様。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +47,29 @@ pub struct AgentLaunchSpec {
     /// Optional skill name configured for this repository/role (without leading `/` or `$`).
     #[serde(default)]
     pub skill: Option<String>,
+}
+
+impl AgentLaunchSpec {
+    /// Names of MCP servers explicitly configured or required by kura for this session
+    /// (from `mcp_config_json`'s `mcpServers` keys and `mcp__<server>__*` entries in `allowed_tools`).
+    pub fn configured_mcp_servers(&self) -> HashSet<String> {
+        let mut servers = HashSet::new();
+        if let Some(raw) = self.mcp_config_json.as_deref()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+            && let Some(map) = val.get("mcpServers").and_then(serde_json::Value::as_object)
+        {
+            servers.extend(map.keys().cloned());
+        }
+        for tool in &self.allowed_tools {
+            if let Some(rest) = tool.strip_prefix("mcp__")
+                && let Some((name, _)) = rest.split_once("__")
+                && !name.is_empty()
+            {
+                servers.insert(name.to_string());
+            }
+        }
+        servers
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
