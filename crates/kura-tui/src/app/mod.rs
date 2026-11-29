@@ -18,7 +18,7 @@ pub use types::{
     AttentionModal, AvailableActions, CompactInboxPane, CompactTimelineTab, DetailTab,
     ExternalViewerLaunch, FooterButton, HeartbeatModal, InboxItem, IssueUsageRow, KeyPrefix,
     LinearStatusModal, NotificationsModal, ParentMessageModal, ReviewMenuAction, ReviewModal,
-    TextInput, TimelineWindow, TreeRow, UsageSortMode, ViewMode, WhichKeyEntry, WorkerConfigField,
+    TextInput, TimelineSortMode, TreeRow, UsageSortMode, ViewMode, WhichKeyEntry, WorkerConfigField,
     WorkerConfigModal,
 };
 
@@ -248,7 +248,7 @@ pub struct App {
     pub board_row: usize,
     pub usage_idx: usize,
     pub timeline_idx: usize,
-    pub timeline_window: TimelineWindow,
+    pub timeline_sort: TimelineSortMode,
     pub timeline_active_only: bool,
     pub usage_include_archived: bool,
     pub usage_sort: UsageSortMode,
@@ -376,7 +376,7 @@ impl App {
             board_row: 0,
             usage_idx: 0,
             timeline_idx: 0,
-            timeline_window: TimelineWindow::Auto,
+            timeline_sort: TimelineSortMode::Status,
             timeline_active_only: false,
             usage_include_archived: true,
             usage_sort: UsageSortMode::Tokens,

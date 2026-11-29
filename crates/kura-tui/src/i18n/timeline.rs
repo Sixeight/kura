@@ -1,4 +1,5 @@
 use super::Text;
+use crate::app::TimelineSortMode;
 use kura_core::Language;
 
 impl Text {
@@ -6,10 +7,12 @@ impl Text {
 
     pub fn timeline_title(self, visible: usize, total: usize, active_only: bool) -> String {
         match (self.lang, active_only) {
-            (Language::En, true) => format!("Agent Timeline ({visible}/{total} · active)"),
-            (Language::En, false) => format!("Agent Timeline ({visible})"),
-            (Language::Ja, true) => format!("エージェント・タイムライン ({visible}/{total} · 稼働中)"),
-            (Language::Ja, false) => format!("エージェント・タイムライン ({visible})"),
+            (Language::En, true) => format!("Agent Progress Timeline ({visible}/{total} · active)"),
+            (Language::En, false) => format!("Agent Progress Timeline ({visible})"),
+            (Language::Ja, true) => {
+                format!("エージェント進捗タイムライン ({visible}/{total} · 稼働中)")
+            }
+            (Language::Ja, false) => format!("エージェント進捗タイムライン ({visible})"),
         }
     }
 
@@ -49,12 +52,20 @@ impl Text {
         self.pick("Active", "稼働中のみ")
     }
 
+    pub const fn timeline_sort_label(self, mode: TimelineSortMode) -> &'static str {
+        match mode {
+            TimelineSortMode::Status => self.pick("Status", "状態順"),
+            TimelineSortMode::Progress => self.pick("Progress", "進捗順"),
+            TimelineSortMode::Recent => self.pick("Recent", "更新順"),
+        }
+    }
+
     pub const fn timeline_open_hint(self) -> &'static str {
         self.pick("open in Tree", "ツリーで開く")
     }
 
-    pub const fn timeline_zoom_hint(self) -> &'static str {
-        self.pick("zoom", "時間幅")
+    pub const fn timeline_sort_hint(self) -> &'static str {
+        self.pick("sort", "並び替え")
     }
 
     pub const fn timeline_axis_agent(self) -> &'static str {
@@ -63,10 +74,6 @@ impl Text {
 
     pub const fn timeline_axis_meta(self) -> &'static str {
         self.pick("PROG   TIME", "進捗   経過")
-    }
-
-    pub const fn timeline_now(self) -> &'static str {
-        "NOW"
     }
 
     pub const fn timeline_empty(self) -> &'static str {
@@ -83,16 +90,28 @@ impl Text {
         )
     }
 
-    pub const fn timeline_phase_trail_title(self) -> &'static str {
-        self.pick("Phase Trail", "フェーズ履歴")
+    pub const fn timeline_progress_steps_title(self) -> &'static str {
+        self.pick("Progress Timeline", "進捗タイムライン")
     }
 
     pub const fn timeline_recent_activity_title(self) -> &'static str {
         self.pick("Recent Activity", "直近のアクティビティ")
     }
 
+    pub const fn timeline_legend_done(self) -> &'static str {
+        self.pick("Done", "完了")
+    }
+
+    pub const fn timeline_legend_active(self) -> &'static str {
+        self.pick("Active", "進行中")
+    }
+
     pub const fn timeline_legend_waiting(self) -> &'static str {
         self.pick("Waiting", "確認待ち")
+    }
+
+    pub const fn timeline_legend_pending(self) -> &'static str {
+        self.pick("Remaining", "未着手")
     }
 
     pub const fn timeline_waiting_label(self) -> &'static str {
@@ -107,10 +126,6 @@ impl Text {
         self.pick("Queued", "待機中")
     }
 
-    pub const fn timeline_no_events(self) -> &'static str {
-        self.pick("No phase events recorded yet.", "記録されたイベントはまだありません。")
-    }
-
     pub const fn compact_timeline_lanes_tab(self) -> &'static str {
         self.pick("Timeline", "一覧")
     }
@@ -123,8 +138,8 @@ impl Text {
         self.pick("Active sessions only", "稼働中のみ表示")
     }
 
-    pub const fn wk_timeline_window(self) -> &'static str {
-        self.pick("Cycle time window", "タイムライン時間幅を切替")
+    pub const fn wk_timeline_sort(self) -> &'static str {
+        self.pick("Cycle timeline sort", "並び順を切替")
     }
 
     pub const fn inbox_hint_timeline(self) -> &'static str {

@@ -1,7 +1,7 @@
 use super::*;
-use crate::app::{CompactTimelineTab, TimelineWindow};
+use crate::app::{CompactTimelineTab, TimelineSortMode};
 use crate::ui::timeline_view::{
-    SegmentKind, compute_phase_segments, compute_time_window, render_lane_track,
+    SegmentKind, compute_phase_segments, render_progress_track, stage_nodes,
 };
 use chrono::{Duration, Utc};
 use crossterm::event::{
@@ -24,6 +24,7 @@ fn tap(app: &mut App, rect: Rect) {
 fn make_session(
     id: &str,
     status: SessionStatus,
+    progress_pct: u8,
     started_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,
     progress: SessionProgress,
@@ -40,7 +41,7 @@ fn make_session(
         effort: None,
         external_session_id: None,
         worktree_path: None,
-        progress_pct: 50,
+        progress_pct,
         tokens_used: 1_000,
         token_usage: TokenUsage::default(),
         started_at,
@@ -71,7 +72,7 @@ fn screen_text_wide_aware(terminal: &Terminal<TestBackend>) -> String {
 }
 
 #[test]
-fn timeline_view_renders_swimlanes_axis_legend_and_inspector_in_en_and_ja() {
+fn timeline_view_renders_progress_pipeline_and_inspector_in_en_and_ja() {
     for lang in [kura_core::Language::En, kura_core::Language::Ja] {
         let mut app = App::new(KuraEngine::with_demo_data());
         app.language = lang;
@@ -80,10 +81,6 @@ fn timeline_view_renders_swimlanes_axis_legend_and_inspector_in_en_and_ja() {
         let mut terminal = Terminal::new(TestBackend::new(150, 38)).unwrap();
         terminal.draw(|f| render(f, &app)).unwrap();
         let text = screen_text_wide_aware(&terminal);
-
-        // Shared time axis & NOW playhead
-        assert!(text.contains("NOW"), "Timeline should render NOW axis marker:\n{text}");
-        assert!(text.contains("▼"), "Timeline should render NOW indicator:\n{text}");
 
         // Parallel agents visible simultaneously at a glance
         assert!(
@@ -94,34 +91,58 @@ fn timeline_view_renders_swimlanes_axis_legend_and_inspector_in_en_and_ja() {
             "Timeline should show active, waiting, and completed agents at once:\n{text}"
         );
 
-        // Visual bar glyphs for active (█), waiting (░), and completed (━ / ✓)
+        // Visual progress pipeline glyphs: active (█/▸), waiting (▓/!), completed (━/✓), remaining (○/─)
         assert!(text.contains('█'), "Active bar glyph missing:\n{text}");
-        assert!(text.contains('░'), "WaitingHuman tail glyph missing:\n{text}");
+        assert!(text.contains('▸'), "Active head glyph missing:\n{text}");
+        assert!(text.contains('▓'), "Waiting bar glyph missing:\n{text}");
         assert!(text.contains('━'), "Completed bar glyph missing:\n{text}");
+        assert!(text.contains('○'), "Remaining stage node missing:\n{text}");
 
-        // Inspector panel (phase stepper + checklist + phase trail)
+        // Stage headers & Inspector panel (no wall-clock NOW axis)
+        assert!(!text.contains("NOW"), "Progress timeline should not render clock NOW axis:\n{text}");
         match lang {
             kura_core::Language::En => {
-                assert!(text.contains("Agent Timeline ("), "EN title missing:\n{text}");
-                assert!(text.contains("Phase Trail"), "EN Phase Trail missing:\n{text}");
+                assert!(
+                    text.contains("Agent Progress Timeline ("),
+                    "EN title missing:\n{text}"
+                );
+                assert!(
+                    text.contains("Progress Timeline"),
+                    "EN vertical Progress Timeline missing:\n{text}"
+                );
                 assert!(text.contains("Checklist"), "EN Checklist missing:\n{text}");
-                assert!(text.contains("Explore") && text.contains("Implement"), "EN stepper missing:\n{text}");
+                assert!(
+                    text.contains("Explore")
+                        && text.contains("Implement")
+                        && text.contains("Verify")
+                        && text.contains("Finish"),
+                    "EN 4-stage pipeline header missing:\n{text}"
+                );
             }
             kura_core::Language::Ja => {
                 assert!(
-                    text.contains("エージェント・タイムライン ("),
+                    text.contains("エージェント進捗タイムライン ("),
                     "JA title missing:\n{text}"
                 );
-                assert!(text.contains("フェーズ履歴"), "JA Phase Trail missing:\n{text}");
+                assert!(
+                    text.contains("進捗タイムライン"),
+                    "JA vertical Progress Timeline missing:\n{text}"
+                );
                 assert!(text.contains("チェックリスト"), "JA Checklist missing:\n{text}");
-                assert!(text.contains("調査") && text.contains("実装"), "JA stepper missing:\n{text}");
+                assert!(
+                    text.contains("調査")
+                        && text.contains("実装")
+                        && text.contains("検査")
+                        && text.contains("完了"),
+                    "JA 4-stage pipeline header missing:\n{text}"
+                );
             }
         }
     }
 }
 
 #[test]
-fn timeline_zoom_and_active_only_filter_work_via_keyboard_and_mouse() {
+fn timeline_sort_and_active_only_filter_work_via_keyboard_and_mouse() {
     let mut app = App::new(KuraEngine::with_demo_data());
     app.set_view(ViewMode::Timeline);
     let total = app.timeline_sessions().len();
@@ -130,25 +151,29 @@ fn timeline_zoom_and_active_only_filter_work_via_keyboard_and_mouse() {
     let mut terminal = Terminal::new(TestBackend::new(150, 38)).unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
 
-    // Keyboard h/l cycles time window on desktop
-    assert_eq!(app.timeline_window, TimelineWindow::Auto);
+    // Keyboard h/l cycles sort order on desktop: Status -> Progress -> Recent
+    assert_eq!(app.timeline_sort, TimelineSortMode::Status);
     crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
-    assert_eq!(app.timeline_window, TimelineWindow::Min15);
+    assert_eq!(app.timeline_sort, TimelineSortMode::Progress);
+    // In Progress sort, Completed 100% session (CORE-101) comes first
+    let first_by_progress = app.timeline_sessions()[0];
+    assert_eq!(first_by_progress.progress_pct, 100);
+
     crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
-    assert_eq!(app.timeline_window, TimelineWindow::Min30);
+    assert_eq!(app.timeline_sort, TimelineSortMode::Recent);
     crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
-    assert_eq!(app.timeline_window, TimelineWindow::Min15);
+    assert_eq!(app.timeline_sort, TimelineSortMode::Progress);
 
-    // Clicking the zoom chip cycles window forward
+    // Clicking the sort chip cycles forward
     terminal.draw(|f| render(f, &app)).unwrap();
-    let zoom_rect = app
+    let sort_rect = app
         .hit_map
-        .rect_for(MouseTarget::TimelineCycleWindow)
-        .expect("zoom chip hitbox should exist");
-    tap(&mut app, zoom_rect);
-    assert_eq!(app.timeline_window, TimelineWindow::Min30);
+        .rect_for(MouseTarget::TimelineCycleSort)
+        .expect("sort chip hitbox should exist");
+    tap(&mut app, sort_rect);
+    assert_eq!(app.timeline_sort, TimelineSortMode::Recent);
 
-    // Clicking the active-only filter chip hides Completed sessions (CORE-101)
+    // Clicking the active-only filter chip hides Completed sessions
     let filter_rect = app
         .hit_map
         .rect_for(MouseTarget::TimelineToggleActive)
@@ -204,10 +229,10 @@ fn timeline_compact_tap_selected_lane_opens_detail_and_esc_returns() {
     assert_eq!(app.compact_timeline_tab, CompactTimelineTab::Detail);
 
     terminal.draw(|f| render(f, &app)).unwrap();
-    let detail_text = screen_text(&terminal);
+    let detail_text = screen_text_wide_aware(&terminal);
     assert!(
-        detail_text.contains("Phase Trail"),
-        "Compact detail tab should render Phase Trail:\n{detail_text}"
+        detail_text.contains("Progress Timeline"),
+        "Compact detail tab should render Progress Timeline:\n{detail_text}"
     );
 
     crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -218,7 +243,6 @@ fn timeline_compact_tap_selected_lane_opens_detail_and_esc_returns() {
 fn compute_phase_segments_builds_milestones_waiting_tail_and_log_fallback() {
     let now = Utc::now();
 
-    // 1. Multi-phase session in WaitingHuman appends a Waiting tail from updated_at to now
     let progress = SessionProgress {
         phase: SessionPhase::Implementing,
         blocker_note: Some("Need DB approval".into()),
@@ -239,6 +263,7 @@ fn compute_phase_segments_builds_milestones_waiting_tail_and_log_fallback() {
     let waiting_sess = make_session(
         "s-wait",
         SessionStatus::WaitingHuman,
+        55,
         now - Duration::minutes(12),
         now - Duration::minutes(3),
         progress,
@@ -250,13 +275,12 @@ fn compute_phase_segments_builds_milestones_waiting_tail_and_log_fallback() {
     assert_eq!(segs[1].kind, SegmentKind::Phase(SessionPhase::Exploring));
     assert_eq!(segs[2].kind, SegmentKind::Phase(SessionPhase::Implementing));
     assert_eq!(segs[3].kind, SegmentKind::Waiting);
-    assert_eq!(segs[3].start, now - Duration::minutes(3));
-    assert_eq!(segs[3].end, now);
 
-    // 2. Empty milestones fall back to inferring phase transitions from tool logs
+    // Empty milestones fall back to inferring phase transitions from tool logs
     let log_sess = make_session(
         "s-logs",
         SessionStatus::Running,
+        70,
         now - Duration::minutes(8),
         now - Duration::minutes(1),
         SessionProgress::default(),
@@ -292,36 +316,78 @@ fn compute_phase_segments_builds_milestones_waiting_tail_and_log_fallback() {
 }
 
 #[test]
-fn render_lane_track_handles_offscreen_left_and_auto_window() {
+fn render_progress_track_aligns_stage_nodes_for_running_waiting_and_completed() {
     let now = Utc::now();
-    let long_sess = make_session(
-        "s-long",
+    let track_w = 41;
+    let nodes = stage_nodes(track_w);
+    assert_eq!(nodes, [0, 10, 20, 30, 40]);
+
+    // Running in Verify (stage 2, 68%) -> stages 0 & 1 done (✓), stage 2 active (●..▸), stage 3 pending (○)
+    let running = make_session(
+        "s-run",
         SessionStatus::Running,
-        now - Duration::minutes(45),
+        68,
+        now - Duration::minutes(10),
         now,
         SessionProgress {
-            phase: SessionPhase::Implementing,
-            milestones: vec![SessionMilestone {
-                timestamp: now - Duration::minutes(45),
-                phase: SessionPhase::Implementing,
-                label: "Implementing".into(),
-            }],
+            phase: SessionPhase::Testing,
             ..Default::default()
         },
         vec![],
     );
-    let segs = compute_phase_segments(&long_sess, now);
+    let run_chars: Vec<char> = render_progress_track(&running, track_w, false)
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .collect();
+    assert_eq!(run_chars.len(), track_w);
+    assert_eq!(run_chars[nodes[0]], '✓');
+    assert_eq!(run_chars[nodes[1]], '✓');
+    assert_eq!(run_chars[nodes[2]], '●');
+    assert_eq!(run_chars[nodes[3]], '○');
+    assert_eq!(run_chars[nodes[4]], '○');
+    assert!(run_chars[nodes[2]..nodes[3]].contains(&'▸'));
 
-    // Narrow 15m window -> session started before window_start, so col 0 shows `◀` and end shows `▸`
-    let (w_start, w_end) = compute_time_window(&[&long_sess], TimelineWindow::Min15, now);
-    let spans = render_lane_track(&long_sess, &segs, w_start, w_end, 30, &[15], false);
-    let rendered: String = spans.iter().map(|s| s.content.as_ref()).collect();
-    assert_eq!(rendered.chars().count(), 30);
-    assert!(rendered.starts_with('◀'), "rendered: {rendered}");
-    assert!(rendered.ends_with('▸'), "rendered: {rendered}");
+    // WaitingHuman in Implementing (stage 1, 55%) -> stage 0 done (✓), stage 1 blocked (!..▓..!), stages 2-3 pending (○)
+    let waiting = make_session(
+        "s-wait",
+        SessionStatus::WaitingHuman,
+        55,
+        now - Duration::minutes(10),
+        now - Duration::minutes(2),
+        SessionProgress {
+            phase: SessionPhase::Implementing,
+            ..Default::default()
+        },
+        vec![],
+    );
+    let wait_chars: Vec<char> = render_progress_track(&waiting, track_w, false)
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .collect();
+    assert_eq!(wait_chars[nodes[0]], '✓');
+    assert_eq!(wait_chars[nodes[1]], '!');
+    assert_eq!(wait_chars[nodes[2]], '○');
+    assert!(wait_chars[nodes[1]..nodes[2]].contains(&'▓'));
 
-    // Auto window expands cleanly past the 45m session start
-    let (auto_start, auto_end) = compute_time_window(&[&long_sess], TimelineWindow::Auto, now);
-    assert!(auto_start < long_sess.started_at);
-    assert_eq!(auto_end, now);
+    // Completed -> every milestone node is ✓ connected by ━
+    let completed = make_session(
+        "s-done",
+        SessionStatus::Completed,
+        100,
+        now - Duration::minutes(15),
+        now - Duration::minutes(5),
+        SessionProgress {
+            phase: SessionPhase::WrappingUp,
+            ..Default::default()
+        },
+        vec![],
+    );
+    let done_chars: Vec<char> = render_progress_track(&completed, track_w, false)
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .collect();
+    for &n in &nodes {
+        assert_eq!(done_chars[n], '✓');
+    }
+    assert!(done_chars.contains(&'━'));
 }

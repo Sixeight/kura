@@ -641,7 +641,7 @@ impl Text {
                     ("j / k  (↑ / ↓)", "Move selection"),
                     (
                         "h / l  (← / →)",
-                        "Detail tab / Board column / Timeline zoom / Settings pane",
+                        "Detail tab / Board column / Timeline sort / Settings pane",
                     ),
                     ("gg / G", "Jump to top / bottom"),
                     ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
@@ -749,7 +749,7 @@ impl Text {
                     ("j / k  (↑ / ↓)", "選択を移動"),
                     (
                         "h / l  (← / →)",
-                        "詳細タブ切替 / ボード列移動 / タイムライン時間幅 / 設定ペイン",
+                        "詳細タブ切替 / ボード列移動 / タイムライン並び順 / 設定ペイン",
                     ),
                     ("gg / G", "先頭 / 末尾へジャンプ"),
                     ("Ctrl+d / Ctrl+u", "半ページ下 / 上へ移動"),

@@ -22,7 +22,7 @@ pub enum MouseTarget {
     TimelineList,
     TimelineLane(usize),
     TimelineToggleActive,
-    TimelineCycleWindow,
+    TimelineCycleSort,
     CompactTimelineTab(CompactTimelineTab),
     DetailPane,
     InboxList,
@@ -401,8 +401,8 @@ impl App {
             MouseTarget::TimelineToggleActive => {
                 self.toggle_timeline_active_only();
             }
-            MouseTarget::TimelineCycleWindow => {
-                self.cycle_timeline_window_next();
+            MouseTarget::TimelineCycleSort => {
+                self.cycle_timeline_sort_next();
             }
             MouseTarget::CompactTimelineTab(tab) => {
                 self.compact_timeline_tab = tab;

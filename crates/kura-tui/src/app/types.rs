@@ -28,60 +28,29 @@ pub enum CompactTimelineTab {
     Detail,
 }
 
-/// Time window span displayed along the horizontal axis of the Timeline view.
+/// Sort order for agent lanes in the Timeline view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TimelineWindow {
+pub enum TimelineSortMode {
     #[default]
-    Auto,
-    Min15,
-    Min30,
-    Hour1,
-    Hour4,
-    Hour24,
+    Status,
+    Progress,
+    Recent,
 }
 
-impl TimelineWindow {
+impl TimelineSortMode {
     pub const fn next(self) -> Self {
         match self {
-            Self::Auto => Self::Min15,
-            Self::Min15 => Self::Min30,
-            Self::Min30 => Self::Hour1,
-            Self::Hour1 => Self::Hour4,
-            Self::Hour4 => Self::Hour24,
-            Self::Hour24 => Self::Auto,
+            Self::Status => Self::Progress,
+            Self::Progress => Self::Recent,
+            Self::Recent => Self::Status,
         }
     }
 
     pub const fn prev(self) -> Self {
         match self {
-            Self::Auto => Self::Hour24,
-            Self::Min15 => Self::Auto,
-            Self::Min30 => Self::Min15,
-            Self::Hour1 => Self::Min30,
-            Self::Hour4 => Self::Hour1,
-            Self::Hour24 => Self::Hour4,
-        }
-    }
-
-    pub const fn fixed_secs(self) -> Option<i64> {
-        match self {
-            Self::Auto => None,
-            Self::Min15 => Some(15 * 60),
-            Self::Min30 => Some(30 * 60),
-            Self::Hour1 => Some(60 * 60),
-            Self::Hour4 => Some(4 * 60 * 60),
-            Self::Hour24 => Some(24 * 60 * 60),
-        }
-    }
-
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Min15 => "15m",
-            Self::Min30 => "30m",
-            Self::Hour1 => "1h",
-            Self::Hour4 => "4h",
-            Self::Hour24 => "24h",
+            Self::Status => Self::Recent,
+            Self::Progress => Self::Status,
+            Self::Recent => Self::Progress,
         }
     }
 }
@@ -591,7 +560,7 @@ pub enum ActionKind {
     DismissAttention,
     OpenTimelineInTree,
     ToggleTimelineActive,
-    CycleTimelineWindow,
+    CycleTimelineSort,
     // Agent & Issue
     StartIssue,
     RefineParent,

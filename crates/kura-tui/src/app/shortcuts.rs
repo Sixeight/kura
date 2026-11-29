@@ -434,12 +434,12 @@ impl App {
                         action: ActionKind::ToggleTimelineActive,
                     });
                     entries.push(WhichKeyEntry {
-                        key: 'z',
-                        label: t.wk_timeline_window().into(),
-                        detail: Some(self.timeline_window.short_label().into()),
+                        key: 's',
+                        label: t.wk_timeline_sort().into(),
+                        detail: Some(t.timeline_sort_label(self.timeline_sort).into()),
                         enabled: true,
                         accent: ActionAccent::Primary,
-                        action: ActionKind::CycleTimelineWindow,
+                        action: ActionKind::CycleTimelineSort,
                     });
                 }
                 entries.push(WhichKeyEntry {
@@ -799,10 +799,10 @@ impl App {
             });
             items.push(ActionMenuItem {
                 category: ActionCategory::Filter,
-                kind: ActionKind::CycleTimelineWindow,
+                kind: ActionKind::CycleTimelineSort,
                 shortcut: "h/l",
-                label: t.wk_timeline_window().into(),
-                detail: Some(self.timeline_window.short_label().into()),
+                label: t.wk_timeline_sort().into(),
+                detail: Some(t.timeline_sort_label(self.timeline_sort).into()),
                 accent: ActionAccent::Primary,
             });
         }
@@ -867,7 +867,7 @@ impl App {
             ActionKind::DismissAttention => self.dismiss_attention_for_selection(),
             ActionKind::OpenTimelineInTree => self.open_selected_timeline_issue(),
             ActionKind::ToggleTimelineActive => self.toggle_timeline_active_only(),
-            ActionKind::CycleTimelineWindow => self.cycle_timeline_window_next(),
+            ActionKind::CycleTimelineSort => self.cycle_timeline_sort_next(),
             ActionKind::StartIssue => self.start_selected_parent(),
             ActionKind::RefineParent => self.refine_selected_parent(),
             ActionKind::DecomposeParent => self.decompose_selected_parent(),

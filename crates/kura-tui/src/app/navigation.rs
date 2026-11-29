@@ -312,7 +312,7 @@ impl App {
         }
     }
 
-    /// All non-archived sessions matching the repo filter, ordered with active agents first.
+    /// All non-archived sessions matching the repo filter, ordered according to `timeline_sort`.
     pub fn all_timeline_sessions(&self) -> Vec<&kura_core::AgentSession> {
         let state = self.state();
         let rf = self.repo_filter.as_ref();
@@ -322,17 +322,38 @@ impl App {
             .filter(|s| !state.is_issue_id_archived(&s.issue_id))
             .filter(|s| rf.is_none_or(|f| &s.repo_id == f))
             .collect();
-        list.sort_by_key(|s| {
-            let rank = match s.status {
-                SessionStatus::Running => 0u8,
-                SessionStatus::WaitingHuman => 1,
-                SessionStatus::Paused => 2,
-                SessionStatus::Queued => 3,
-                SessionStatus::Failed => 4,
-                SessionStatus::Completed => 5,
-            };
-            (rank, std::cmp::Reverse(s.updated_at))
-        });
+        match self.timeline_sort {
+            TimelineSortMode::Status => {
+                list.sort_by_key(|s| {
+                    let rank = match s.status {
+                        SessionStatus::Running => 0u8,
+                        SessionStatus::WaitingHuman => 1,
+                        SessionStatus::Paused => 2,
+                        SessionStatus::Queued => 3,
+                        SessionStatus::Failed => 4,
+                        SessionStatus::Completed => 5,
+                    };
+                    (rank, std::cmp::Reverse(s.updated_at))
+                });
+            }
+            TimelineSortMode::Progress => {
+                list.sort_by_key(|s| {
+                    let step = if s.status == SessionStatus::Completed {
+                        4usize
+                    } else {
+                        s.progress.phase.step_index()
+                    };
+                    (
+                        std::cmp::Reverse(step),
+                        std::cmp::Reverse(s.progress_pct),
+                        std::cmp::Reverse(s.updated_at),
+                    )
+                });
+            }
+            TimelineSortMode::Recent => {
+                list.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+            }
+        }
         list
     }
 
@@ -370,12 +391,14 @@ impl App {
         self.clamp_selections();
     }
 
-    pub fn cycle_timeline_window_next(&mut self) {
-        self.timeline_window = self.timeline_window.next();
+    pub fn cycle_timeline_sort_next(&mut self) {
+        self.timeline_sort = self.timeline_sort.next();
+        self.clamp_selections();
     }
 
-    pub fn cycle_timeline_window_prev(&mut self) {
-        self.timeline_window = self.timeline_window.prev();
+    pub fn cycle_timeline_sort_prev(&mut self) {
+        self.timeline_sort = self.timeline_sort.prev();
+        self.clamp_selections();
     }
 
     pub fn open_selected_timeline_issue(&mut self) {
@@ -742,7 +765,7 @@ impl App {
                     CompactTimelineTab::Detail => CompactTimelineTab::Lanes,
                 };
             }
-            ViewMode::Timeline => self.cycle_timeline_window_prev(),
+            ViewMode::Timeline => self.cycle_timeline_sort_prev(),
             ViewMode::Usage if self.is_compact() => {
                 self.compact_usage_detail = false;
             }
@@ -791,7 +814,7 @@ impl App {
                     CompactTimelineTab::Detail => CompactTimelineTab::Lanes,
                 };
             }
-            ViewMode::Timeline => self.cycle_timeline_window_next(),
+            ViewMode::Timeline => self.cycle_timeline_sort_next(),
             ViewMode::Usage if self.is_compact() => {
                 if !self.usage_rows().is_empty() {
                     self.compact_usage_detail = true;
