@@ -40,11 +40,71 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     let panes = Layout::default()
         .direction(Direction::Horizontal)
         .spacing(1)
-        .constraints([Constraint::Fill(46), Constraint::Fill(54)])
+        .constraints([Constraint::Fill(44), Constraint::Fill(56)])
         .split(area);
 
     render_tree(frame, app, panes[0]);
     render_detail(frame, app, panes[1]);
+}
+
+/// Truncates `s` to fit within `max_width` display columns (wide-character aware).
+fn fit_display_width(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if Span::raw(s).width() <= max_width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    let limit = max_width.saturating_sub(1);
+    for ch in s.chars() {
+        let mut tmp = [0u8; 4];
+        let cw = Span::raw(&*ch.encode_utf8(&mut tmp)).width();
+        if w + cw > limit {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Builds a single scannable tree row with an aligned title and an optional right-aligned status tag.
+fn build_tree_row_line(
+    mut left: Vec<Span<'static>>,
+    title: &str,
+    title_style: Style,
+    right_tag: Option<Span<'static>>,
+    row_width: usize,
+) -> Line<'static> {
+    let left_w: usize = left.iter().map(Span::width).sum();
+    let tag_w = right_tag.as_ref().map_or(0, Span::width);
+    let reserved_right = if tag_w > 0 && row_width > left_w + tag_w + 6 {
+        tag_w + 2
+    } else {
+        0
+    };
+    let title_budget = row_width.saturating_sub(left_w + reserved_right);
+    let fitted_title = if title_budget > 0 {
+        fit_display_width(title, title_budget)
+    } else {
+        String::new()
+    };
+    let fitted_w = Span::raw(&fitted_title).width();
+    left.push(Span::styled(fitted_title, title_style));
+
+    if reserved_right > 0
+        && let Some(tag) = right_tag
+    {
+        let used = left_w + fitted_w;
+        let pad = row_width.saturating_sub(used + tag_w).max(2);
+        left.push(Span::raw(" ".repeat(pad)));
+        left.push(tag);
+    }
+
+    Line::from(left)
 }
 
 fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
@@ -52,7 +112,27 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
     let rows = app.tree_rows();
     let compact = app.is_compact();
-    let hide_repo_suffix = compact && area.width < 58;
+
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                t.tasks_title(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .padding(if compact {
+            Padding::new(0, 0, 0, 0)
+        } else {
+            Padding::new(1, 1, 1, 1)
+        });
+
+    let inner = block.inner(area);
+    let row_width = usize::from(inner.width);
 
     let mut items: Vec<ListItem> = Vec::new();
     // Logical row index of each visual item (`None` for the spacer between parents).
@@ -79,7 +159,6 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
                 let issue = state.issue_by_id(id).expect("parent exists");
                 let (done, total) = state.parent_progress(id);
-                let repos = state.parent_repo_names(id).join("+");
                 let parent_ctx = state.parent_context(id);
                 let needs_human = needs_human_attention(state, issue);
 
@@ -96,8 +175,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
 
                 if total == 0 {
                     item_foldable.push(false);
-                    // A parent without sub-issues is implemented by its own worker;
-                    // render its status icon and progress indicator like a Sub Issue.
+                    // A parent without sub-issues is implemented by its own worker.
                     let sess = state.latest_worker_session_for_issue(id);
                     let (p_glyph, p_color) =
                         if parent_ctx.is_some_and(|ctx| ctx.state == ParentState::Awake) {
@@ -114,11 +192,11 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                             (issue.status.icon(), status_color(issue.status))
                         };
 
-                    let mut spans = vec![pointer];
+                    let mut left = vec![pointer];
                     if !compact {
-                        spans.push(Span::raw("  "));
+                        left.push(Span::raw("  "));
                     }
-                    spans.extend([
+                    left.extend([
                         Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
                         Span::styled(
                             if compact {
@@ -130,25 +208,19 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         ),
                     ]);
 
-                    push_issue_status_badges(&mut spans, state, issue, sess, t, compact);
-
-                    if !compact && let Some(badge) = linear_status_badge(issue) {
-                        spans.push(badge);
-                    }
-
                     let title_style = if !is_selected && issue.status == IssueStatus::Done {
                         Style::default().add_modifier(Modifier::DIM)
                     } else {
                         Style::default()
                     };
-                    spans.push(Span::styled(issue.title.clone(), title_style));
-                    if !hide_repo_suffix {
-                        spans.push(Span::styled(
-                            format!("  [{repos}]"),
-                            Style::default().fg(Color::DarkGray),
-                        ));
-                    }
-                    items.push(ListItem::new(Line::from(spans)));
+                    let right_tag = primary_issue_tag(state, issue, sess, t, compact);
+                    items.push(ListItem::new(build_tree_row_line(
+                        left,
+                        &issue.title,
+                        title_style,
+                        right_tag,
+                        row_width,
+                    )));
                 } else {
                     let (p_glyph, p_color) = match parent_ctx.map(|ctx| ctx.state) {
                         Some(ParentState::Awake) => (
@@ -184,7 +256,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                         "▾ "
                     };
 
-                    let mut spans = vec![
+                    let left = vec![
                         pointer,
                         Span::styled(fold_glyph, Style::default().fg(Color::DarkGray)),
                         Span::styled(format!("{p_glyph} "), Style::default().fg(p_color)),
@@ -196,43 +268,39 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                             },
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(
-                            if compact {
-                                format!("{done}/{total} ")
-                            } else {
-                                format!("({done}/{total})  ")
-                            },
-                            Style::default().fg(Color::DarkGray),
-                        ),
                     ];
-                    if let Some(ext) = state.active_external_session_for_issue(&issue.id) {
-                        if ext.status == SessionStatus::WaitingHuman {
-                            spans.push(Span::styled(
-                                t.badge_external_waiting(),
-                                Style::default()
-                                    .fg(Color::Yellow)
-                                    .add_modifier(Modifier::BOLD),
-                            ));
+
+                    let right_tag =
+                        if let Some(ext) = state.active_external_session_for_issue(&issue.id) {
+                            if ext.status == SessionStatus::WaitingHuman {
+                                Some(Span::styled(
+                                    t.badge_external_waiting().trim().to_string(),
+                                    Style::default()
+                                        .fg(Color::Yellow)
+                                        .add_modifier(Modifier::BOLD),
+                                ))
+                            } else {
+                                Some(Span::styled(
+                                    t.badge_external().trim().to_string(),
+                                    Style::default()
+                                        .fg(Color::Magenta)
+                                        .add_modifier(Modifier::BOLD),
+                                ))
+                            }
                         } else {
-                            spans.push(Span::styled(
-                                t.badge_external(),
-                                Style::default()
-                                    .fg(Color::Magenta)
-                                    .add_modifier(Modifier::BOLD),
-                            ));
-                        }
-                    }
-                    if !compact && let Some(badge) = linear_status_badge(issue) {
-                        spans.push(badge);
-                    }
-                    spans.push(Span::raw(issue.title.clone()));
-                    if !hide_repo_suffix {
-                        spans.push(Span::styled(
-                            format!("  [{repos}]"),
-                            Style::default().fg(Color::DarkGray),
-                        ));
-                    }
-                    items.push(ListItem::new(Line::from(spans)));
+                            Some(Span::styled(
+                                format!("{done}/{total}"),
+                                Style::default().fg(Color::DarkGray),
+                            ))
+                        };
+
+                    items.push(ListItem::new(build_tree_row_line(
+                        left,
+                        &issue.title,
+                        Style::default(),
+                        right_tag,
+                        row_width,
+                    )));
                 }
             }
             TreeRow::Sub(id) => {
@@ -243,10 +311,6 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                 item_foldable.push(false);
 
                 let issue = state.issue_by_id(id).expect("sub exists");
-                let repo_name = state
-                    .repo_by_id(&issue.repo_id)
-                    .map(|r| r.name.as_str())
-                    .unwrap_or("?");
                 let sess = state.latest_session_for_issue(id);
                 let needs_human = needs_human_attention(state, issue);
 
@@ -280,7 +344,7 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     Span::raw(if compact { " " } else { "  " })
                 };
 
-                let mut spans = vec![
+                let left = vec![
                     pointer,
                     Span::styled(branch, Style::default().fg(Color::DarkGray)),
                     Span::styled(
@@ -301,49 +365,24 @@ fn render_tree(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                 ];
 
-                push_issue_status_badges(&mut spans, state, issue, sess, t, compact);
-
-                if !compact && let Some(badge) = linear_status_badge(issue) {
-                    spans.push(badge);
-                }
-
                 let title_style = if !is_selected && issue.status == IssueStatus::Done {
                     Style::default().add_modifier(Modifier::DIM)
                 } else {
                     Style::default()
                 };
-                spans.push(Span::styled(issue.title.clone(), title_style));
-                if !hide_repo_suffix {
-                    spans.push(Span::styled(
-                        format!("  {repo_name}"),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                }
+                let right_tag = primary_issue_tag(state, issue, sess, t, compact);
 
-                items.push(ListItem::new(Line::from(spans)));
+                items.push(ListItem::new(build_tree_row_line(
+                    left,
+                    &issue.title,
+                    title_style,
+                    right_tag,
+                    row_width,
+                )));
             }
         }
     }
 
-    let block = Block::default()
-        .title(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                t.tasks_title(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-        ]))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan))
-        .padding(if compact {
-            Padding::new(0, 0, 0, 0)
-        } else {
-            Padding::new(1, 1, 1, 1)
-        });
-
-    let inner = block.inner(area);
     // Every item is one line tall, so the inner height is the number of visible items.
     let visible_items = usize::from(inner.height);
     let offset = sticky_scroll(
@@ -408,123 +447,138 @@ fn needs_human_attention(state: &StateSnapshot, issue: &Issue) -> bool {
     state.pending_attention_for_issue(&issue.id).is_some() || is_waiting_human_review(state, issue)
 }
 
-fn push_issue_status_badges(
-    spans: &mut Vec<Span<'static>>,
+/// Returns the single highest-priority status tag for a tree row so each line stays scannable.
+fn primary_issue_tag(
     state: &StateSnapshot,
     issue: &Issue,
     sess: Option<&AgentSession>,
     t: Text,
     compact: bool,
-) {
-    if let Some(ext) = state.active_external_session_for_issue(&issue.id) {
-        if ext.status == SessionStatus::WaitingHuman {
-            spans.push(Span::styled(
-                t.badge_external_waiting(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            spans.push(Span::styled(
-                t.badge_external(),
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-    }
-
-    if state.pending_attention_for_issue(&issue.id).is_some() {
-        spans.push(Span::styled(
-            if compact { "! " } else { t.badge_human() },
+) -> Option<Span<'static>> {
+    if let Some(ext) = state.active_external_session_for_issue(&issue.id)
+        && ext.status == SessionStatus::WaitingHuman
+    {
+        return Some(Span::styled(
+            t.badge_external_waiting().trim().to_string(),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
-    } else if state.has_running_review(&issue.id) {
-        spans.push(Span::styled(
+    }
+
+    if state.pending_attention_for_issue(&issue.id).is_some() {
+        return Some(Span::styled(
             if compact {
-                format!("{} ", spinner_char(state.tick_count))
+                "!".into()
             } else {
-                format!("{} reviewing  ", spinner_char(state.tick_count))
+                t.badge_human().trim().to_string()
+            },
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if state.has_running_review(&issue.id) {
+        return Some(Span::styled(
+            if compact {
+                spinner_char(state.tick_count).into()
+            } else {
+                format!("{} rev", spinner_char(state.tick_count))
             },
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
         ));
-    } else if issue.status == IssueStatus::InReview {
+    }
+
+    if issue.status == IssueStatus::InReview {
         if state.is_awaiting_team_review(issue) {
-            spans.push(Span::styled(
+            return Some(Span::styled(
                 if compact {
-                    "⇢ "
+                    "⇢".into()
                 } else {
-                    t.badge_team_review()
+                    t.badge_team_review().trim().to_string()
                 },
                 Style::default().fg(Color::Cyan),
             ));
-        } else if issue.review_muted {
-            spans.push(Span::styled(
-                if compact { "× " } else { t.badge_muted() },
+        }
+        if issue.review_muted {
+            return Some(Span::styled(
+                if compact {
+                    "×".into()
+                } else {
+                    t.badge_muted().trim().to_string()
+                },
                 Style::default().fg(Color::DarkGray),
             ));
-        } else if state.is_awaiting_pr_for_team_review(issue) {
-            spans.push(Span::styled(
-                if compact { "PR " } else { t.badge_open_pr() },
+        }
+        if state.is_awaiting_pr_for_team_review(issue) {
+            return Some(Span::styled(
+                if compact {
+                    "PR".into()
+                } else {
+                    t.badge_open_pr().trim().to_string()
+                },
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ));
-        } else {
-            spans.push(Span::styled(
-                if compact { "◈ " } else { t.badge_human() },
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
         }
-        if !compact && let Some(review) = &issue.agent_review {
-            let (badge, color) = match review.verdict {
-                kura_core::ReviewVerdict::Approved => ("AI ✓  ", Color::Green),
-                kura_core::ReviewVerdict::ChangesRequested => ("AI !  ", Color::Yellow),
+        if let Some(review) = &issue.agent_review {
+            let (label, color) = match review.verdict {
+                kura_core::ReviewVerdict::Approved => ("AI✓", Color::Green),
+                kura_core::ReviewVerdict::ChangesRequested => ("AI!", Color::Yellow),
             };
-            spans.push(Span::styled(
-                badge,
+            return Some(Span::styled(
+                label.to_string(),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ));
         }
-    } else if let Some(s) = sess {
+        return Some(Span::styled(
+            if compact {
+                "◈".into()
+            } else {
+                t.badge_review_short().to_string()
+            },
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if state.active_external_session_for_issue(&issue.id).is_some() {
+        return Some(Span::styled(
+            t.badge_external().trim().to_string(),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if let Some(s) = sess {
         match s.status {
             SessionStatus::Running => {
-                spans.push(Span::styled(
-                    if compact {
-                        format!("{}% ", s.progress_pct)
-                    } else {
-                        format!("{:>2}%  ", s.progress_pct)
-                    },
+                return Some(Span::styled(
+                    format!("{}%", s.progress_pct),
                     Style::default().fg(Color::Cyan),
                 ));
             }
             SessionStatus::Paused => {
-                spans.push(Span::styled(
-                    if compact { "⏸ " } else { t.badge_paused() },
+                return Some(Span::styled(
+                    if compact {
+                        "⏸".into()
+                    } else {
+                        t.badge_paused().trim().to_string()
+                    },
                     Style::default().fg(Color::Magenta),
                 ));
             }
             _ => {}
         }
     }
-}
 
-fn linear_status_badge(issue: &Issue) -> Option<Span<'static>> {
-    let state_name = issue
-        .linear_fields
-        .as_ref()
-        .map(|f| f.state_name.trim())
-        .filter(|s| !s.is_empty())?;
-    Some(Span::styled(
-        format!("[{state_name}]  "),
-        Style::default().fg(Color::DarkGray),
-    ))
+    None
 }
 
 fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
@@ -532,7 +586,6 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     let state = app.state();
     let compact = app.is_compact();
 
-    // lazygit-style inline tabs in the panel title border — removes redundant nested boxes
     let (tab_title, span_targets) = build_detail_tab_title(app.detail_tab, t, compact);
     let block = Block::default()
         .title(tab_title.clone())
@@ -583,19 +636,14 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
             .push_scoped(inner, format_pr_label(pr), pr.clone());
     }
 
-    let header_len = if compact {
-        if issue.linear_fields.is_some() { 4 } else { 3 }
-    } else if issue.linear_fields.is_some() {
-        5
-    } else {
-        4
-    };
-    let divider_len = if compact { 1 } else { 2 };
+    // Minimal 2-line issue header (key/status/repo/PR + bold title) + subtle divider.
+    let header_len: u16 = 2;
+    let divider_len: u16 = if compact { 1 } else { 2 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(header_len),
-            Constraint::Length(divider_len), // clean divider + breathing room
+            Constraint::Length(divider_len),
             Constraint::Min(3),
         ])
         .split(inner);
@@ -668,23 +716,18 @@ fn build_detail_tab_title(
     }
 
     let tabs = [
-        (
-            DetailTab::Overview,
-            "go",
-            t.detail_tab_label(DetailTab::Overview),
-        ),
-        (DetailTab::Logs, "gl", t.detail_tab_label(DetailTab::Logs)),
+        (DetailTab::Overview, t.detail_tab_label(DetailTab::Overview)),
+        (DetailTab::Logs, t.detail_tab_label(DetailTab::Logs)),
         (
             DetailTab::ParentMemo,
-            "gm",
             t.detail_tab_label(DetailTab::ParentMemo),
         ),
-        (DetailTab::Diff, "gd", t.detail_tab_label(DetailTab::Diff)),
+        (DetailTab::Diff, t.detail_tab_label(DetailTab::Diff)),
     ];
 
     let mut spans = vec![Span::raw(" ")];
     let mut span_tabs = vec![None];
-    for (idx, (tab, key, label)) in tabs.iter().enumerate() {
+    for (idx, (tab, label)) in tabs.iter().enumerate() {
         if idx > 0 {
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             span_tabs.push(None);
@@ -692,14 +735,14 @@ fn build_detail_tab_title(
         span_tabs.push(Some(MouseTarget::DetailTab(*tab)));
         if active == *tab {
             spans.push(Span::styled(
-                format!("{key} {label}"),
+                (*label).to_string(),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
             spans.push(Span::styled(
-                format!("{key} {label}"),
+                (*label).to_string(),
                 Style::default().fg(Color::DarkGray),
             ));
         }
@@ -716,11 +759,6 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         .repo_by_id(&issue.repo_id)
         .map(|r| r.name.as_str())
         .unwrap_or("?");
-    let kind_label = if issue.is_parent() {
-        t.issue_kind_parent()
-    } else {
-        t.issue_kind_sub()
-    };
 
     let mut header_spans = vec![
         Span::styled(
@@ -759,89 +797,31 @@ fn render_issue_header(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     }
     header_spans.extend([
         Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(kind_label, Style::default().fg(Color::DarkGray)),
-        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(repo_name, Style::default().fg(Color::Cyan)),
+        Span::styled(repo_name, Style::default().fg(Color::DarkGray)),
     ]);
-
-    let mut lines = vec![
-        Line::from(header_spans),
-        Line::from(Span::styled(
-            issue.title.clone(),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-    ];
-
-    if let Some(fields) = &issue.linear_fields {
-        lines.push(linear_fields_line(fields, t));
-    }
-
-    let mut meta = vec![Span::styled(
-        issue.linear_url.clone(),
-        Style::default().fg(Color::DarkGray),
-    )];
-    if let Some(branch) = &issue.branch_name {
-        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        meta.push(Span::styled(
-            branch.clone(),
-            Style::default().fg(Color::Green),
-        ));
-    }
     if let Some(pr) = &issue.pr_url {
-        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        meta.push(Span::styled(
+        header_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        header_spans.push(Span::styled(
             format_pr_label(pr),
             Style::default().fg(Color::Cyan),
         ));
     }
-    lines.push(Line::from(meta));
 
-    if issue.is_parent()
-        && (matches!(issue.status, IssueStatus::Ready | IssueStatus::Backlog)
-            || state
-                .parent_context(&issue.id)
-                .is_none_or(|c| c.state == ParentState::Idle))
-    {
-        lines.push(Line::from(Span::styled(
-            t.press_s_to_start_parent(),
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )));
-    } else if !issue.is_parent()
-        && !issue.is_archived()
-        && matches!(
-            issue.status,
-            IssueStatus::Ready | IssueStatus::Backlog | IssueStatus::InProgress
-        )
-        && !state.sessions.iter().any(|s| {
-            s.issue_id == issue.id
-                && s.role == SessionRole::SubWorker
-                && matches!(
-                    s.status,
-                    SessionStatus::Queued
-                        | SessionStatus::Running
-                        | SessionStatus::WaitingHuman
-                        | SessionStatus::Paused
-                )
-        })
-    {
-        lines.push(Line::from(Span::styled(
-            "→ Press s to start Sub Issue (moves to In Progress & wakes parent)",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
+    let lines = vec![
+        Line::from(header_spans),
+        Line::from(Span::styled(
+            fit_display_width(&issue.title, usize::from(area.width)),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+    ];
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// kura の状態とは別に、Linear 上の state・priority・担当者・ラベルを 1 行で見せる。
 fn linear_fields_line(fields: &LinearFields, t: Text) -> Line<'static> {
     let sep = || Span::styled("  ·  ", Style::default().fg(Color::DarkGray));
     let mut spans = vec![
-        Span::styled("Linear: ", Style::default().fg(Color::DarkGray)),
+        Span::styled("Linear    ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             fields.state_name.clone(),
             Style::default().add_modifier(Modifier::BOLD),
@@ -870,6 +850,7 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     let state = app.state();
     let mut lines: Vec<Line> = Vec::new();
 
+    // 1) Actionable callout: pending attention or review/conflict status
     if let Some(att) = state.pending_attention_for_issue(&issue.id) {
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(Color::Yellow)),
@@ -890,19 +871,9 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             vec![Span::styled("│ ", Style::default().fg(Color::Yellow))],
             area.width,
         ));
-        lines.push(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(Color::Yellow)),
-            Span::styled(
-                t.press_enter_to_answer(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
         lines.push(Line::from(""));
     } else if !state.has_sub_issues(&issue.id) && issue.status == IssueStatus::InReview {
         let conflicts = app.conflicts_for_issue(&issue.id);
-        let actions = app.available_actions();
         let reviewing = state.has_running_review(&issue.id);
         let awaiting_team = state.is_awaiting_team_review(issue);
         let awaiting_pr = state.is_awaiting_pr_for_team_review(issue);
@@ -910,12 +881,10 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             Color::Red
         } else if reviewing {
             Color::Magenta
-        } else if awaiting_team {
+        } else if awaiting_team || awaiting_pr {
             Color::Cyan
         } else if issue.review_muted {
             Color::DarkGray
-        } else if awaiting_pr {
-            Color::Cyan
         } else {
             Color::Green
         };
@@ -940,9 +909,8 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         ];
         if let Some(summary) = &issue.review_summary {
             header.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-            header.push(Span::raw(
-                t.commits_and_files(summary.commits_ahead, summary.files_changed),
-            ));
+            header.push(Span::raw(t.monitor_files_count(summary.files_changed)));
+            header.push(Span::raw("  "));
             header.push(Span::styled(
                 format!("+{}", summary.insertions),
                 Style::default().fg(Color::Green),
@@ -972,73 +940,10 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 ),
             ]));
         }
-
-        let mut action_items: Vec<(&str, &str, Color)> = Vec::new();
-        if actions.view_diff {
-            action_items.push(("d", t.btn_diff(), Color::Cyan));
-        }
-        if actions.open_viewer {
-            action_items.push((
-                "v",
-                if actions.has_pr {
-                    t.btn_open_pr()
-                } else {
-                    t.btn_viewer()
-                },
-                Color::Cyan,
-            ));
-        }
-        if actions.resolve_conflicts {
-            action_items.push(("r m", t.btn_resolve_conflicts(), Color::Yellow));
-        }
-        if actions.create_pr {
-            action_items.push(("r p", t.btn_create_pr(), Color::Cyan));
-        }
-        if actions.run_review {
-            action_items.push(("r r", "AI Review", Color::Magenta));
-        }
-        if actions.request_changes {
-            action_items.push(("r c", t.btn_changes(), Color::Cyan));
-        }
-        if actions.approve {
-            action_items.push((
-                "r a",
-                if actions.has_pr {
-                    t.btn_approve_merge()
-                } else {
-                    t.btn_approve()
-                },
-                Color::Green,
-            ));
-        }
-        if actions.toggle_mute_review {
-            action_items.push((
-                "x",
-                if actions.review_muted {
-                    t.btn_unmute_review()
-                } else {
-                    t.btn_mute_review()
-                },
-                Color::DarkGray,
-            ));
-        }
-        if !action_items.is_empty() {
-            let mut action_spans = vec![Span::styled("│ ", Style::default().fg(accent))];
-            for (idx, (key, label, color)) in action_items.iter().enumerate() {
-                if idx > 0 {
-                    action_spans.push(Span::raw("   "));
-                }
-                action_spans.push(Span::styled(
-                    format!("{key} "),
-                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
-                ));
-                action_spans.push(Span::styled(*label, Style::default().fg(*color)));
-            }
-            lines.push(Line::from(action_spans));
-        }
         lines.push(Line::from(""));
     }
 
+    // 2) Active worker or awake parent — concise live progress
     let now = Utc::now();
     let worker_sess = if !state.has_sub_issues(&issue.id) {
         state.latest_worker_session_for_issue(&issue.id)
@@ -1055,14 +960,14 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         )
     });
     if worker_is_active && let Some(sess) = worker_sess {
-        push_worker_session_section(
+        push_compact_worker_status(
             &mut lines,
             sess,
             issue.review_summary.as_ref(),
             state.tick_count,
             t,
             now,
-            true,
+            app.show_detail_meta,
         );
         lines.push(Line::from(""));
     }
@@ -1094,31 +999,20 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
             ),
             Span::styled(elapsed, Style::default().fg(Color::DarkGray)),
         ]));
-        if let Some(reason) = &ctx.last_woke_reason {
+        let note = parent_sess
+            .and_then(latest_activity_text)
+            .or(ctx.last_woke_reason.as_deref());
+        if let Some(text) = note {
             lines.push(Line::from(vec![
                 Span::styled("│ ", Style::default().fg(Color::Magenta)),
-                Span::styled(t.last_wake(), Style::default().fg(Color::DarkGray)),
-                Span::raw(reason.clone()),
+                Span::styled("▸ ", Style::default().fg(Color::Magenta)),
+                Span::raw(truncate_chars(text, area.width.saturating_sub(6) as usize)),
             ]));
-        }
-        if let Some(ps) = parent_sess {
-            if let Some(latest) = latest_activity_text(ps) {
-                lines.push(Line::from(vec![
-                    Span::styled("│ ", Style::default().fg(Color::Magenta)),
-                    Span::styled("▸ ", Style::default().fg(Color::Magenta)),
-                    Span::raw(truncate_chars(
-                        latest,
-                        area.width.saturating_sub(6) as usize,
-                    )),
-                ]));
-            }
-            for entry in ps.logs.iter().rev().take(4).rev() {
-                lines.push(format_log_line(entry));
-            }
         }
         lines.push(Line::from(""));
     }
 
+    // 3) Substance: AI review, worker report, description, parent summary
     if !state.has_sub_issues(&issue.id) {
         if let Some(review_sess) = state
             .latest_review_session_for_issue(&issue.id)
@@ -1128,9 +1022,8 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 Span::styled("AI Review  ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
                     format!(
-                        "{} Reviewing ({} · {}% · {})",
+                        "{} {}% · {}",
                         spinner_char(state.tick_count),
-                        review_sess.display_model(),
                         review_sess.progress_pct,
                         format_elapsed(review_sess.started_at, now),
                     ),
@@ -1222,53 +1115,27 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
         lines.push(Line::from(""));
     }
 
-    lines.push(Line::from(Span::styled(
-        t.description(),
-        Style::default().fg(Color::DarkGray),
-    )));
-    lines.extend(render_markdown(&issue.description, area.width));
-    lines.push(Line::from(""));
+    if !issue.description.trim().is_empty() {
+        lines.push(Line::from(Span::styled(
+            t.description(),
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.extend(render_markdown(&issue.description, area.width));
+        lines.push(Line::from(""));
+    }
 
     if issue.is_parent()
         && let Some(ctx) = state.parent_context(&issue.id)
     {
-        lines.push(Line::from(Span::styled(
-            t.parent_orchestrator(),
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled(
-                t.parent_state(ctx.state),
-                Style::default()
-                    .fg(parent_state_color(ctx.state))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(t.wakes_count(ctx.wake_count)),
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(t.tok_total(ctx.total_tokens)),
-        ]));
-        if let Some(reason) = &ctx.last_woke_reason {
-            lines.push(Line::from(vec![
-                Span::styled(t.last_wake(), Style::default().fg(Color::DarkGray)),
-                Span::raw(reason.clone()),
-            ]));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            t.latest_summary(),
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.extend(render_markdown(&ctx.summary, area.width));
-        if let Some(last_msg) = ctx.messages.last() {
+        if !ctx.summary.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                t.latest_summary(),
+                Style::default().fg(Color::DarkGray),
+            )));
+            lines.extend(render_markdown(&ctx.summary, area.width));
             lines.push(Line::from(""));
-            lines.push(Line::from(vec![
-                Span::styled(t.latest_message(), Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    t.press_c_to_chat_parent(),
-                    Style::default().add_modifier(Modifier::DIM),
-                ),
-            ]));
+        }
+        if let Some(last_msg) = ctx.messages.last() {
             let sender_color = match last_msg.sender {
                 ParentMessageSender::Operator => Color::Cyan,
                 ParentMessageSender::Parent => Color::Magenta,
@@ -1290,44 +1157,12 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
                 "  ",
                 area.width,
             ));
-        } else {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                t.press_c_to_send_parent_msg(),
-                Style::default().fg(Color::DarkGray),
-            )));
         }
-        lines.push(Line::from(""));
     }
 
-    // Sub-issues run their own workers; a parent without sub-issues is implemented by one.
-    if !state.has_sub_issues(&issue.id) && !worker_is_active {
-        if let Some(sess) = worker_sess {
-            push_worker_session_section(
-                &mut lines,
-                sess,
-                issue.review_summary.as_ref(),
-                state.tick_count,
-                t,
-                now,
-                false,
-            );
-        } else {
-            let waiting = if issue.is_parent() {
-                t.waiting_parent_worker()
-            } else {
-                t.waiting_sub_worker()
-            };
-            lines.push(Line::from(Span::styled(
-                t.worker_session(),
-                Style::default().fg(Color::DarkGray),
-            )));
-            lines.push(Line::from(Span::styled(
-                waiting,
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
-    }
+    // 4) Progressive disclosure: diagnostic metadata tucked behind `i`
+    push_detail_meta_drawer(&mut lines, app, issue, worker_sess, now);
 
     let para = Paragraph::new(lines).wrap(Wrap { trim: false });
     let total_wrapped = para.line_count(area.width).min(u16::MAX as usize) as u16;
@@ -1338,37 +1173,23 @@ fn render_overview_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) 
     frame.render_widget(para.scroll((scroll_y, 0)), area);
 }
 
-fn push_worker_session_section(
+fn push_compact_worker_status(
     lines: &mut Vec<Line<'static>>,
     sess: &AgentSession,
     review_summary: Option<&ReviewSummary>,
     tick_count: u64,
     t: Text,
     now: chrono::DateTime<Utc>,
-    prominent: bool,
+    expanded: bool,
 ) {
     let s_color = session_status_color(sess.status);
-    let (filled, track) = progress_bar(sess.progress_pct, 16);
+    let (filled, track) = progress_bar(sess.progress_pct, 12);
     let elapsed = if sess.status == SessionStatus::Running {
         format_elapsed(sess.started_at, now)
     } else {
         format_elapsed(sess.started_at, sess.updated_at)
     };
-    let tools = tool_call_count(sess);
 
-    lines.push(Line::from(Span::styled(
-        t.worker_session(),
-        Style::default().fg(Color::DarkGray),
-    )));
-
-    // 1) Phase pipeline stepper
-    lines.push(Line::from(phase_stepper_spans(
-        sess.progress.phase,
-        sess.status,
-        t,
-    )));
-
-    // 2) Status + progress bar + elapsed + tokens + activity age
     let mut status_spans = Vec::new();
     if sess.status == SessionStatus::Running {
         status_spans.push(Span::styled(
@@ -1376,85 +1197,46 @@ fn push_worker_session_section(
             Style::default().fg(s_color),
         ));
     }
+    let stage_label = if sess.status == SessionStatus::Running {
+        t.session_phase(sess.progress.phase)
+    } else {
+        t.session_status(sess.status)
+    };
     status_spans.extend([
         Span::styled(
-            t.session_status(sess.status),
+            stage_label,
             Style::default().fg(s_color).add_modifier(Modifier::BOLD),
         ),
-        Span::raw("   "),
+        Span::raw("  "),
         Span::styled(filled, Style::default().fg(s_color)),
         Span::styled(track, Style::default().fg(Color::DarkGray)),
         Span::raw(format!(" {:>3}%", sess.progress_pct)),
         Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::raw(elapsed),
+        Span::styled(elapsed, Style::default().fg(Color::DarkGray)),
     ]);
-    if tools > 0 {
-        status_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        status_spans.push(Span::raw(t.tools_count(tools)));
-    }
-    status_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-    status_spans.push(Span::raw(format!(
-        "{} tok",
-        format_tokens(sess.effective_total_tokens())
-    )));
-    if sess.status == SessionStatus::Running {
-        let age = format_activity_age(sess.updated_at, now, t);
-        let age_color = if (now - sess.updated_at).num_seconds() < 5 {
-            Color::Green
-        } else {
-            Color::DarkGray
-        };
-        status_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        status_spans.push(Span::styled(age, Style::default().fg(age_color)));
+
+    if let Some(summary) = review_summary
+        && (summary.files_changed > 0 || summary.insertions > 0 || summary.deletions > 0)
+    {
+        status_spans.extend([
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("+{}", summary.insertions),
+                Style::default().fg(Color::Green),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("-{}", summary.deletions),
+                Style::default().fg(Color::Red),
+            ),
+        ]);
     }
     lines.push(Line::from(status_spans));
 
-    // 3) Live artifacts (diff stats) + activity velocity sparkline
-    let has_diff = review_summary.is_some_and(|s| {
-        s.files_changed > 0 || s.insertions > 0 || s.deletions > 0 || s.commits_ahead > 0
-    });
-    let has_spark = !sess.progress.activity_history.is_empty();
-    if has_diff || has_spark {
-        let mut art_spans = vec![Span::styled(
-            t.artifacts_heading(),
-            Style::default().fg(Color::DarkGray),
-        )];
-        if let Some(summary) = review_summary
-            && has_diff
-        {
-            art_spans.push(Span::raw(t.monitor_files_count(summary.files_changed)));
-            art_spans.push(Span::raw("  "));
-            art_spans.push(Span::styled(
-                format!("+{}", summary.insertions),
-                Style::default().fg(Color::Green),
-            ));
-            art_spans.push(Span::raw(" "));
-            art_spans.push(Span::styled(
-                format!("-{}", summary.deletions),
-                Style::default().fg(Color::Red),
-            ));
-            if summary.has_uncommitted_changes {
-                art_spans.push(Span::styled(" *", Style::default().fg(Color::Yellow)));
-            }
-            if has_spark {
-                art_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-            }
-        }
-        if has_spark {
-            art_spans.push(Span::styled(
-                sparkline_str(&sess.progress.activity_history),
-                Style::default().fg(Color::Cyan),
-            ));
-        }
-        lines.push(Line::from(art_spans));
-    }
-
-    // 4) Human-readable intent / focus summary (and blocker note if present)
     if let Some(blocker) = sess.progress.blocker_note.as_deref() {
         lines.push(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(Color::Yellow)),
             Span::styled(
-                "! ",
+                "  ! ",
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -1463,18 +1245,14 @@ fn push_worker_session_section(
         ]));
     } else if let Some(summary) = human_summary_text(sess) {
         lines.push(Line::from(vec![
-            Span::styled(t.intent_heading(), Style::default().fg(Color::DarkGray)),
-            Span::styled("▸ ", Style::default().fg(Color::Cyan)),
+            Span::styled("  ▸ ", Style::default().fg(Color::Cyan)),
             Span::styled(
                 summary.to_string(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().add_modifier(Modifier::BOLD),
             ),
         ]));
     }
 
-    // 5) Structured Todo checklist (when available)
     if !sess.progress.todos.is_empty() {
         let (done, total) = sess.progress.todo_counts();
         lines.push(Line::from(""));
@@ -1482,7 +1260,16 @@ fn push_worker_session_section(
             format!("{} ({done}/{total})", t.checklist_heading()),
             Style::default().fg(Color::DarkGray),
         )));
+        if !expanded && done > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", t.done_items_summary(done)),
+                Style::default().fg(Color::Green).add_modifier(Modifier::DIM),
+            )));
+        }
         for item in &sess.progress.todos {
+            if !expanded && item.status == TodoStatus::Completed {
+                continue;
+            }
             let (glyph, g_style, text_style) = match item.status {
                 TodoStatus::Completed => (
                     "  ✓ ",
@@ -1513,91 +1300,175 @@ fn push_worker_session_section(
             ]));
         }
     }
+}
 
-    // 6) Compact milestone trail
-    if !sess.progress.milestones.is_empty() {
-        let mut trail = vec![Span::styled(
-            format!("{}  ", t.milestones_title()),
+fn push_detail_meta_drawer(
+    lines: &mut Vec<Line<'static>>,
+    app: &App,
+    issue: &Issue,
+    worker_sess: Option<&AgentSession>,
+    now: chrono::DateTime<Utc>,
+) {
+    let t = app.t();
+    let state = app.state();
+
+    if !app.show_detail_meta {
+        lines.push(Line::from(Span::styled(
+            t.details_collapsed_hint(),
             Style::default().fg(Color::DarkGray),
-        )];
-        for (idx, ms) in sess
-            .progress
-            .milestones
-            .iter()
-            .rev()
-            .take(4)
-            .rev()
-            .enumerate()
-        {
-            if idx > 0 {
-                trail.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
-            }
-            trail.push(Span::styled(
-                format!("{} ", format_local_hm(ms.timestamp)),
-                Style::default().fg(Color::DarkGray),
-            ));
-            trail.push(Span::styled(
-                t.session_phase(ms.phase),
-                Style::default().fg(phase_color(ms.phase)),
-            ));
-        }
-        lines.push(Line::from(trail));
+        )));
+        return;
     }
 
-    if !sess.token_usage.is_zero() {
+    lines.push(Line::from(Span::styled(
+        t.details_expanded_heading(),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    if let Some(fields) = &issue.linear_fields {
+        lines.push(linear_fields_line(fields, t));
+    }
+
+    if !issue.linear_url.trim().is_empty() {
         lines.push(Line::from(vec![
-            Span::styled(t.label_usage(), Style::default().fg(Color::DarkGray)),
-            Span::styled("cr ", Style::default().fg(Color::Cyan)),
-            Span::raw(format!(
-                "{}  ",
-                format_tokens(sess.token_usage.cache_read_input_tokens)
-            )),
-            Span::styled("cw ", Style::default().fg(Color::Yellow)),
-            Span::raw(format!(
-                "{}  ",
-                format_tokens(sess.token_usage.cache_creation_input_tokens)
-            )),
-            Span::styled("out ", Style::default().fg(Color::Green)),
-            Span::raw(format!(
-                "{}  ",
-                format_tokens(sess.token_usage.output_tokens)
-            )),
+            Span::styled("URL       ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                format_usd(sess.effective_cost_usd()),
-                Style::default().fg(Color::Yellow),
+                issue.linear_url.clone(),
+                Style::default().fg(Color::DarkGray),
             ),
         ]));
     }
-    let model_summary = match sess.display_effort() {
-        "-" => format!("{} ({})", sess.display_model(), sess.backend.label()),
-        effort => format!(
-            "{} [{}] ({})",
-            sess.display_model(),
-            effort,
-            sess.backend.label()
-        ),
-    };
-    lines.push(Line::from(vec![
-        Span::styled(t.label_model(), Style::default().fg(Color::DarkGray)),
-        Span::raw(model_summary),
-    ]));
-    if let Some(wt) = &sess.worktree_path {
+
+    if let Some(branch) = &issue.branch_name {
         lines.push(Line::from(vec![
-            Span::styled(t.label_worktree(), Style::default().fg(Color::DarkGray)),
-            Span::styled(wt.clone(), Style::default().fg(Color::Green)),
+            Span::styled("Branch    ", Style::default().fg(Color::DarkGray)),
+            Span::styled(branch.clone(), Style::default().fg(Color::Green)),
         ]));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(t.recent_logs(), Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            t.press_l_for_full_stream(),
-            Style::default().add_modifier(Modifier::DIM),
-        ),
-    ]));
-    let log_count = if prominent { 3 } else { 4 };
-    for entry in sess.logs.iter().rev().take(log_count).rev() {
-        lines.push(format_log_line(entry));
+
+    if issue.is_parent()
+        && let Some(ctx) = state.parent_context(&issue.id)
+    {
+        lines.push(Line::from(vec![
+            Span::styled("Parent    ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                t.parent_state(ctx.state),
+                Style::default()
+                    .fg(parent_state_color(ctx.state))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(t.wakes_count(ctx.wake_count)),
+            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(t.tok_total(ctx.total_tokens)),
+        ]));
+        if let Some(reason) = &ctx.last_woke_reason {
+            lines.push(Line::from(vec![
+                Span::styled(t.last_wake(), Style::default().fg(Color::DarkGray)),
+                Span::raw(reason.clone()),
+            ]));
+        }
+    }
+
+    if let Some(sess) = worker_sess {
+        lines.push(Line::from(phase_stepper_spans(
+            sess.progress.phase,
+            sess.status,
+            t,
+        )));
+
+        let model_summary = match sess.display_effort() {
+            "-" => format!("{} ({})", sess.display_model(), sess.backend.label()),
+            effort => format!(
+                "{} [{}] ({})",
+                sess.display_model(),
+                effort,
+                sess.backend.label()
+            ),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(t.label_model(), Style::default().fg(Color::DarkGray)),
+            Span::raw(model_summary),
+        ]));
+
+        let tools = tool_call_count(sess);
+        let mut usage_spans = vec![
+            Span::styled(t.label_usage(), Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{} tok", format_tokens(sess.effective_total_tokens()))),
+        ];
+        if !sess.token_usage.is_zero() {
+            usage_spans.extend([
+                Span::styled("  cr ", Style::default().fg(Color::Cyan)),
+                Span::raw(format_tokens(sess.token_usage.cache_read_input_tokens)),
+                Span::styled("  cw ", Style::default().fg(Color::Yellow)),
+                Span::raw(format_tokens(sess.token_usage.cache_creation_input_tokens)),
+                Span::styled("  out ", Style::default().fg(Color::Green)),
+                Span::raw(format_tokens(sess.token_usage.output_tokens)),
+                Span::raw("  "),
+                Span::styled(
+                    format_usd(sess.effective_cost_usd()),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]);
+        }
+        if tools > 0 {
+            usage_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            usage_spans.push(Span::raw(t.tools_count(tools)));
+        }
+        if sess.status == SessionStatus::Running {
+            let age = format_activity_age(sess.updated_at, now, t);
+            usage_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            usage_spans.push(Span::styled(age, Style::default().fg(Color::Green)));
+        }
+        lines.push(Line::from(usage_spans));
+
+        if let Some(wt) = &sess.worktree_path {
+            lines.push(Line::from(vec![
+                Span::styled(t.label_worktree(), Style::default().fg(Color::DarkGray)),
+                Span::styled(wt.clone(), Style::default().fg(Color::Green)),
+            ]));
+        }
+
+        if !sess.progress.activity_history.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("Velocity  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    sparkline_str(&sess.progress.activity_history),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ]));
+        }
+
+        if !sess.progress.milestones.is_empty() {
+            let mut trail = vec![Span::styled(
+                format!("{}  ", t.milestones_title()),
+                Style::default().fg(Color::DarkGray),
+            )];
+            for (idx, ms) in sess
+                .progress
+                .milestones
+                .iter()
+                .rev()
+                .take(4)
+                .rev()
+                .enumerate()
+            {
+                if idx > 0 {
+                    trail.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
+                }
+                trail.push(Span::styled(
+                    format!("{} ", format_local_hm(ms.timestamp)),
+                    Style::default().fg(Color::DarkGray),
+                ));
+                trail.push(Span::styled(
+                    t.session_phase(ms.phase),
+                    Style::default().fg(phase_color(ms.phase)),
+                ));
+            }
+            lines.push(Line::from(trail));
+        }
     }
 }
 
@@ -1648,7 +1519,6 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         } else {
             format_elapsed(sess.started_at, sess.updated_at)
         };
-        let tools = tool_call_count(sess);
         let mut status_spans = Vec::new();
         if sess.status == SessionStatus::Running {
             status_spans.push(Span::styled(
@@ -1672,50 +1542,14 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         }
         status_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         status_spans.push(Span::raw(elapsed));
-        if tools > 0 {
-            status_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-            status_spans.push(Span::raw(t.tools_count(tools)));
-        }
         status_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-        status_spans.push(Span::raw(format!(
-            "{} tok",
-            format_tokens(sess.effective_total_tokens())
-        )));
-        if sess.status == SessionStatus::Running {
-            let age = format_activity_age(sess.updated_at, now, t);
-            status_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-            status_spans.push(Span::styled(age, Style::default().fg(Color::Green)));
-        }
+        status_spans.push(Span::styled(
+            format!("{} ({})", sess.display_model(), sess.backend.short_label()),
+            Style::default().fg(Color::DarkGray),
+        ));
 
         header_lines.push(Line::from(status_spans));
-        header_lines.push(Line::from(vec![
-            Span::styled(
-                format!("{} {}", sess.role.label(), t.session_prefix()),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(
-                sess.id.0.clone(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                match sess.display_effort() {
-                    "-" => format!(
-                        "  ·  {} ({})",
-                        sess.display_model(),
-                        sess.backend.short_label()
-                    ),
-                    effort => format!(
-                        "  ·  {} [{}] ({})",
-                        sess.display_model(),
-                        effort,
-                        sess.backend.short_label()
-                    ),
-                },
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
 
-        // If both worker and review sessions exist, render the older session first, then the primary session.
         let secondary = if !is_parent_stream {
             match (review_session, worker_session) {
                 (Some(rev), Some(wrk)) if std::ptr::eq(sess, rev) => Some(wrk),
@@ -1726,13 +1560,10 @@ fn render_logs_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
             None
         };
         if let Some(prev) = secondary {
-            body_lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{} {}", prev.role.label(), t.session_prefix()),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(prev.id.0.clone(), Style::default().fg(Color::DarkGray)),
-            ]));
+            body_lines.push(Line::from(Span::styled(
+                format!("{} {}", prev.role.label(), prev.id.0),
+                Style::default().fg(Color::DarkGray),
+            )));
             for entry in &prev.logs {
                 body_lines.push(format_log_line(entry));
             }
@@ -1889,80 +1720,75 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                 Style::default().fg(parent_state_color(ctx.state)),
             ),
         ]));
-        lines.push(Line::from(Span::styled(
-            t.stateless_checkpoint_hint(),
-            Style::default().fg(Color::DarkGray),
-        )));
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            t.summary(),
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.extend(render_markdown(&ctx.summary, area.width));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            t.execution_plan(),
-            Style::default().fg(Color::DarkGray),
-        )));
-        for step in &ctx.plan {
-            let (badge, badge_style, rest, completed, warning) =
-                if let Some(rest) = step.strip_prefix("[x]") {
-                    (
-                        "✓ ",
-                        Style::default().fg(Color::Green),
-                        rest.trim_start(),
-                        true,
-                        false,
-                    )
-                } else if let Some(rest) = step.strip_prefix("[!]") {
-                    (
-                        "! ",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                        rest.trim_start(),
-                        false,
-                        true,
-                    )
-                } else if let Some(rest) = step.strip_prefix("[ ]") {
-                    (
-                        "☐ ",
-                        Style::default().fg(Color::DarkGray),
-                        rest.trim_start(),
-                        false,
-                        false,
-                    )
-                } else {
-                    (
-                        "• ",
-                        Style::default().fg(Color::Cyan),
-                        step.as_str(),
-                        false,
-                        false,
-                    )
-                };
-            let first_prefix = vec![Span::raw("  "), Span::styled(badge, badge_style)];
-            let cont_prefix = vec![Span::raw("    ")];
-            let step_width = prefixed_content_width(&first_prefix, &cont_prefix, area.width);
-            let mut rendered = render_markdown(rest, step_width);
-            if completed {
-                rendered = add_modifier_to_lines(rendered, Modifier::DIM);
-            } else if warning {
-                rendered = tint_plain_spans(rendered, Color::Yellow, Modifier::empty());
-            }
-            lines.extend(prefix_lines(rendered, first_prefix, cont_prefix));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            t.recorded_decisions(),
-            Style::default().fg(Color::DarkGray),
-        )));
-        if ctx.decisions.is_empty() {
+        if !ctx.summary.trim().is_empty() {
             lines.push(Line::from(Span::styled(
-                t.no_decisions_yet(),
+                t.summary(),
                 Style::default().fg(Color::DarkGray),
             )));
-        } else {
+            lines.extend(render_markdown(&ctx.summary, area.width));
+            lines.push(Line::from(""));
+        }
+        if !ctx.plan.is_empty() {
+            lines.push(Line::from(Span::styled(
+                t.execution_plan(),
+                Style::default().fg(Color::DarkGray),
+            )));
+            for step in &ctx.plan {
+                let (badge, badge_style, rest, completed, warning) =
+                    if let Some(rest) = step.strip_prefix("[x]") {
+                        (
+                            "✓ ",
+                            Style::default().fg(Color::Green),
+                            rest.trim_start(),
+                            true,
+                            false,
+                        )
+                    } else if let Some(rest) = step.strip_prefix("[!]") {
+                        (
+                            "! ",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                            rest.trim_start(),
+                            false,
+                            true,
+                        )
+                    } else if let Some(rest) = step.strip_prefix("[ ]") {
+                        (
+                            "☐ ",
+                            Style::default().fg(Color::DarkGray),
+                            rest.trim_start(),
+                            false,
+                            false,
+                        )
+                    } else {
+                        (
+                            "• ",
+                            Style::default().fg(Color::Cyan),
+                            step.as_str(),
+                            false,
+                            false,
+                        )
+                    };
+                let first_prefix = vec![Span::raw("  "), Span::styled(badge, badge_style)];
+                let cont_prefix = vec![Span::raw("    ")];
+                let step_width = prefixed_content_width(&first_prefix, &cont_prefix, area.width);
+                let mut rendered = render_markdown(rest, step_width);
+                if completed {
+                    rendered = add_modifier_to_lines(rendered, Modifier::DIM);
+                } else if warning {
+                    rendered = tint_plain_spans(rendered, Color::Yellow, Modifier::empty());
+                }
+                lines.extend(prefix_lines(rendered, first_prefix, cont_prefix));
+            }
+            lines.push(Line::from(""));
+        }
+        if !ctx.decisions.is_empty() {
+            lines.push(Line::from(Span::styled(
+                t.recorded_decisions(),
+                Style::default().fg(Color::DarkGray),
+            )));
             for d in &ctx.decisions {
                 lines.extend(render_markdown_prefixed(
                     d,
@@ -1971,21 +1797,13 @@ fn render_parent_memo_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rec
                     area.width,
                 ));
             }
+            lines.push(Line::from(""));
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled(t.messages_heading(), Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                t.press_c_to_message_parent(),
-                Style::default().add_modifier(Modifier::DIM),
-            ),
-        ]));
-        if ctx.messages.is_empty() {
+        if !ctx.messages.is_empty() {
             lines.push(Line::from(Span::styled(
-                t.no_messages_yet_indented(),
+                t.messages_heading(),
                 Style::default().fg(Color::DarkGray),
             )));
-        } else {
             for (idx, msg) in ctx.messages.iter().rev().take(6).rev().enumerate() {
                 if idx > 0 {
                     lines.push(Line::from(""));
@@ -2077,7 +1895,7 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         lines.push(Line::from(""));
     }
 
-    // Review action header
+    // Concise 1-line diff summary
     let mut meta = vec![
         Span::styled(
             diff.branch_name.as_deref().unwrap_or_else(|| t.no_branch()),
@@ -2115,86 +1933,10 @@ fn render_diff_tab(frame: &mut Frame, app: &App, issue: &Issue, area: Rect) {
         app.link_map.push_scoped(area, pr_label.clone(), pr.clone());
         meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
         meta.push(Span::styled(pr_label, Style::default().fg(Color::Cyan)));
-    } else if diff.github_pr_available {
-        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        meta.push(Span::styled(
-            t.github_ready_hint(),
-            Style::default().fg(Color::DarkGray),
-        ));
-    } else {
-        meta.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        meta.push(Span::styled(
-            t.local_review(),
-            Style::default().fg(Color::DarkGray),
-        ));
     }
     lines.push(Line::from(meta));
 
-    let actions = app.available_actions();
     let conflicts = app.conflicts_for_issue(&issue.id);
-
-    let mut action_pairs: Vec<(&str, &str, Option<Color>)> = Vec::new();
-    if actions.open_viewer {
-        action_pairs.push((
-            "v",
-            if actions.has_pr {
-                t.action_open_pr()
-            } else {
-                t.action_viewer()
-            },
-            None,
-        ));
-    }
-    if actions.resolve_conflicts {
-        action_pairs.push((
-            "r m",
-            t.action_resolve_conflicts_lower(),
-            Some(Color::Yellow),
-        ));
-    }
-    if actions.create_pr {
-        action_pairs.push(("r p", t.action_create_pr_lower(), None));
-    }
-    if actions.run_review {
-        action_pairs.push(("r r", "AI review", Some(Color::Magenta)));
-    }
-    if actions.request_changes {
-        action_pairs.push(("r c", t.action_changes(), None));
-    }
-    if actions.approve {
-        action_pairs.push((
-            "r a",
-            if actions.has_pr {
-                t.action_approve_merge_lower()
-            } else {
-                t.action_approve()
-            },
-            Some(Color::Green),
-        ));
-    }
-    if actions.scroll_diff {
-        action_pairs.push(("J/K", t.action_scroll(), None));
-    }
-    if !action_pairs.is_empty() {
-        let mut bar = Vec::new();
-        for (idx, (k, label, highlight)) in action_pairs.iter().enumerate() {
-            if idx > 0 {
-                bar.push(Span::raw("   "));
-            }
-            let key_style = match highlight {
-                Some(c) => Style::default().fg(*c).add_modifier(Modifier::BOLD),
-                None => Style::default().add_modifier(Modifier::BOLD),
-            };
-            let label_style = match highlight {
-                Some(c) => Style::default().fg(*c),
-                None => Style::default().fg(Color::DarkGray),
-            };
-            bar.push(Span::styled(*k, key_style));
-            bar.push(Span::raw(" "));
-            bar.push(Span::styled(*label, label_style));
-        }
-        lines.push(Line::from(bar));
-    }
     if !conflicts.is_empty() {
         let preview = if conflicts.len() <= 3 {
             conflicts.join(", ")

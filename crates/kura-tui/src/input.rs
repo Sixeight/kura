@@ -98,8 +98,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('1') => app.set_view(app::ViewMode::Tree),
         KeyCode::Char('2') => app.set_view(app::ViewMode::Inbox),
         KeyCode::Char('3') => app.set_view(app::ViewMode::Board),
-        KeyCode::Char('4') => app.set_view(app::ViewMode::Usage),
-        KeyCode::Char('5') => app.set_view(app::ViewMode::Timeline),
+        KeyCode::Char('4') => app.set_view(app::ViewMode::Timeline),
+        KeyCode::Char('5') => app.set_view(app::ViewMode::Usage),
         KeyCode::Char('6') | KeyCode::Char(',') => app.set_view(app::ViewMode::Settings),
         KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => app.cycle_view_prev(),
         KeyCode::BackTab => app.cycle_view_prev(),
@@ -152,6 +152,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) {
         }
         // High-frequency single-key shortcuts
         KeyCode::Char('z') if app.view == app::ViewMode::Tree => app.toggle_fold_selected_parent(),
+        KeyCode::Char('i') if app.view == app::ViewMode::Tree => app.toggle_detail_meta(),
         KeyCode::Char('J') | KeyCode::PageDown if app.view != app::ViewMode::Settings => {
             app.scroll_diff_down();
         }

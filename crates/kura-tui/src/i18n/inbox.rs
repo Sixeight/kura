@@ -117,16 +117,8 @@ impl Text {
         self.pick("Context", "背景")
     }
 
-    pub const fn options_heading(self) -> &'static str {
-        self.pick("Options  ", "選択肢  ")
-    }
-
     pub const fn options_plain(self) -> &'static str {
         self.pick("Options", "選択肢")
-    }
-
-    pub const fn press_enter_or_a_to_answer(self) -> &'static str {
-        self.pick("(Enter: answer · x: dismiss)", "(Enter: 回答 · x: 消去)")
     }
 
     pub const fn decision_details_title(self) -> &'static str {
@@ -143,48 +135,6 @@ impl Text {
 
     pub const fn supervisor_global_scope(self) -> &'static str {
         self.pick("global", "全体")
-    }
-
-    pub const fn sessions_title(self) -> &'static str {
-        self.pick(" Sessions ", " セッション ")
-    }
-
-    pub const fn activity_title(self) -> &'static str {
-        self.pick(" Activity ", " アクティビティ ")
-    }
-
-    pub const fn compact_inbox_tab(self) -> &'static str {
-        self.pick("Inbox", "受信")
-    }
-
-    pub const fn compact_sessions_tab(self) -> &'static str {
-        self.pick("Sessions", "実行")
-    }
-
-    pub const fn compact_activity_tab(self) -> &'static str {
-        self.pick("Log", "履歴")
-    }
-
-    pub const fn sessions_table_headers(self) -> [&'static str; 11] {
-        match self.lang {
-            Language::En => [
-                "Issue", "Repo", "Role", "Harness", "Model", "Effort", "Status", "Prog", "Time",
-                "Tok", "Activity",
-            ],
-            Language::Ja => [
-                "イシュー",
-                "リポジトリ",
-                "役割",
-                "ハーネス",
-                "モデル",
-                "強度",
-                "状態",
-                "進捗",
-                "経過",
-                "消費",
-                "アクティビティ",
-            ],
-        }
     }
 
     // ── Live progress ─────────────────────────────────────────────────────
@@ -243,14 +193,6 @@ impl Text {
         }
     }
 
-    pub const fn intent_heading(self) -> &'static str {
-        self.pick("Focus     ", "方針・状況 ")
-    }
-
-    pub const fn artifacts_heading(self) -> &'static str {
-        self.pick("Artifacts ", "成果物    ")
-    }
-
     pub const fn checklist_heading(self) -> &'static str {
         self.pick("Checklist", "チェックリスト")
     }
@@ -270,13 +212,6 @@ impl Text {
             }
             Language::Ja => format!("{count} ファイル"),
         }
-    }
-
-    pub const fn monitor_empty(self) -> &'static str {
-        self.pick(
-            "No active or recent worker sessions yet.",
-            "稼働中または最近のワーカーセッションはまだありません。",
-        )
     }
 }
 

@@ -204,23 +204,36 @@ fn supervisor_global_attention_renders_as_supervisor_and_can_be_resolved() {
 }
 
 #[test]
-fn header_shows_compact_heartbeat_state_indicator() {
-    for (enabled, hb_state, expected) in [
-        (false, HeartbeatState::Idle, "HB: OFF"),
-        (true, HeartbeatState::Idle, "HB: ON"),
-        (true, HeartbeatState::Error, "HB: ERR"),
-    ] {
+fn header_shows_heartbeat_indicator_only_when_running_or_error() {
+    // Idle/OFF states stay silent in the minimal exception-first header.
+    for enabled in [false, true] {
         let mut snapshot = kura_core::seed::demo_snapshot();
         snapshot.heartbeat.enabled = enabled;
-        snapshot.heartbeat.state = hb_state;
+        snapshot.heartbeat.state = HeartbeatState::Idle;
         let app = build_live_app_from_snapshot(snapshot);
 
         let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
         terminal.draw(|f| render(f, &app)).unwrap();
         let header = &buffer_rows(&terminal)[1];
         assert!(
-            header.contains(expected),
-            "expected `{expected}` in header for enabled={enabled}, state={hb_state:?}, got: {header}"
+            !header.contains("HB:"),
+            "idle heartbeat (enabled={enabled}) should stay hidden from header, got: {header}"
+        );
+    }
+
+    // Error state surfaces `HB: ERR`.
+    {
+        let mut snapshot = kura_core::seed::demo_snapshot();
+        snapshot.heartbeat.enabled = true;
+        snapshot.heartbeat.state = HeartbeatState::Error;
+        let app = build_live_app_from_snapshot(snapshot);
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let header = &buffer_rows(&terminal)[1];
+        assert!(
+            header.contains("HB: ERR"),
+            "expected `HB: ERR` in header on error, got: {header}"
         );
     }
 

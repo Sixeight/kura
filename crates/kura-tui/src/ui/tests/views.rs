@@ -92,7 +92,6 @@ fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
         let screen = screen_text(&terminal);
         let footer = footer_line(&screen);
         assert!(footer.contains("s start"), "footer: {footer}");
-        assert!(screen.contains("Press s to start Sub Issue"));
 
         app.start_selected_parent();
         assert_eq!(
@@ -102,6 +101,7 @@ fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
     }
 
     // 3) CORE-101 (InReview, PR exists, no conflicts) -> Approve available, Create PR & Conflicts hidden
+    app.toast = None;
     let core101 = issue_id_by_key(&app, "CORE-101");
     app.tree_idx = app
         .tree_rows()
@@ -115,9 +115,10 @@ fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
     assert!(!clean_actions.resolve_conflicts);
     terminal.draw(|f| render(f, &app)).unwrap();
     let clean_screen = screen_text(&terminal);
-    assert!(clean_screen.contains("r a Approve & merge"));
-    assert!(!clean_screen.contains("r m Resolve conflicts"));
-    assert!(!clean_screen.contains("r p Create PR"));
+    assert!(clean_screen.contains("READY FOR REVIEW"));
+    let clean_footer = footer_line(&clean_screen);
+    assert!(clean_footer.contains("⏎ review menu"), "footer: {clean_footer}");
+    assert!(!clean_footer.contains("r m conflicts"), "footer: {clean_footer}");
 
     // 4) Simulate merge conflict on CORE-101 -> Approve is blocked and hidden everywhere; r m is shown
     app.detail_tab = DetailTab::Diff;
@@ -145,7 +146,6 @@ fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
     app.toast = None;
     terminal.draw(|f| render(f, &app)).unwrap();
     let diff_screen = screen_text(&terminal);
-    assert!(diff_screen.contains("r m resolve conflicts"));
     assert!(diff_screen.contains("Approve is disabled until conflicts are resolved"));
     assert!(!diff_screen.contains("r a approve"));
     let diff_footer = footer_line(&diff_screen);
@@ -158,12 +158,11 @@ fn contextual_actions_hide_unavailable_keys_and_block_approve_on_conflict() {
         "footer: {diff_footer}"
     );
 
-    // Overview tab also hides Approve and shows r m Resolve conflicts
+    // Overview tab also shows conflict banner and hides Approve
     app.detail_tab = DetailTab::Overview;
     terminal.draw(|f| render(f, &app)).unwrap();
     let overview_screen = screen_text(&terminal);
     assert!(overview_screen.contains("! MERGE CONFLICT"));
-    assert!(overview_screen.contains("r m Resolve conflicts"));
     assert!(!overview_screen.contains("r a Approve"));
 }
 

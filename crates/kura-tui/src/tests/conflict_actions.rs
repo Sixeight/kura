@@ -124,7 +124,6 @@ fn conflict_hides_approve_create_pr_and_run_review_across_views_and_review_menu(
     assert!(!tree_footer.contains("r a approve"), "{tree_footer}");
     assert!(!tree_footer.contains("r p PR"), "{tree_footer}");
     assert!(tree_footer.contains("r m conflicts"), "{tree_footer}");
-    assert!(tree_footer.contains("r review"), "{tree_footer}");
     assert!(tree_footer.contains("d diff"), "{tree_footer}");
 
     // 2) Board view
@@ -143,7 +142,6 @@ fn conflict_hides_approve_create_pr_and_run_review_across_views_and_review_menu(
     assert!(!board_footer.contains("r a approve"), "{board_footer}");
     assert!(!board_footer.contains("r p PR"), "{board_footer}");
     assert!(board_footer.contains("r m conflicts"), "{board_footer}");
-    assert!(board_footer.contains("r review"), "{board_footer}");
 
     // 3) Inbox view
     app.set_view(ViewMode::Inbox);
@@ -166,7 +164,6 @@ fn conflict_hides_approve_create_pr_and_run_review_across_views_and_review_menu(
     assert!(!inbox_footer.contains("r a approve"), "{inbox_footer}");
     assert!(!inbox_footer.contains("r p PR"), "{inbox_footer}");
     assert!(inbox_footer.contains("r m conflicts"), "{inbox_footer}");
-    assert!(inbox_footer.contains("r review"), "{inbox_footer}");
     assert!(inbox_footer.contains("d diff"), "{inbox_footer}");
 
     // 4) Review Menu

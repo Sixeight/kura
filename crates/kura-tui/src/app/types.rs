@@ -5,8 +5,8 @@ pub enum ViewMode {
     Tree,
     Inbox,
     Board,
-    Usage,
     Timeline,
+    Usage,
     Settings,
 }
 
@@ -16,8 +16,6 @@ pub enum CompactInboxPane {
     #[default]
     List,
     Detail,
-    Sessions,
-    Activity,
 }
 
 /// Active sub-tab of the Timeline view when rendered in compact (mobile) layout.
@@ -586,7 +584,9 @@ pub enum ActionKind {
     OpenWorkerConfig,
     OpenHeartbeat,
     OpenNotifications,
+    OpenUsage,
     OpenSettings,
+    ToggleDetailMeta,
     // Filter / Sync
     CycleRepoFilter,
     ToggleBacklog,

@@ -28,7 +28,6 @@ pub enum MouseTarget {
     InboxList,
     InboxCard(usize),
     InboxDetailPane,
-    CompactInboxTab(CompactInboxPane),
     CompactInboxBack,
     BoardColumn(usize),
     BoardColumnTab(usize),
@@ -416,9 +415,6 @@ impl App {
                     self.compact_inbox_pane = CompactInboxPane::Detail;
                 }
             }
-            MouseTarget::CompactInboxTab(pane) => {
-                self.compact_inbox_pane = pane;
-            }
             MouseTarget::CompactInboxBack => {
                 self.compact_inbox_pane = CompactInboxPane::List;
             }
@@ -659,13 +655,13 @@ mod tests {
         let mut app = App::new(KuraEngine::with_demo_data());
         draw(&mut terminal, &app);
 
-        let pos = find_text(&terminal, "gd Diff", 60..140).expect("tab title is drawn");
+        let pos = find_text(&terminal, "Diff", 60..140).expect("tab title is drawn");
         click(&mut app, pos);
         assert_eq!(app.detail_tab, DetailTab::Diff);
 
         draw(&mut terminal, &app);
-        let pos = find_text(&terminal, "gl Logs", 60..140).expect("tab title is drawn");
-        click(&mut app, (pos.0 + 5, pos.1));
+        let pos = find_text(&terminal, "Logs", 60..140).expect("tab title is drawn");
+        click(&mut app, (pos.0 + 2, pos.1));
         assert_eq!(app.detail_tab, DetailTab::Logs);
     }
 
@@ -690,7 +686,7 @@ mod tests {
         let mut app = App::new(KuraEngine::with_demo_data());
         app.detail_tab = DetailTab::Diff;
         draw(&mut terminal, &app);
-        let pos = find_text(&terminal, "gd Diff", 60..140).unwrap();
+        let pos = find_text(&terminal, "Diff", 60..140).unwrap();
         let inside_pane = (pos.0, pos.1 + 5);
 
         app.handle_mouse(mouse(MouseEventKind::ScrollDown, inside_pane));
@@ -783,12 +779,12 @@ mod tests {
 
         let target = last - 2;
         let key = tree_key(&app, target);
-        let before = find_text(&terminal, &key, 0..70).expect("row near the bottom is visible");
+        let before = find_text(&terminal, &key, 0..58).expect("row near the bottom is visible");
         click(&mut app, before);
         assert_eq!(app.tree_idx, target);
 
         draw(&mut terminal, &app);
-        let after = find_text(&terminal, &key, 0..70).expect("row is still visible");
+        let after = find_text(&terminal, &key, 0..58).expect("row is still visible");
         assert_eq!(after, before);
     }
     #[test]

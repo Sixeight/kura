@@ -1,70 +1,6 @@
 use super::*;
 
 #[test]
-fn inbox_sessions_table_shows_harness_model_and_effort() {
-    let mut snapshot = kura_core::seed::demo_snapshot();
-    snapshot.sessions[0].backend = kura_core::AgentBackend::ClaudeCode;
-    snapshot.sessions[0].model = "sonnet".into();
-    snapshot.sessions[0].effort = Some("low".into());
-    snapshot.sessions[1].backend = kura_core::AgentBackend::Codex;
-    snapshot.sessions[1].model = String::new();
-    snapshot.sessions[1].effort = None;
-
-    let repos = snapshot
-        .repos
-        .iter()
-        .map(|r| kura_core::config::RepoConfig {
-            id: r.id.0.clone(),
-            name: r.name.clone(),
-            path: r.local_path.clone(),
-            default_branch: r.default_branch.clone(),
-            linear_workspace: None,
-            linear_team: r.linear_team.clone(),
-            linear_label: None,
-            review_mode: None,
-            ..Default::default()
-        })
-        .collect();
-    let cfg = kura_core::KuraConfig {
-        linear: kura_core::config::LinearConfig {
-            api_key: None,
-            api_key_env: "KURA_TEST_UNSET_KEY".into(),
-            label: None,
-            assignee: vec![],
-            sync_interval_secs: 0,
-            workspaces: Default::default(),
-            ..Default::default()
-        },
-        harness: Default::default(),
-        max_concurrent_workers: None,
-        repos,
-        ..Default::default()
-    };
-    let store = kura_core::InMemoryStore::new(snapshot);
-    let runner = kura_core::ClaudeCodeRunner::new("claude");
-    let engine = KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
-
-    let mut app = App::new(engine);
-    app.set_view(ViewMode::Inbox);
-    let backend = TestBackend::new(160, 40);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal.draw(|f| render(f, &app)).unwrap();
-
-    let text = screen_text(&terminal);
-    assert!(text.contains("Harness"), "missing Harness header:\n{text}");
-    assert!(text.contains("Model"), "missing Model header:\n{text}");
-    assert!(text.contains("Effort"), "missing Effort header:\n{text}");
-    assert!(
-        text.contains("claude-code") && text.contains("sonnet") && text.contains("low"),
-        "expected claude-code / sonnet / low in Sessions table:\n{text}"
-    );
-    assert!(
-        text.contains("codex") && text.contains("default"),
-        "expected codex / default in Sessions table:\n{text}"
-    );
-}
-
-#[test]
 fn inbox_includes_review_requests_with_details_and_actions() {
     let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
     let mut app = App::new(KuraEngine::with_demo_data());
@@ -81,11 +17,15 @@ fn inbox_includes_review_requests_with_details_and_actions() {
     );
     assert!(
         screen.contains("REVIEW") && screen.contains("CORE-101"),
-        "Review card for CORE-101 should appear in Inbox:\n{screen}"
+        "Review row for CORE-101 should appear in Inbox:\n{screen}"
     );
     assert!(
-        screen.contains("1 review"),
-        "Header should show pending review count:\n{screen}"
+        screen.contains("◈ 1"),
+        "Header should show compact pending review badge:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Sessions") && !screen.contains("Activity"),
+        "Inbox should stay focused as a 2-pane triage view without Sessions/Activity sub-panes:\n{screen}"
     );
 
     // Select the review item (index 2: CORE-101)
@@ -109,8 +49,8 @@ fn inbox_includes_review_requests_with_details_and_actions() {
         "Review Details should show READY FOR REVIEW:\n{review_screen}"
     );
     assert!(
-        review_screen.contains("r review"),
-        "Footer should advertise review prefix for review item:\n{review_screen}"
+        review_screen.contains("⏎ review menu"),
+        "Footer should advertise review menu for review item:\n{review_screen}"
     );
 
     // Pressing Enter on a review item in Inbox opens the Review Action Menu modal;
@@ -230,28 +170,8 @@ fn screen_text_wide_aware(terminal: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 
-fn find_row_y(terminal: &Terminal<TestBackend>, needle: &str) -> usize {
-    buffer_rows(terminal)
-        .iter()
-        .position(|row| row.contains(needle))
-        .unwrap_or_else(|| {
-            panic!(
-                "row containing `{needle}` not found:\n{}",
-                screen_text(terminal)
-            )
-        })
-}
-
 #[test]
-fn inbox_empty_layout_is_compact_and_expands_sessions_pane() {
-    let mut non_empty_app = App::new(KuraEngine::with_demo_data());
-    non_empty_app.set_view(ViewMode::Inbox);
-    assert!(!non_empty_app.inbox_items().is_empty());
-
-    let mut non_empty_term = Terminal::new(TestBackend::new(160, 40)).unwrap();
-    non_empty_term.draw(|f| render(f, &non_empty_app)).unwrap();
-    let non_empty_sessions_y = find_row_y(&non_empty_term, "Sessions");
-
+fn inbox_empty_renders_clean_single_panel_without_sessions_or_activity() {
     let mut empty_snapshot = kura_core::seed::demo_snapshot();
     clear_inbox_items(&mut empty_snapshot);
     let empty_app = app_from_snapshot(empty_snapshot);
@@ -259,21 +179,10 @@ fn inbox_empty_layout_is_compact_and_expands_sessions_pane() {
 
     let mut empty_term = Terminal::new(TestBackend::new(160, 40)).unwrap();
     empty_term.draw(|f| render(f, &empty_app)).unwrap();
-    let empty_inbox_y = find_row_y(&empty_term, "Attention Inbox (0)");
-    let empty_sessions_y = find_row_y(&empty_term, "Sessions");
-
-    // Empty top pane is compact (7 lines + 1 spacing = 8 rows before Sessions).
-    assert_eq!(
-        empty_sessions_y - empty_inbox_y,
-        8,
-        "expected compact 7-line empty inbox pane + 1 spacing:\n{}",
-        screen_text(&empty_term)
-    );
-    // Non-empty top pane keeps the 56:44 split, pushing Sessions significantly further down.
-    assert!(
-        non_empty_sessions_y > empty_sessions_y + 8,
-        "expected non-empty Sessions row ({non_empty_sessions_y}) to be much lower than empty ({empty_sessions_y})"
-    );
+    let text = screen_text(&empty_term);
+    assert!(text.contains("Attention Inbox (0)"), "{text}");
+    assert!(!text.contains("Sessions"), "{text}");
+    assert!(!text.contains("Activity"), "{text}");
 }
 
 #[test]
@@ -302,8 +211,8 @@ fn inbox_empty_shows_filtered_hidden_items_in_en_and_ja() {
         "EN should mention filtered repo name and 3 hidden items:\n{en}"
     );
     assert!(
-        en.contains("r switch/clear repo filter") && en.contains("1 Tree view"),
-        "EN should show r and 1 next-action hints:\n{en}"
+        en.contains("f r switch/clear repo filter") && en.contains("1 Tree view"),
+        "EN should show f r and 1 next-action hints:\n{en}"
     );
 
     app.language = kura_core::Language::Ja;
@@ -316,8 +225,8 @@ fn inbox_empty_shows_filtered_hidden_items_in_en_and_ja() {
         "JA should mention filtered repo name and 3 hidden items:\n{ja}"
     );
     assert!(
-        ja.contains("r リポジトリフィルタ切替・解除") && ja.contains("1 ツリー画面"),
-        "JA should show r and 1 next-action hints:\n{ja}"
+        ja.contains("f r リポジトリフィルタ切替・解除") && ja.contains("1 ツリー画面"),
+        "JA should show f r and 1 next-action hints:\n{ja}"
     );
 }
 
@@ -367,8 +276,8 @@ fn inbox_empty_shows_running_agents_for_sessions_and_awake_parents() {
         en.contains("agents are running")
             && en.contains("sessions are currently running")
             && en.contains("1 Tree view")
-            && en.contains("5 Timeline progress"),
-        "EN running state should show running message and 1/5 hints:\n{en}"
+            && en.contains("4 Timeline progress"),
+        "EN running state should show running message and 1/4 hints:\n{en}"
     );
 
     app.language = kura_core::Language::Ja;
@@ -379,8 +288,8 @@ fn inbox_empty_shows_running_agents_for_sessions_and_awake_parents() {
         ja.contains("エージェント稼働中")
             && ja.contains("件のセッションが稼働中です")
             && ja.contains("1 ツリー画面")
-            && ja.contains("5 タイムラインで進捗確認"),
-        "JA running state should show running message and 1/5 hints:\n{ja}"
+            && ja.contains("4 タイムラインで進捗確認"),
+        "JA running state should show running message and 1/4 hints:\n{ja}"
     );
 
     // Case 2: no running sessions, but an awake parent context exists
@@ -436,8 +345,8 @@ fn inbox_empty_shows_running_agents_for_sessions_and_awake_parents() {
     let en_awake = screen_text_wide_aware(&terminal);
     assert!(
         en_awake.contains("1 parent agent is currently awake")
-            && en_awake.contains("5 Timeline progress"),
-        "EN awake parent state should show awake parent message and 5 hint:\n{en_awake}"
+            && en_awake.contains("4 Timeline progress"),
+        "EN awake parent state should show awake parent message and 4 hint:\n{en_awake}"
     );
 
     awake_app.language = kura_core::Language::Ja;
@@ -446,8 +355,8 @@ fn inbox_empty_shows_running_agents_for_sessions_and_awake_parents() {
     let ja_awake = screen_text_wide_aware(&terminal);
     assert!(
         ja_awake.contains("1 件の親エージェントが稼働中です")
-            && ja_awake.contains("5 タイムラインで進捗確認"),
-        "JA awake parent state should show awake parent message and 5 hint:\n{ja_awake}"
+            && ja_awake.contains("4 タイムラインで進捗確認"),
+        "JA awake parent state should show awake parent message and 4 hint:\n{ja_awake}"
     );
 }
 

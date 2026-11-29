@@ -16,34 +16,6 @@ impl Text {
         }
     }
 
-    pub fn timeline_running_count(self, count: usize) -> String {
-        match self.lang {
-            Language::En => format!("{count} running"),
-            Language::Ja => format!("稼働中 {count}"),
-        }
-    }
-
-    pub fn timeline_waiting_count(self, count: usize) -> String {
-        match self.lang {
-            Language::En => format!("{count} waiting"),
-            Language::Ja => format!("確認待ち {count}"),
-        }
-    }
-
-    pub fn timeline_paused_count(self, count: usize) -> String {
-        match self.lang {
-            Language::En => format!("{count} paused"),
-            Language::Ja => format!("一時停止 {count}"),
-        }
-    }
-
-    pub fn timeline_done_count(self, count: usize) -> String {
-        match self.lang {
-            Language::En => format!("{count} done"),
-            Language::Ja => format!("完了 {count}"),
-        }
-    }
-
     pub const fn timeline_filter_all(self) -> &'static str {
         self.pick("All", "全件")
     }

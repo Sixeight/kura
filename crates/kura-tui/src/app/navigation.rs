@@ -752,12 +752,9 @@ impl App {
                 };
             }
             ViewMode::Inbox if self.is_compact() => {
-                self.compact_inbox_pane = match self.compact_inbox_pane {
-                    CompactInboxPane::Detail => CompactInboxPane::List,
-                    CompactInboxPane::List => CompactInboxPane::Activity,
-                    CompactInboxPane::Sessions => CompactInboxPane::List,
-                    CompactInboxPane::Activity => CompactInboxPane::Sessions,
-                };
+                if self.compact_inbox_pane == CompactInboxPane::Detail {
+                    self.compact_inbox_pane = CompactInboxPane::List;
+                }
             }
             ViewMode::Timeline if self.is_compact() => {
                 self.compact_timeline_tab = match self.compact_timeline_tab {
@@ -797,16 +794,12 @@ impl App {
                 };
             }
             ViewMode::Inbox if self.is_compact() => {
-                self.compact_inbox_pane = match self.compact_inbox_pane {
-                    CompactInboxPane::List if !self.inbox_items().is_empty() => {
-                        self.inbox_detail_scroll.set(0);
-                        CompactInboxPane::Detail
-                    }
-                    CompactInboxPane::List => CompactInboxPane::Sessions,
-                    CompactInboxPane::Detail => CompactInboxPane::Sessions,
-                    CompactInboxPane::Sessions => CompactInboxPane::Activity,
-                    CompactInboxPane::Activity => CompactInboxPane::List,
-                };
+                if self.compact_inbox_pane == CompactInboxPane::List
+                    && !self.inbox_items().is_empty()
+                {
+                    self.inbox_detail_scroll.set(0);
+                    self.compact_inbox_pane = CompactInboxPane::Detail;
+                }
             }
             ViewMode::Timeline if self.is_compact() => {
                 self.compact_timeline_tab = match self.compact_timeline_tab {

@@ -338,6 +338,14 @@ impl App {
                         action: ActionKind::OpenNotifications,
                     },
                     WhichKeyEntry {
+                        key: 'u',
+                        label: t.wk_open_usage().into(),
+                        detail: None,
+                        enabled: true,
+                        accent: ActionAccent::Default,
+                        action: ActionKind::OpenUsage,
+                    },
+                    WhichKeyEntry {
                         key: 's',
                         label: t.wk_open_settings().into(),
                         detail: None,
@@ -750,6 +758,39 @@ impl App {
                 .then(|| self.notification_history.len().to_string()),
             accent: ActionAccent::Default,
         });
+        if self.view == ViewMode::Tree {
+            items.push(ActionMenuItem {
+                category: ActionCategory::Open,
+                kind: ActionKind::ToggleDetailMeta,
+                shortcut: "i",
+                label: t.wk_toggle_details().into(),
+                detail: Some(
+                    if self.show_detail_meta {
+                        t.wk_shown()
+                    } else {
+                        t.wk_hidden()
+                    }
+                    .into(),
+                ),
+                accent: ActionAccent::Default,
+            });
+        }
+        items.push(ActionMenuItem {
+            category: ActionCategory::Open,
+            kind: ActionKind::OpenUsage,
+            shortcut: "o u",
+            label: t.wk_open_usage().into(),
+            detail: None,
+            accent: ActionAccent::Default,
+        });
+        items.push(ActionMenuItem {
+            category: ActionCategory::Open,
+            kind: ActionKind::OpenSettings,
+            shortcut: "o s / ,",
+            label: t.wk_open_settings().into(),
+            detail: None,
+            accent: ActionAccent::Default,
+        });
 
         // 5) Filter & Sync
         if self.view == ViewMode::Usage {
@@ -890,7 +931,9 @@ impl App {
             ActionKind::OpenWorkerConfig => self.open_worker_config_modal(),
             ActionKind::OpenHeartbeat => self.open_heartbeat_modal(),
             ActionKind::OpenNotifications => self.open_notifications_modal(),
+            ActionKind::OpenUsage => self.set_view(ViewMode::Usage),
             ActionKind::OpenSettings => self.set_view(ViewMode::Settings),
+            ActionKind::ToggleDetailMeta => self.toggle_detail_meta(),
             ActionKind::CycleRepoFilter => self.cycle_repo_filter(),
             ActionKind::ToggleBacklog => self.toggle_backlog_visible(),
             ActionKind::StartSearch => {

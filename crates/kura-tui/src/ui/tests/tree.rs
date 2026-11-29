@@ -1,34 +1,40 @@
 use super::*;
 
 #[test]
-fn issue_header_shows_linear_state_priority_assignee_and_labels() {
-    let backend = TestBackend::new(140, 40);
+fn details_drawer_toggles_linear_fields_and_metadata_with_i() {
+    let backend = TestBackend::new(140, 44);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = App::new(KuraEngine::with_demo_data());
     app.set_view(ViewMode::Tree);
 
-    // CORE-100 has no Linear fields yet (e.g. before the first sync)
-    terminal.draw(|f| render(f, &app)).unwrap();
-    assert!(!buffer_rows(&terminal).iter().any(|r| r.contains("Linear:")));
-
-    // CORE-101 carries Linear fields in the demo data
+    // CORE-101 carries Linear fields in the demo data, collapsed behind `▸ Details (i)` by default.
     let core101 = issue_id_by_key(&app, "CORE-101");
     app.select_issue_in_tree(&core101);
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let collapsed = screen_text(&terminal);
+    assert!(collapsed.contains("▸ Details (i)"), "{collapsed}");
+    assert!(
+        !collapsed.contains("Linear    In Review"),
+        "Linear metadata should stay hidden until expanded with `i`:\n{collapsed}"
+    );
+
+    // Expanding details reveals Linear state, priority, assignee, labels, URL, and model/usage.
+    app.toggle_detail_meta();
+    terminal.clear().unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
     let rows = buffer_rows(&terminal);
     let row = rows
         .iter()
-        .find(|r| r.contains("Linear: In Review"))
-        .expect("Linear fields line is drawn");
+        .find(|r| r.contains("Linear    In Review"))
+        .expect("Linear fields line is drawn when details are expanded");
     assert!(row.contains("High"), "{row}");
     assert!(row.contains("Alice"), "{row}");
     assert!(row.contains("backend, auth"), "{row}");
 }
 
 #[test]
-fn tree_rows_show_linear_state_name_for_parents_and_sub_issues() {
+fn tree_rows_stay_minimal_without_linear_state_brackets() {
     let mut snapshot = kura_core::seed::demo_snapshot();
-    // Parent with sub-issues (CORE-100)
     snapshot
         .issues
         .iter_mut()
@@ -40,109 +46,25 @@ fn tree_rows_show_linear_state_name_for_parents_and_sub_issues() {
         assignee: None,
         labels: vec![],
     });
-    // Standalone parent without sub-issues (CLI-50)
-    snapshot
-        .issues
-        .iter_mut()
-        .find(|i| i.key == "CLI-50")
-        .unwrap()
-        .linear_fields = Some(kura_core::LinearFields {
-        state_name: "Todo".into(),
-        priority: 0,
-        assignee: None,
-        labels: vec![],
-    });
-    // Sub-issue with blank state_name should not render empty brackets
-    snapshot
-        .issues
-        .iter_mut()
-        .find(|i| i.key == "CORE-102")
-        .unwrap()
-        .linear_fields = Some(kura_core::LinearFields {
-        state_name: "   ".into(),
-        priority: 0,
-        assignee: None,
-        labels: vec![],
-    });
 
-    let repos = snapshot
-        .repos
-        .iter()
-        .map(|r| kura_core::config::RepoConfig {
-            id: r.id.0.clone(),
-            name: r.name.clone(),
-            path: r.local_path.clone(),
-            default_branch: r.default_branch.clone(),
-            linear_workspace: None,
-            linear_team: r.linear_team.clone(),
-            linear_label: None,
-            review_mode: None,
-            ..Default::default()
-        })
-        .collect();
-    let cfg = kura_core::KuraConfig {
-        linear: kura_core::config::LinearConfig {
-            api_key: None,
-            api_key_env: "KURA_TEST_UNSET_KEY".into(),
-            label: None,
-            assignee: vec![],
-            sync_interval_secs: 0,
-            workspaces: Default::default(),
-            ..Default::default()
-        },
-        harness: Default::default(),
-        max_concurrent_workers: None,
-        repos,
-        ..Default::default()
-    };
-    let store = kura_core::InMemoryStore::new(snapshot);
-    let runner = kura_core::ClaudeCodeRunner::new("claude");
-    let engine = KuraEngine::live_with_backends(cfg, Box::new(store), Box::new(runner)).unwrap();
-
-    let mut app = App::new(engine);
-    app.set_view(ViewMode::Tree);
-    // Collapse CORE-120 and CLI-42 so CLI-50 fits inside the viewport.
-    app.collapsed_parents
-        .insert(kura_core::IssueId("issue-core-120".into()));
-    app.collapsed_parents
-        .insert(kura_core::IssueId("issue-cli-42".into()));
-
+    let app = build_tree_test_app(snapshot);
     let backend = TestBackend::new(160, 40);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
 
     let left_rows: Vec<String> = buffer_rows(&terminal)
         .into_iter()
-        .map(|r| r.chars().take(72).collect())
+        .map(|r| r.chars().take(64).collect())
         .collect();
     let left_pane = left_rows.join("\n");
 
-    let find_row = |key: &str| {
-        left_rows
-            .iter()
-            .find(|r| r.contains(key))
-            .unwrap_or_else(|| panic!("{key} should be visible in left tree pane:\n{left_pane}"))
-    };
-
     assert!(
-        find_row("CORE-100").contains("[In Progress]"),
-        "parent with sub-issues should show Linear state:\n{left_pane}"
+        !left_pane.contains("[In Progress]") && !left_pane.contains("[In Review]"),
+        "Tree rows should stay clean without redundant Linear state brackets:\n{left_pane}"
     );
     assert!(
-        find_row("CORE-101").contains("[In Review]"),
-        "sub-issue should show Linear state:\n{left_pane}"
-    );
-    assert!(
-        find_row("CLI-50").contains("[Todo]"),
-        "standalone parent should show Linear state:\n{left_pane}"
-    );
-    assert!(
-        !find_row("CORE-102").contains("[]"),
-        "blank Linear state_name should not render empty brackets:\n{left_pane}"
-    );
-    assert!(
-        !find_row("CORE-103").contains('['),
-        "issue without Linear fields should not render state brackets:\n{left_pane}"
+        left_pane.contains("CORE-100") && left_pane.contains("CORE-101"),
+        "Tree rows should still list parent and sub-issues:\n{left_pane}"
     );
 }
 
@@ -170,7 +92,7 @@ fn overview_shows_completed_worker_report() {
 }
 
 #[test]
-fn header_shows_hidden_backlog_and_footer_offers_agent_prefix_on_backlog_issue() {
+fn header_shows_hidden_backlog_and_agent_prefix_offers_move_to_todo_on_backlog_issue() {
     let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
     let mut app = App::new(KuraEngine::with_demo_data());
     app.tree_idx = app
@@ -181,7 +103,7 @@ fn header_shows_hidden_backlog_and_footer_offers_agent_prefix_on_backlog_issue()
     assert!(app.available_actions().move_to_todo);
     terminal.draw(|f| render(f, &app)).unwrap();
     let rows = buffer_rows(&terminal);
-    assert!(rows[38].contains("a agent"), "{}", rows[38]);
+    assert!(rows[38].contains("Space actions"), "{}", rows[38]);
     assert!(!screen_text(&terminal).contains("backlog hidden"));
 
     // Opening the `a` prefix shows `Move Backlog to Todo` enabled
@@ -229,7 +151,7 @@ fn tree_detail_of_parent_without_sub_issues_shows_its_worker() {
     );
     terminal.draw(|f| render(f, &app)).unwrap();
     let running_screen = screen_text(&terminal);
-    assert!(running_screen.contains("Recent Logs"));
+    assert!(!running_screen.contains("Recent Logs"));
     let expected_spinner = spinner_char(app.state().tick_count);
     let worker_pct = app
         .state()
@@ -376,7 +298,7 @@ fn archived_issues_are_hidden_from_tree_board_and_inbox() {
         );
     }
 
-    // Inbox renders without panic and hides archived issues from Attention Inbox & Sessions table
+    // Inbox renders without panic and hides archived issues from Attention Inbox
     app.set_view(ViewMode::Inbox);
     terminal.draw(|f| render(f, &app)).unwrap();
     let inbox_text = screen_text(&terminal);
@@ -385,15 +307,9 @@ fn archived_issues_are_hidden_from_tree_board_and_inbox() {
         "archived parent's pending attention must not be counted in Inbox"
     );
     assert!(inbox_text.contains("Attention Inbox (1)"));
-    assert!(
-        !inbox_text.contains("CORE-122  api-server"),
-        "archived parent's worker session must not appear in Inbox Sessions table"
-    );
-    assert!(
-        !inbox_text.contains("CORE-101  api-server"),
-        "archived sub-issue's worker session must not appear in Inbox Sessions table"
-    );
-    assert!(inbox_text.contains("CORE-102  api-server"));
+    assert!(!inbox_text.contains("CORE-121"));
+    assert!(!inbox_text.contains("CORE-101"));
+    assert!(inbox_text.contains("CORE-102"));
 }
 
 #[test]
@@ -589,7 +505,7 @@ fn overview_latest_message_and_parent_memo_render_markdown_with_line_breaks() {
 }
 
 #[test]
-fn overview_shows_phase_stepper_intent_checklist_and_milestones_without_live_log_strip() {
+fn overview_keeps_active_worker_compact_and_expands_telemetry_with_i() {
     let mut app = App::new(KuraEngine::with_demo_data());
     app.set_view(ViewMode::Tree);
     let running_id = app
@@ -611,28 +527,28 @@ fn overview_shows_phase_stepper_intent_checklist_and_milestones_without_live_log
         "Raw-log Live strip should no longer appear in Tree view:\n{text}"
     );
     assert!(
-        text.contains("Explore") && text.contains("Implement") && text.contains("Verify"),
-        "Overview should render 4-stage phase stepper:\n{text}"
+        text.contains("▸ ") && text.contains("Checklist ("),
+        "Compact Overview should show focus summary and Checklist:\n{text}"
     );
     assert!(
-        text.contains("Focus     ▸"),
-        "Overview should highlight human-readable focus summary:\n{text}"
-    );
-    assert!(
-        text.contains("Checklist ("),
-        "Overview should render structured Todo checklist:\n{text}"
-    );
-    assert!(
-        text.contains("Milestones"),
-        "Overview should render milestone trail:\n{text}"
-    );
-    let worker_pos = text.find("Worker Session").expect("Worker Session heading");
-    let desc_pos = text.find("Description").expect("Description heading");
-    assert!(
-        worker_pos < desc_pos,
-        "Active Worker Session should appear above Description"
+        text.contains("▸ Details (i)") && !text.contains("Milestones"),
+        "Diagnostic metadata (Milestones, stepper) should stay tucked behind Details (i):\n{text}"
     );
     assert!(text.contains(&running_key));
+
+    // Pressing `i` expands the diagnostic metadata drawer.
+    app.toggle_detail_meta();
+    terminal.clear().unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let expanded = screen_text(&terminal);
+    assert!(
+        expanded.contains("▾ Details (i)")
+            && expanded.contains("Explore")
+            && expanded.contains("Implement")
+            && expanded.contains("Verify")
+            && expanded.contains("Milestones"),
+        "Expanded details should show phase stepper and Milestones:\n{expanded}"
+    );
 }
 
 #[test]
@@ -819,7 +735,7 @@ fn make_agent_review(verdict: kura_core::ReviewVerdict) -> kura_core::AgentRevie
 }
 
 #[test]
-fn tree_in_review_sub_issue_shows_human_badge_and_yellow_selection() {
+fn tree_in_review_sub_issue_shows_review_tag_and_yellow_selection() {
     let mut snapshot = kura_core::seed::demo_snapshot();
     // CORE-101 is InReview in demo_snapshot; clear agent_review for the plain InReview case.
     snapshot
@@ -837,34 +753,34 @@ fn tree_in_review_sub_issue_shows_human_badge_and_yellow_selection() {
     terminal.draw(|f| render(f, &app)).unwrap();
 
     let y = find_tree_row_y(&terminal, "CORE-101");
-    let (_, human_style) = find_cell_in_row(&terminal, y, "human")
-        .expect("InReview sub-issue should show human badge");
-    assert_eq!(human_style.fg, Some(Color::Yellow));
-    assert!(human_style.add_modifier.contains(Modifier::BOLD));
+    let (_, rev_style) = find_cell_in_row(&terminal, y, "review")
+        .expect("InReview sub-issue should show compact review tag");
+    assert_eq!(rev_style.fg, Some(Color::Yellow));
+    assert!(rev_style.add_modifier.contains(Modifier::BOLD));
 
     let (_, pointer_style) =
         find_cell_in_row(&terminal, y, "▎").expect("selected row should have pointer");
     assert_eq!(pointer_style.fg, Some(Color::Yellow));
     assert_eq!(pointer_style.bg, Some(Color::Rgb(56, 48, 34)));
 
-    // Japanese locale shows 要確認
+    // Japanese locale shows レビュー
     app.language = kura_core::Language::Ja;
     terminal.clear().unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
     let y_ja = find_tree_row_y(&terminal, "CORE-101");
     let (_, ja_style) =
-        find_cell_in_row(&terminal, y_ja, "要確認").expect("Japanese locale should show 要確認");
+        find_cell_in_row(&terminal, y_ja, "レビュー").expect("Japanese locale should show レビュー");
     assert_eq!(ja_style.fg, Some(Color::Yellow));
     assert!(ja_style.add_modifier.contains(Modifier::BOLD));
 }
 
 #[test]
-fn tree_in_review_sub_issue_shows_human_and_ai_verdict_badges_together() {
+fn tree_in_review_sub_issue_shows_single_ai_verdict_tag() {
     for (verdict, expected_badge, expected_color) in [
-        (kura_core::ReviewVerdict::Approved, "AI ✓", Color::Green),
+        (kura_core::ReviewVerdict::Approved, "AI✓", Color::Green),
         (
             kura_core::ReviewVerdict::ChangesRequested,
-            "AI !",
+            "AI!",
             Color::Yellow,
         ),
     ] {
@@ -876,36 +792,18 @@ fn tree_in_review_sub_issue_shows_human_and_ai_verdict_badges_together() {
             .unwrap()
             .agent_review = Some(make_agent_review(verdict));
 
-        let mut app = build_tree_test_app(snapshot);
+        let app = build_tree_test_app(snapshot);
         let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
         terminal.draw(|f| render(f, &app)).unwrap();
 
         let y = find_tree_row_y(&terminal, "CORE-101");
-        let (human_x, human_style) = find_cell_in_row(&terminal, y, "human")
-            .expect("InReview sub-issue with agent_review should still show human badge");
-        assert_eq!(human_style.fg, Some(Color::Yellow));
-        assert!(human_style.add_modifier.contains(Modifier::BOLD));
-
-        let (ai_x, ai_style) = find_cell_in_row(&terminal, y, expected_badge)
-            .expect("InReview sub-issue should also show AI review verdict badge");
+        let (_, ai_style) = find_cell_in_row(&terminal, y, expected_badge)
+            .expect("InReview sub-issue should show compact AI verdict tag");
         assert_eq!(ai_style.fg, Some(expected_color));
         assert!(ai_style.add_modifier.contains(Modifier::BOLD));
         assert!(
-            human_x < ai_x,
-            "human badge should precede AI verdict badge"
-        );
-
-        app.language = kura_core::Language::Ja;
-        terminal.clear().unwrap();
-        terminal.draw(|f| render(f, &app)).unwrap();
-        let y_ja = find_tree_row_y(&terminal, "CORE-101");
-        assert!(
-            find_cell_in_row(&terminal, y_ja, "要確認").is_some(),
-            "Japanese locale should show 要確認 alongside {expected_badge}"
-        );
-        assert!(
-            find_cell_in_row(&terminal, y_ja, expected_badge).is_some(),
-            "Japanese locale should show {expected_badge}"
+            find_cell_in_row(&terminal, y, "human").is_none(),
+            "single-tag row should not stack human and AI badges together"
         );
     }
 }
@@ -935,13 +833,8 @@ fn tree_childless_parent_matches_sub_issue_review_badges_and_selection() {
     terminal.draw(|f| render(f, &app)).unwrap();
 
     let y = find_tree_row_y(&terminal, "CLI-50");
-    let (_, human_style) = find_cell_in_row(&terminal, y, "human")
-        .expect("InReview childless parent should show human badge");
-    assert_eq!(human_style.fg, Some(Color::Yellow));
-    assert!(human_style.add_modifier.contains(Modifier::BOLD));
-
-    let (_, ai_style) = find_cell_in_row(&terminal, y, "AI ✓")
-        .expect("InReview childless parent should show AI ✓ badge");
+    let (_, ai_style) = find_cell_in_row(&terminal, y, "AI✓")
+        .expect("InReview childless parent should show AI✓ tag");
     assert_eq!(ai_style.fg, Some(Color::Green));
     assert!(ai_style.add_modifier.contains(Modifier::BOLD));
 
@@ -949,23 +842,10 @@ fn tree_childless_parent_matches_sub_issue_review_badges_and_selection() {
         find_cell_in_row(&terminal, y, "▎").expect("selected childless parent should have pointer");
     assert_eq!(pointer_style.fg, Some(Color::Yellow));
     assert_eq!(pointer_style.bg, Some(Color::Rgb(56, 48, 34)));
-
-    app.language = kura_core::Language::Ja;
-    terminal.clear().unwrap();
-    terminal.draw(|f| render(f, &app)).unwrap();
-    let y_ja = find_tree_row_y(&terminal, "CLI-50");
-    let (_, ja_style) = find_cell_in_row(&terminal, y_ja, "要確認")
-        .expect("Japanese locale should show 要確認 for childless parent");
-    assert_eq!(ja_style.fg, Some(Color::Yellow));
-    assert!(ja_style.add_modifier.contains(Modifier::BOLD));
-    assert!(
-        find_cell_in_row(&terminal, y_ja, "AI ✓").is_some(),
-        "Japanese locale should keep AI ✓ alongside 要確認 for childless parent"
-    );
 }
 
 #[test]
-fn tree_running_ai_review_shows_reviewing_without_human_badge_or_yellow_highlight() {
+fn tree_running_ai_review_shows_rev_tag_without_yellow_highlight() {
     for target_key in ["CORE-101", "CLI-50"] {
         let mut app = App::new(KuraEngine::with_demo_data());
         app.set_view(ViewMode::Tree);
@@ -1002,14 +882,14 @@ fn tree_running_ai_review_shows_reviewing_without_human_badge_or_yellow_highligh
         terminal.draw(|f| render(f, &app)).unwrap();
 
         let y = find_tree_row_y(&terminal, target_key);
-        let (_, rev_style) = find_cell_in_row(&terminal, y, "reviewing")
-            .unwrap_or_else(|| panic!("{target_key} should show reviewing badge during AI review"));
+        let (_, rev_style) = find_cell_in_row(&terminal, y, "rev")
+            .unwrap_or_else(|| panic!("{target_key} should show rev tag during AI review"));
         assert_eq!(rev_style.fg, Some(Color::Magenta));
         assert!(rev_style.add_modifier.contains(Modifier::BOLD));
 
         assert!(
             find_cell_in_row(&terminal, y, "human").is_none(),
-            "{target_key} should not show human badge while AI review is running"
+            "{target_key} should not show human tag while AI review is running"
         );
 
         let (_, pointer_style) =

@@ -36,6 +36,10 @@ impl Text {
         self.pick("ext!  ", "外部要確認  ")
     }
 
+    pub const fn badge_review_short(self) -> &'static str {
+        self.pick("review", "レビュー")
+    }
+
     pub const fn status_review_muted(self) -> &'static str {
         self.pick("review muted", "レビューミュート中")
     }
@@ -52,28 +56,6 @@ impl Text {
         self.pick(
             "No tasks match the current filter.",
             "現在のフィルタに一致するタスクはありません。",
-        )
-    }
-
-    pub const fn issue_kind_parent(self) -> &'static str {
-        self.pick("Parent Issue", "親イシュー")
-    }
-
-    pub const fn issue_kind_sub(self) -> &'static str {
-        self.pick("Sub Issue", "サブイシュー")
-    }
-
-    pub const fn press_s_to_start_parent(self) -> &'static str {
-        self.pick(
-            "→ Press s or Enter to start Parent Orchestrator (a r to refine spec)",
-            "→ s または Enter で親オーケストレーターを開始 (a r で仕様検討)",
-        )
-    }
-
-    pub const fn press_enter_to_answer(self) -> &'static str {
-        self.pick(
-            "Press Enter to answer / approve, or x to dismiss",
-            "Enter で回答・承認、x で消去",
         )
     }
 
@@ -143,10 +125,6 @@ impl Text {
         }
     }
 
-    pub const fn btn_review_menu(self) -> &'static str {
-        self.pick("Review menu", "レビュー操作")
-    }
-
     pub const fn btn_diff(self) -> &'static str {
         self.pick("Diff", "差分")
     }
@@ -187,20 +165,12 @@ impl Text {
         self.pick("Mute", "ミュート")
     }
 
-    pub const fn btn_unmute_review(self) -> &'static str {
-        self.pick("Unmute", "ミュート解除")
-    }
-
     pub const fn worker_report(self) -> &'static str {
         self.pick("Worker Report", "ワーカー報告")
     }
 
     pub const fn description(self) -> &'static str {
         self.pick("Description", "説明")
-    }
-
-    pub const fn parent_orchestrator(self) -> &'static str {
-        self.pick("Parent Orchestrator", "親オーケストレーター")
     }
 
     pub fn wakes_count(self, count: u32) -> String {
@@ -225,28 +195,6 @@ impl Text {
         self.pick("Latest Summary", "最新サマリー")
     }
 
-    pub const fn latest_message(self) -> &'static str {
-        self.pick("Latest Message  ", "最新メッセージ  ")
-    }
-
-    pub const fn press_c_to_chat_parent(self) -> &'static str {
-        self.pick(
-            "(press c to chat with parent)",
-            "(c で親エージェントと会話)",
-        )
-    }
-
-    pub const fn press_c_to_send_parent_msg(self) -> &'static str {
-        self.pick(
-            "Press c to send a message to the Parent Orchestrator",
-            "c で親オーケストレーターにメッセージを送信",
-        )
-    }
-
-    pub const fn worker_session(self) -> &'static str {
-        self.pick("Worker Session", "ワーカーセッション")
-    }
-
     pub const fn label_usage(self) -> &'static str {
         self.pick("Usage     ", "使用量    ")
     }
@@ -259,28 +207,6 @@ impl Text {
         self.pick("Worktree  ", "ワークツリー ")
     }
 
-    pub const fn recent_logs(self) -> &'static str {
-        self.pick("Recent Logs  ", "最近のログ  ")
-    }
-
-    pub const fn press_l_for_full_stream(self) -> &'static str {
-        self.pick("(press g l for full stream)", "(g l で全ログを表示)")
-    }
-
-    pub const fn waiting_parent_worker(self) -> &'static str {
-        self.pick(
-            "Not dispatched — the Parent Orchestrator dispatches a worker for this issue.",
-            "未割り当て — 親オーケストレーターがこのイシューのワーカーを起動します。",
-        )
-    }
-
-    pub const fn waiting_sub_worker(self) -> &'static str {
-        self.pick(
-            "Queued — waiting for the parent orchestrator to dispatch once dependencies clear.",
-            "待機中 — 依存関係が解消され次第、親オーケストレーターが起動します。",
-        )
-    }
-
     pub const fn related_sub_event_stream(self) -> &'static str {
         self.pick(
             "Related Sub-Issue Event Stream",
@@ -290,10 +216,6 @@ impl Text {
 
     pub const fn event_stream(self) -> &'static str {
         self.pick("Event Stream", "イベントストリーム")
-    }
-
-    pub const fn session_prefix(self) -> &'static str {
-        self.pick("Session ", "セッション ")
     }
 
     pub const fn no_logs_yet(self) -> &'static str {
@@ -311,13 +233,6 @@ impl Text {
         }
     }
 
-    pub const fn stateless_checkpoint_hint(self) -> &'static str {
-        self.pick(
-            "Stateless checkpoint — loaded fresh on each event-driven wake.",
-            "ステートレスなチェックポイント — イベント駆動の起動ごとに新しく読み込まれます。",
-        )
-    }
-
     pub const fn summary(self) -> &'static str {
         self.pick("Summary", "サマリー")
     }
@@ -330,23 +245,8 @@ impl Text {
         self.pick("Recorded Decisions", "記録された決定事項")
     }
 
-    pub const fn no_decisions_yet(self) -> &'static str {
-        self.pick(
-            "  No decisions recorded yet.",
-            "  決定事項はまだありません。",
-        )
-    }
-
     pub const fn messages_heading(self) -> &'static str {
         self.pick("Messages  ", "メッセージ  ")
-    }
-
-    pub const fn press_c_to_message_parent(self) -> &'static str {
-        self.pick("(press c to message parent)", "(c で親にメッセージ)")
-    }
-
-    pub const fn no_messages_yet_indented(self) -> &'static str {
-        self.pick("  No messages yet.", "  メッセージはまだありません。")
     }
 
     pub const fn queued_tag(self) -> &'static str {
@@ -400,17 +300,6 @@ impl Text {
         self.pick("uncommitted", "未コミット変更あり")
     }
 
-    pub const fn github_ready_hint(self) -> &'static str {
-        self.pick(
-            "GitHub ready (r p to create PR)",
-            "GitHub 連携可 (r p で PR 作成)",
-        )
-    }
-
-    pub const fn local_review(self) -> &'static str {
-        self.pick("Local review", "ローカルレビュー")
-    }
-
     pub fn merge_conflict_with_base(self, base: &str, preview: &str) -> String {
         match self.lang {
             Language::En => format!("! Merge conflict with `{base}`: {preview}"),
@@ -452,6 +341,21 @@ impl Text {
 
     pub const fn diff_heading(self) -> &'static str {
         self.pick("Diff", "差分")
+    }
+
+    pub const fn details_collapsed_hint(self) -> &'static str {
+        self.pick("▸ Details (i)", "▸ 詳細情報 (i)")
+    }
+
+    pub const fn details_expanded_heading(self) -> &'static str {
+        self.pick("▾ Details (i)", "▾ 詳細情報 (i)")
+    }
+
+    pub fn done_items_summary(self, count: usize) -> String {
+        match self.lang {
+            Language::En => format!("✓ {count} completed"),
+            Language::Ja => format!("✓ {count} 件完了"),
+        }
     }
 
     pub const fn diff_truncated_hint(self) -> &'static str {

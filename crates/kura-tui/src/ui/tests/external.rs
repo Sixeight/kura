@@ -98,16 +98,7 @@ fn monitor_inbox_tree_and_usage_render_external_sessions() {
     let tree_screen = screen_text(&terminal);
     assert!(tree_screen.contains("ext!"), "tree screen:\n{tree_screen}");
 
-    // 3. Inbox sessions table shows EXT:my-side-project & External role
-    app.set_view(ViewMode::Inbox);
-    terminal.draw(|f| render(f, &app)).unwrap();
-    let inbox_screen = screen_text(&terminal);
-    assert!(
-        inbox_screen.contains("External"),
-        "inbox screen:\n{inbox_screen}"
-    );
-
-    // 4. Usage view includes unlinked external session row
+    // 3. Usage view includes unlinked external session row
     let usage_rows = app.usage_rows();
     assert!(
         usage_rows

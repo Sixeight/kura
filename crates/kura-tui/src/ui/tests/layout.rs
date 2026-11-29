@@ -98,3 +98,51 @@ fn right_edges_align_across_terminal_widths() {
         }
     }
 }
+
+#[test]
+fn header_shows_utility_tabs_with_separator_and_tab_cycles_all_six_views() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let mut app = App::new(KuraEngine::with_demo_data());
+    let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let header_row = &buffer_rows(&terminal)[1];
+    assert!(
+        header_row.contains("4 Timeline  ·  5 Usage  6 Settings"),
+        "desktop header should group utility tabs behind `·`:\n{header_row}"
+    );
+
+    // Clicking 5 Usage and 6 Settings opens each view
+    for target in [ViewMode::Usage, ViewMode::Settings] {
+        let rect = app
+            .hit_map
+            .rect_for(crate::mouse::MouseTarget::View(target))
+            .unwrap_or_else(|| panic!("{target:?} tab should have a hitbox"));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.view, target);
+    }
+
+    // Tab / Shift+Tab cycles all 6 views in order
+    app.set_view(ViewMode::Tree);
+    let forward = [
+        ViewMode::Inbox,
+        ViewMode::Board,
+        ViewMode::Timeline,
+        ViewMode::Usage,
+        ViewMode::Settings,
+        ViewMode::Tree,
+    ];
+    for expected in forward {
+        app.cycle_view();
+        assert_eq!(app.view, expected);
+    }
+    app.cycle_view_prev();
+    assert_eq!(app.view, ViewMode::Settings);
+    app.cycle_view_prev();
+    assert_eq!(app.view, ViewMode::Usage);
+}

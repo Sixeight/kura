@@ -9,6 +9,18 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
+const ALL_VIEWS: [ViewMode; 6] = [
+    ViewMode::Tree,
+    ViewMode::Inbox,
+    ViewMode::Board,
+    ViewMode::Timeline,
+    ViewMode::Usage,
+    ViewMode::Settings,
+];
+
+/// Index where utility views (`Usage`, `Settings`) start after the 4 operational tabs.
+const UTILITY_SPLIT_IDX: usize = 4;
+
 pub(super) fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     if area.height >= 2 {
         render_compact_header(frame, app, area);
@@ -24,123 +36,121 @@ pub(super) fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .filter(|c| c.state == ParentState::Awake && !state.is_issue_id_archived(&c.issue_id))
         .count();
-    let sleeping_parents = state
-        .parent_contexts
-        .iter()
-        .filter(|c| c.state == ParentState::Sleeping && !state.is_issue_id_archived(&c.issue_id))
-        .count();
     let running_workers = state
         .sessions
         .iter()
         .filter(|s| s.status == SessionStatus::Running)
         .count();
+    let active_agents = running_workers + awake_parents;
 
-    // Right: compact telemetry using pure ASCII separators for guaranteed 1-cell width
-    let mut right = vec![
-        Span::styled(t.header_repo(), Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            app.active_repo_filter_label(),
-            Style::default().fg(Color::Cyan),
-        ),
-    ];
+    // Right: exception-first telemetry — only surface active filters, running agents,
+    // pending human items, or anomalies. Track offsets for clickable chips.
+    let mut right: Vec<Span> = Vec::new();
+    let mut repo_span_range: Option<(u16, u16)> = None;
+    let mut inbox_span_start: Option<u16> = None;
+    let mut inbox_span_end: u16 = 0;
+
+    let push_sep = |spans: &mut Vec<Span>| {
+        if !spans.is_empty() {
+            spans.push(Span::raw("  "));
+        }
+    };
+    let cur_width = |spans: &[Span]| -> u16 { Line::from(spans.to_vec()).width() as u16 };
+
+    if app.repo_filter.is_some() {
+        let chip = format!("[{}]", app.active_repo_filter_label());
+        let start = cur_width(&right);
+        let w = Span::raw(&chip).width() as u16;
+        right.push(Span::styled(chip, Style::default().fg(Color::Cyan)));
+        repo_span_range = Some((start, w));
+    }
+
     if !app.backlog_visible {
-        right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+        push_sep(&mut right);
         right.push(Span::styled(
             t.header_backlog_hidden(),
             Style::default().fg(Color::Yellow),
         ));
     }
+
     if state.worker_settings.overridden {
-        right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+        push_sep(&mut right);
         right.push(Span::styled(
             format!("worker {}", state.worker_settings.compact_label()),
             Style::default().fg(Color::Yellow),
         ));
     }
-    right.extend([
-        Span::styled("  |  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(t.header_parent(), Style::default().fg(Color::DarkGray)),
-    ]);
 
-    if awake_parents > 0 {
+    if active_agents > 0 {
+        push_sep(&mut right);
         right.push(Span::styled(
-            t.header_parent_awake(awake_parents),
+            format!("● {active_agents}"),
             Style::default()
-                .fg(Color::Magenta)
+                .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
-        ));
-    } else {
-        right.push(Span::styled(
-            t.header_parent_sleep(sleeping_parents),
-            Style::default().add_modifier(Modifier::DIM),
         ));
     }
 
-    right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
-    right.push(Span::styled(
-        t.header_workers(),
-        Style::default().fg(Color::DarkGray),
-    ));
-    right.push(Span::styled(
-        format!("{running_workers}"),
-        if running_workers > 0 {
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        },
-    ));
-    right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
-    let (hb_label, hb_style) = match state.heartbeat.state {
-        HeartbeatState::Running => (
-            t.header_hb_run(),
-            Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-        ),
-        HeartbeatState::Error => (
-            t.header_hb_err(),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
-        _ if state.heartbeat.enabled => (t.header_hb_on(), Style::default().fg(Color::Green)),
-        _ => (t.header_hb_off(), Style::default().fg(Color::DarkGray)),
-    };
-    right.push(Span::styled(hb_label, hb_style));
-    right.push(Span::styled("  |  ", Style::default().fg(Color::DarkGray)));
+    match state.heartbeat.state {
+        HeartbeatState::Running => {
+            push_sep(&mut right);
+            right.push(Span::styled(
+                t.header_hb_run(),
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        HeartbeatState::Error => {
+            push_sep(&mut right);
+            right.push(Span::styled(
+                t.header_hb_err(),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+        }
+        _ => {}
+    }
 
     if pending_count > 0 {
+        push_sep(&mut right);
+        let start = cur_width(&right);
+        let text = format!("! {pending_count}");
+        let w = Span::raw(&text).width() as u16;
         right.push(Span::styled(
-            t.header_needs_human(pending_count),
+            text,
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
+        inbox_span_start = Some(start);
+        inbox_span_end = start.saturating_add(w);
     }
+
     if review_count > 0 {
-        if pending_count > 0 {
-            right.push(Span::raw("  "));
-        }
+        push_sep(&mut right);
+        let start = cur_width(&right);
+        let text = format!("◈ {review_count}");
+        let w = Span::raw(&text).width() as u16;
         right.push(Span::styled(
-            t.header_review(review_count),
+            text,
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         ));
-    }
-    if pending_count == 0 && review_count == 0 {
-        right.push(Span::styled(
-            t.header_clear(),
-            Style::default().fg(Color::Green),
-        ));
+        if inbox_span_start.is_none() {
+            inbox_span_start = Some(start);
+        }
+        inbox_span_end = start.saturating_add(w);
     }
 
     if app.backend.is_disconnected() {
+        push_sep(&mut right);
         right.push(Span::styled(
             t.header_daemon_disconnected(),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
     } else if app.backend.is_outdated_daemon() {
+        push_sep(&mut right);
         right.push(Span::styled(
             t.header_daemon_outdated(),
             Style::default()
@@ -148,10 +158,10 @@ pub(super) fn render_header(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
     } else if app.backend.is_syncing() {
-        right.push(Span::styled(
-            t.header_syncing(),
-            Style::default().fg(Color::Cyan),
-        ));
+        push_sep(&mut right);
+        right.push(Span::styled("↻", Style::default().fg(Color::Cyan)));
+    } else if right.is_empty() {
+        right.push(Span::styled("✓", Style::default().fg(Color::Green)));
     }
 
     let right_line = Line::from(right);
@@ -162,7 +172,28 @@ pub(super) fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Fill(1), Constraint::Length(right_width)])
         .split(area);
 
-    // Left: clean wordmark + understated view switcher
+    // Register clickable hits on right-side chips.
+    if let Some((offset, w)) = repo_span_range {
+        push_hit(
+            app,
+            cols[1],
+            Rect::new(cols[1].x.saturating_add(offset), cols[1].y, w, 1),
+            MouseTarget::HeaderRepoFilter,
+        );
+    }
+    if let Some(start) = inbox_span_start {
+        let w = inbox_span_end.saturating_sub(start);
+        if w > 0 {
+            push_hit(
+                app,
+                cols[1],
+                Rect::new(cols[1].x.saturating_add(start), cols[1].y, w, 1),
+                MouseTarget::HeaderInboxJump,
+            );
+        }
+    }
+
+    // Left: clean wordmark + 4 operational tabs · 2 utility tabs (Usage, Settings)
     let mut left = vec![
         Span::styled(
             "kura",
@@ -170,22 +201,14 @@ pub(super) fn render_header(frame: &mut Frame, app: &App, area: Rect) {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("    "),
+        Span::raw("   "),
     ];
 
-    for (idx, view) in [
-        ViewMode::Tree,
-        ViewMode::Inbox,
-        ViewMode::Board,
-        ViewMode::Usage,
-        ViewMode::Timeline,
-        ViewMode::Settings,
-    ]
-    .iter()
-    .enumerate()
-    {
-        if idx > 0 {
-            left.push(Span::raw("   "));
+    for (idx, view) in ALL_VIEWS.iter().enumerate() {
+        if idx == UTILITY_SPLIT_IDX {
+            left.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        } else if idx > 0 {
+            left.push(Span::raw("  "));
         }
         let num = idx + 1;
         let label = format!("{num} {}", t.view_name(*view));
@@ -273,7 +296,7 @@ fn render_compact_header(frame: &mut Frame, app: &App, area: Rect) {
         right_spans.push(Span::styled(
             format!("●{running_workers}"),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -362,36 +385,29 @@ fn render_compact_header(frame: &mut Frame, app: &App, area: Rect) {
         );
     }
 
-    // Row 1: full-width tappable view switcher (fits down to ~32 cols)
-    let views = [
-        ViewMode::Tree,
-        ViewMode::Inbox,
-        ViewMode::Board,
-        ViewMode::Usage,
-        ViewMode::Timeline,
-        ViewMode::Settings,
-    ];
+    // Row 1: all 6 view tabs with a subtle `·` between operational (1-4) and utility (5-6) views
     let avail = usize::from(rows[1].width);
-    let full_labels: Vec<String> = views
+    let full_labels: Vec<String> = ALL_VIEWS
         .iter()
         .enumerate()
         .map(|(i, v)| format!("{} {}", i + 1, t.view_name(*v)))
         .collect();
-    let short_labels: Vec<String> = views
+    let short_labels: Vec<String> = ALL_VIEWS
         .iter()
         .enumerate()
         .map(|(i, v)| format!("{}{}", i + 1, t.view_short_name(*v)))
         .collect();
-    let full_total: usize = full_labels.iter().map(|s| Span::raw(s).width()).sum::<usize>() + 10;
+    // 4 normal gaps + 1 split gap ("  ·  " = 5 for full, " · " = 3 for short)
+    let full_total: usize = full_labels.iter().map(|s| Span::raw(s).width()).sum::<usize>() + 4 * 2 + 5;
     let short_total: usize =
-        short_labels.iter().map(|s| Span::raw(s).width()).sum::<usize>() + 5;
+        short_labels.iter().map(|s| Span::raw(s).width()).sum::<usize>() + 4 + 3;
 
-    let (labels, sep): (Vec<String>, &str) = if full_total <= avail {
-        (full_labels, "  ")
+    let (labels, sep, split_sep): (Vec<String>, &str, &str) = if full_total <= avail {
+        (full_labels, "  ", "  ·  ")
     } else if short_total <= avail {
-        (short_labels, " ")
+        (short_labels, " ", " · ")
     } else {
-        let minimal = views
+        let minimal = ALL_VIEWS
             .iter()
             .enumerate()
             .map(|(i, v)| {
@@ -402,13 +418,16 @@ fn render_compact_header(frame: &mut Frame, app: &App, area: Rect) {
                 }
             })
             .collect();
-        (minimal, " ")
+        (minimal, " ", " · ")
     };
 
     let mut tab_spans: Vec<Span> = Vec::new();
     let mut cursor_x = rows[1].x;
-    for (idx, (view, label)) in views.iter().zip(labels).enumerate() {
-        if idx > 0 {
+    for (idx, (view, label)) in ALL_VIEWS.iter().zip(labels).enumerate() {
+        if idx == UTILITY_SPLIT_IDX {
+            tab_spans.push(Span::styled(split_sep, Style::default().fg(Color::DarkGray)));
+            cursor_x = cursor_x.saturating_add(Span::raw(split_sep).width() as u16);
+        } else if idx > 0 {
             tab_spans.push(Span::raw(sep));
             cursor_x = cursor_x.saturating_add(sep.len() as u16);
         }

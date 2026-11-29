@@ -155,9 +155,9 @@ fn mobile_header_keeps_all_six_view_tabs_visible_and_tappable() {
         for view in [
             ViewMode::Inbox,
             ViewMode::Board,
+            ViewMode::Timeline,
             ViewMode::Usage,
             ViewMode::Settings,
-            ViewMode::Timeline,
             ViewMode::Tree,
         ] {
             let rect = app
@@ -269,32 +269,7 @@ fn mobile_inbox_touch_only_workflow_resolves_attention_and_closes_modals() {
     let initial_inbox = app.inbox_items().len();
     assert!(initial_inbox >= 2);
 
-    // Switch sub-tabs via tap: Sessions -> Activity -> Inbox
-    let sess_tab = app
-        .hit_map
-        .rect_for(MouseTarget::CompactInboxTab(CompactInboxPane::Sessions))
-        .unwrap();
-    tap(&mut app, sess_tab);
-    assert_eq!(app.compact_inbox_pane, CompactInboxPane::Sessions);
-    terminal.draw(|f| render(f, &app)).unwrap();
-
-    let act_tab = app
-        .hit_map
-        .rect_for(MouseTarget::CompactInboxTab(CompactInboxPane::Activity))
-        .unwrap();
-    tap(&mut app, act_tab);
-    assert_eq!(app.compact_inbox_pane, CompactInboxPane::Activity);
-    terminal.draw(|f| render(f, &app)).unwrap();
-
-    let list_tab = app
-        .hit_map
-        .rect_for(MouseTarget::CompactInboxTab(CompactInboxPane::List))
-        .unwrap();
-    tap(&mut app, list_tab);
-    assert_eq!(app.compact_inbox_pane, CompactInboxPane::List);
-    terminal.draw(|f| render(f, &app)).unwrap();
-
-    // Tap first attention card -> drills into full-width Detail
+    // Tap first attention row -> drills into full-width Detail
     let card0 = app.hit_map.rect_for(MouseTarget::InboxCard(0)).unwrap();
     tap(&mut app, card0);
     assert_eq!(app.compact_inbox_pane, CompactInboxPane::Detail);

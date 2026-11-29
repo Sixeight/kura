@@ -406,7 +406,7 @@ fn japanese_ui_renders_all_views_and_modals_and_keeps_hitboxes() {
     assert!(tree_screen.contains("タスク"), "{tree_screen}");
     assert!(tree_screen.contains("概要"), "{tree_screen}");
     assert!(tree_screen.contains("親メモ"), "{tree_screen}");
-    assert!(tree_screen.contains("全リポジトリ"), "{tree_screen}");
+    assert!(!tree_screen.contains("全リポジトリ"), "{tree_screen}");
 
     // Verify CJK mouse hitbox for "2 受信箱" switches view to Inbox
     let header_y = 1u16;
@@ -418,13 +418,12 @@ fn japanese_ui_renders_all_views_and_modals_and_keeps_hitboxes() {
     // "2 受信箱" = '2'(1) + ' '(1) + 3 CJK chars(6) = 8 display cells (not 11 UTF-8 bytes)
     assert_eq!(inbox_hit.width, 8);
 
-    // Inbox view
+    // Inbox view (focused 2-pane layout without noisy Sessions/Activity sub-panes)
     app.set_view(ViewMode::Inbox);
     terminal.draw(|f| render(f, &app)).unwrap();
     let inbox_screen = logical_screen(&terminal);
     assert!(inbox_screen.contains("確認待ち受信箱"), "{inbox_screen}");
-    assert!(inbox_screen.contains("セッション"), "{inbox_screen}");
-    assert!(inbox_screen.contains("アクティビティ"), "{inbox_screen}");
+    assert!(inbox_screen.contains("判断の詳細"), "{inbox_screen}");
 
     // Board view
     app.set_view(ViewMode::Board);

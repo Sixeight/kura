@@ -91,12 +91,15 @@ fn timeline_view_renders_progress_pipeline_and_inspector_in_en_and_ja() {
             "Timeline should show active, waiting, and completed agents at once:\n{text}"
         );
 
-        // Visual progress pipeline glyphs: active (█/▸), waiting (▓/!), completed (━/✓), remaining (○/─)
-        assert!(text.contains('█'), "Active bar glyph missing:\n{text}");
+        // Visual progress pipeline glyphs: active (━/▸), waiting (╌/!), completed (━/✓), remaining (○/─)
+        assert!(text.contains('━'), "Progress bar glyph missing:\n{text}");
         assert!(text.contains('▸'), "Active head glyph missing:\n{text}");
-        assert!(text.contains('▓'), "Waiting bar glyph missing:\n{text}");
-        assert!(text.contains('━'), "Completed bar glyph missing:\n{text}");
+        assert!(text.contains('╌'), "Waiting dashed bar glyph missing:\n{text}");
         assert!(text.contains('○'), "Remaining stage node missing:\n{text}");
+        assert!(
+            !text.contains('█') && !text.contains('▓'),
+            "Minimal timeline track should not render heavy solid block bars:\n{text}"
+        );
 
         // Stage headers & Inspector panel (no wall-clock NOW axis)
         assert!(!text.contains("NOW"), "Progress timeline should not render clock NOW axis:\n{text}");
@@ -347,7 +350,7 @@ fn render_progress_track_aligns_stage_nodes_for_running_waiting_and_completed() 
     assert_eq!(run_chars[nodes[4]], '○');
     assert!(run_chars[nodes[2]..nodes[3]].contains(&'▸'));
 
-    // WaitingHuman in Implementing (stage 1, 55%) -> stage 0 done (✓), stage 1 blocked (!..▓..!), stages 2-3 pending (○)
+    // WaitingHuman in Implementing (stage 1, 55%) -> stage 0 done (✓), stage 1 blocked (!..╌..!), stages 2-3 pending (○)
     let waiting = make_session(
         "s-wait",
         SessionStatus::WaitingHuman,
@@ -367,7 +370,7 @@ fn render_progress_track_aligns_stage_nodes_for_running_waiting_and_completed() 
     assert_eq!(wait_chars[nodes[0]], '✓');
     assert_eq!(wait_chars[nodes[1]], '!');
     assert_eq!(wait_chars[nodes[2]], '○');
-    assert!(wait_chars[nodes[1]..nodes[2]].contains(&'▓'));
+    assert!(wait_chars[nodes[1]..nodes[2]].contains(&'╌'));
 
     // Completed -> every milestone node is ✓ connected by ━
     let completed = make_session(
@@ -393,23 +396,29 @@ fn render_progress_track_aligns_stage_nodes_for_running_waiting_and_completed() 
 }
 
 #[test]
-fn view_order_places_timeline_fifth_and_settings_last() {
+fn view_order_places_timeline_fourth_usage_fifth_and_settings_last() {
     let mut app = App::new(KuraEngine::with_demo_data());
 
-    crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+    crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
     assert_eq!(app.view, ViewMode::Timeline);
+    crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+    assert_eq!(app.view, ViewMode::Usage);
     crate::input::handle_key(&mut app, KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE));
     assert_eq!(app.view, ViewMode::Settings);
 
-    app.set_view(ViewMode::Usage);
+    app.set_view(ViewMode::Board);
     app.cycle_view();
     assert_eq!(app.view, ViewMode::Timeline);
+    app.cycle_view();
+    assert_eq!(app.view, ViewMode::Usage);
     app.cycle_view();
     assert_eq!(app.view, ViewMode::Settings);
     app.cycle_view();
     assert_eq!(app.view, ViewMode::Tree);
     app.cycle_view_prev();
     assert_eq!(app.view, ViewMode::Settings);
+    app.cycle_view_prev();
+    assert_eq!(app.view, ViewMode::Usage);
     app.cycle_view_prev();
     assert_eq!(app.view, ViewMode::Timeline);
 
@@ -419,7 +428,8 @@ fn view_order_places_timeline_fifth_and_settings_last() {
         .into_iter()
         .find(|row| row.contains("kura"))
         .expect("header row exists");
-    let tl_pos = header.find("5 Timeline").expect("5 Timeline in header");
+    let tl_pos = header.find("4 Timeline").expect("4 Timeline in header");
+    let use_pos = header.find("5 Usage").expect("5 Usage in header");
     let cfg_pos = header.find("6 Settings").expect("6 Settings in header");
-    assert!(tl_pos < cfg_pos, "header: {header}");
+    assert!(tl_pos < use_pos && use_pos < cfg_pos, "header: {header}");
 }

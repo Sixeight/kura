@@ -596,8 +596,16 @@ impl Text {
         self.pick("Notification history", "通知履歴")
     }
 
+    pub const fn wk_open_usage(self) -> &'static str {
+        self.pick("Usage view", "使用量画面を開く")
+    }
+
     pub const fn wk_open_settings(self) -> &'static str {
         self.pick("Settings view", "設定画面を開く")
+    }
+
+    pub const fn wk_toggle_details(self) -> &'static str {
+        self.pick("Toggle detail metadata", "詳細メタ情報を表示切替")
     }
 
     pub const fn wk_repo_filter(self) -> &'static str {
@@ -635,7 +643,7 @@ impl Text {
                 bindings: &[
                     (
                         "1-6 / ,",
-                        "Switch view (Tree / Inbox / Board / Usage / Timeline / Settings)",
+                        "Switch view (Tree / Inbox / Board / Timeline / Usage / Settings)",
                     ),
                     ("Tab / Shift+Tab", "Cycle views forward / backward"),
                     ("j / k  (↑ / ↓)", "Move selection"),
@@ -646,7 +654,7 @@ impl Text {
                     ("gg / G", "Jump to top / bottom"),
                     ("Ctrl+d / Ctrl+u", "Move half-page down / up"),
                     ("{ / }", "Previous / next parent group (Tree)"),
-                    ("z", "Fold / unfold parent group (Tree)"),
+                    ("z / i", "Fold parent / toggle detail metadata (Tree)"),
                     ("J / K  (PgDn/Up)", "Scroll Diff / Logs tab"),
                     ("/  (esc)", "Search tasks by key or title (clear)"),
                     ("Click / Wheel", "Select row, view, or tab / Scroll"),
@@ -706,6 +714,7 @@ impl Text {
                     ("o w", "Worker settings (harness, model, effort)"),
                     ("o h", "Supervisor heartbeat status & controls"),
                     ("o n", "Notification history"),
+                    ("o u", "Open Usage view"),
                     ("o s", "Open Settings view"),
                 ],
             },
@@ -743,7 +752,7 @@ impl Text {
                 bindings: &[
                     (
                         "1-6 / ,",
-                        "画面切替 (ツリー / 受信箱 / ボード / 使用量 / タイムライン / 設定)",
+                        "画面切替 (ツリー / 受信箱 / ボード / タイムライン / 使用量 / 設定)",
                     ),
                     ("Tab / Shift+Tab", "画面を次 / 前へ切替"),
                     ("j / k  (↑ / ↓)", "選択を移動"),
@@ -754,7 +763,7 @@ impl Text {
                     ("gg / G", "先頭 / 末尾へジャンプ"),
                     ("Ctrl+d / Ctrl+u", "半ページ下 / 上へ移動"),
                     ("{ / }", "前 / 次の親グループへジャンプ (ツリー)"),
-                    ("z", "親イシューグループの開閉 (ツリー)"),
+                    ("z / i", "親グループ開閉 / 詳細メタ情報の展開 (ツリー)"),
                     ("J / K  (PgDn/Up)", "差分 / ログタブをスクロール"),
                     ("/  (esc)", "キーやタイトルでタスクを検索 (解除)"),
                     ("Click / Wheel", "行・画面・タブを選択 / スクロール"),
@@ -817,6 +826,7 @@ impl Text {
                     ("o w", "ワーカーのハーネス・モデル・強度を切替"),
                     ("o h", "統括ハートビートの状況確認・操作"),
                     ("o n", "通知履歴を表示"),
+                    ("o u", "使用量画面を開く"),
                     ("o s", "設定画面を開く"),
                 ],
             },

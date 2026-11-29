@@ -29,7 +29,7 @@ fn which_key_popup_renders_for_every_prefix_in_en_and_ja() {
             terminal.draw(|f| render(f, &app)).unwrap();
             let text = screen_text(&terminal);
             assert!(
-                text.contains(&format!("{}-  |", prefix.key_char())),
+                text.contains(&format!("{}-", prefix.key_char())),
                 "footer should display active prefix `{}` (lang={lang}):\n{text}",
                 prefix.key_char()
             );
@@ -61,7 +61,7 @@ fn action_menu_modal_renders_contextual_actions_with_shortcuts() {
 }
 
 #[test]
-fn footer_advertises_views_1_to_6_on_every_view() {
+fn footer_stays_minimal_with_help_anchor_on_every_view() {
     let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
     let mut app = App::new(KuraEngine::with_demo_data());
 
@@ -82,9 +82,15 @@ fn footer_advertises_views_1_to_6_on_every_view() {
             .find(|l| !l.trim().is_empty())
             .unwrap();
         assert!(
-            footer.contains("1-6"),
-            "view={view:?} footer should show 1-6: {footer}"
+            footer.contains("? help"),
+            "view={view:?} footer should show `? help`: {footer}"
         );
+        if view != ViewMode::Settings {
+            assert!(
+                footer.contains("Space actions"),
+                "view={view:?} footer should show `Space actions`: {footer}"
+            );
+        }
     }
 }
 

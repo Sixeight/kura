@@ -1,9 +1,8 @@
 use crate::app::{App, CompactTimelineTab};
 use crate::mouse::MouseTarget;
 use crate::ui::{
-    format_duration_secs, format_elapsed, format_tokens, format_usd, human_summary_text,
-    latest_activity_text, phase_color, phase_stepper_spans, progress_bar, push_hit,
-    session_status_color, sparkline_str, spinner_char, sticky_scroll, truncate_chars,
+    format_duration_secs, format_elapsed, human_summary_text, latest_activity_text, push_hit,
+    spinner_char, sticky_scroll, truncate_chars,
 };
 use chrono::{DateTime, Utc};
 use kura_core::{
@@ -150,6 +149,19 @@ pub(crate) fn compute_phase_segments(
     segments
 }
 
+/// Restrained semantic color for Timeline: only running, waiting, and failed states carry color.
+fn timeline_status_color(status: SessionStatus, is_idle_ext: bool) -> Color {
+    if is_idle_ext {
+        return Color::DarkGray;
+    }
+    match status {
+        SessionStatus::Running => Color::Cyan,
+        SessionStatus::WaitingHuman => Color::Yellow,
+        SessionStatus::Failed => Color::Red,
+        SessionStatus::Completed | SessionStatus::Paused | SessionStatus::Queued => Color::DarkGray,
+    }
+}
+
 /// Renders one agent's horizontal 4-stage progress timeline (`Explore -> Implement -> Verify -> Finish`)
 /// across `track_w` columns so every agent aligns visually against the same milestone columns.
 pub(crate) fn render_progress_track(
@@ -162,60 +174,56 @@ pub(crate) fn render_progress_track(
     }
 
     let nodes = stage_nodes(track_w);
-    let stage_colors = [
-        phase_color(SessionPhase::Exploring),
-        phase_color(SessionPhase::Implementing),
-        if sess.role == SessionRole::Reviewer || sess.progress.phase == SessionPhase::Reviewing {
-            phase_color(SessionPhase::Reviewing)
-        } else {
-            phase_color(SessionPhase::Testing)
-        },
-        phase_color(SessionPhase::WrappingUp),
-    ];
-
-    let current_stage = if sess.status == SessionStatus::Completed {
+    let is_completed = sess.status == SessionStatus::Completed;
+    let current_stage = if is_completed {
         4
     } else {
         sess.progress.phase.step_index()
     };
 
-    let mut cells: Vec<(char, Style)> = vec![('─', Style::default().fg(Color::DarkGray)); track_w];
+    let muted = Style::default().fg(Color::DarkGray);
+    let past_bar_style = if is_completed {
+        muted
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let mut cells: Vec<(char, Style)> = vec![('─', muted); track_w];
 
     for s in 0..4 {
         let start = nodes[s];
         let end = nodes[s + 1];
-        let stage_color = stage_colors[s];
 
         if s < current_stage {
-            cells[start] = (
-                '✓',
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            );
-            let bar_ch = if sess.status == SessionStatus::Completed {
-                '━'
-            } else {
-                '█'
-            };
-            let bar_style = Style::default().fg(stage_color);
+            cells[start] = ('✓', muted);
             for cell in cells.iter_mut().take(end).skip(start + 1) {
-                *cell = (bar_ch, bar_style);
+                *cell = ('━', past_bar_style);
             }
         } else if s == current_stage {
-            let (node_ch, active_color) = match sess.status {
-                SessionStatus::WaitingHuman => ('!', Color::Yellow),
-                SessionStatus::Failed => ('✗', Color::Red),
-                SessionStatus::Paused => (if is_idle_ext { '◦' } else { '⏸' }, Color::Magenta),
-                SessionStatus::Queued => ('◌', Color::DarkGray),
-                SessionStatus::Running | SessionStatus::Completed => ('●', stage_color),
+            let active_color = timeline_status_color(sess.status, is_idle_ext);
+            let node_ch = match sess.status {
+                SessionStatus::WaitingHuman => '!',
+                SessionStatus::Failed => '✗',
+                SessionStatus::Paused => {
+                    if is_idle_ext {
+                        '◦'
+                    } else {
+                        '⏸'
+                    }
+                }
+                SessionStatus::Queued => '◌',
+                SessionStatus::Running | SessionStatus::Completed => '●',
             };
-            cells[start] = (
-                node_ch,
+            let node_style = if matches!(
+                sess.status,
+                SessionStatus::WaitingHuman | SessionStatus::Failed
+            ) {
                 Style::default()
                     .fg(active_color)
-                    .add_modifier(Modifier::BOLD),
-            );
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(active_color)
+            };
+            cells[start] = (node_ch, node_style);
 
             let span = end.saturating_sub(start + 1);
             if span > 0 && sess.status != SessionStatus::Queued {
@@ -224,9 +232,10 @@ pub(crate) fn render_progress_track(
                 let filled = ((span as f64 * frac).round() as usize).clamp(1, span);
 
                 let fill_ch = match sess.status {
-                    SessionStatus::WaitingHuman => '▓',
-                    SessionStatus::Paused => '▒',
-                    _ => '█',
+                    SessionStatus::WaitingHuman
+                    | SessionStatus::Paused
+                    | SessionStatus::Failed => '╌',
+                    _ => '━',
                 };
                 let head_ch = match sess.status {
                     SessionStatus::WaitingHuman => '!',
@@ -241,13 +250,15 @@ pub(crate) fn render_progress_track(
                     _ => '▸',
                 };
                 let fill_style = Style::default().fg(active_color);
-                let head_style = Style::default()
-                    .fg(active_color)
-                    .add_modifier(Modifier::BOLD);
-                let rem_style = if sess.status == SessionStatus::WaitingHuman {
-                    Style::default().fg(Color::Yellow)
+                let head_style = if matches!(
+                    sess.status,
+                    SessionStatus::WaitingHuman | SessionStatus::Failed
+                ) {
+                    Style::default()
+                        .fg(active_color)
+                        .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(active_color)
                 };
 
                 for offset in 0..span {
@@ -257,25 +268,20 @@ pub(crate) fn render_progress_track(
                     } else if offset + 1 == filled {
                         cells[col] = (head_ch, head_style);
                     } else {
-                        cells[col] = ('░', rem_style);
+                        cells[col] = ('─', muted);
                     }
                 }
             }
         } else {
-            cells[start] = ('○', Style::default().fg(Color::DarkGray));
+            cells[start] = ('○', muted);
         }
     }
 
     // Terminal completion node
-    if sess.status == SessionStatus::Completed {
-        cells[nodes[4]] = (
-            '✓',
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        );
+    if is_completed {
+        cells[nodes[4]] = ('✓', Style::default().fg(Color::Green));
     } else {
-        cells[nodes[4]] = ('○', Style::default().fg(Color::DarkGray));
+        cells[nodes[4]] = ('○', muted);
     }
 
     coalesce_cells(cells)
@@ -305,13 +311,13 @@ fn coalesce_cells(cells: Vec<(char, Style)>) -> Vec<Span<'static>> {
     spans
 }
 
-fn role_short_tag(role: SessionRole) -> Option<(&'static str, Color)> {
+fn role_short_tag(role: SessionRole) -> Option<&'static str> {
     match role {
-        SessionRole::External => Some(("[EXT]", Color::Magenta)),
-        SessionRole::Reviewer => Some(("[REV]", Color::Magenta)),
-        SessionRole::ParentOrchestrator => Some(("[PAR]", Color::Blue)),
-        SessionRole::Supervisor => Some(("[SUP]", Color::Yellow)),
-        SessionRole::Knowledge => Some(("[KNW]", Color::Green)),
+        SessionRole::External => Some("[EXT]"),
+        SessionRole::Reviewer => Some("[REV]"),
+        SessionRole::ParentOrchestrator => Some("[PAR]"),
+        SessionRole::Supervisor => Some("[SUP]"),
+        SessionRole::Knowledge => Some("[KNW]"),
         SessionRole::SubWorker => None,
     }
 }
@@ -377,30 +383,19 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let show_inspector = area.height >= 18;
+    let show_inspector = area.height >= 16;
     if show_inspector {
-        let inspector_h = if area.height >= 32 { 11 } else { 9 };
+        let inspector_h = if area.height >= 32 { 10 } else { 8 };
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .spacing(1)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(8),
-                Constraint::Length(inspector_h),
-            ])
+            .constraints([Constraint::Min(8), Constraint::Length(inspector_h)])
             .split(area);
 
-        render_summary_strip(frame, app, chunks[0]);
-        render_swimlanes_panel(frame, app, chunks[1]);
-        render_inspector_panel(frame, app, chunks[2]);
+        render_swimlanes_panel(frame, app, chunks[0]);
+        render_inspector_panel(frame, app, chunks[1]);
     } else {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .spacing(1)
-            .constraints([Constraint::Length(3), Constraint::Min(6)])
-            .split(area);
-        render_summary_strip(frame, app, chunks[0]);
-        render_swimlanes_panel(frame, app, chunks[1]);
+        render_swimlanes_panel(frame, app, area);
     }
 }
 
@@ -461,7 +456,7 @@ fn render_compact_tabs(frame: &mut Frame, app: &App, area: Rect) {
         Rect::new(x, area.y, sort_w, 1),
         MouseTarget::TimelineCycleSort,
     );
-    spans.push(Span::styled(sort_chip, Style::default().fg(Color::Cyan)));
+    spans.push(Span::styled(sort_chip, Style::default().fg(Color::Gray)));
     x = x.saturating_add(sort_w);
 
     spans.push(Span::raw(" "));
@@ -511,213 +506,21 @@ fn render_compact_tabs(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_summary_strip(frame: &mut Frame, app: &App, area: Rect) {
-    let t = app.t();
-    let all_sessions = app.all_timeline_sessions();
-    let state = app.state();
-
-    let running = all_sessions
-        .iter()
-        .filter(|s| s.status == SessionStatus::Running)
-        .count();
-    let waiting = all_sessions
-        .iter()
-        .filter(|s| s.status == SessionStatus::WaitingHuman)
-        .count();
-    let paused = all_sessions
-        .iter()
-        .filter(|s| s.status == SessionStatus::Paused)
-        .count();
-    let done = all_sessions
-        .iter()
-        .filter(|s| s.status == SessionStatus::Completed)
-        .count();
-    let total_tokens: u64 = all_sessions.iter().map(|s| s.effective_total_tokens()).sum();
-
-    let mut total_files = 0usize;
-    let mut total_ins = 0usize;
-    let mut total_del = 0usize;
-    for s in &all_sessions {
-        if let Some(summary) = state
-            .issue_by_id(&s.issue_id)
-            .and_then(|i| i.review_summary.as_ref())
-        {
-            total_files += summary.files_changed;
-            total_ins += summary.insertions;
-            total_del += summary.deletions;
-        }
-    }
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .padding(Padding::horizontal(1));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let filter_chip = format!(
-        "[{}]",
-        if app.timeline_active_only {
-            t.timeline_filter_active()
-        } else {
-            t.timeline_filter_all()
-        }
-    );
-    let sort_chip = format!("[{}]", t.timeline_sort_label(app.timeline_sort));
-    let right_w = (Span::raw(&filter_chip).width() + 2 + Span::raw(&sort_chip).width()) as u16;
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Fill(1),
-            Constraint::Length(right_w.min(inner.width)),
-        ])
-        .split(inner);
-
-    let mut left = vec![
-        Span::styled(
-            if running > 0 {
-                format!("{} ", spinner_char(state.tick_count))
-            } else {
-                "○ ".into()
-            },
-            Style::default().fg(if running > 0 {
-                Color::Cyan
-            } else {
-                Color::DarkGray
-            }),
-        ),
-        Span::styled(
-            t.timeline_running_count(running),
-            Style::default()
-                .fg(if running > 0 {
-                    Color::Cyan
-                } else {
-                    Color::DarkGray
-                })
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            t.timeline_waiting_count(waiting),
-            Style::default().fg(if waiting > 0 {
-                Color::Yellow
-            } else {
-                Color::DarkGray
-            }),
-        ),
-    ];
-
-    if paused > 0 {
-        left.extend([
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                t.timeline_paused_count(paused),
-                Style::default().fg(Color::Magenta),
-            ),
-        ]);
-    }
-
-    left.extend([
-        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            t.timeline_done_count(done),
-            Style::default().fg(if done > 0 {
-                Color::Green
-            } else {
-                Color::DarkGray
-            }),
-        ),
-    ]);
-
-    if total_files > 0 || total_ins > 0 || total_del > 0 {
-        left.extend([
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(t.monitor_files_count(total_files)),
-            Span::raw(" "),
-            Span::styled(format!("+{total_ins}"), Style::default().fg(Color::Green)),
-            Span::raw(" "),
-            Span::styled(format!("-{total_del}"), Style::default().fg(Color::Red)),
-        ]);
-    }
-
-    left.extend([
-        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::raw(format!("{} tok", format_tokens(total_tokens))),
-    ]);
-
-    frame.render_widget(Paragraph::new(Line::from(left)), cols[0]);
-
-    // Clickable right-hand chips: [All/Active]  [Status/Progress/Recent]
-    let mut rx = cols[1].x;
-    let filter_w = Span::raw(&filter_chip).width() as u16;
-    push_hit(
-        app,
-        cols[1],
-        Rect::new(rx, cols[1].y, filter_w, 1),
-        MouseTarget::TimelineToggleActive,
-    );
-    rx = rx.saturating_add(filter_w + 2);
-    let sort_w = Span::raw(&sort_chip).width() as u16;
-    push_hit(
-        app,
-        cols[1],
-        Rect::new(rx, cols[1].y, sort_w, 1),
-        MouseTarget::TimelineCycleSort,
-    );
-
-    let right_line = Line::from(vec![
-        Span::styled(
-            filter_chip,
-            Style::default()
-                .fg(if app.timeline_active_only {
-                    Color::Yellow
-                } else {
-                    Color::Gray
-                })
-                .add_modifier(if app.timeline_active_only {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            sort_chip,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(right_line), cols[1]);
-}
-
 fn progress_legend_line(t: crate::i18n::Text) -> Line<'static> {
+    let muted = Style::default().fg(Color::DarkGray);
     Line::from(vec![
         Span::raw(" "),
         Span::styled("✓ ", Style::default().fg(Color::Green)),
-        Span::styled(
-            t.timeline_legend_done(),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(t.timeline_legend_done(), muted),
         Span::raw("  "),
-        Span::styled("●█▸ ", Style::default().fg(Color::Cyan)),
-        Span::styled(
-            t.timeline_legend_active(),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled("●━▸ ", Style::default().fg(Color::Cyan)),
+        Span::styled(t.timeline_legend_active(), muted),
         Span::raw("  "),
-        Span::styled("!▓! ", Style::default().fg(Color::Yellow)),
-        Span::styled(
-            t.timeline_legend_waiting(),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled("!╌! ", Style::default().fg(Color::Yellow)),
+        Span::styled(t.timeline_legend_waiting(), muted),
         Span::raw("  "),
-        Span::styled("○─ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            t.timeline_legend_pending(),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled("○─ ", muted),
+        Span::styled(t.timeline_legend_pending(), muted),
         Span::raw(" "),
     ])
 }
@@ -728,22 +531,15 @@ fn render_stage_header_lines(
     track_w: usize,
     meta_w: usize,
 ) -> (Line<'static>, Line<'static>) {
+    let muted = Style::default().fg(Color::DarkGray);
     let mut header_spans = vec![Span::styled(
         fit_display_width(t.timeline_axis_agent(), label_w),
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
+        muted,
     )];
     pad_spans_to_width(&mut header_spans, label_w);
 
     let nodes = stage_nodes(track_w);
     let steps = t.phase_steps();
-    let step_colors = [
-        phase_color(SessionPhase::Exploring),
-        phase_color(SessionPhase::Implementing),
-        phase_color(SessionPhase::Testing),
-        phase_color(SessionPhase::WrappingUp),
-    ];
 
     let mut track_spans: Vec<Span<'static>> = Vec::new();
     for s in 0..4 {
@@ -751,54 +547,27 @@ fn render_stage_header_lines(
         pad_spans_to_width(&mut track_spans, target);
         let max_step_w = nodes[s + 1].saturating_sub(target).saturating_sub(1);
         let lbl = fit_display_width(steps[s], max_step_w);
-        track_spans.push(Span::styled(
-            lbl,
-            Style::default()
-                .fg(step_colors[s])
-                .add_modifier(Modifier::BOLD),
-        ));
+        track_spans.push(Span::styled(lbl, muted));
     }
     pad_spans_to_width(&mut track_spans, nodes[4]);
-    track_spans.push(Span::styled(
-        "✓",
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-    ));
+    track_spans.push(Span::styled("✓", muted));
     pad_spans_to_width(&mut track_spans, track_w);
     header_spans.extend(track_spans);
 
     let meta_lbl = t.timeline_axis_meta();
     let meta_pad = meta_w.saturating_sub(Span::raw(meta_lbl).width());
-    header_spans.push(Span::styled(
-        format!("{}{meta_lbl}", " ".repeat(meta_pad)),
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
-    ));
+    header_spans.push(Span::styled(format!("{}{meta_lbl}", " ".repeat(meta_pad)), muted));
 
     // Divider line with stage tick marks aligned directly under each milestone node
-    let mut div_track: Vec<(char, Style)> =
-        vec![('─', Style::default().fg(Color::DarkGray)); track_w];
-    for (idx, &col) in nodes.iter().enumerate() {
+    let mut div_track: Vec<(char, Style)> = vec![('─', muted); track_w];
+    for &col in &nodes {
         if col < track_w {
-            let color = if idx < 4 {
-                step_colors[idx]
-            } else {
-                Color::Green
-            };
-            div_track[col] = ('┬', Style::default().fg(color));
+            div_track[col] = ('┬', muted);
         }
     }
-    let mut divider_spans = vec![Span::styled(
-        "─".repeat(label_w),
-        Style::default().fg(Color::DarkGray),
-    )];
+    let mut divider_spans = vec![Span::styled("─".repeat(label_w), muted)];
     divider_spans.extend(coalesce_cells(div_track));
-    divider_spans.push(Span::styled(
-        "─".repeat(meta_w),
-        Style::default().fg(Color::DarkGray),
-    ));
+    divider_spans.push(Span::styled("─".repeat(meta_w), muted));
 
     (Line::from(header_spans), Line::from(divider_spans))
 }
@@ -811,21 +580,65 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
     let now = Utc::now();
 
     let title_text = t.timeline_title(sessions.len(), all_sessions.len(), app.timeline_active_only);
+    let filter_chip = format!(
+        "[{}]",
+        if app.timeline_active_only {
+            t.timeline_filter_active()
+        } else {
+            t.timeline_filter_all()
+        }
+    );
+    let sort_chip = format!("[{}]", t.timeline_sort_label(app.timeline_sort));
+    let filter_w = Span::raw(&filter_chip).width() as u16;
+    let sort_w = Span::raw(&sort_chip).width() as u16;
+    let controls_line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            filter_chip,
+            Style::default().fg(if app.timeline_active_only {
+                Color::Yellow
+            } else {
+                Color::DarkGray
+            }),
+        ),
+        Span::raw(" "),
+        Span::styled(sort_chip, Style::default().fg(Color::Gray)),
+        Span::raw(" "),
+    ])
+    .right_aligned();
+
     let block = Block::default()
-        .title(Line::from(vec![
+        .title_top(Line::from(vec![
             Span::raw(" "),
             Span::styled(title_text, Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(" "),
         ]))
+        .title_top(controls_line)
         .title_bottom(progress_legend_line(t))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(Color::DarkGray))
         .padding(Padding::horizontal(1));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
     push_hit(app, area, area, MouseTarget::TimelineList);
+
+    // Register clickable hitboxes on the right-aligned `[All/Active] [Sort]` title chips.
+    let sort_x = area.right().saturating_sub(2 + sort_w);
+    let filter_x = sort_x.saturating_sub(1 + filter_w);
+    push_hit(
+        app,
+        area,
+        Rect::new(filter_x, area.y, filter_w, 1),
+        MouseTarget::TimelineToggleActive,
+    );
+    push_hit(
+        app,
+        area,
+        Rect::new(sort_x, area.y, sort_w, 1),
+        MouseTarget::TimelineCycleSort,
+    );
 
     if sessions.is_empty() {
         let msg = if app.timeline_active_only && !all_sessions.is_empty() {
@@ -888,12 +701,18 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
         push_hit(app, lanes_area, lane_rect, MouseTarget::TimelineLane(idx));
 
         let is_selected = idx == selected;
+        let is_completed = sess.status == SessionStatus::Completed;
         let issue = state.issue_by_id(&sess.issue_id);
         let ext_meta = state.external_meta(&sess.id);
         let is_idle_ext = state.is_external_session_idle(sess);
         let key = state.session_display_key(sess);
         let repo = state.session_display_repo(sess);
-        let s_color = session_status_color(sess.status);
+        let s_color = timeline_status_color(sess.status, is_idle_ext);
+        let pointer_color = match sess.status {
+            SessionStatus::WaitingHuman => Color::Yellow,
+            SessionStatus::Failed => Color::Red,
+            _ => Color::Cyan,
+        };
         let elapsed = if sess.status == SessionStatus::Running {
             format_elapsed(sess.started_at, now)
         } else {
@@ -905,7 +724,9 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
         if is_selected {
             line1_spans.push(Span::styled(
                 "❯ ",
-                Style::default().fg(s_color).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(pointer_color)
+                    .add_modifier(Modifier::BOLD),
             ));
         } else {
             line1_spans.push(Span::raw("  "));
@@ -914,25 +735,21 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
             format!("{} ", status_glyph(sess, state.tick_count, is_idle_ext)),
             Style::default().fg(s_color),
         ));
-        if let Some((tag, tag_color)) = role_short_tag(sess.role) {
+        if let Some(tag) = role_short_tag(sess.role) {
             line1_spans.push(Span::styled(
                 format!("{tag} "),
-                Style::default()
-                    .fg(tag_color)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(Color::DarkGray),
             ));
         }
         let used_prefix: usize = line1_spans.iter().map(Span::width).sum();
         let avail_key = label_w.saturating_sub(used_prefix + 1);
         let fitted_key = fit_display_width(&key, avail_key);
         let key_style = if is_selected {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else if sess.status == SessionStatus::Completed {
-            Style::default().fg(Color::Gray)
-        } else {
             Style::default().add_modifier(Modifier::BOLD)
+        } else if is_completed {
+            Style::default().fg(Color::DarkGray)
+        } else {
+            Style::default()
         };
         line1_spans.push(Span::styled(fitted_key, key_style));
         pad_spans_to_width(&mut line1_spans, label_w);
@@ -941,7 +758,11 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
 
         line1_spans.push(Span::styled(
             format!(" {:>3}%", sess.progress_pct),
-            Style::default().fg(if is_selected { s_color } else { Color::Reset }),
+            Style::default().fg(if is_selected {
+                Color::Reset
+            } else {
+                Color::DarkGray
+            }),
         ));
         line1_spans.push(Span::styled(
             format!(" {:>6}", elapsed),
@@ -950,14 +771,14 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
 
         // Line 2: Repo · current stage/status · checklist · live narrative / blocker
         let mut line2_spans: Vec<Span<'static>> = vec![if is_selected {
-            Span::styled("│   ", Style::default().fg(s_color))
+            Span::styled("│   ", Style::default().fg(Color::DarkGray))
         } else {
             Span::raw("    ")
         }];
         line2_spans.push(Span::styled(
             repo,
             Style::default().fg(if is_selected {
-                Color::Cyan
+                Color::Gray
             } else {
                 Color::DarkGray
             }),
@@ -972,25 +793,26 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
         if is_idle_ext {
             line2_spans.push(Span::styled(
                 t.session_status_idle(),
-                Style::default().fg(Color::Magenta),
+                Style::default().fg(Color::DarkGray),
             ));
         } else if sess.status == SessionStatus::WaitingHuman {
             line2_spans.push(Span::styled(
                 t.timeline_waiting_label(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(Color::Yellow),
+            ));
+        } else if sess.status == SessionStatus::Failed {
+            line2_spans.push(Span::styled(
+                t.session_phase(sess.progress.phase),
+                Style::default().fg(Color::Red),
             ));
         } else {
             line2_spans.push(Span::styled(
                 t.session_phase(sess.progress.phase),
-                Style::default()
-                    .fg(phase_color(sess.progress.phase))
-                    .add_modifier(if is_selected {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
+                Style::default().fg(if is_selected {
+                    Color::Gray
+                } else {
+                    Color::DarkGray
+                }),
             ));
         }
 
@@ -999,7 +821,7 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
             line2_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             line2_spans.push(Span::styled(
                 format!("✓{todo_done}/{todo_total}"),
-                Style::default().fg(Color::Green),
+                Style::default().fg(Color::DarkGray),
             ));
         }
 
@@ -1017,11 +839,11 @@ fn render_swimlanes_panel(frame: &mut Frame, app: &App, area: Rect) {
                 line2_spans.push(Span::styled(
                     format!("▸ {}", fit_display_width(summary, rem_w)),
                     if is_selected {
-                        Style::default().add_modifier(Modifier::BOLD)
-                    } else if sess.status == SessionStatus::Completed {
+                        Style::default()
+                    } else if is_completed {
                         Style::default().fg(Color::DarkGray)
                     } else {
-                        Style::default()
+                        Style::default().fg(Color::Gray)
                     },
                 ));
             } else if let Some(act) = latest_activity_text(sess) {
@@ -1076,12 +898,22 @@ fn render_inspector_overview(frame: &mut Frame, app: &App, sess: &AgentSession, 
     let is_idle_ext = state.is_external_session_idle(sess);
     let key = state.session_display_key(sess);
     let repo = state.session_display_repo(sess);
-    let s_color = session_status_color(sess.status);
+    let s_color = timeline_status_color(sess.status, is_idle_ext);
 
     let status_label = if is_idle_ext {
         t.session_status_idle()
     } else {
         t.session_status(sess.status)
+    };
+    let status_style = if matches!(
+        sess.status,
+        SessionStatus::WaitingHuman | SessionStatus::Failed
+    ) {
+        Style::default().fg(s_color).add_modifier(Modifier::BOLD)
+    } else if sess.status == SessionStatus::Completed {
+        Style::default().fg(Color::Green)
+    } else {
+        Style::default().fg(s_color)
     };
 
     let block = Block::default()
@@ -1089,12 +921,12 @@ fn render_inspector_overview(frame: &mut Frame, app: &App, sess: &AgentSession, 
             Span::raw(" "),
             Span::styled(key.clone(), Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(" · ", Style::default().fg(Color::DarkGray)),
-            Span::styled(t.session_role(sess.role), Style::default().fg(Color::Gray)),
-            Span::styled(" · ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                status_label,
-                Style::default().fg(s_color).add_modifier(Modifier::BOLD),
+                t.session_role(sess.role),
+                Style::default().fg(Color::DarkGray),
             ),
+            Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+            Span::styled(status_label, status_style),
             Span::raw(" "),
         ]))
         .borders(Borders::ALL)
@@ -1120,40 +952,23 @@ fn render_inspector_overview(frame: &mut Frame, app: &App, sess: &AgentSession, 
         )));
     }
 
-    let (filled, track) = progress_bar(sess.progress_pct, 10);
-    let mut stepper_spans = phase_stepper_spans(sess.progress.phase, sess.status, t);
-    stepper_spans.extend([
-        Span::raw("   "),
-        Span::styled(filled, Style::default().fg(s_color)),
-        Span::styled(track, Style::default().fg(Color::DarkGray)),
-        Span::raw(format!(" {:>3}%", sess.progress_pct)),
-    ]);
-    lines.push(Line::from(stepper_spans));
-
     let mut meta_spans: Vec<Span<'static>> = vec![
-        Span::styled(repo, Style::default().fg(Color::Cyan)),
+        Span::styled(repo, Style::default().fg(Color::Gray)),
         Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             format!("{}/{}", sess.backend.short_label(), sess.display_model()),
-            Style::default().fg(Color::Gray),
-        ),
-        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::raw(format!(
-            "{} tok",
-            format_tokens(sess.effective_total_tokens())
-        )),
-    ];
-    let cost = sess.effective_cost_usd();
-    if cost > 0.0 {
-        meta_spans.push(Span::styled(
-            format!(" ({})", format_usd(cost)),
             Style::default().fg(Color::DarkGray),
-        ));
-    }
-    if let Some(summary) = issue.and_then(|i| i.review_summary.as_ref()) {
+        ),
+    ];
+    if let Some(summary) = issue.and_then(|i| i.review_summary.as_ref())
+        && (summary.files_changed > 0 || summary.insertions > 0 || summary.deletions > 0)
+    {
         meta_spans.extend([
             Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(t.monitor_files_count(summary.files_changed)),
+            Span::styled(
+                t.monitor_files_count(summary.files_changed),
+                Style::default().fg(Color::DarkGray),
+            ),
             Span::raw(" "),
             Span::styled(
                 format!("+{}", summary.insertions),
@@ -1163,15 +978,6 @@ fn render_inspector_overview(frame: &mut Frame, app: &App, sess: &AgentSession, 
             Span::styled(
                 format!("-{}", summary.deletions),
                 Style::default().fg(Color::Red),
-            ),
-        ]);
-    }
-    if !sess.progress.activity_history.is_empty() {
-        meta_spans.extend([
-            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                sparkline_str(&sess.progress.activity_history),
-                Style::default().fg(Color::Cyan),
             ),
         ]);
     }
@@ -1192,7 +998,7 @@ fn render_inspector_overview(frame: &mut Frame, app: &App, sess: &AgentSession, 
         ]));
     } else if let Some(summary) = human_summary_text(sess) {
         lines.push(Line::from(vec![
-            Span::styled("▸ ", Style::default().fg(Color::Cyan)),
+            Span::styled("▸ ", Style::default().fg(Color::DarkGray)),
             Span::raw(fit_display_width(summary, max_w.saturating_sub(2))),
         ]));
     }
@@ -1203,28 +1009,26 @@ fn render_inspector_overview(frame: &mut Frame, app: &App, sess: &AgentSession, 
             let (done, total) = sess.progress.todo_counts();
             lines.push(Line::from(Span::styled(
                 format!("{} ({done}/{total})", t.checklist_heading()),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(Color::DarkGray),
             )));
             for item in sess.progress.todos.iter().take(remaining.saturating_sub(1)) {
                 let (glyph, g_style, text_style) = match item.status {
                     TodoStatus::Completed => (
                         "  ✓ ",
-                        Style::default().fg(Color::Green),
-                        Style::default().add_modifier(Modifier::DIM),
+                        Style::default().fg(Color::DarkGray),
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::DIM),
                     ),
                     TodoStatus::InProgress => (
                         "  ● ",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(Color::Cyan),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     TodoStatus::Pending => (
                         "  ☐ ",
                         Style::default().fg(Color::DarkGray),
-                        Style::default(),
+                        Style::default().fg(Color::Gray),
                     ),
                 };
                 let label = item
@@ -1243,9 +1047,7 @@ fn render_inspector_overview(frame: &mut Frame, app: &App, sess: &AgentSession, 
         } else if !sess.logs.is_empty() {
             lines.push(Line::from(Span::styled(
                 t.timeline_recent_activity_title(),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(Color::DarkGray),
             )));
             let take_n = remaining.saturating_sub(1);
             for entry in sess
@@ -1257,18 +1059,15 @@ fn render_inspector_overview(frame: &mut Frame, app: &App, sess: &AgentSession, 
                 .into_iter()
                 .rev()
             {
-                let lvl_color = match entry.level {
-                    LogLevel::Tool => Color::Cyan,
-                    LogLevel::Warn => Color::Yellow,
-                    LogLevel::Success => Color::Green,
-                    LogLevel::Decision => Color::Magenta,
-                    LogLevel::Info => Color::Gray,
+                let (bullet_color, msg_color) = match entry.level {
+                    LogLevel::Warn => (Color::Yellow, Color::Yellow),
+                    _ => (Color::DarkGray, Color::Gray),
                 };
                 lines.push(Line::from(vec![
-                    Span::styled("  ▸ ", Style::default().fg(lvl_color)),
+                    Span::styled("  ▸ ", Style::default().fg(bullet_color)),
                     Span::styled(
                         fit_display_width(&entry.message, max_w.saturating_sub(4)),
-                        Style::default().fg(lvl_color),
+                        Style::default().fg(msg_color),
                     ),
                 ]));
             }
@@ -1329,50 +1128,73 @@ fn render_inspector_progress_timeline(
     let mut all_lines: Vec<Line<'static>> = Vec::new();
     for (idx, seg) in segments.iter().enumerate() {
         let is_last = idx + 1 == segments.len();
+        let is_active_step = is_last && (is_live || sess.status == SessionStatus::Failed);
         let dur = format_duration_secs((seg.end - seg.start).num_seconds());
-        let (phase_lbl, color) = match seg.kind {
-            SegmentKind::Phase(p) => (t.session_phase(p), phase_color(p)),
-            SegmentKind::Waiting => (t.timeline_waiting_label(), Color::Yellow),
-            SegmentKind::Paused => (t.timeline_paused_label(), Color::Magenta),
-            SegmentKind::Queued => (t.timeline_queued_label(), Color::DarkGray),
+        let phase_lbl = match seg.kind {
+            SegmentKind::Phase(p) => t.session_phase(p),
+            SegmentKind::Waiting => t.timeline_waiting_label(),
+            SegmentKind::Paused => t.timeline_paused_label(),
+            SegmentKind::Queued => t.timeline_queued_label(),
         };
 
-        let (glyph, glyph_color) = if !is_last || sess.status == SessionStatus::Completed {
-            ("✓ ", Color::Green)
+        let (glyph, glyph_style, label_style) = if !is_last || sess.status == SessionStatus::Completed
+        {
+            let is_terminal_done = is_last && sess.status == SessionStatus::Completed;
+            (
+                "✓ ",
+                Style::default().fg(if is_terminal_done {
+                    Color::Green
+                } else {
+                    Color::DarkGray
+                }),
+                Style::default().fg(if is_terminal_done {
+                    Color::Gray
+                } else {
+                    Color::DarkGray
+                }),
+            )
         } else {
             match seg.kind {
-                SegmentKind::Waiting => ("! ", Color::Yellow),
-                SegmentKind::Paused => ("⏸ ", Color::Magenta),
-                SegmentKind::Queued => ("◌ ", Color::DarkGray),
+                SegmentKind::Waiting => (
+                    "! ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(Color::Yellow),
+                ),
+                SegmentKind::Paused => (
+                    "⏸ ",
+                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(Color::Gray),
+                ),
+                SegmentKind::Queued => (
+                    "◌ ",
+                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(Color::DarkGray),
+                ),
                 SegmentKind::Phase(_) => match sess.status {
-                    SessionStatus::Failed => ("✗ ", Color::Red),
-                    _ => ("● ", color),
+                    SessionStatus::Failed => (
+                        "✗ ",
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        Style::default().fg(Color::Red),
+                    ),
+                    _ => (
+                        "● ",
+                        Style::default().fg(Color::Cyan),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
                 },
             }
         };
 
         let mut spans: Vec<Span<'static>> = vec![
-            Span::styled(
-                glyph,
-                Style::default()
-                    .fg(glyph_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                fit_display_width(phase_lbl, 10),
-                Style::default()
-                    .fg(color)
-                    .add_modifier(if is_last && is_live {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            ),
+            Span::styled(glyph, glyph_style),
+            Span::styled(fit_display_width(phase_lbl, 10), label_style),
         ];
         pad_spans_to_width(&mut spans, 13);
         spans.push(Span::styled(
             format!("{dur:>6}"),
-            Style::default().fg(if is_last && is_live {
+            Style::default().fg(if is_active_step {
                 Color::Reset
             } else {
                 Color::DarkGray
@@ -1387,7 +1209,7 @@ fn render_inspector_progress_timeline(
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 fit_display_width(lbl, rem_w),
-                Style::default().fg(if is_last && is_live {
+                Style::default().fg(if is_active_step {
                     Color::Gray
                 } else {
                     Color::DarkGray
@@ -1423,7 +1245,7 @@ fn render_compact_lanes(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(Color::DarkGray))
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1472,9 +1294,15 @@ fn render_compact_lanes(frame: &mut Frame, app: &App, area: Rect) {
         push_hit(app, inner, lane_rect, MouseTarget::TimelineLane(idx));
 
         let is_selected = idx == selected;
+        let is_completed = sess.status == SessionStatus::Completed;
         let is_idle_ext = state.is_external_session_idle(sess);
         let key = state.session_display_key(sess);
-        let s_color = session_status_color(sess.status);
+        let s_color = timeline_status_color(sess.status, is_idle_ext);
+        let pointer_color = match sess.status {
+            SessionStatus::WaitingHuman => Color::Yellow,
+            SessionStatus::Failed => Color::Red,
+            _ => Color::Cyan,
+        };
         let elapsed = if sess.status == SessionStatus::Running {
             format_elapsed(sess.started_at, now)
         } else {
@@ -1484,7 +1312,9 @@ fn render_compact_lanes(frame: &mut Frame, app: &App, area: Rect) {
         let mut l1 = vec![
             Span::styled(
                 if is_selected { "❯ " } else { "  " },
-                Style::default().fg(s_color).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(pointer_color)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{} ", status_glyph(sess, state.tick_count, is_idle_ext)),
@@ -1492,24 +1322,34 @@ fn render_compact_lanes(frame: &mut Frame, app: &App, area: Rect) {
             ),
             Span::styled(
                 fit_display_width(&key, w.saturating_sub(20)),
-                Style::default()
-                    .fg(if is_selected { Color::Cyan } else { Color::Reset })
-                    .add_modifier(Modifier::BOLD),
+                if is_selected {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else if is_completed {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default()
+                },
             ),
             Span::styled(" · ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 t.session_phase(sess.progress.phase),
-                Style::default().fg(phase_color(sess.progress.phase)),
+                Style::default().fg(if sess.status == SessionStatus::WaitingHuman {
+                    Color::Yellow
+                } else if sess.status == SessionStatus::Failed {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                }),
             ),
             Span::styled(
                 format!(" {:>3}% {}", sess.progress_pct, elapsed),
                 Style::default().fg(Color::DarkGray),
             ),
         ];
-        if let Some((tag, tag_color)) = role_short_tag(sess.role) {
+        if let Some(tag) = role_short_tag(sess.role) {
             l1.insert(
                 2,
-                Span::styled(format!("{tag} "), Style::default().fg(tag_color)),
+                Span::styled(format!("{tag} "), Style::default().fg(Color::DarkGray)),
             );
         }
 

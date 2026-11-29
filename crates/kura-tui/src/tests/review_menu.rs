@@ -409,8 +409,7 @@ fn review_menu_and_hints_render_in_english_and_japanese() {
     terminal.draw(|f| render(f, &app)).unwrap();
     let inbox_en = screen_text_wide_aware(&terminal);
     assert!(inbox_en.contains("⏎ review menu"), "{inbox_en}");
-    assert!(inbox_en.contains("⏎ Review menu"), "{inbox_en}");
-    assert!(inbox_en.contains("d Diff"), "{inbox_en}");
+    assert!(inbox_en.contains("d diff"), "{inbox_en}");
     assert!(!inbox_en.contains("⏎/d"), "{inbox_en}");
 
     // Open ReviewModal::Menu and render in EN

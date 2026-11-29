@@ -127,8 +127,10 @@ fn render_board_column(
     compact: bool,
 ) {
     let t = app.t();
-    const CARD_HEIGHT: u16 = 6;
+    // Crisp rounded cards (2 border lines + 3 concise content lines)
+    const CARD_HEIGHT: u16 = 5;
     let now = Utc::now();
+    let multi_repo_unfiltered = state.repos.len() > 1 && app.repo_filter.is_none();
 
     let is_active_col = app.board_col == col_idx;
     let border_color = if is_active_col {
@@ -225,64 +227,58 @@ fn render_board_column(
         );
 
         let is_selected = is_active_col && selected_row == row_idx;
-        let repo = state
-            .repo_by_id(&issue.repo_id)
-            .map(|r| r.name.as_str())
-            .unwrap_or("?");
         let sess = state.latest_worker_session_for_issue(&issue.id);
         let has_conflicts = !app.conflicts_for_issue(&issue.id).is_empty();
         let (progress_badge, badge_color) = if issue.status == IssueStatus::Done {
             (t.board_badge_done().into(), color)
         } else if state.has_running_review(&issue.id) {
             (
-                format!("  {} reviewing", spinner_char(state.tick_count)),
+                format!("{} rev", spinner_char(state.tick_count)),
                 Color::Magenta,
             )
         } else if issue.status == IssueStatus::InReview {
             if state.is_awaiting_team_review(issue) {
                 if has_conflicts {
-                    (t.board_badge_conflict().into(), Color::Red)
+                    (t.board_badge_conflict().trim().into(), Color::Red)
                 } else if let Some(pr) = &issue.pr_url {
                     let pr_label = format_pr_label(pr);
                     app.link_map
                         .push_scoped(card_area, pr_label.clone(), pr.clone());
-                    (
-                        format!("  {pr_label}{}", t.board_badge_team_review()),
-                        Color::Cyan,
-                    )
+                    (pr_label, Color::Cyan)
                 } else {
-                    (t.board_badge_team_review().into(), Color::Cyan)
+                    (t.board_badge_team_review().trim().into(), Color::Cyan)
                 }
             } else if issue.review_muted {
-                (t.board_badge_muted().into(), Color::DarkGray)
+                (t.board_badge_muted().trim().into(), Color::DarkGray)
             } else if has_conflicts {
-                (t.board_badge_conflict().into(), Color::Red)
+                (t.board_badge_conflict().trim().into(), Color::Red)
             } else if state.is_awaiting_pr_for_team_review(issue) {
-                (t.board_badge_open_pr().into(), Color::Cyan)
+                (t.board_badge_open_pr().trim().into(), Color::Cyan)
             } else if let Some(pr) = &issue.pr_url {
                 let pr_label = format_pr_label(pr);
                 app.link_map
                     .push_scoped(card_area, pr_label.clone(), pr.clone());
-                (format!("  {pr_label}"), color)
+                (pr_label, color)
             } else if let Some(s) = &issue.review_summary {
-                (format!("  +{} -{}", s.insertions, s.deletions), color)
+                (format!("+{} -{}", s.insertions, s.deletions), color)
             } else {
-                (t.board_badge_review().into(), color)
+                (t.board_badge_review().trim().into(), color)
             }
         } else {
             let text = match sess {
                 Some(s) if s.status == SessionStatus::Running => {
                     format!(
-                        "  {} {} · {}% · {}",
+                        "{} {}% · {}",
                         spinner_char(state.tick_count),
-                        t.session_phase(s.progress.phase),
                         s.progress_pct,
                         format_elapsed(s.started_at, now)
                     )
                 }
-                Some(s) if s.status == SessionStatus::Paused => t.board_badge_paused().into(),
+                Some(s) if s.status == SessionStatus::Paused => {
+                    t.board_badge_paused().trim().into()
+                }
                 Some(s) if s.status == SessionStatus::WaitingHuman => {
-                    t.board_badge_waiting().into()
+                    t.board_badge_waiting().trim().into()
                 }
                 _ if issue.is_parent()
                     && state
@@ -292,23 +288,23 @@ fn render_board_column(
                     let elapsed = state
                         .parent_context(&issue.id)
                         .and_then(|c| c.last_woke_at)
-                        .map(|at| format!(" · {}", format_elapsed(at, now)))
+                        .map(|at| format!(" {}", format_elapsed(at, now)))
                         .unwrap_or_default();
-                    format!("  {}{elapsed}", spinner_char(state.tick_count))
+                    format!("{}{elapsed}", spinner_char(state.tick_count))
                 }
                 _ => String::new(),
             };
             (text, color)
         };
 
-        let parent_key = issue
-            .parent_id()
-            .and_then(|pid| state.issue_by_id(pid))
-            .map(|p| p.key.as_str())
-            .unwrap_or("-");
-
         let card_border_color = if is_selected {
-            if has_conflicts { Color::Red } else { color }
+            if has_conflicts {
+                Color::Red
+            } else if color == Color::Reset {
+                Color::Cyan
+            } else {
+                color
+            }
         } else {
             Color::DarkGray
         };
@@ -317,43 +313,45 @@ fn render_board_column(
             Span::styled(
                 "❯ ",
                 Style::default()
-                    .fg(badge_color)
+                    .fg(if badge_color == Color::Reset {
+                        Color::Cyan
+                    } else {
+                        badge_color
+                    })
                     .add_modifier(Modifier::BOLD),
             )
         } else {
             Span::raw("  ")
         };
 
-        let line1 = Line::from(vec![
+        let inner_w = usize::from(card_area.width).saturating_sub(6).max(8);
+
+        let mut line1_spans = vec![
             pointer,
             Span::styled(
-                format!("{}  ", issue.key),
+                issue.key.clone(),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                progress_badge.trim_start().to_string(),
+        ];
+        if !progress_badge.is_empty() {
+            line1_spans.push(Span::raw("  "));
+            line1_spans.push(Span::styled(
+                progress_badge,
                 Style::default().fg(badge_color),
-            ),
-        ]);
+            ));
+        }
 
         let line2 = Line::from(vec![
             Span::raw("  "),
             Span::styled(
-                issue.title.clone(),
+                truncate_chars(&issue.title, inner_w),
                 if is_selected {
                     Style::default().add_modifier(Modifier::BOLD)
+                } else if issue.status == IssueStatus::Done {
+                    Style::default().add_modifier(Modifier::DIM)
                 } else {
                     Style::default()
                 },
-            ),
-        ]);
-
-        let line3 = Line::from(vec![
-            Span::raw("  "),
-            Span::styled(repo, Style::default().fg(Color::Cyan)),
-            Span::styled(
-                format!("  ·  {parent_key}"),
-                Style::default().fg(Color::DarkGray),
             ),
         ]);
 
@@ -368,20 +366,28 @@ fn render_board_column(
                     .filter(|c| c.state == ParentState::Awake)
                     .and_then(|c| c.last_woke_reason.as_deref())
             });
-        let inner_w = usize::from(card_area.width).saturating_sub(8).max(8);
-        let line4 = if let Some(note) = active_note {
+        let line3 = if let Some(note) = active_note {
             Line::from(vec![
                 Span::styled("  ▸ ", Style::default().fg(Color::Cyan)),
                 Span::styled(
-                    truncate_chars(note, inner_w),
+                    truncate_chars(note, inner_w.saturating_sub(2)),
                     Style::default().add_modifier(Modifier::DIM),
                 ),
+            ])
+        } else if multi_repo_unfiltered {
+            let repo = state
+                .repo_by_id(&issue.repo_id)
+                .map(|r| r.name.as_str())
+                .unwrap_or("?");
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(repo, Style::default().fg(Color::DarkGray)),
             ])
         } else {
             Line::from("")
         };
 
-        let card = Paragraph::new(vec![line1, line2, line3, line4]).block(
+        let card = Paragraph::new(vec![Line::from(line1_spans), line2, line3]).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)

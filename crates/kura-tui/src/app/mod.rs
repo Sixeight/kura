@@ -260,6 +260,9 @@ pub struct App {
     /// False hides Backlog issues from Tree and Board. A Backlog parent stays while it has a
     /// non-Backlog Sub Issue.
     pub backlog_visible: bool,
+    /// When true, Tree Overview expands full diagnostic metadata (Linear fields, URL, model,
+    /// token breakdown, worktree path, milestones, and sparkline). Toggled with `i`.
+    pub show_detail_meta: bool,
     pub language: Language,
     pub show_help: bool,
     pub help_scroll: usize,
@@ -384,6 +387,7 @@ impl App {
             search: TextInput::new(),
             search_editing: false,
             backlog_visible: ui_config.show_backlog,
+            show_detail_meta: false,
             language: ui_config.resolved_language(),
             show_help: false,
             help_scroll: 0,
@@ -860,13 +864,17 @@ impl App {
         self.clamp_selections();
     }
 
+    pub fn toggle_detail_meta(&mut self) {
+        self.show_detail_meta = !self.show_detail_meta;
+    }
+
     pub fn cycle_view(&mut self) {
         self.view = match self.view {
             ViewMode::Tree => ViewMode::Inbox,
             ViewMode::Inbox => ViewMode::Board,
-            ViewMode::Board => ViewMode::Usage,
-            ViewMode::Usage => ViewMode::Timeline,
-            ViewMode::Timeline => ViewMode::Settings,
+            ViewMode::Board => ViewMode::Timeline,
+            ViewMode::Timeline => ViewMode::Usage,
+            ViewMode::Usage => ViewMode::Settings,
             ViewMode::Settings => ViewMode::Tree,
         };
         self.clamp_selections();
@@ -877,9 +885,9 @@ impl App {
             ViewMode::Tree => ViewMode::Settings,
             ViewMode::Inbox => ViewMode::Tree,
             ViewMode::Board => ViewMode::Inbox,
-            ViewMode::Usage => ViewMode::Board,
-            ViewMode::Timeline => ViewMode::Usage,
-            ViewMode::Settings => ViewMode::Timeline,
+            ViewMode::Timeline => ViewMode::Board,
+            ViewMode::Usage => ViewMode::Timeline,
+            ViewMode::Settings => ViewMode::Usage,
         };
         self.clamp_selections();
     }
