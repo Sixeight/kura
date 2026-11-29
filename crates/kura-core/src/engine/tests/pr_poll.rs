@@ -87,6 +87,9 @@ fn setup_pr_poll_fixture(
         ensure_worktree(&repo_dir, "main", &wt_root, "kura", "SIX-63").unwrap();
 
     let cfg = KuraConfig {
+        // Direct PR-poll confirmation tests disable pre-human assessment;
+        // the assessment phase itself is tested in `engine::tests::assessment`.
+        assess_before_human: false,
         linear: crate::config::LinearConfig {
             api_key: None,
             api_key_env: "KURA_TEST_UNSET_KEY".into(),

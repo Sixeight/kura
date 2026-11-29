@@ -116,6 +116,7 @@ pub enum SettingsFieldId {
     Harness,
     MaxConcurrentWorkers,
     ParentMaxDecisions,
+    AssessBeforeHuman,
     UiLanguage,
     AgentLanguage,
     UiShowBacklog,
@@ -352,6 +353,7 @@ impl SettingsState {
                     || d.max_concurrent_workers != s.max_concurrent_workers
                     || d.parent_max_decisions() != s.parent_max_decisions()
                     || d.parent_max_decisions != s.parent_max_decisions
+                    || d.assess_before_human != s.assess_before_human
                     || d.agent_language != s.agent_language
                     || d.ui != s.ui
             }
@@ -767,6 +769,9 @@ impl SettingsState {
 
     fn toggle_bool(&mut self, id: SettingsFieldId) {
         match id {
+            SettingsFieldId::AssessBeforeHuman => {
+                self.draft.assess_before_human = !self.draft.assess_before_human;
+            }
             SettingsFieldId::UiShowBacklog => {
                 self.draft.ui.show_backlog = !self.draft.ui.show_backlog;
             }
@@ -1104,6 +1109,17 @@ impl SettingsState {
                         edit_seed: decisions_seed,
                         modified: d.parent_max_decisions() != s.parent_max_decisions()
                             || d.parent_max_decisions != s.parent_max_decisions,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::AssessBeforeHuman,
+                        key: "assess_before_human".into(),
+                        group: None,
+                        description: "Assess PR comments, worker questions, and worker failures before escalating to a human.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.assess_before_human),
+                        edit_seed: String::new(),
+                        modified: d.assess_before_human != s.assess_before_human,
                         restart_required: false,
                     },
                     SettingsField {
@@ -3105,6 +3121,7 @@ fn apply_text_value(
             cfg.storage.daemon_log_path = trimmed.to_string();
         }
         SettingsFieldId::Harness
+        | SettingsFieldId::AssessBeforeHuman
         | SettingsFieldId::UiLanguage
         | SettingsFieldId::UiShowBacklog
         | SettingsFieldId::AgentHarness(_)
@@ -3225,6 +3242,17 @@ mod tests {
         edit_field_by_key(&mut state, "parent_max_decisions", "15");
         assert_eq!(state.draft.parent_max_decisions, Some(15));
 
+        // Toggle assess_before_human in General (default true -> false)
+        assert!(state.draft.assess_before_human);
+        let assess_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "assess_before_human")
+            .unwrap();
+        state.field_idx = assess_idx;
+        state.activate_selected();
+        assert!(!state.draft.assess_before_human);
+
         // Save to disk & verify reload matches
         let outcome = state.save_to_disk().unwrap();
         assert!(outcome.persisted_to_disk);
@@ -3235,6 +3263,7 @@ mod tests {
         assert_eq!(reloaded.harness, AgentBackend::Antigravity);
         assert_eq!(reloaded.max_concurrent_workers, Some(6));
         assert_eq!(reloaded.parent_max_decisions(), 15);
+        assert!(!reloaded.assess_before_human);
 
         // Add & delete repo
         state.add_repo();

@@ -802,6 +802,8 @@ impl KuraEngine {
         }
 
         self.stop_running_reviews(issue_id);
+        self.stop_running_assessments(issue_id);
+        self.reset_assessment_auto_handle_count(issue_id);
         if reset_review_state
             && let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id)
         {
@@ -1761,6 +1763,8 @@ impl KuraEngine {
             bail!("Worker for {} is still active", issue.key);
         }
         self.stop_running_reviews(issue_id);
+        self.stop_running_assessments(issue_id);
+        self.reset_assessment_auto_handle_count(issue_id);
 
         if self.is_demo() {
             if let Some(summary) = &issue.review_summary
@@ -2425,6 +2429,7 @@ impl KuraEngine {
             || self.state.has_sub_issues(issue_id)
             || self.has_active_or_queued_worker(issue_id)
             || self.state.has_running_review(issue_id)
+            || self.has_pending_human_assessment(issue_id)
             || self.state.pending_attention_for_issue(issue_id).is_some()
             || (issue.is_parent()
                 && self
@@ -2477,6 +2482,8 @@ impl KuraEngine {
         match snapshot.state {
             GhPrState::Merged => {
                 self.stop_running_reviews(issue_id);
+                self.stop_running_assessments(issue_id);
+                self.reset_assessment_auto_handle_count(issue_id);
                 let cleanup = match &self.mode {
                     EngineMode::Live { config, .. } => config.review.cleanup_worktree_on_approve,
                     EngineMode::Demo => false,
@@ -2610,6 +2617,8 @@ impl KuraEngine {
                     }
                 }
 
+                known_ids.extend(self.in_flight_pr_feedback_event_ids(issue_id));
+
                 let new_items: Vec<_> = snapshot
                     .feedback
                     .into_iter()
@@ -2635,56 +2644,47 @@ impl KuraEngine {
                 let formatted_feedback =
                     format_pr_feedback_for_worker(issue_key, effective_url, &new_items);
                 let event_ids: Vec<String> = new_items.iter().map(|i| i.id.clone()).collect();
-                let session_id = self
-                    .state
-                    .latest_worker_session_for_issue(issue_id)
-                    .map(|s| s.id.clone())
-                    .unwrap_or_else(|| SessionId(format!("pr-poll-{}", issue_id.0)));
 
-                let att_id = AttentionId(self.next_id("att"));
-                self.state.attentions.push(AttentionRequest {
-                    id: att_id.clone(),
-                    issue_id: issue_id.clone(),
-                    session_id,
-                    repo_id: repo_id.clone(),
-                    role: SessionRole::SubWorker,
-                    severity: AttentionSeverity::Approval,
-                    title: title.clone(),
-                    question: "GitHub PR のレビュー内容を Worker に渡して修正を再開しますか？"
-                        .into(),
+                if self.assess_before_human_enabled() {
+                    match self.launch_pr_feedback_assessment(
+                        issue_id,
+                        repo_id,
+                        issue_key,
+                        effective_url,
+                        &new_items,
+                        event_ids.clone(),
+                        formatted_feedback.clone(),
+                        title.clone(),
+                        context.clone(),
+                    ) {
+                        Ok(()) => return true,
+                        Err(e) => {
+                            self.push_event(
+                                Some(repo_id.clone()),
+                                Some(issue_key.to_string()),
+                                format!(
+                                    "Failed to start PR feedback assessment for {issue_key} ({e:#}) -> escalating to human"
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                self.emit_pr_feedback_attention(
+                    issue_id,
+                    repo_id,
+                    issue_key,
+                    effective_url,
+                    event_ids,
+                    formatted_feedback,
+                    title,
+                    "GitHub PR のレビュー内容を Worker に渡して修正を再開しますか？".into(),
                     context,
-                    options: vec![
+                    AttentionSeverity::Approval,
+                    vec![
                         PR_FEEDBACK_APPROVE_OPTION.to_string(),
                         PR_FEEDBACK_IGNORE_OPTION.to_string(),
                     ],
-                    created_at: now,
-                    status: AttentionStatus::Pending,
-                });
-                self.state
-                    .pending_pr_feedback_attentions
-                    .push(PendingPrFeedbackAttention {
-                        attention_id: att_id,
-                        issue_id: issue_id.clone(),
-                        pr_url: effective_url.to_string(),
-                        event_ids,
-                        formatted_feedback,
-                    });
-
-                self.push_event(
-                    Some(repo_id.clone()),
-                    Some(issue_key.to_string()),
-                    format!(
-                        "Detected {} new GitHub PR review item(s) on {issue_key} -> awaiting operator confirmation",
-                        new_items.len()
-                    ),
-                );
-                crate::desktop_notification::notify(
-                    crate::desktop_notification::format_issue_summary(
-                        "PR REVIEW",
-                        issue_key,
-                        Some(&issue.title),
-                    ),
-                    title,
                 );
                 true
             }

@@ -161,6 +161,9 @@ fn make_conflict_engine(
             review_mode: None,
             ..Default::default()
         }],
+        // Direct conflict-failure escalation tests disable pre-human assessment;
+        // worker-failure assessment is tested in `engine::tests::assessment`.
+        assess_before_human: false,
         ..Default::default()
     };
 

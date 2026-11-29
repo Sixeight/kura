@@ -1,3 +1,4 @@
+mod assessment;
 mod external;
 mod heartbeat;
 mod knowledge;
@@ -67,6 +68,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
+use assessment::PendingHumanAssessmentEntry;
+pub use assessment::{HUMAN_ASSESSMENT_SCHEMA, HumanAssessmentOutput};
 pub use knowledge::{
     KNOWLEDGE_CONSOLIDATION_SCHEMA, KnowledgeConsolidationOutput, RepoKnowledgeOutput,
 };
@@ -683,6 +686,11 @@ pub struct KuraEngine {
     active_heartbeat_auto_started: HashSet<IssueId>,
     /// Inbox scopes snapshotted when the currently running knowledge consolidation session was launched.
     active_knowledge_inboxes: Vec<crate::knowledge::KnowledgeScope>,
+    /// In-flight one-shot pre-human assessment sessions keyed by assessment `SessionId`.
+    pending_human_assessments: HashMap<SessionId, PendingHumanAssessmentEntry>,
+    /// Consecutive autonomous worker interventions (answering worker questions or auto-recovering
+    /// worker failures) per issue, reset on worker completion or human intervention.
+    assessment_auto_handle_counts: HashMap<IssueId, u32>,
 }
 
 impl KuraEngine {
@@ -710,6 +718,8 @@ impl KuraEngine {
             active_heartbeat_reason: None,
             active_heartbeat_auto_started: HashSet::new(),
             active_knowledge_inboxes: Vec::new(),
+            pending_human_assessments: HashMap::new(),
+            assessment_auto_handle_counts: HashMap::new(),
         };
         engine.sync_worker_settings_snapshot();
         engine
@@ -926,6 +936,8 @@ impl KuraEngine {
             active_heartbeat_reason: None,
             active_heartbeat_auto_started: HashSet::new(),
             active_knowledge_inboxes: Vec::new(),
+            pending_human_assessments: HashMap::new(),
+            assessment_auto_handle_counts: HashMap::new(),
         };
         engine.sync_worker_settings_snapshot();
         if engine.reap_dead_external_sessions() {

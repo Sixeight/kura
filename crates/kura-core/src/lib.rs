@@ -40,7 +40,8 @@ pub use config::{
 };
 pub use daemon::{run_daemon, run_daemon_from_config_path, spawn_detached_daemon};
 pub use engine::{
-    KNOWLEDGE_CONSOLIDATION_SCHEMA, KnowledgeConsolidationOutput, KuraEngine, RepoKnowledgeOutput,
+    HUMAN_ASSESSMENT_SCHEMA, HumanAssessmentOutput, KNOWLEDGE_CONSOLIDATION_SCHEMA,
+    KnowledgeConsolidationOutput, KuraEngine, RepoKnowledgeOutput,
 };
 pub use external_hook::{
     CLAUDE_HOOK_EVENTS, ClaudeHookEnv, ClaudeHooksInstallResult, ClaudeHooksStatus,

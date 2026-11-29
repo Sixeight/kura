@@ -104,6 +104,8 @@ review_owner = "self"
 fn team_repo_pr_feedback_still_surfaces_as_attention_and_merge_marks_done() {
     let cfg: KuraConfig = toml::from_str(
         r#"
+assess_before_human = false
+
 [linear]
 api_key_env = "KURA_TEST_UNSET_KEY"
 sync_interval_secs = 0

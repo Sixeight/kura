@@ -259,6 +259,7 @@ impl KuraEngine {
                     .is_some_and(|u| !u.trim().is_empty())
                 || self.has_active_or_queued_worker(&issue.id)
                 || self.state.has_running_review(&issue.id)
+                || self.has_pending_human_assessment(&issue.id)
                 || self.state.pending_attention_for_issue(&issue.id).is_some()
                 || (issue.is_parent()
                     && self
@@ -498,6 +499,18 @@ impl KuraEngine {
                     && let Some(pending) = pending_pr_drafts.remove(&session_id)
                 {
                     self.handle_live_pr_draft_finished(
+                        &session_id,
+                        pending,
+                        success,
+                        &final_text,
+                        structured_output,
+                        error,
+                    );
+                    return;
+                }
+
+                if let Some(pending) = self.pending_human_assessments.remove(&session_id) {
+                    self.handle_live_human_assessment_finished(
                         &session_id,
                         pending,
                         success,

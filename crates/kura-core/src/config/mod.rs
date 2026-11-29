@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KuraConfig {
     /// Default agent CLI for all roles (`"claude-code"`, `"antigravity"`, `"codex"`, or `"grok-build"`).
     #[serde(default)]
@@ -58,6 +58,10 @@ pub struct KuraConfig {
     /// Takes precedence over the legacy `[claude].parent_max_decisions` if both are set.
     #[serde(default)]
     pub parent_max_decisions: Option<usize>,
+    /// Run a lightweight one-shot assessment phase before escalating PR comments, worker
+    /// questions, or worker failures to a human Attention Request (default: `true`).
+    #[serde(default = "default_assess_before_human")]
+    pub assess_before_human: bool,
     /// Language for agent messages, reports, and attention requests (e.g. `"ja"`, `"en"`, `"Japanese"`).
     /// Defaults to `[ui] language` when unset or blank.
     #[serde(default)]
@@ -92,6 +96,34 @@ pub struct KuraConfig {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub repos: Vec<RepoConfig>,
+}
+
+impl Default for KuraConfig {
+    fn default() -> Self {
+        Self {
+            harness: AgentBackend::default(),
+            agents: AgentsConfig::default(),
+            harnesses: HarnessesConfig::default(),
+            max_concurrent_workers: None,
+            parent_max_decisions: None,
+            assess_before_human: default_assess_before_human(),
+            agent_language: None,
+            linear: LinearConfig::default(),
+            claude: ClaudeConfig::default(),
+            antigravity: AntigravityConfig::default(),
+            codex: CodexConfig::default(),
+            grok: GrokConfig::default(),
+            storage: StorageConfig::default(),
+            review: ReviewConfig::default(),
+            ui: UiConfig::default(),
+            sandbox: SandboxConfig::default(),
+            heartbeat: HeartbeatConfig::default(),
+            knowledge: KnowledgeConfig::default(),
+            prompts: PromptsConfig::default(),
+            skills: SkillsConfig::default(),
+            repos: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1351,6 +1383,15 @@ impl KuraConfig {
             doc.remove("parent_max_decisions");
         }
 
+        let assess_changed =
+            existing_cfg.is_none_or(|c| c.assess_before_human != self.assess_before_human);
+        if doc.contains_key("assess_before_human")
+            || assess_changed
+            || self.assess_before_human != default_assess_before_human()
+        {
+            doc["assess_before_human"] = value(self.assess_before_human);
+        }
+
         let agent_lang_changed =
             existing_cfg.is_none_or(|c| c.agent_language != self.agent_language);
         if let Some(lang) = self.agent_language.as_deref() {
@@ -2024,6 +2065,8 @@ impl KuraConfig {
 max_concurrent_workers = 3
 # Maximum number of recent Recorded Decisions injected into prompts (0 = unlimited)
 # parent_max_decisions = 20
+# Assess PR comments, worker questions, and worker failures before escalating to a human (default: true)
+# assess_before_human = true
 # Language for agent messages, reports, and attention requests (defaults to `[ui] language`)
 # agent_language = "ja"
 
@@ -2401,6 +2444,10 @@ pub(super) fn default_cleanup_worktree() -> bool {
 }
 
 pub(super) fn default_auto_review() -> bool {
+    true
+}
+
+pub(super) fn default_assess_before_human() -> bool {
     true
 }
 

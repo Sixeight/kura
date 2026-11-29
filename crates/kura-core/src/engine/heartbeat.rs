@@ -125,6 +125,7 @@ impl KuraEngine {
                 !self.state.is_issue_archived(i)
                     && i.status == IssueStatus::Ready
                     && !self.has_active_or_queued_worker(&i.id)
+                    && !self.has_pending_human_assessment(&i.id)
                     && (!i.is_parent()
                         || self.state.parent_context(&i.id).is_none_or(|c| {
                             !matches!(c.state, ParentState::Awake | ParentState::WaitingHuman)

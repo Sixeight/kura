@@ -844,6 +844,8 @@ impl KuraEngine {
         let now = Utc::now();
 
         // If this worker had a pending human attention request, resolve it as answered by Parent.
+        self.stop_running_assessments(issue_id);
+        self.reset_assessment_auto_handle_count(issue_id);
         self.resolve_pending_attentions_for_issue(
             issue_id,
             Some(SessionRole::SubWorker),
@@ -1132,6 +1134,8 @@ impl KuraEngine {
         }
 
         let is_demo = self.is_demo();
+        self.stop_running_assessments(&issue_id);
+        self.reset_assessment_auto_handle_count(&issue_id);
         let (ext_session_id, prev_sess_status, prev_sess_backend) = self
             .state
             .sessions
@@ -1534,6 +1538,8 @@ impl KuraEngine {
             bail!("Pause or stop the active worker for {} first", issue.key);
         }
         self.stop_running_reviews(issue_id);
+        self.stop_running_assessments(issue_id);
+        self.reset_assessment_auto_handle_count(issue_id);
 
         if !self.is_demo()
             && let Some(repo) = self.state.repo_by_id(&issue.repo_id).cloned()
@@ -1607,30 +1613,47 @@ impl KuraEngine {
                 }
                 return;
             }
-            if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
-                sess.status = SessionStatus::WaitingHuman;
-                sess.updated_at = now;
-                sess.logs.push(LogEntry {
-                    timestamp: now,
-                    level: LogLevel::Warn,
-                    message: format!("Raised human attention: {}", att_payload.title),
-                });
+            if self.assess_before_human_enabled()
+                && self.can_auto_handle_worker_assessment(issue_id)
+            {
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+                    sess.status = SessionStatus::Paused;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Info,
+                        message: format!(
+                            "Worker requested attention (\"{}\") -> assessing before calling human...",
+                            att_payload.title
+                        ),
+                    });
+                }
+                match self.launch_worker_attention_assessment(
+                    issue_id,
+                    session_id,
+                    repo_id,
+                    &issue_key,
+                    att_payload.clone(),
+                ) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        self.push_event(
+                            Some(repo_id.clone()),
+                            Some(issue_key.clone()),
+                            format!(
+                                "Failed to start worker attention assessment for {issue_key} ({e:#}) -> escalating to human"
+                            ),
+                        );
+                    }
+                }
             }
-            if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
-                issue.status = IssueStatus::WaitingHuman;
-            }
-            self.raise_attention(
-                issue_id,
-                session_id,
-                repo_id,
-                SessionRole::SubWorker,
-                att_payload,
-            );
+            self.emit_worker_attention_to_human(issue_id, session_id, repo_id, att_payload);
             return;
         }
 
         if success {
             self.active_conflict_resolutions.remove(issue_id);
+            self.reset_assessment_auto_handle_count(issue_id);
             let worktree_path = self
                 .state
                 .sessions
@@ -1976,9 +1999,11 @@ impl KuraEngine {
                 );
                 return;
             }
-            if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
-                issue.status = IssueStatus::WaitingHuman;
-            }
+            let conflict_retry_blocked = conflict_failure
+                .as_ref()
+                .is_some_and(|(_, _, blocked)| *blocked);
+            let conflict_base_ref = conflict_failure.as_ref().map(|(b, _, _)| b.clone());
+            let err_for_assessment = err_msg.clone();
             let attention_payload = match conflict_failure {
                 Some((base_ref, repeat_count, true)) => {
                     self.push_event(
@@ -2037,13 +2062,34 @@ impl KuraEngine {
                     ],
                 },
             };
-            self.raise_attention(
-                issue_id,
-                session_id,
-                repo_id,
-                SessionRole::SubWorker,
-                attention_payload,
-            );
+
+            if self.assess_before_human_enabled()
+                && !conflict_retry_blocked
+                && self.can_auto_handle_worker_assessment(issue_id)
+            {
+                match self.launch_worker_failure_assessment(
+                    issue_id,
+                    session_id,
+                    repo_id,
+                    &issue_key,
+                    &err_for_assessment,
+                    conflict_base_ref.as_deref(),
+                    attention_payload.clone(),
+                ) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        self.push_event(
+                            Some(repo_id.clone()),
+                            Some(issue_key.clone()),
+                            format!(
+                                "Failed to start worker failure assessment for {issue_key} ({e:#}) -> escalating to human"
+                            ),
+                        );
+                    }
+                }
+            }
+
+            self.emit_worker_failure_to_human(issue_id, session_id, repo_id, attention_payload);
         }
     }
 
@@ -2101,7 +2147,7 @@ impl KuraEngine {
         }
     }
 
-    fn refresh_conflict_context(
+    pub(super) fn refresh_conflict_context(
         &self,
         issue_id: &IssueId,
         previous: &ConflictResolutionContext,

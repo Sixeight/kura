@@ -233,3 +233,37 @@ fn save_preserving_comments_roundtrips_all_harness_models_and_efforts() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn assess_before_human_defaults_true_and_round_trips_preserving_comments() {
+    let default_cfg = KuraConfig::default();
+    assert!(default_cfg.assess_before_human);
+
+    let parsed_empty: KuraConfig = toml::from_str("").unwrap();
+    assert!(parsed_empty.assess_before_human);
+
+    let dir = std::env::temp_dir().join(format!(
+        "kura-cfg-assess-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(&path, "# Top comment\nharness = \"claude-code\"\n").unwrap();
+
+    let mut cfg = KuraConfig::load(&path).unwrap();
+    assert!(cfg.assess_before_human);
+
+    cfg.assess_before_human = false;
+    cfg.save_preserving_comments(&path).unwrap();
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("# Top comment"));
+    assert!(raw.contains("assess_before_human = false"));
+
+    let reloaded = KuraConfig::load(&path).unwrap();
+    assert!(!reloaded.assess_before_human);
+
+    let _ = fs::remove_dir_all(&dir);
+}
