@@ -1472,6 +1472,7 @@ impl KuraConfig {
                 set_string_vec(t, "assignee", &owned, true);
             }
             t["sync_interval_secs"] = value(self.linear.sync_interval_secs as i64);
+            t["auto_start_in_progress"] = value(self.linear.auto_start_in_progress);
 
             // [linear.comments]
             let comments = &self.linear.comments;
@@ -2154,6 +2155,8 @@ api_key_env = "LINEAR_API_KEY"
 # Optional: restrict synced parent issues to specific assignee(s): "me", email, display name, or name
 # assignee = "me"
 sync_interval_secs = 60
+# Automatically start issues when moved to In Progress in Linear (default: false)
+auto_start_in_progress = false
 
 # Optional: control automatic lifecycle summary comments posted to Linear issues
 # [linear.comments]

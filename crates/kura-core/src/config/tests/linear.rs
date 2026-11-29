@@ -228,3 +228,51 @@ fn linear_comments_persists_across_save_and_reload() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn linear_auto_start_in_progress_defaults_false_and_persists() {
+    let unset: KuraConfig = toml::from_str("").unwrap();
+    assert!(!unset.linear.auto_start_in_progress);
+    assert!(!KuraConfig::default().linear.auto_start_in_progress);
+
+    let enabled: KuraConfig = toml::from_str(
+        r#"
+[linear]
+auto_start_in_progress = true
+"#,
+    )
+    .unwrap();
+    assert!(enabled.linear.auto_start_in_progress);
+    assert!(
+        unset.restart_required_changes(&enabled).is_empty(),
+        "auto_start_in_progress should be hot-reloadable"
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "kura-linear-auto-start-save-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+
+    KuraConfig::write_starter_config(&path, &dir).unwrap();
+    let starter_raw = fs::read_to_string(&path).unwrap();
+    assert!(starter_raw.contains("auto_start_in_progress = false"));
+    let mut cfg = KuraConfig::load(&path).unwrap();
+    assert!(!cfg.linear.auto_start_in_progress);
+
+    cfg.linear.auto_start_in_progress = true;
+    cfg.save_preserving_comments(&path).unwrap();
+    let reloaded = KuraConfig::load(&path).unwrap();
+    assert!(reloaded.linear.auto_start_in_progress);
+
+    cfg.linear.auto_start_in_progress = false;
+    cfg.save_preserving_comments(&path).unwrap();
+    let reloaded_off = KuraConfig::load(&path).unwrap();
+    assert!(!reloaded_off.linear.auto_start_in_progress);
+
+    let _ = fs::remove_dir_all(&dir);
+}

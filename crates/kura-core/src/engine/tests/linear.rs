@@ -631,12 +631,13 @@ mod linear_status_auto_start {
         )
     }
 
-    fn setup_with(
+    fn setup_with_auto_start(
         runner: Box<dyn AgentRunner>,
         issues: Vec<Issue>,
         parent_state: Option<ParentState>,
+        auto_start_in_progress: bool,
     ) -> KuraEngine {
-        let cfg: KuraConfig = toml::from_str(
+        let mut cfg: KuraConfig = toml::from_str(
             r#"
 [linear]
 api_key_env = "KURA_TEST_UNSET_KEY"
@@ -651,6 +652,7 @@ linear_team = "ENG"
 "#,
         )
         .unwrap();
+        cfg.linear.auto_start_in_progress = auto_start_in_progress;
         let parent_contexts = parent_state
             .map(|state| {
                 vec![ParentContext {
@@ -678,6 +680,23 @@ linear_team = "ENG"
             })
             .unwrap();
         KuraEngine::live_with_backends(cfg, Box::new(store), runner).unwrap()
+    }
+
+    fn setup_with(
+        runner: Box<dyn AgentRunner>,
+        issues: Vec<Issue>,
+        parent_state: Option<ParentState>,
+    ) -> KuraEngine {
+        setup_with_auto_start(runner, issues, parent_state, true)
+    }
+
+    fn setup_default(
+        issues: Vec<Issue>,
+        parent_state: Option<ParentState>,
+    ) -> (KuraEngine, RecordingRunner) {
+        let runner = RecordingRunner::default();
+        let engine = setup_with_auto_start(Box::new(runner.clone()), issues, parent_state, false);
+        (engine, runner)
     }
 
     fn setup(
@@ -725,6 +744,67 @@ linear_team = "ENG"
             "all_done": false,
             "attention_request": null
         })
+    }
+
+    #[test]
+    fn default_disabled_does_not_auto_start_parent_moved_to_in_progress() {
+        for initial in [IssueStatus::Backlog, IssueStatus::Ready] {
+            let (mut engine, runner) =
+                setup_default(vec![parent(initial)], Some(ParentState::Idle));
+
+            engine.merge_synced_issues(vec![parent(IssueStatus::InProgress)]);
+
+            assert_eq!(parent_launches(&runner), 0, "{initial:?}");
+            assert_eq!(status_of(&engine, PARENT), IssueStatus::InProgress);
+            assert_eq!(
+                engine
+                    .state()
+                    .parent_context(&IssueId(PARENT.into()))
+                    .unwrap()
+                    .state,
+                ParentState::Idle
+            );
+        }
+    }
+
+    #[test]
+    fn default_disabled_does_not_wake_parent_for_sub_in_progress_but_manual_start_works() {
+        let (mut engine, runner) = setup_default(
+            vec![parent(IssueStatus::InProgress), sub(IssueStatus::Ready)],
+            Some(ParentState::Sleeping),
+        );
+
+        engine.merge_synced_issues(vec![
+            parent(IssueStatus::InProgress),
+            sub(IssueStatus::InProgress),
+        ]);
+
+        assert_eq!(parent_launches(&runner), 0);
+        assert_eq!(status_of(&engine, SUB), IssueStatus::InProgress);
+
+        // First-seen In Progress sub-issue also does not wake Sleeping parent when disabled
+        let (mut engine2, runner2) = setup_default(
+            vec![parent(IssueStatus::InProgress)],
+            Some(ParentState::Sleeping),
+        );
+        engine2.merge_synced_issues(vec![
+            parent(IssueStatus::InProgress),
+            sub(IssueStatus::InProgress),
+        ]);
+        assert_eq!(parent_launches(&runner2), 0);
+        assert_eq!(status_of(&engine2, SUB), IssueStatus::InProgress);
+
+        // Manual start from kura still works when auto_start_in_progress is disabled
+        let (mut engine3, runner3) = setup_default(
+            vec![parent(IssueStatus::InProgress)],
+            Some(ParentState::Idle),
+        );
+        engine3
+            .dispatch(Command::StartParentIssue {
+                issue_id: IssueId(PARENT.into()),
+            })
+            .unwrap();
+        assert_eq!(parent_launches(&runner3), 1);
     }
 
     #[test]

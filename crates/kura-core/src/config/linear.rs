@@ -157,6 +157,10 @@ pub struct LinearConfig {
     /// Auto-sync interval in seconds (0 disables periodic auto-sync)
     #[serde(default = "default_sync_interval")]
     pub sync_interval_secs: u64,
+    /// Automatically start Idle parent issues or wake parent orchestrators when Linear sync
+    /// observes an issue move to In Progress (default: false).
+    #[serde(default)]
+    pub auto_start_in_progress: bool,
     /// Named Linear workspaces (`[linear.workspaces.<name>]`), referenced by `[[repos]] linear_workspace`.
     #[serde(default)]
     pub workspaces: BTreeMap<String, LinearWorkspaceConfig>,
@@ -173,6 +177,7 @@ impl Default for LinearConfig {
             label: None,
             assignee: Vec::new(),
             sync_interval_secs: default_sync_interval(),
+            auto_start_in_progress: false,
             workspaces: BTreeMap::new(),
             comments: LinearCommentsConfig::default(),
         }

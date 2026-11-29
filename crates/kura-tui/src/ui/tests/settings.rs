@@ -48,4 +48,14 @@ fn settings_view_renders_all_ten_reorganized_sections() {
     assert!(hb_screen.contains("Supervisor Heartbeat"));
     assert!(hb_screen.contains("auto_start_todo"));
     assert!(hb_screen.contains("Heartbeat ●"));
+
+    // Linear section exposes auto_start_in_progress (off by default)
+    let linear_idx = SettingsSection::ALL
+        .iter()
+        .position(|s| *s == SettingsSection::Linear)
+        .unwrap();
+    app.settings.select_section(linear_idx);
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let linear_screen = screen_text(&terminal);
+    assert!(linear_screen.contains("auto_start_in_progress"));
 }

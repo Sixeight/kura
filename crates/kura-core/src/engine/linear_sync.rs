@@ -963,7 +963,14 @@ impl KuraEngine {
         );
     }
 
-    /// Linear で In Progress に移された issue の実装を始める。
+    pub(super) fn linear_auto_start_in_progress_enabled(&self) -> bool {
+        match &self.mode {
+            EngineMode::Live { config, .. } => config.linear.auto_start_in_progress,
+            EngineMode::Demo => false,
+        }
+    }
+
+    /// Linear で In Progress に移された issue の実装を始める（`[linear].auto_start_in_progress = true` のときのみ）。
     /// 初めて同期した時点で既に In Progress の親は起動しない（workspace を足したときの一斉起動を防ぐ）。
     /// 親は未着手 (Idle) なら起動する。sub は親を起こして dispatch の判断を任せる。
     /// 親を先に処理し、同じ同期で起動した親の sub では起こし直さない（起動時のプロンプトに含まれるため）。
@@ -971,6 +978,9 @@ impl KuraEngine {
         &mut self,
         moved: Vec<(IssueId, Option<IssueStatus>)>,
     ) {
+        if !self.linear_auto_start_in_progress_enabled() {
+            return;
+        }
         let (parents, subs): (Vec<_>, Vec<_>) = moved
             .into_iter()
             .partition(|(id, _)| self.state.issue_by_id(id).is_some_and(|i| i.is_parent()));

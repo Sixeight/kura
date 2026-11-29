@@ -182,6 +182,7 @@ pub enum SettingsFieldId {
     LinearLabel,
     LinearAssignee,
     LinearSyncIntervalSecs,
+    LinearAutoStartInProgress,
     LinearCommentsEnabled,
     LinearCommentsOnWorkerCompleted,
     LinearCommentsOnPrCreated,
@@ -801,6 +802,10 @@ impl SettingsState {
             SettingsFieldId::KnowledgeConsolidateEnabled => {
                 self.draft.knowledge.consolidate_enabled =
                     !self.draft.knowledge.consolidate_enabled;
+            }
+            SettingsFieldId::LinearAutoStartInProgress => {
+                self.draft.linear.auto_start_in_progress =
+                    !self.draft.linear.auto_start_in_progress;
             }
             SettingsFieldId::LinearCommentsEnabled => {
                 self.draft.linear.comments.enabled = !self.draft.linear.comments.enabled;
@@ -1840,6 +1845,18 @@ impl SettingsState {
                         value_display: display_secs(d.linear.sync_interval_secs),
                         edit_seed: d.linear.sync_interval_secs.to_string(),
                         modified: d.linear.sync_interval_secs != s.linear.sync_interval_secs,
+                        restart_required: false,
+                    },
+                    SettingsField {
+                        id: SettingsFieldId::LinearAutoStartInProgress,
+                        key: "auto_start_in_progress".into(),
+                        group: None,
+                        description: "Automatically start issues when moved to In Progress in Linear.",
+                        kind: SettingsFieldKind::Bool,
+                        value_display: display_bool(d.linear.auto_start_in_progress),
+                        edit_seed: String::new(),
+                        modified: d.linear.auto_start_in_progress
+                            != s.linear.auto_start_in_progress,
                         restart_required: false,
                     },
                     // Lifecycle Comments
@@ -3105,6 +3122,7 @@ fn apply_text_value(
         | SettingsFieldId::KnowledgeEnabled
         | SettingsFieldId::KnowledgeAutoExtract
         | SettingsFieldId::KnowledgeConsolidateEnabled
+        | SettingsFieldId::LinearAutoStartInProgress
         | SettingsFieldId::LinearCommentsEnabled
         | SettingsFieldId::LinearCommentsOnWorkerCompleted
         | SettingsFieldId::LinearCommentsOnPrCreated
@@ -3401,6 +3419,17 @@ mod tests {
         let mut state = SettingsState::new(Some(cfg_path.clone()), initial);
 
         select_section(&mut state, SettingsSection::Linear);
+        // Toggle auto_start_in_progress on (default is false)
+        assert!(!state.draft.linear.auto_start_in_progress);
+        let auto_start_idx = state
+            .current_fields()
+            .iter()
+            .position(|f| f.key == "auto_start_in_progress")
+            .unwrap();
+        state.field_idx = auto_start_idx;
+        state.activate_selected();
+        assert!(state.draft.linear.auto_start_in_progress);
+
         // Toggle comments.on_approved off
         let on_approved_idx = state
             .current_fields()
@@ -3444,6 +3473,7 @@ mod tests {
 
         state.save_to_disk().unwrap();
         let reloaded = KuraConfig::load(&cfg_path).unwrap();
+        assert!(reloaded.linear.auto_start_in_progress);
         assert!(!reloaded.linear.comments.on_approved);
         let work = reloaded
             .linear
