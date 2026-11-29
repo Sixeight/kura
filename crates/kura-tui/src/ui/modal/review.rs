@@ -366,8 +366,9 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
             let Some(issue) = state.issue_by_id(issue_id) else {
                 return;
             };
-            let is_team_review =
-                state.repo_review_owner(&issue.repo_id) == kura_core::ReviewOwner::Team;
+            let has_no_changes = issue.has_no_changes_for_pr();
+            let is_team_review = !has_no_changes
+                && state.repo_review_owner(&issue.repo_id) == kura_core::ReviewOwner::Team;
             let area = centered_rect(
                 66,
                 if *warn_no_pr_on_github || is_team_review {
@@ -389,6 +390,8 @@ pub fn render_review_modal(frame: &mut Frame, app: &App, modal: &ReviewModal) {
 
             let action_desc = if let Some(pr) = &issue.pr_url {
                 t.modal_approve_pr_desc(pr, &issue.key)
+            } else if has_no_changes {
+                t.modal_approve_no_changes_desc(&issue.key)
             } else {
                 t.modal_approve_local_desc(
                     branch,

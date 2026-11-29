@@ -66,11 +66,14 @@ impl App {
                                     .and_then(|s| s.worktree_path.as_deref())
                                     .is_some_and(|p| Path::new(p).exists())
                             };
+                        let has_no_changes = issue.has_no_changes_for_pr();
                         actions.create_pr = !has_conflicts
+                            && !has_no_changes
                             && issue.pr_url.is_none()
                             && has_worktree_or_branch
                             && self.is_github_pr_available_for_issue(issue);
                         actions.run_review = !has_conflicts
+                            && !has_no_changes
                             && issue.status == IssueStatus::InReview
                             && !state.has_running_review(&issue_id)
                             && (self.backend.is_demo() || has_worktree_or_branch);
@@ -221,12 +224,15 @@ impl App {
                 };
 
             if !is_terminal && !is_running {
+                let has_no_changes = issue.has_no_changes_for_pr();
                 actions.create_pr = !has_conflicts
+                    && !has_no_changes
                     && issue.pr_url.is_none()
                     && has_worktree_or_branch
                     && self.is_github_pr_available_for_issue(issue);
 
                 actions.run_review = !has_conflicts
+                    && !has_no_changes
                     && issue.status == IssueStatus::InReview
                     && !state.has_running_review(&issue_id)
                     && (self.backend.is_demo() || has_worktree_or_branch);
@@ -774,7 +780,10 @@ impl App {
             || worker_sess.and_then(|s| s.worktree_path.as_ref()).is_some();
         let has_conflicts = !self.conflicts_for_issue(issue_id).is_empty();
 
+        let has_no_changes = issue.has_no_changes_for_pr();
+
         let can_create_pr = !has_conflicts
+            && !has_no_changes
             && issue.pr_url.is_none()
             && has_worktree_or_branch
             && self.is_github_pr_available_for_issue(issue);
@@ -807,6 +816,7 @@ impl App {
             menu.push(ReviewMenuAction::CreatePr);
         }
         if !has_conflicts
+            && !has_no_changes
             && !state.has_running_review(issue_id)
             && (self.backend.is_demo() || has_worktree_or_branch)
         {

@@ -1,3 +1,4 @@
+mod close_completed;
 mod conflict_guards;
 mod conflict_resolution;
 mod external;

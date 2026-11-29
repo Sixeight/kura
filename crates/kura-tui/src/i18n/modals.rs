@@ -226,6 +226,17 @@ impl Text {
         }
     }
 
+    pub fn modal_approve_no_changes_desc(self, key: &str) -> String {
+        match self.lang {
+            Language::En => format!(
+                "No code changes to merge for {key}. Clean up the worktree and mark {key} Done."
+            ),
+            Language::Ja => format!(
+                "{key} にはマージ対象のコード変更がありません。ワークツリーを片付けて {key} を完了にします。"
+            ),
+        }
+    }
+
     pub const fn modal_approve_no_pr_warn_title(self) -> &'static str {
         self.pick(
             "! WARNING: GitHub remote detected, but no PR exists yet.",

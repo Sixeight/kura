@@ -1,4 +1,5 @@
 mod actions;
+mod close_completed;
 mod conflict_actions;
 mod heartbeat;
 mod help_search;

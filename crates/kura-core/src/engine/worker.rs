@@ -1577,13 +1577,36 @@ impl KuraEngine {
         error: Option<String>,
     ) {
         let now = Utc::now();
-        let (issue_key, parent_id) = self
+        let (issue_key, parent_id, initial_status) = self
             .state
             .issue_by_id(issue_id)
-            .map(|i| (i.key.clone(), i.parent_id().cloned()))
-            .unwrap_or_else(|| ("UNKNOWN".into(), None));
+            .map(|i| (i.key.clone(), i.parent_id().cloned(), Some(i.status)))
+            .unwrap_or_else(|| ("UNKNOWN".into(), None, None));
+        let already_closed = matches!(
+            initial_status,
+            Some(IssueStatus::Done | IssueStatus::Archived)
+        );
 
         if let Some(att_payload) = extract_attention_payload(final_text) {
+            if already_closed {
+                if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
+                    sess.status = SessionStatus::Completed;
+                    sess.updated_at = now;
+                    sess.logs.push(LogEntry {
+                        timestamp: now,
+                        level: LogLevel::Info,
+                        message: format!(
+                            "Ignored attention request \"{}\" because {} is already {}",
+                            att_payload.title,
+                            issue_key,
+                            initial_status
+                                .map(|s| s.label())
+                                .unwrap_or("closed")
+                        ),
+                    });
+                }
+                return;
+            }
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::WaitingHuman;
                 sess.updated_at = now;
@@ -1646,6 +1669,12 @@ impl KuraEngine {
                 }
             }
 
+            let has_pr = issue_snapshot.as_ref().is_some_and(Issue::has_pr);
+            let completed_without_changes = !already_closed
+                && !has_pr
+                && summary.as_ref().is_some_and(ReviewSummary::has_no_changes);
+            let finishes_immediately = already_closed || completed_without_changes;
+
             if let Some(sess) = self.state.sessions.iter_mut().find(|s| &s.id == session_id) {
                 sess.status = SessionStatus::Completed;
                 sess.progress_pct = 100;
@@ -1663,14 +1692,32 @@ impl KuraEngine {
                         message: msg,
                     });
                 }
+                let completion_msg = if already_closed {
+                    format!(
+                        "Worker session completed — issue is already {}",
+                        initial_status
+                            .map(|s| s.label())
+                            .unwrap_or("closed")
+                    )
+                } else if completed_without_changes {
+                    "Worker session completed with no code changes — marked Done".into()
+                } else {
+                    "Worker session completed cleanly — ready for review".into()
+                };
                 sess.logs.push(LogEntry {
                     timestamp: now,
                     level: LogLevel::Success,
-                    message: "Worker session completed cleanly — ready for review".into(),
+                    message: completion_msg,
                 });
             }
             if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
-                issue.status = IssueStatus::InReview;
+                if !already_closed {
+                    issue.status = if completed_without_changes {
+                        IssueStatus::Done
+                    } else {
+                        IssueStatus::InReview
+                    };
+                }
                 if summary.is_some() {
                     issue.review_summary = summary.clone();
                 }
@@ -1684,24 +1731,94 @@ impl KuraEngine {
                 session_id, issue_id, repo_id, &issue_key, final_text,
             );
 
-            let comment_body = format_worker_completed_comment(
-                issue_snapshot
-                    .as_ref()
-                    .and_then(|i| i.branch_name.as_deref()),
-                summary.as_ref(),
+            if !already_closed {
+                let comment_body = format_worker_completed_comment(
+                    issue_snapshot
+                        .as_ref()
+                        .and_then(|i| i.branch_name.as_deref()),
+                    summary.as_ref(),
+                    {
+                        let r = final_text.trim();
+                        (!r.is_empty()).then_some(r)
+                    },
+                    DEFAULT_MAX_FINAL_REPORT_CHARS,
+                );
+                self.post_linear_lifecycle_comment(
+                    issue_id,
+                    repo_id,
+                    &issue_key,
+                    LinearCommentEvent::WorkerCompleted,
+                    comment_body,
+                );
+            }
+
+            if finishes_immediately {
+                let cleanup = match &self.mode {
+                    EngineMode::Live { config, .. } => config.review.cleanup_worktree_on_approve,
+                    EngineMode::Demo => false,
+                };
+                if cleanup
+                    && summary.as_ref().is_some_and(ReviewSummary::has_no_changes)
+                    && let (Some(issue), Some(repo)) = (&issue_snapshot, &repo_snapshot)
                 {
-                    let r = final_text.trim();
-                    (!r.is_empty()).then_some(r)
-                },
-                DEFAULT_MAX_FINAL_REPORT_CHARS,
-            );
-            self.post_linear_lifecycle_comment(
-                issue_id,
-                repo_id,
-                &issue_key,
-                LinearCommentEvent::WorkerCompleted,
-                comment_body,
-            );
+                    let wt = worktree_path.as_deref().map(Path::new);
+                    let _ = remove_worktree_and_branch(
+                        Path::new(&repo.local_path),
+                        wt,
+                        issue.branch_name.as_deref(),
+                    );
+                }
+
+                match parent_id {
+                    Some(pid) => {
+                        self.maybe_complete_parent(&pid);
+                        let parent_finished = self.state.issue_by_id(&pid).is_some_and(|p| {
+                            matches!(p.status, IssueStatus::Done | IssueStatus::Archived)
+                        });
+                        let event_msg = if already_closed {
+                            format!(
+                                "Worker completed {issue_key} (already {})",
+                                initial_status.map(|s| s.label()).unwrap_or("closed")
+                            )
+                        } else if parent_finished {
+                            format!("Worker completed {issue_key} with no code changes -> Done")
+                        } else {
+                            format!(
+                                "Worker completed {issue_key} with no code changes (Done) -> waking Parent Orchestrator"
+                            )
+                        };
+                        self.push_event(Some(repo_id.clone()), Some(issue_key.clone()), event_msg);
+                        if !parent_finished {
+                            let _ = self.wake_parent(
+                                &pid,
+                                format!(
+                                    "Sub-issue {issue_key} completed without code changes -> evaluate next steps"
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        let event_msg = if already_closed {
+                            format!(
+                                "Worker completed {issue_key} (already {})",
+                                initial_status.map(|s| s.label()).unwrap_or("closed")
+                            )
+                        } else {
+                            format!("Worker completed {issue_key} with no code changes -> Done")
+                        };
+                        self.push_event(Some(repo_id.clone()), Some(issue_key.clone()), event_msg);
+                        if let Some(ctx) = self
+                            .state
+                            .parent_contexts
+                            .iter_mut()
+                            .find(|c| &c.issue_id == issue_id)
+                        {
+                            ctx.state = ParentState::Completed;
+                        }
+                    }
+                }
+                return;
+            }
 
             // Handle automatic push (if PR already exists) or automatic PR creation (if configured)
             if let (Some(wt_str), Some(issue), Some(repo)) =
@@ -1846,6 +1963,18 @@ impl KuraEngine {
                         ),
                     });
                 }
+            }
+            if already_closed {
+                self.active_conflict_resolutions.remove(issue_id);
+                self.push_event(
+                    Some(repo_id.clone()),
+                    Some(issue_key.clone()),
+                    format!(
+                        "Worker exited on {issue_key} (already {}): {err_msg}",
+                        initial_status.map(|s| s.label()).unwrap_or("closed")
+                    ),
+                );
+                return;
             }
             if let Some(issue) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
                 issue.status = IssueStatus::WaitingHuman;

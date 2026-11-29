@@ -976,7 +976,23 @@ impl KuraEngine {
             sess.updated_at = now;
         }
 
+        let parent_already_closed = self
+            .state
+            .issue_by_id(parent_id)
+            .is_some_and(|p| matches!(p.status, IssueStatus::Done | IssueStatus::Archived));
+
         if !success {
+            if parent_already_closed {
+                if let Some(ctx) = self
+                    .state
+                    .parent_contexts
+                    .iter_mut()
+                    .find(|c| &c.issue_id == parent_id)
+                {
+                    ctx.state = ParentState::Completed;
+                }
+                return;
+            }
             if let Some(ctx) = self
                 .state
                 .parent_contexts
@@ -1020,7 +1036,11 @@ impl KuraEngine {
                 .iter_mut()
                 .find(|c| &c.issue_id == parent_id)
             {
-                ctx.state = ParentState::Sleeping;
+                ctx.state = if parent_already_closed {
+                    ParentState::Completed
+                } else {
+                    ParentState::Sleeping
+                };
                 if !trimmed_text.is_empty() {
                     ctx.summary = trimmed_text.to_string();
                     if awaiting_reply {
@@ -1044,7 +1064,9 @@ impl KuraEngine {
                     "Parent finished wake and returned to sleep (0 tok/s)".into(),
                 );
             }
-            self.wake_if_queued_operator_messages(parent_id);
+            if !parent_already_closed {
+                self.wake_if_queued_operator_messages(parent_id);
+            }
             return;
         };
 
@@ -1092,7 +1114,7 @@ impl KuraEngine {
             if let Some(ref reply) = reply_text {
                 insert_parent_reply(&mut ctx.messages, reply.clone(), now);
             }
-            ctx.state = if dec.all_done {
+            ctx.state = if dec.all_done || parent_already_closed {
                 ParentState::Completed
             } else if dec.attention_request.is_some() {
                 ParentState::WaitingHuman
@@ -1119,10 +1141,24 @@ impl KuraEngine {
             );
         }
 
-        if dec.all_done
-            && let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id)
-        {
-            parent.status = IssueStatus::InReview;
+        if parent_already_closed {
+            self.push_event(
+                Some(repo_id.clone()),
+                Some(parent_key),
+                "Parent finished wake (issue already closed)".into(),
+            );
+            return;
+        }
+
+        if dec.all_done {
+            if self.state.has_sub_issues(parent_id) {
+                self.maybe_complete_parent(parent_id);
+            }
+            if let Some(parent) = self.state.issues.iter_mut().find(|i| &i.id == parent_id)
+                && !matches!(parent.status, IssueStatus::Done | IssueStatus::Archived)
+            {
+                parent.status = IssueStatus::InReview;
+            }
         }
 
         if let Some(att) = dec.attention_request {

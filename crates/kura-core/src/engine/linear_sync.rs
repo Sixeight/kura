@@ -345,6 +345,7 @@ impl KuraEngine {
             .insert(target_id.clone(), next_status);
 
         if next_status.is_archived() {
+            self.stop_running_reviews(target_id);
             self.resolve_pending_attentions_for_issue(target_id, None, resolve_reason);
             if is_parent
                 && let Some(ctx) = self
@@ -815,6 +816,7 @@ impl KuraEngine {
                         .insert(issue_id.clone(), IssueStatus::InReview);
                 }
                 if incoming_archived {
+                    self.stop_running_reviews(&issue_id);
                     self.resolve_pending_attentions_for_issue(
                         &issue_id,
                         None,
@@ -907,6 +909,7 @@ impl KuraEngine {
             }
         }
         for issue_id in &archived_issue_ids {
+            self.stop_running_reviews(issue_id);
             self.resolve_pending_attentions_for_issue(issue_id, None, "Issue archived in Linear");
         }
         for parent_id in archived_parent_ids {
@@ -1226,6 +1229,7 @@ impl KuraEngine {
         }
 
         if effective_status.is_archived() {
+            self.stop_running_reviews(target_id);
             self.resolve_pending_attentions_for_issue(target_id, None, resolve_reason);
             if is_parent
                 && let Some(ctx) = self

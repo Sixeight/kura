@@ -373,6 +373,10 @@ impl App {
             self.set_toast(t.toast_pr_already_exists(&label));
             return;
         }
+        if issue.has_no_changes_for_pr() {
+            self.set_toast(t.toast_no_changes_for_pr(&label));
+            return;
+        }
         let has_branch = issue.branch_name.is_some()
             || self
                 .state()
@@ -444,7 +448,7 @@ impl App {
             return;
         }
 
-        let warn_no_pr_on_github = if issue.pr_url.is_some() {
+        let warn_no_pr_on_github = if issue.pr_url.is_some() || issue.has_no_changes_for_pr() {
             false
         } else {
             self.is_github_pr_available_for_issue(&issue)

@@ -304,6 +304,13 @@ impl Text {
         }
     }
 
+    pub fn toast_no_changes_for_pr(self, key: &str) -> String {
+        match self.lang {
+            Language::En => format!("No code changes for {key} — nothing to open a PR for"),
+            Language::Ja => format!("{key} にコード変更がないため PR を作成できません"),
+        }
+    }
+
     pub fn toast_github_pr_not_configured(self, key: &str) -> String {
         match self.lang {
             Language::En => format!("GitHub PR is not configured for {key}"),

@@ -1853,17 +1853,70 @@ impl KuraEngine {
         }
 
         // Local merge path (synchronous so dirty-repo or conflict errors surface immediately)
+        if let Some(ref wt) = wt_path
+            && wt.exists()
+        {
+            ensure_worktree_committed(wt, &issue.key, &issue.title)?;
+        }
+
+        let no_code_changes = if let Some(ref wt) = wt_path
+            && wt.exists()
+        {
+            collect_review_summary(wt, &repo.default_branch)
+                .ok()
+                .is_some_and(|s| s.has_no_changes())
+        } else {
+            issue.has_no_changes_for_pr()
+        };
+
+        if no_code_changes {
+            if cleanup {
+                let _ = remove_worktree_and_branch(
+                    Path::new(&repo.local_path),
+                    wt_path.as_deref(),
+                    issue.branch_name.as_deref(),
+                );
+            }
+            if let Some(i) = self.state.issues.iter_mut().find(|i| &i.id == issue_id) {
+                i.status = IssueStatus::Done;
+            }
+            self.active_conflict_resolutions.remove(issue_id);
+            self.resolve_pending_attentions_for_issue(
+                issue_id,
+                None,
+                "Superseded by issue approval",
+            );
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .rev()
+                .find(|s| &s.issue_id == issue_id && s.role == SessionRole::SubWorker)
+            {
+                sess.updated_at = Utc::now();
+                sess.logs.push(LogEntry {
+                    timestamp: Utc::now(),
+                    level: LogLevel::Success,
+                    message: "Approved with no code changes -> Done".into(),
+                });
+            }
+            if let Some(pid) = issue.parent_id() {
+                self.maybe_complete_parent(pid);
+            }
+            self.push_event(
+                Some(issue.repo_id.clone()),
+                Some(issue.key.clone()),
+                format!("Approved {} (no code changes) -> Done", issue.key),
+            );
+            return Ok(());
+        }
+
         let Some(branch_name) = issue.branch_name.clone() else {
             bail!(
                 "No worktree branch found for {} to merge locally",
                 issue.key
             );
         };
-        if let Some(ref wt) = wt_path
-            && wt.exists()
-        {
-            ensure_worktree_committed(wt, &issue.key, &issue.title)?;
-        }
 
         let precheck_conflicts = detect_merge_conflicts_against_base(
             Path::new(&repo.local_path),

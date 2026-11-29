@@ -83,6 +83,18 @@ pub struct ReviewSummary {
     pub conflict_files: Vec<String>,
 }
 
+impl ReviewSummary {
+    /// True when the worktree was cleanly compared against a real base branch and has
+    /// neither commits ahead nor uncommitted changes.
+    pub fn has_no_changes(&self) -> bool {
+        !self.base_branch.is_empty()
+            && self.base_branch != "HEAD"
+            && self.commits_ahead == 0
+            && self.files_changed == 0
+            && !self.has_uncommitted_changes
+    }
+}
+
 /// Verdict returned by kura's automated Review Agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -216,6 +228,16 @@ impl Issue {
 
     pub fn has_pr(&self) -> bool {
         self.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+    }
+
+    /// True when a worktree review summary confirmed there are no code changes ahead of base
+    /// and no PR exists for this issue.
+    pub fn has_no_changes_for_pr(&self) -> bool {
+        !self.has_pr()
+            && self
+                .review_summary
+                .as_ref()
+                .is_some_and(ReviewSummary::has_no_changes)
     }
 }
 
@@ -1434,6 +1456,7 @@ impl StateSnapshot {
             && !self.has_running_review(&issue.id)
             && self.repo_review_owner(&issue.repo_id) == crate::config::ReviewOwner::Team
             && !issue.has_pr()
+            && !issue.has_no_changes_for_pr()
     }
 
     pub fn pending_reviews(&self, repo_filter: Option<&RepoId>) -> Vec<&Issue> {
