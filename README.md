@@ -11,6 +11,8 @@
 
 `kura` organizes AI coding agents around **Linear Issues** rather than raw terminal panes. It separates a lightweight, UI-agnostic orchestration core (`kura-core`) from the terminal interface (`kura-tui`), manages multiple local repositories with isolated `git worktree`s, and keeps rate-limit consumption low by waking parent orchestrators only on events.
 
+![kura Tree View](docs/screenshots/tree.png)
+
 ---
 
 ## Core Concepts
@@ -26,6 +28,36 @@
   When a worker or parent needs a product decision, migration approval, or error triage, it raises an `AttentionRequest` in the Inbox. Answering in `kura` records the decision into the parent handoff memo and automatically resumes the worker via `claude --resume`.
 - **Core / UI Separation**
   All orchestration, persistence, and runner logic lives in `kura-core`, exposed via a clean `Command` + `StateSnapshot` boundary so future UIs (Web UI, CLI, daemon + IPC) can be plugged in without rewriting core logic.
+
+---
+
+## Screenshots
+
+Captured from built-in demo mode (`kura --demo`):
+
+### Agent Progress Timeline
+
+Track every active worker and waiting decision across a 4-stage pipeline (`Explore` → `Implement` → `Verify` → `Finish`).
+
+![kura Agent Progress Timeline](docs/screenshots/timeline.png)
+
+### Attention Inbox
+
+Prioritized human-in-the-loop approvals, architectural decisions, and PR reviews in one place.
+
+![kura Attention Inbox](docs/screenshots/inbox.png)
+
+### Status Board
+
+4-column kanban board across `Needs Human`, `Queued`, `Running`, and `Done / Review`.
+
+![kura Status Board](docs/screenshots/board.png)
+
+### Token & Cost Usage
+
+Worker vs Parent token split, cache breakdown, and per-issue cost tracking.
+
+![kura Token & Cost Usage](docs/screenshots/usage.png)
 
 ---
 
@@ -345,18 +377,20 @@ Repeat `[[repos]]` for each local repository managed by `kura`.
 
 ## TUI Views & Keybindings
 
-`kura` provides four switchable views over the same live state:
+`kura` provides six switchable views over the same live state:
 
 1. **Tree (`1`)** — Parent → Sub Issue hierarchy with repo tags, status indicators, and a tabbed detail panel (`Overview`, `Logs`, `Parent Memo`, `Diff`). When a worker finishes, `Overview` shows its final report.
-2. **Inbox (`2`)** — Prioritized human attention cards (`Blocker`, `Approval`, `Decision`), active sessions table, and orchestrator event log.
+2. **Inbox (`2`)** — Prioritized human attention cards (`Blocker`, `Approval`, `Decision`, `Review`) with full decision details and quick options.
 3. **Board (`3`)** — 4-column status board (`Needs Human`, `Queued`, `Running`, `Done / Review`) with card navigation.
-4. **Usage (`4`)** — Token consumption & cost dashboard: Worker vs Parent split, `cache_read` / `cache_write` / `output` / `input` stacked breakdown, sortable per-issue bar chart (`s`: tokens / cost / sessions, `a`: all vs active), and per-session history.
+4. **Timeline (`4`)** — Visual 4-stage agent progress pipeline (`Explore` → `Implement` → `Verify` → `Finish`) with checklist and step timing.
+5. **Usage (`5`)** — Token consumption & cost dashboard: Worker vs Parent split, `cache_read` / `cache_write` / `output` / `input` stacked breakdown, sortable per-issue bar chart (`s`: tokens / cost / sessions, `a`: all vs active), and per-session history.
+6. **Settings (`6`)** — Interactive configuration editor for harnesses, models, repositories, Linear, review, sandbox, and UI preferences.
 
 ### Keybindings
 
 | Key | Action |
 |---|---|
-| `1` / `2` / `3` / `4` | Jump to Tree / Inbox / Board / Usage view |
+| `1` – `6` | Jump to Tree / Inbox / Board / Timeline / Usage / Settings view |
 | `Tab` / `Shift+Tab` | Cycle views forward / backward |
 | `j` / `k` (`↑` / `↓`) | Move selection down / up |
 | `gg` / `G` | Jump to top / bottom of list |
