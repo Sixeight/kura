@@ -1,8 +1,8 @@
 use crate::model::*;
 use chrono::{Duration, Utc};
 
-/// 複数リポジトリ × Linear 親/Sub Issue × 短命親エージェント × 人間判断待ち
-/// を体感するためのダミーデータセットを生成する。
+/// Generates a sample dataset demonstrating multi-repo Linear Parent/Sub Issues,
+/// stateless one-shot parent orchestrators, and human-in-the-loop attention requests.
 pub fn demo_snapshot() -> StateSnapshot {
     let now = Utc::now();
 
@@ -65,8 +65,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p1.clone(),
             key: "CORE-100".into(),
-            title: "OIDC / OAuth2 SSO ログイン対応 (横断タスク)".into(),
-            description: "api-server と web-console に跨る SSO 認証基盤の導入。親エージェントが依存順を制御しつつ Sub Issue を並列実行中。".into(),
+            title: "OIDC / OAuth2 SSO login support (cross-repo)".into(),
+            description: "Introduce SSO authentication across api-server and web-console. Parent orchestrator coordinates dependencies while dispatching Sub Issues in parallel.".into(),
             repo_id: repo_api.clone(),
             kind: IssueKind::Parent,
             status: IssueStatus::InProgress,
@@ -81,8 +81,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p1_s1.clone(),
             key: "CORE-101".into(),
-            title: "OIDC Discovery & JWKS 検証クライアント実装".into(),
-            description: "api-server に OIDC IdP メタデータ取得と JWKS キャッシュ・署名検証を実装する。".into(),
+            title: "Implement OIDC Discovery & JWKS verifier client".into(),
+            description: "Fetch OIDC IdP metadata in api-server with JWKS caching and signature verification.".into(),
             repo_id: repo_api.clone(),
             kind: IssueKind::Sub { parent_id: p1.clone() },
             status: IssueStatus::InReview,
@@ -126,8 +126,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p1_s2.clone(),
             key: "CORE-102".into(),
-            title: "SSO コールバック API & セッション発行".into(),
-            description: "state/nonce 検証と既存ユーザーへのアカウント紐付けロジックを実装。".into(),
+            title: "SSO callback API & session issuance".into(),
+            description: "Implement state/nonce validation and account linking for existing users.".into(),
             repo_id: repo_api.clone(),
             kind: IssueKind::Sub { parent_id: p1.clone() },
             status: IssueStatus::WaitingHuman,
@@ -142,8 +142,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p1_s3.clone(),
             key: "CORE-103".into(),
-            title: "ログイン画面への SSO ボタン・エラーハンドリング追加".into(),
-            description: "web-console 側に組織別 SSO ボタンとコールバック処理画面を実装する。".into(),
+            title: "Add SSO button & error handling to login page".into(),
+            description: "Add per-organization SSO login button and callback view in web-console.".into(),
             repo_id: repo_web.clone(),
             kind: IssueKind::Sub { parent_id: p1.clone() },
             status: IssueStatus::InProgress,
@@ -158,8 +158,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p1_s4.clone(),
             key: "CORE-104".into(),
-            title: "E2E 認証フロー統合テスト追加".into(),
-            description: "api-server + web-console のモック IdP を使った E2E テストを追加。CORE-102/103 完了後に着手。".into(),
+            title: "Add E2E authentication flow integration tests".into(),
+            description: "Add E2E tests using a mock IdP across api-server and web-console. Starts after CORE-102/103 finish.".into(),
             repo_id: repo_web.clone(),
             kind: IssueKind::Sub { parent_id: p1.clone() },
             status: IssueStatus::Ready,
@@ -175,8 +175,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p2.clone(),
             key: "CORE-120".into(),
-            title: "Stripe Webhook の冪等性キー管理・再送耐性強化".into(),
-            description: "重複配信された請求イベントによる二重計上を防ぐ。".into(),
+            title: "Stripe Webhook idempotency keys & retry resilience".into(),
+            description: "Prevent double billing from duplicate webhook event deliveries.".into(),
             repo_id: repo_api.clone(),
             kind: IssueKind::Parent,
             status: IssueStatus::InProgress,
@@ -191,8 +191,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p2_s1.clone(),
             key: "CORE-121".into(),
-            title: "webhook_events テーブル追加とユニーク制約マイグレーション".into(),
-            description: "既存テーブルへの NOT NULL カラム追加を伴うため、本番マイグレーション方針の確認が必要。".into(),
+            title: "Add webhook_events table & unique constraint migration".into(),
+            description: "Adds a NOT NULL column to an existing table; requires production migration strategy approval.".into(),
             repo_id: repo_api.clone(),
             kind: IssueKind::Sub { parent_id: p2.clone() },
             status: IssueStatus::WaitingHuman,
@@ -207,8 +207,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p2_s2.clone(),
             key: "CORE-122".into(),
-            title: "リトライワーカーの冪等処理とテストケース拡充".into(),
-            description: "同時到着レースコンディションの再現テストとロック制御を実装。".into(),
+            title: "Idempotent retry worker & race-condition tests".into(),
+            description: "Implement row-level locking and concurrent delivery race-condition tests.".into(),
             repo_id: repo_api.clone(),
             kind: IssueKind::Sub { parent_id: p2.clone() },
             status: IssueStatus::InProgress,
@@ -223,8 +223,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p2_s3.clone(),
             key: "CORE-123".into(),
-            title: "Webhook 再送のメトリクスをダッシュボードに出す".into(),
-            description: "Backlog の Sub Issue。今回のスコープ外で後回し。".into(),
+            title: "Expose webhook retry metrics on dashboard".into(),
+            description: "Backlog Sub Issue deferred outside the current scope.".into(),
             repo_id: repo_api.clone(),
             kind: IssueKind::Sub { parent_id: p2.clone() },
             status: IssueStatus::Backlog,
@@ -240,8 +240,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p3.clone(),
             key: "CLI-42".into(),
-            title: "複数リポジトリ定義ファイル (kura.toml) の読み込み実装".into(),
-            description: "ローカル複数リポジトリと Linear チーム/ラベルの対応付けを TOML で定義できるようにする。[s] キーで親エージェントを開始できます。".into(),
+            title: "Load multi-repo config file (kura.toml)".into(),
+            description: "Map local repositories to Linear teams and labels via TOML. Press [s] to start the parent orchestrator.".into(),
             repo_id: repo_cli.clone(),
             kind: IssueKind::Parent,
             status: IssueStatus::Ready,
@@ -256,8 +256,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p3_s1.clone(),
             key: "CLI-43".into(),
-            title: "kura.toml スキーマ定義とバリデーション".into(),
-            description: "serde + toml でリポジトリ一覧と worktree ベースパスを読み込み、存在チェックを行う。".into(),
+            title: "Define kura.toml schema & validation".into(),
+            description: "Parse repository list and worktree root with serde + toml and validate paths.".into(),
             repo_id: repo_cli.clone(),
             kind: IssueKind::Sub { parent_id: p3.clone() },
             status: IssueStatus::Ready,
@@ -272,8 +272,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p3_s2.clone(),
             key: "CLI-44".into(),
-            title: "リポジトリ自動検出と init サブコマンド実装".into(),
-            description: "`kura init` でカレントディレクトリ配下の git リポジトリを対話登録する。".into(),
+            title: "Auto-detect repositories & implement init command".into(),
+            description: "Interactively register git repositories under the current directory via `kura init`.".into(),
             repo_id: repo_cli.clone(),
             kind: IssueKind::Sub { parent_id: p3.clone() },
             status: IssueStatus::Ready,
@@ -289,8 +289,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p4.clone(),
             key: "CLI-50".into(),
-            title: "README に kura.toml の設定例を追記する".into(),
-            description: "Sub Issue を持たない小さなタスク。[s] キーで開始すると、この Issue 自体をワーカーが実装する。".into(),
+            title: "Document kura.toml configuration examples in README".into(),
+            description: "Small standalone task with no Sub Issues. Starting it dispatches a worker directly.".into(),
             repo_id: repo_cli.clone(),
             kind: IssueKind::Parent,
             status: IssueStatus::Ready,
@@ -306,8 +306,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p5.clone(),
             key: "CLI-60".into(),
-            title: "kura status コマンドの JSON 出力".into(),
-            description: "Backlog のタスク。[b] で表示を切り替え、[T] で Todo に変更できる。".into(),
+            title: "Add JSON output to kura status command".into(),
+            description: "Backlog task. Toggle visibility with [b] or promote to Todo with [T].".into(),
             repo_id: repo_cli.clone(),
             kind: IssueKind::Parent,
             status: IssueStatus::Backlog,
@@ -322,8 +322,8 @@ pub fn demo_snapshot() -> StateSnapshot {
         Issue {
             id: p5_s1.clone(),
             key: "CLI-61".into(),
-            title: "status の JSON スキーマを決める".into(),
-            description: "親は Backlog だが、この Sub Issue は先に Todo になっている。".into(),
+            title: "Design JSON schema for status output".into(),
+            description: "Parent is in Backlog, while this Sub Issue is already promoted to Todo.".into(),
             repo_id: repo_cli.clone(),
             kind: IssueKind::Sub { parent_id: p5.clone() },
             status: IssueStatus::Ready,
@@ -341,62 +341,62 @@ pub fn demo_snapshot() -> StateSnapshot {
         ParentContext {
             issue_id: p1.clone(),
             state: ParentState::Sleeping,
-            summary: "CORE-101 完了済み。CORE-102 は既存メールアカウント自動統合の仕様判断待ち。CORE-103 (web-console) は並列進行中。CORE-104 は両方の完了後に自動起動予定。".into(),
+            summary: "CORE-101 completed. CORE-102 is awaiting a human decision on auto-linking existing email accounts. CORE-103 (web-console) is running in parallel. CORE-104 will auto-dispatch once both finish.".into(),
             plan: vec![
-                "[x] 1. CORE-101: api-server 側 JWKS クライアント実装".into(),
-                "[!] 2. CORE-102: コールバック API (人間の仕様確認待ち)".into(),
-                "[~] 3. CORE-103: web-console ログイン UI 実装中".into(),
-                "[ ] 4. CORE-104: クロスリポジトリ E2E テスト".into(),
+                "[x] 1. CORE-101: Implement JWKS client in api-server".into(),
+                "[!] 2. CORE-102: Callback API (waiting on product decision)".into(),
+                "[~] 3. CORE-103: web-console login UI in progress".into(),
+                "[ ] 4. CORE-104: Cross-repo E2E integration tests".into(),
             ],
             decisions: vec![
-                "JWKS キャッシュ TTL は 15 分 + kid ミス時強制リフレッシュを採用 (CORE-101)".into(),
-                "api-server と web-console の worktree を分離して並列実行".into(),
+                "Use 15-minute JWKS cache TTL with forced refresh on kid miss (CORE-101)".into(),
+                "Run api-server and web-console in separate git worktrees in parallel".into(),
             ],
             messages: vec![
                 ParentMessage {
                     sender: ParentMessageSender::Operator,
-                    content: "CORE-104 の E2E テストは CORE-102 と CORE-103 の完了後に進めてください".into(),
+                    content: "Hold CORE-104 E2E tests until both CORE-102 and CORE-103 are complete.".into(),
                     timestamp: now - Duration::minutes(6),
                     delivered: true,
                 },
                 ParentMessage {
                     sender: ParentMessageSender::Parent,
-                    content: "了解しました。CORE-102 と CORE-103 が両方完了したタイミングで CORE-104 をディスパッチします。".into(),
+                    content: "Understood. I will dispatch CORE-104 automatically once both CORE-102 and CORE-103 finish.".into(),
                     timestamp: now - Duration::minutes(5),
                     delivered: true,
                 },
             ],
             wake_count: 3,
             total_tokens: 18_420,
-            last_woke_reason: Some("CORE-101 完了イベントを受信 → CORE-102/103 を起動してスリープ".into()),
+            last_woke_reason: Some("Received CORE-101 completion -> dispatched CORE-102/103 and slept".into()),
             last_woke_at: Some(now - Duration::minutes(4)),
             awake_ticks_remaining: 0,
         },
         ParentContext {
             issue_id: p2.clone(),
             state: ParentState::Sleeping,
-            summary: "CORE-121 のスキーマ変更にダウンタイム懸念があるため人間に承認依頼中。CORE-122 のロジック側は先行して実装中。".into(),
+            summary: "CORE-121 is awaiting human approval due to production table lock risk. CORE-122 worker logic is proceeding in parallel.".into(),
             plan: vec![
-                "[!] 1. CORE-121: webhook_events マイグレーション承認待ち".into(),
-                "[~] 2. CORE-122: リトライワーカー冪等処理・レーステスト実装中".into(),
+                "[!] 1. CORE-121: Awaiting webhook_events migration approval".into(),
+                "[~] 2. CORE-122: Implementing idempotent retry worker & race tests".into(),
             ],
             decisions: vec![
-                "冪等キーは Stripe event.id を SHA-256 せずそのまま VARCHAR(128) PK とする".into(),
+                "Store Stripe event.id directly as VARCHAR(128) PK without SHA-256 hashing".into(),
             ],
             messages: vec![],
             wake_count: 2,
             total_tokens: 11_250,
-            last_woke_reason: Some("親 Issue 開始時の計画生成 → Sub 2 件を起動してスリープ".into()),
+            last_woke_reason: Some("Initial plan created on parent start -> dispatched 2 sub-issues and slept".into()),
             last_woke_at: Some(now - Duration::minutes(9)),
             awake_ticks_remaining: 0,
         },
         ParentContext {
             issue_id: p3.clone(),
             state: ParentState::Idle,
-            summary: "未開始。Linear から取り込み済み。[s] キーで親エージェントを短命起動すると計画作成と Sub Issue のディスパッチを開始します。".into(),
+            summary: "Not started. Synced from Linear. Press [s] to wake the parent orchestrator, generate a plan, and dispatch Sub Issues.".into(),
             plan: vec![
-                "[ ] 1. CLI-43: kura.toml スキーマ定義とバリデーション".into(),
-                "[ ] 2. CLI-44: init サブコマンド実装".into(),
+                "[ ] 1. CLI-43: Define kura.toml schema & validation".into(),
+                "[ ] 2. CLI-44: Implement init subcommand".into(),
             ],
             decisions: vec![],
             messages: vec![],
@@ -456,33 +456,33 @@ pub fn demo_snapshot() -> StateSnapshot {
                 LogEntry {
                     timestamp: now - Duration::minutes(5),
                     level: LogLevel::Success,
-                    message: "PR #412 を作成してセッション完了".into(),
+                    message: "Created PR #412 and completed session".into(),
                 },
             ],
             final_report: Some(
-                "OIDC discovery と JWKS 検証を src/auth/oidc_jwks.rs に実装した。\n\
-                 - JWKS は 15 分キャッシュし、kid が見つからなければ強制リフレッシュする\n\
+                "Implemented OIDC discovery and JWKS verification in src/auth/oidc_jwks.rs.\n\
+                 - Caches JWKS for 15 minutes with forced refresh on unknown kid\n\
                  - cargo test auth::oidc: 14 passed\n\
-                 PR #412 を作成済み。"
+                 Opened PR #412."
                     .into(),
             ),
             progress: SessionProgress {
                 phase: SessionPhase::WrappingUp,
-                current_summary: Some("OIDC discovery と JWKS 検証を実装し PR #412 を作成完了".into()),
+                current_summary: Some("Implemented OIDC discovery & JWKS verification and opened PR #412".into()),
                 blocker_note: None,
                 todos: vec![
                     TodoItem {
-                        content: "OIDC discovery エンドポイント取得".into(),
+                        content: "Fetch OIDC discovery metadata endpoint".into(),
                         status: TodoStatus::Completed,
                         active_form: None,
                     },
                     TodoItem {
-                        content: "JWKS キャッシュと kid リフレッシュ".into(),
+                        content: "Implement JWKS cache & kid refresh".into(),
                         status: TodoStatus::Completed,
                         active_form: None,
                     },
                     TodoItem {
-                        content: "ユニットテストと PR 作成".into(),
+                        content: "Add unit tests and open PR".into(),
                         status: TodoStatus::Completed,
                         active_form: None,
                     },
@@ -539,17 +539,17 @@ pub fn demo_snapshot() -> StateSnapshot {
                 LogEntry {
                     timestamp: now - Duration::minutes(11),
                     level: LogLevel::Info,
-                    message: "worktree api-server/core-102 で作業開始".into(),
+                    message: "Started in worktree api-server/core-102".into(),
                 },
                 LogEntry {
                     timestamp: now - Duration::minutes(7),
                     level: LogLevel::Tool,
-                    message: "Edit src/routes/auth_sso.rs (state/nonce 検証を実装)".into(),
+                    message: "Edit src/routes/auth_sso.rs (state/nonce validation)".into(),
                 },
                 LogEntry {
                     timestamp: now - Duration::minutes(2),
                     level: LogLevel::Warn,
-                    message: "既存メールアカウントとの自動リンク仕様が未定義のため判断待ちを起票"
+                    message: "Raised decision request: auto-linking policy for existing email accounts is unspecified"
                         .into(),
                 },
             ],
@@ -557,11 +557,11 @@ pub fn demo_snapshot() -> StateSnapshot {
             progress: SessionProgress {
                 phase: SessionPhase::Implementing,
                 current_summary: Some(
-                    "state/nonce 検証まで実装済み。既存メールアカウントとの自動リンク仕様の確認待ち"
+                    "Implemented state/nonce validation; awaiting decision on auto-linking existing email accounts"
                         .into(),
                 ),
                 blocker_note: Some(
-                    "既存メールアカウントとの自動リンク仕様が未定義のため判断待ちを起票".into(),
+                    "Raised decision request: auto-linking policy for existing email accounts is unspecified".into(),
                 ),
                 todos: vec![],
                 milestones: vec![SessionMilestone {
@@ -599,12 +599,12 @@ pub fn demo_snapshot() -> StateSnapshot {
                 LogEntry {
                     timestamp: now - Duration::minutes(9),
                     level: LogLevel::Info,
-                    message: "worktree web-console/core-103 で作業開始".into(),
+                    message: "Started in worktree web-console/core-103".into(),
                 },
                 LogEntry {
                     timestamp: now - Duration::minutes(5),
                     level: LogLevel::Tool,
-                    message: "Edit src/pages/LoginPage.tsx (組織ドメイン入力と SSO ボタン追加)"
+                    message: "Edit src/pages/LoginPage.tsx (org domain input & SSO button)"
                         .into(),
                 },
                 LogEntry {
@@ -617,28 +617,28 @@ pub fn demo_snapshot() -> StateSnapshot {
             progress: SessionProgress {
                 phase: SessionPhase::Testing,
                 current_summary: Some(
-                    "ログイン画面に組織ドメイン入力と SSO ボタンを追加し、認証テストを実行中"
+                    "Added org domain input & SSO button to login page; running auth unit tests"
                         .into(),
                 ),
                 blocker_note: None,
                 todos: vec![
                     TodoItem {
-                        content: "既存ログインフォームの構成を調査".into(),
+                        content: "Inspect existing login form structure".into(),
                         status: TodoStatus::Completed,
                         active_form: None,
                     },
                     TodoItem {
-                        content: "組織ドメイン入力と SSO リダイレクトボタンを実装".into(),
+                        content: "Implement org domain input & SSO redirect button".into(),
                         status: TodoStatus::Completed,
                         active_form: None,
                     },
                     TodoItem {
-                        content: "認証エラーハンドリングとユニットテストを検証".into(),
+                        content: "Verify auth error handling and unit tests".into(),
                         status: TodoStatus::InProgress,
-                        active_form: Some("認証テストを実行・検証中".into()),
+                        active_form: Some("Running & verifying auth tests".into()),
                     },
                     TodoItem {
-                        content: "差分をセルフレビューしてコミット".into(),
+                        content: "Self-review diff and commit".into(),
                         status: TodoStatus::Pending,
                         active_form: None,
                     },
@@ -696,7 +696,7 @@ pub fn demo_snapshot() -> StateSnapshot {
                     timestamp: now - Duration::minutes(3),
                     level: LogLevel::Warn,
                     message:
-                        "既存 invoices テーブルに NOT NULL 制約を貼る手順について承認待ちを起票"
+                        "Raised approval request for adding NOT NULL constraint to invoices table"
                             .into(),
                 },
             ],
@@ -704,11 +704,11 @@ pub fn demo_snapshot() -> StateSnapshot {
             progress: SessionProgress {
                 phase: SessionPhase::Exploring,
                 current_summary: Some(
-                    "マイグレーション手順を確認中。既存テーブルの NOT NULL 制約追加の承認待ち"
+                    "Reviewing migration steps; awaiting approval for NOT NULL constraint on invoices"
                         .into(),
                 ),
                 blocker_note: Some(
-                    "既存 invoices テーブルに NOT NULL 制約を貼る手順について承認待ちを起票"
+                    "Raised approval request for adding NOT NULL constraint to invoices table"
                         .into(),
                 ),
                 todos: vec![],
@@ -753,30 +753,30 @@ pub fn demo_snapshot() -> StateSnapshot {
                 LogEntry {
                     timestamp: now - Duration::seconds(25),
                     level: LogLevel::Info,
-                    message: "並列リトライ競合テストを作成中...".into(),
+                    message: "Writing concurrent retry race-condition tests...".into(),
                 },
             ],
             final_report: None,
             progress: SessionProgress {
                 phase: SessionPhase::Implementing,
                 current_summary: Some(
-                    "SELECT FOR UPDATE SKIP LOCKED で二重処理を防止し、並列リトライの競合テストを作成中"
+                    "Added SELECT FOR UPDATE SKIP LOCKED guard; writing concurrent retry race tests"
                         .into(),
                 ),
                 blocker_note: None,
                 todos: vec![
                     TodoItem {
-                        content: "Webhook ワーカーの排他制御を実装".into(),
+                        content: "Implement webhook worker locking".into(),
                         status: TodoStatus::Completed,
                         active_form: None,
                     },
                     TodoItem {
-                        content: "並列リトライ競合テストを作成".into(),
+                        content: "Write concurrent retry race-condition tests".into(),
                         status: TodoStatus::InProgress,
-                        active_form: Some("並列リトライ競合テストを作成中".into()),
+                        active_form: Some("Writing concurrent retry race-condition tests".into()),
                     },
                     TodoItem {
-                        content: "cargo test で全テスト通過を確認".into(),
+                        content: "Verify full test suite passes with cargo test".into(),
                         status: TodoStatus::Pending,
                         active_form: None,
                     },
@@ -807,13 +807,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             repo_id: repo_api.clone(),
             role: SessionRole::SubWorker,
             severity: AttentionSeverity::Decision,
-            title: "既存メール一致ユーザーの SSO 自動統合ポリシー".into(),
-            question: "OIDC ログイン時に既存パスワードユーザーと同じ email が返った場合、自動でアカウント統合してよいですか？".into(),
-            context: "email_verified=true の IdP でも、アカウント乗っ取り防止のため初回のみパスワード確認を挟む案と、信頼済み組織ドメインなら自動統合する案があります。".into(),
+            title: "Auto-link policy for SSO users with matching email".into(),
+            question: "When OIDC login returns an email matching an existing password account, should we link them automatically?".into(),
+            context: "Even with email_verified=true from the IdP, we can either require a one-time password confirmation to prevent account takeover, or auto-link when the organization domain is verified.".into(),
             options: vec![
-                "email_verified=true かつ組織ドメイン一致なら自動統合する (推奨)".into(),
-                "常に初回パスワード再確認を要求して手動リンクさせる".into(),
-                "自動統合せずエラーを返して管理者に連絡させる".into(),
+                "Auto-link when email_verified=true and org domain matches (Recommended)".into(),
+                "Always require password re-verification for manual linking".into(),
+                "Reject auto-linking and prompt the user to contact an admin".into(),
             ],
             created_at: now - Duration::minutes(2),
             status: AttentionStatus::Pending,
@@ -825,13 +825,13 @@ pub fn demo_snapshot() -> StateSnapshot {
             repo_id: repo_api.clone(),
             role: SessionRole::SubWorker,
             severity: AttentionSeverity::Approval,
-            title: "本番 DB マイグレーションの 2 段階デプロイ承認".into(),
-            question: "invoices テーブル (約 1,200 万行) へのカラム追加を NULL 許容 + バックフィル + NOT VALID 制約の 2 段階マイグレーションに切り替えてよいですか？".into(),
-            context: "Linear の Sub Issue 仕様には単一マイグレーションとありますが、Postgres でテーブルロックを避けるため 2 段階分割を提案します。".into(),
+            title: "Approve 2-phase zero-downtime DB migration".into(),
+            question: "Switch the invoices table (~12M rows) column addition to a 2-phase migration (nullable column + backfill + NOT VALID constraint)?".into(),
+            context: "The Linear Sub Issue specifies a single migration, but splitting it into 2 phases avoids a full table lock on Postgres in production.".into(),
             options: vec![
-                "承認: 2 段階ゼロダウンタイム構成で進める (推奨)".into(),
-                "単一マイグレーションのまま進める (メンテナンス枠で実施)".into(),
-                "親エージェントに仕様を差し戻して Sub Issue を分割する".into(),
+                "Approve: proceed with 2-phase zero-downtime migration (Recommended)".into(),
+                "Keep single migration (schedule during maintenance window)".into(),
+                "Send back to parent orchestrator to split into separate Sub Issues".into(),
             ],
             created_at: now - Duration::minutes(3),
             status: AttentionStatus::Pending,
@@ -843,27 +843,27 @@ pub fn demo_snapshot() -> StateSnapshot {
             timestamp: now - Duration::minutes(9),
             repo_id: Some(repo_api.clone()),
             issue_key: Some("CORE-120".into()),
-            message: "親エージェント短命起動 (4,820 tok) → CORE-121, CORE-122 を開始してスリープ"
+            message: "Parent one-shot wake (4,820 tok) -> dispatched CORE-121, CORE-122 and slept"
                 .into(),
         },
         SystemEvent {
             timestamp: now - Duration::minutes(4),
             repo_id: Some(repo_api.clone()),
             issue_key: Some("CORE-100".into()),
-            message: "CORE-101 完了を検知 → 親エージェント起動 (3,190 tok) → 進捗更新してスリープ"
+            message: "Detected CORE-101 completion -> woke parent (3,190 tok) -> updated memo and slept"
                 .into(),
         },
         SystemEvent {
             timestamp: now - Duration::minutes(3),
             repo_id: Some(repo_api.clone()),
             issue_key: Some("CORE-121".into()),
-            message: "[APPROVAL] 本番マイグレーション方針の確認を人間に送信".into(),
+            message: "[APPROVAL] Sent production migration strategy request to Attention Inbox".into(),
         },
         SystemEvent {
             timestamp: now - Duration::minutes(2),
             repo_id: Some(repo_api),
             issue_key: Some("CORE-102".into()),
-            message: "[DECISION] SSO 自動統合ポリシーの確認を人間に送信".into(),
+            message: "[DECISION] Sent SSO auto-linking policy question to Attention Inbox".into(),
         },
     ];
 

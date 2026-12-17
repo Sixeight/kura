@@ -612,11 +612,11 @@ impl KuraEngine {
         }
 
         let worker_log_samples = [
-            (LogLevel::Tool, "Read 関連モジュールと既存テストを確認"),
-            (LogLevel::Tool, "Edit 実装ファイルを更新中..."),
-            (LogLevel::Info, "エッジケースとエラーハンドリングを検証中"),
-            (LogLevel::Tool, "Run ユニットテストを実行中..."),
-            (LogLevel::Info, "差分をセルフレビューして整形中"),
+            (LogLevel::Tool, "Read related modules and existing tests"),
+            (LogLevel::Tool, "Edit implementation files..."),
+            (LogLevel::Info, "Checking edge cases and error handling"),
+            (LogLevel::Tool, "Run unit test suite..."),
+            (LogLevel::Info, "Self-reviewing and formatting diff"),
         ];
 
         let mut completed_subs: Vec<(IssueId, RepoId, String, Option<IssueId>)> = Vec::new();
@@ -648,7 +648,7 @@ impl KuraEngine {
                 sess.logs.push(LogEntry {
                     timestamp: now,
                     level: LogLevel::Success,
-                    message: "全テスト通過・PR を作成してセッションを終了しました".into(),
+                    message: "All tests passed; created PR and completed session".into(),
                 });
                 let info = self
                     .state
