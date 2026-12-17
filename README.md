@@ -1,5 +1,12 @@
 # kura
 
+> [!NOTE]
+> **Concept / Experimental Prototype**
+>
+> `kura` was built as an experimental proof of concept to explore a **Linear-driven multi-agent control center**—organizing coding agents strictly around Linear issues, running stateless one-shot parent orchestrators, isolating sub-issue workers in `git worktree`s, and routing decisions through a TUI attention inbox.
+>
+> In practice, this workflow did not pan out well enough for day-to-day use, so active development has stopped. The repository is published as-is under the [MIT License](LICENSE) as a concept and reference implementation in case the architecture or ideas are useful to others.
+
 **Linear-driven multi-agent control center** built in Rust (`ratatui` + SQLite + Claude Code).
 
 `kura` organizes AI coding agents around **Linear Issues** rather than raw terminal panes. It separates a lightweight, UI-agnostic orchestration core (`kura-core`) from the terminal interface (`kura-tui`), manages multiple local repositories with isolated `git worktree`s, and keeps rate-limit consumption low by waking parent orchestrators only on events.
@@ -394,3 +401,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 For internal architecture, SQLite schema, and agent protocol details, see [docs/architecture.md](docs/architecture.md).
+
+---
+
+## License
+
+[MIT](LICENSE)
